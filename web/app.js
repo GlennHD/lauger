@@ -275,10 +275,13 @@ function drawChoices() {
   const { plan, state } = hunt;
   parts.choose.replaceChildren();
   if (!startable()) return;
-  const excluded = new Set((hunt.report?.tiers ?? []).filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
+  const before = hunt.report?.tiers ?? [];
+  const asked = new Set(before.flatMap((t) => t.tier.split("+")));
+  const excluded = new Set(before.filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
   const ask = plan?.needs_choice ?? [];
-  // Heavy tiers are left out unless the hunter ticks them
-  choices = Object.fromEntries(planTiers().map((tier) => [tier, !ask.includes(tier) && !excluded.has(tier)]));
+  // Heavy tiers are left out until the hunter ticks them once. After that, keep the last choice.
+  choices = Object.fromEntries(planTiers().map((tier) =>
+    [tier, asked.has(tier) ? !excluded.has(tier) : !ask.includes(tier)]));
 
   const start = el("button", {
     className: "primary",
@@ -387,7 +390,10 @@ function coverage(report) {
       table(["Tier", num("Indices", "th"), num("Searched", "th"), num("Partial", "th"), num("Excluded", "th"), num("Not reached", "th")],
         tiers.map((t) => [tierName(t.tier), ...[t.indices, t.searched, t.partial, t.excluded, t.left].map((n) => num(count(n)))])));
   }
-  for (const { fields, indices } of report.unmapped) {
+  // One line for all the types that are missing from the same number of indices
+  const missing = Map.groupBy(report.unmapped, ({ indices }) => indices);
+  for (const [indices, group] of missing) {
+    const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
   }
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
