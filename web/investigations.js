@@ -68,9 +68,9 @@ async function openInvestigations() {
       ? table(["Title", ...(shared ? ["Lead", "People"] : []), "Tags", num("Searches", "th"), num("Notes", "th"), "Status", "Opened", "Changed (UTC)"], shown.map((one) => [
         el("td", { className: "data" }, el("a", { href: `#/investigation/${one.id}` }, one.title)),
         ...(shared ? [one.owner?.name ?? "", names(one.people)] : []),
-        one.tags.join(", "), num(count(one.search_count)), num(count(one.note_count)), upper(one.status),
+        one.tags.join(", "), num(count(one.search_count)), num(count(one.note_count)), one.status,
         el("td", { className: "time" }, day(one.created)), time(one.updated)]))
-      : el("p", { className: "sub" }, filtered ? "No investigations fit this view."
+      : empty(filtered ? "No investigations fit this view."
         : invView.status === "open" ? "No open investigations. Start one to keep the searches, notes and results of an incident together." : "No investigations yet."));
     more.hidden = !next;
   };
@@ -87,9 +87,9 @@ async function openInvestigations() {
 
 /// A form in a dialog. `save` can fail with `current`, which is what a colleague saved
 /// in the meantime. Then `compare` shows it and the form stays, so nothing is lost.
-function formDialog(title, button, fields, save, compare) {
+function formDialog(title, button, picture, fields, save, compare) {
   const problem = el("div", { role: "alert" });
-  const go = el("button", { className: "primary" }, button);
+  const go = el("button", { className: "primary" }, icon(picture), button);
   openDialog(title, el("form", { onsubmit: async (event) => {
     event.preventDefault();
     go.disabled = true;
@@ -100,7 +100,7 @@ function formDialog(title, button, fields, save, compare) {
     } catch (error) {
       if (error.current && compare) {
         problem.replaceChildren(el("div", { className: "notice warn" }, compare(error.current)));
-        go.textContent = "Save mine anyway";
+        go.replaceChildren(icon("check"), "Save mine anyway");
       } else {
         problem.replaceChildren(el("p", { className: "r-bad" }, `${upper(error.message)}.`));
       }
@@ -152,7 +152,7 @@ function editInvestigation(old, searches = []) {
     await api(`investigations/${old.id}`, { version, ...Object.fromEntries(changed) });
     await refreshInvestigation();
   };
-  formDialog(old ? "Change investigation" : "New investigation", old ? "Save" : "Create", [
+  formDialog(old ? "Change investigation" : "New investigation", old ? "Save" : "Create", old ? "check" : "folder-plus", [
     labelled("Title", title), labelled("Summary", summary, "What happened, and what you are looking for"),
     labelled("Link", link, "To the case or ticket, if there is one"), labelled("Tags", tags, "Separated by commas"),
     people.length > 0 && labelled("Lead", lead, "Change it to hand over"),
@@ -175,7 +175,7 @@ function closeInvestigation() {
   let version = old.version;
   const conclusion = el("textarea", { rows: 6, required: true, value: old.conclusion });
   const open = invReport?.partial ?? 0;
-  formDialog("Close investigation", "Close it", [
+  formDialog("Close investigation", "Close it", "archive", [
     open > 0 && el("div", { className: "notice warn" }, el("p", {}, `${plural(open, "IOC")} can't be ruled out yet, because not everything was searched.`)),
     labelled("Conclusion", conclusion, "For whoever finds this in a few years"),
     el("p", { className: "hint" }, "It stays in the list under Closed, with everything in it. Anyone can open it again."),
@@ -234,7 +234,7 @@ function investigationButton({ id }) {
       return choose;
     }));
     openDialog("Add to an investigation",
-      open.length ? pick : el("p", { className: "sub" }, "No investigation is open."),
+      open.length ? pick : empty("No investigation is open."),
       el("p", { className: "buttons" }, el("button", { type: "button", className: "primary", onclick: () => editInvestigation(null, [id]) }, icon("folder-plus"), "New investigation")));
   }));
   return button;
@@ -289,13 +289,13 @@ function pickSearches() {
       el("input", { type: "checkbox", checked: chosen.has(one.id), onchange: (event) => { if (event.target.checked) chosen.add(one.id); else chosen.delete(one.id); } }),
       el("span", {}, targetName(one.target), el("span", { className: "why wide-why" },
         [one.created && `made ${utc(one.created)}`, one.owner && `by ${one.owner}`, plural(one.ioc_count, "IOC"), `${day(one.from)} to ${day(one.to)}`, one.state].filter(Boolean).join(", "))))));
-    if (!list.children.length && !next) list.append(el("p", { className: "sub" }, "No other searches."));
+    if (!list.children.length && !next) list.append(empty("No other searches."));
     further.hidden = !next;
   };
   const further = iconButton("chevrons-down", "Load more searches", () => act(further, () => load(true)));
   let timer;
   find.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load().catch(showError), 250); };
-  formDialog("Add searches", "Add", [find, list, further], async () => {
+  formDialog("Add searches", "Add", "plus", [find, list, further], async () => {
     if (chosen.size) await api(`investigations/${inv.id}/searches`, { add: [...chosen] });
     await refreshInvestigation();
   });
@@ -389,7 +389,7 @@ function drawInvHead() {
         inv.link && el("p", {}, el("a", { href: inv.link, target: "_blank", rel: "noreferrer" }, inv.link))),
       el("div", { className: "buttons" }, join,
         open && iconButton("pencil", "Change title, summary, tags or people", () => editInvestigation(inv)),
-        file("html", "file-down", "Download report (web page, to read or print)"), file("csv", "file-spreadsheet", "Download IOC table (CSV)"),
+        file("html", "file-down", "Download report (web page)"), file("csv", "file-spreadsheet", "Download IOC table (CSV)"),
         open ? el("button", { type: "button", onclick: closeInvestigation }, icon("archive"), "Close") : reopen)),
     ...["conclusion", "summary"].filter((name) => inv[name]).map((name) => el("div", { className: "notice" },
       el("p", {}, el("strong", {}, EDITED[name])), el("p", { className: "note-text" }, inv[name]))));
@@ -401,7 +401,7 @@ function drawInvReport() {
   const focus = document.activeElement === findIoc;
   const out = [el("h2", {}, "Results of all searches")];
   if (!inv.searches.length) {
-    invParts.report.replaceChildren(...out, el("p", {}, "No searches yet. Add the ones about this incident, or make a new one."));
+    invParts.report.replaceChildren(...out, empty("No searches yet. Add the ones about this incident, or make a new one."));
     return;
   }
   const partial = report.results.filter(({ result }) => result === "partial");
@@ -430,8 +430,8 @@ function drawInvReport() {
   const again = open && partial.length > 0 && el("button", { type: "button", onclick: () => searchFor(partial) }, icon("repeat"), `Search again for the ${count(partial.length)} partial`);
   out.push(el("div", { className: "tools-row" }, el("div", { className: "segments" }, pick(null, `All ${report.results.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))), findIoc, again));
   out.push(rows.length ? table(
-    ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices", "th"), el("th", {}, el("span", { className: "unseen" }, "Tools"))],
-    rows.map((row) => invRow(row, matches, open))) : el("p", { className: "sub" }, "No results fit this view."));
+    ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), actionsHead()],
+    rows.map((row) => invRow(row, matches, open))) : empty("No results fit this view."));
   out.push(...invGaps(report));
   invParts.report.replaceChildren(...out.filter(Boolean));
   if (focus) findIoc.focus();
@@ -442,19 +442,19 @@ function invRow(row, matches, open) {
   const { total, searched, unmapped } = row.indices;
   const found = row.searches.filter(({ result }) => result === "match").map(({ id }) => inv.searches.find((one) => one.id === id) ?? { id });
   const marked = row.mark?.mark;
-  const chosen = !row.fields.includes("*") && `Only in ${row.fields.join(", ")}`;
+  const chosen = !row.fields.includes("*") && `${fieldsText(row)}${row.fields.length > 4 ? " fields" : ""}`;
   return [
     el("td", { className: { match: "r-match", "no match": "r-none" }[row.result] ?? "r-partial" }, row.result,
       why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : upper(why)),
-      chosen && el("span", { className: "why" }, chosen)),
+      chosen && el("span", { className: "why", data: { tip: row.fields.join("\n") } }, chosen)),
     el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, row.ioc), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
     ...(matches ? [
       el("td", { className: "comment" }, row.result !== "match" ? "" : marked
-        ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, upper(marked)), el("span", { className: "why wide-why" }, `${row.mark.reason}${row.mark.by ? ` (${row.mark.by}, ${day(row.mark.time)})` : ""}`)]
-        : el("span", { className: "sub" }, "Not assessed")),
+        ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, marked), el("span", { className: "why wide-why" }, `${row.mark.reason}${row.mark.by ? ` (${row.mark.by}, ${day(row.mark.time)})` : ""}`)]
+        : el("span", { className: "sub" }, "not assessed")),
       num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
       el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
-      el("td", { className: "inv-by" }, found.map((one, i) => [i > 0 && ", ", el("a", { href: `#/search/${one.id}` }, [one.owner, one.created && day(one.created)].filter(Boolean).join(" on ") || "a search")]).flat()),
+      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, [one.owner, one.created && utc(one.created).slice(0, 16)].filter(Boolean).join(", ") || "a search")))),
     ] : []),
     el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, `${count(searched)} of ${count(total - unmapped)}`),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
@@ -469,7 +469,7 @@ function assess(row) {
   const options = [["suspicious", "Suspicious"], ["expected", "Expected"], ["", "Not assessed"]];
   const radios = options.map(([value, label]) => el("label", { className: "check" }, el("input", { type: "radio", name: "mark", value, checked: value === now }), label));
   const reason = el("input", { type: "text", maxLength: 1000, value: row.mark?.reason ?? "", autocomplete: "off" });
-  formDialog(`Match of ${row.ioc}`, "Save", [
+  formDialog(`Match of ${row.ioc}`, "Save", "check", [
     el("div", { className: "ways", role: "radiogroup", ariaLabel: "What this match is" }, radios), labelled("Reason", reason),
     el("p", { className: "hint" }, "Only those with access to the match see this."),
   ], async () => {
@@ -491,7 +491,7 @@ function invGaps(report) {
     const indices = gaps.reduce((sum, gap) => sum + gap.indices, 0);
     return el("details", { open: groups.length === 1 && gaps.length < 20, className: "inv-gaps", name: `gaps-${i}` },
       el("summary", {}, `${plural(indices, "index", "indices")} for ${some}${rows.length > 3 ? ` and ${count(rows.length - 3)} more` : ""}`),
-      table(["Data", num("Indices", "th"), "Events from", "To", "Why"], gaps.map((gap) =>
+      table(["Data", num("Indices", "th"), "Events from (UTC)", "To (UTC)", "Why"], gaps.map((gap) =>
         [mono(gap.data), num(count(gap.indices)), el("td", { className: "time" }, day(gap.from)), el("td", { className: "time" }, day(gap.to)), upper(WHY[gap.reason] ?? gap.reason)])));
   })];
 }
@@ -504,7 +504,7 @@ function drawInvSearches() {
   invParts.searches.replaceChildren(
     el("div", { className: "head" }, el("h2", {}, "Searches"), open && el("div", { className: "buttons" }, pick,
       el("button", { type: "button", onclick: () => searchFor([]) }, icon("search"), "New search"))),
-    ...(inv.searches.length ? [table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), "State", el("th", {}, el("span", { className: "unseen" }, "Remove"))],
+    ...(inv.searches.length ? [table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), "State", actionsHead()],
       inv.searches.map((one) => {
         const gone = one.state === "lost" || part[one.id] === "lost";
         const remove = open && iconButton("circle-minus", "Take it out of this investigation", () => act(remove, async () => {
@@ -513,8 +513,7 @@ function drawInvSearches() {
         }), { label: `Take the search of ${one.target ?? one.id} out of this investigation` });
         const state = gone ? "its results file is gone" : part[one.id] === "hidden" ? `${one.state}, results hidden` : part[one.id] === "nothing searched" ? `${one.state}, nothing searched` : one.state;
         return [
-          time(one.created), el("td", { className: "data" }, gone ? el("span", { className: "mono" }, one.target ? targetName(one.target) : one.id)
-            : el("a", { href: `#/search/${one.id}`, className: "mono", data: { tip: one.target.replaceAll(",", "\n") } }, targetName(one.target))),
+          time(one.created), gone ? el("td", { className: "data" }, el("span", { className: "mono" }, one.target ? targetName(one.target) : one.id)) : dataCell(one.id, one.target),
           ...(shared ? [one.owner ?? ""] : []),
           el("td", { className: "time" }, one.from ? `${day(one.from)} to ${day(one.to)}` : ""), (one.filters ?? []).map(filterText).join("; "),
           num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", { className: gone ? "r-bad" : STATES[one.state] ?? "" }, state),
@@ -534,13 +533,13 @@ function drawNotes() {
         el("div", { className: "buttons" }, earlier, open && iconButton("pencil", "Change note", () => editNote(note)))),
       el("p", { className: "note-text" }, note.text));
   }));
-  if (!notes.length) invParts.notes.append(el("p", { className: "sub" }, "No notes yet."));
+  if (!notes.length) invParts.notes.append(empty("No notes yet."));
 }
 
 function editNote(note) {
   let { version } = note;
   const text = el("textarea", { rows: 10, value: note.text });
-  formDialog("Change note", "Save", [labelled("Note", text, "Earlier versions are kept. Empty it to remove the note.")], async () => {
+  formDialog("Change note", "Save", "check", [labelled("Note", text, "Earlier versions are kept. Empty it to remove the note.")], async () => {
     await api(`investigations/${inv.id}/notes/${note.id}`, { version, text: text.value });
     await refreshInvestigation();
   }, (current) => {

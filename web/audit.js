@@ -41,13 +41,13 @@ function detailText(value) {
     }).join(", ");
 }
 
-function auditRow({ time, user, address, action, refused, details }) {
+function auditRow({ time: when, user, address, action, refused, details }) {
   const { search, investigation, ...others } = details;
   const rest = investigation ? { ...others, ...investigation, id: undefined } : others;
   const { id, owner, target, from, to, ...more } = search ?? {};
   const about = [id && owner && `made by ${owner}`, from && to && `${day(from)} to ${day(to)}`, detailText({ ...more, ...rest })].filter(Boolean).join(", ");
   return [
-    utc(time),
+    time(when),
     user ?? "",
     el("td", {}, ACTIONS[action] ?? action, refused && el("span", {}, " ", el("span", { className: "r-bad" }, "refused"))),
     el("td", {},
@@ -71,7 +71,7 @@ async function drawAudit() {
   const to = el("input", { type: "date", id: "audit-to" });
   const show = el("button", { className: "primary" }, icon("search"), "Show");
   const list = el("div", { ariaLive: "polite" });
-  const more = el("button", { type: "button" }, icon("chevrons-down"), "Look further back");
+  const more = iconButton("chevrons-down", "Look further back");
   let wanted = {};
   let entries = [];
   let next = null;
@@ -85,7 +85,7 @@ async function drawAudit() {
     list.replaceChildren(
       ...(page.damaged ? [el("div", { className: "notice bad" }, el("p", {}, `${plural(page.damaged, "line")} of the log can't be read. Run lauger audit on the server to check it.`))] : []),
       ...(entries.length ? [table(["Time (UTC)", "Who", "What", "About", "From address"], entries.map(auditRow))] : []),
-      el("p", { className: "sub" }, next
+      empty(next
         ? `${entries.length ? "" : "Nothing found so far. "}Looked back to ${since}. There is more before that.`
         : `${entries.length ? "" : "Nothing found. "}This is as far back as the log on this server goes${since ? `: ${since}` : ""}.`));
     more.hidden = next === null;
