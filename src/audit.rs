@@ -37,6 +37,7 @@ pub enum Action {
     StartSearch,
     StopSearch,
     OpenResults,
+    OpenHistory,
     OpenEvents,
     ExportEvents,
     ExportFile,
@@ -44,6 +45,10 @@ pub enum Action {
     ChangeTemplate,
     DeleteTemplate,
     ChangeSetting,
+    /// By an admin, unlike the others
+    StopOther,
+    ChangePriority,
+    ChangeLimits,
 }
 
 impl Action {
@@ -57,6 +62,7 @@ impl Action {
             Action::StartSearch => ("start-search", "database", "access"),
             Action::StopSearch => ("stop-search", "database", "info"),
             Action::OpenResults => ("open-results", "database", "access"),
+            Action::OpenHistory => ("open-history", "database", "access"),
             Action::OpenEvents => ("open-events", "database", "access"),
             Action::ExportEvents => ("export-events", "database", "access"),
             Action::ExportFile => ("export-file", "database", "access"),
@@ -64,11 +70,14 @@ impl Action {
             Action::ChangeTemplate => ("change-template", "configuration", "change"),
             Action::DeleteTemplate => ("delete-template", "configuration", "deletion"),
             Action::ChangeSetting => ("change-setting", "configuration", "change"),
+            Action::StopOther => ("admin-stop-search", "database", "info"),
+            Action::ChangePriority => ("change-priority", "database", "info"),
+            Action::ChangeLimits => ("change-limits", "configuration", "change"),
         }
     }
 
     fn is_repeated_by_pages(self) -> bool {
-        matches!(self, Action::OpenResults | Action::OpenEvents)
+        matches!(self, Action::OpenResults | Action::OpenHistory | Action::OpenEvents)
     }
 }
 

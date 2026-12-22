@@ -6,7 +6,7 @@
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
 use crate::audit::{Action, Audit, Outcome, Who};
-use crate::queue::Queue;
+use crate::queue::{Member, Queue};
 use crate::sso::{self, Auth, Kind, Realm};
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,8 @@ pub struct Web {
     /// Certificate and private key files
     pub tls: Option<(PathBuf, PathBuf)>,
     pub proxy: Option<Proxy>,
+    /// The role in Elasticsearch that makes someone an admin of lauger
+    pub admin_role: Option<String>,
 }
 
 /// A load balancer or reverse proxy that analysts connect through, using HTTPS
@@ -132,6 +135,8 @@ pub struct Analyst {
     pub name: Option<String>,
     /// Who their searches belong to. None without sign-in.
     pub owner: Option<String>,
+    /// Checked again with the session
+    admin: AtomicBool,
     /// Searches with their access
     pub elastic: Elastic,
     /// The same access, without waiting for running searches
@@ -141,9 +146,15 @@ pub struct Analyst {
 }
 
 impl Analyst {
-    fn new(name: Option<String>, owner: Option<String>, elastic: Elastic) -> Self {
+    pub fn new(name: Option<String>, owner: Option<String>, admin: bool, mut elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
-        Self { name, owner, elastic, checks, readable: Mutex::default() }
+        elastic.queue = elastic.queue.join_as(owner.as_deref().unwrap_or_default());
+        Self { name, owner, admin: admin.into(), elastic, checks, readable: Mutex::default() }
+    }
+
+    /// Admins can do more with searches, but can't read more data.
+    pub fn is_admin(&self) -> bool {
+        self.admin.load(Ordering::Relaxed)
     }
 
     fn who(&self, address: IpAddr) -> Who {
@@ -223,6 +234,7 @@ pub struct SignIn {
     https: bool,
     proxy: Option<Proxy>,
     sso: Option<Sso>,
+    admin_role: Option<String>,
     /// By the secret in the analyst's cookie
     sessions: Mutex<HashMap<String, Session>>,
     /// Recent failed sign-ins, by user name and by address
@@ -256,7 +268,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Access {
     pub fn local(elastic: Elastic) -> Self {
-        Self::Local(Arc::new(Analyst::new(None, None, elastic)))
+        Self::Local(Arc::new(Analyst::new(None, None, false, elastic)))
     }
 
     /// `https` is about this server itself. `sso` comes with the credentials of
@@ -281,7 +293,23 @@ impl Access {
         };
         let (sessions, failures) = Default::default();
         let https = https || proxy.is_some();
-        Ok(Self::SignIn(Box::new(SignIn { elastic, checks, https, proxy, sso, sessions, failures })))
+        Ok(Self::SignIn(Box::new(SignIn { elastic, checks, https, proxy, sso, admin_role: None, sessions, failures })))
+    }
+
+    /// Make users with this Elasticsearch role admins.
+    pub fn with_admins(mut self, role: Option<String>) -> Self {
+        if let Self::SignIn(sign_in) = &mut self {
+            sign_in.admin_role = role;
+        }
+        self
+    }
+
+    /// The queue that all searches share, if there are admins to set its limits
+    pub fn admin_queue(&self) -> Option<Member> {
+        match self {
+            Self::SignIn(sign_in) if sign_in.admin_role.is_some() => Some(sign_in.elastic.queue.join()),
+            _ => None,
+        }
     }
 
     async fn analyst(&self, headers: &HeaderMap) -> Option<Arc<Analyst>> {
@@ -315,6 +343,7 @@ impl Access {
 struct Identity {
     name: String,
     owner: String,
+    admin: bool,
 }
 
 impl SignIn {
@@ -339,7 +368,10 @@ impl SignIn {
             // Saved results don't come from Elasticsearch, so without this a
             // disabled account could go on reading them
             let same = match self.identify(&analyst.elastic.auth).await {
-                Ok(identity) => Some(&identity.owner) == analyst.owner.as_ref(),
+                Ok(identity) => {
+                    analyst.admin.store(identity.admin, Ordering::Relaxed);
+                    Some(&identity.owner) == analyst.owner.as_ref()
+                }
                 Err(error) => !is_refusal(&error), // it may only be unreachable
             };
             if !same {
@@ -353,45 +385,51 @@ impl SignIn {
     /// Ask Elasticsearch who these credentials belong to.
     async fn identify(&self, auth: &Auth) -> Result<Identity> {
         let elastic = self.checks.with_auth(auth.clone());
-        let ask = async {
-            let user = elastic.get_once("_security/_authenticate").await?;
-            let username = user["username"].as_str().context("Elasticsearch did not say who this is")?;
-            // Anyone in a company directory may be able to sign in, but every analyst
-            // sees the IOCs of every search. API keys never list roles.
-            if user["authentication_type"] != "api_key" && user["roles"].as_array().is_some_and(Vec::is_empty) {
-                return Err(
-                    HttpError { status: 403, kind: String::new(), reason: "this user has no role".into() }.into()
-                );
-            }
-            match user["authentication_type"].as_str() {
-                // Only tokens that lauger was given itself
-                Some(kind) if kind == "realm" || (kind == "token" && auth.can_renew()) => {
-                    let realm = user["authentication_realm"]["name"].as_str().context("no realm in the reply")?;
-                    Ok(Identity { name: username.into(), owner: format!("{realm}/{username}") })
+        let ask =
+            async {
+                let user = elastic.get_once("_security/_authenticate").await?;
+                let username = user["username"].as_str().context("Elasticsearch did not say who this is")?;
+                // Anyone in a company directory may be able to sign in, but every analyst
+                // sees the IOCs of every search. API keys never list roles.
+                if user["authentication_type"] != "api_key" && user["roles"].as_array().is_some_and(Vec::is_empty) {
+                    return Err(
+                        HttpError { status: 403, kind: String::new(), reason: "this user has no role".into() }.into()
+                    );
                 }
-                Some("api_key") => {
-                    let id = user["api_key"]["id"].as_str().context("no API key id in the reply")?;
-                    let key = match elastic.get_once(&format!("_security/api_key?id={id}&owner=true")).await {
-                        Ok(reply) => reply["api_keys"][0].clone(),
-                        // Not allowed to look itself up
-                        Err(error) if error.is::<HttpError>() => Value::Null,
-                        Err(error) => return Err(error),
-                    };
-                    // A key without limits of its own stands for its user. One
-                    // with limits must not show searches that saw more than it can.
-                    let unlimited = key["role_descriptors"].as_object().is_some_and(|roles| roles.is_empty());
-                    if let (true, Some(realm)) = (unlimited, key["realm"].as_str()) {
-                        return Ok(Identity { name: username.into(), owner: format!("{realm}/{username}") });
+                let has_role =
+                    |role: &String| user["roles"].as_array().is_some_and(|roles| roles.iter().any(|name| name == role));
+                let admin = user["authentication_type"] != "api_key" && self.admin_role.as_ref().is_some_and(has_role);
+                match user["authentication_type"].as_str() {
+                    // Only tokens that lauger was given itself
+                    Some(kind) if kind == "realm" || (kind == "token" && auth.can_renew()) => {
+                        let realm = user["authentication_realm"]["name"].as_str().context("no realm in the reply")?;
+                        Ok(Identity { name: username.into(), owner: format!("{realm}/{username}"), admin })
                     }
-                    let label = user["api_key"]["name"].as_str().unwrap_or(id);
-                    Ok(Identity { name: format!("{username} (API key {label})"), owner: format!("_es_api_key/{id}") })
+                    Some("api_key") => {
+                        let id = user["api_key"]["id"].as_str().context("no API key id in the reply")?;
+                        let key = match elastic.get_once(&format!("_security/api_key?id={id}&owner=true")).await {
+                            Ok(reply) => reply["api_keys"][0].clone(),
+                            // Not allowed to look itself up
+                            Err(error) if error.is::<HttpError>() => Value::Null,
+                            Err(error) => return Err(error),
+                        };
+                        // A key without limits of its own stands for its user. One
+                        // with limits must not show searches that saw more than it can.
+                        let unlimited = key["role_descriptors"].as_object().is_some_and(|roles| roles.is_empty());
+                        if let (true, Some(realm)) = (unlimited, key["realm"].as_str()) {
+                            return Ok(Identity { name: username.into(), owner: format!("{realm}/{username}"), admin });
+                        }
+                        let label = user["api_key"]["name"].as_str().unwrap_or(id);
+                        Ok(Identity {
+                            name: format!("{username} (API key {label})"),
+                            owner: format!("_es_api_key/{id}"),
+                            admin,
+                        })
+                    }
+                    _ => Err(HttpError { status: 401, kind: String::new(), reason: "not a user or an API key".into() }
+                        .into()),
                 }
-                _ => {
-                    Err(HttpError { status: 401, kind: String::new(), reason: "not a user or an API key".into() }
-                        .into())
-                }
-            }
-        };
+            };
         tokio::time::timeout(CHECK_TIMEOUT, ask).await.context("Elasticsearch took too long to answer")?
     }
 
@@ -447,7 +485,8 @@ impl SignIn {
             .context("could not write the audit log, so nobody can sign in")?;
         println!("{:?} signed in from {client}", identity.owner);
         let now = Instant::now();
-        let analyst = Analyst::new(Some(identity.name), Some(identity.owner), self.elastic.with_auth(auth));
+        let analyst =
+            Analyst::new(Some(identity.name), Some(identity.owner), identity.admin, self.elastic.with_auth(auth));
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, session| !session.is_over());
         if let Some(old) = cookie(headers, self.cookie_name()) {
@@ -559,7 +598,8 @@ pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) ->
         Access::Local(_) => &[],
     };
     let realms: Vec<Value> = realms.iter().map(|realm| json!({ "name": realm.name, "label": realm.label })).collect();
-    Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "sso": realms }))
+    let admin = analyst.as_ref().is_some_and(|analyst| analyst.is_admin());
+    Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms }))
 }
 
 fn too_many(wait: Duration) -> Response {
@@ -616,9 +656,10 @@ pub async fn sign_in(
         lock(&server.failures).remove(key);
     }
 
-    let user = identity.name.clone();
+    let (user, admin) = (identity.name.clone(), identity.admin);
     match server.open_session(&headers, client, identity, auth, &audit, credentials.method()) {
-        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Json(json!({ "sign_in": true, "user": user }))).into_response(),
+        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Json(json!({ "sign_in": true, "user": user, "admin": admin })))
+            .into_response(),
         Err(problem) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{problem:#}")),
     }
 }
@@ -851,7 +892,7 @@ mod tests {
 
     fn web(listen: &str, sign_in: bool, tls: bool) -> Web {
         let tls = tls.then(|| (PathBuf::from("cert"), PathBuf::from("key")));
-        Web { listen: listen.parse().unwrap(), sign_in, tls, proxy: None }
+        Web { listen: listen.parse().unwrap(), sign_in, tls, proxy: None, admin_role: None }
     }
 
     #[test]
@@ -971,7 +1012,8 @@ mod tests {
         // Ages in minutes since signing in, the last request and the last check
         let analyst = async |began: u32, used: u32, checked: u32| {
             let ago = |minutes: u32| Instant::now().checked_sub(minutes * MINUTE).expect("computer started recently");
-            let analyst = Analyst::new(None, Some("native1/bob".into()), server.elastic.with_auth("x".to_string()));
+            let analyst =
+                Analyst::new(None, Some("native1/bob".into()), false, server.elastic.with_auth("x".to_string()));
             let session =
                 Session { analyst: Arc::new(analyst), began: ago(began), used: ago(used), checked: ago(checked) };
             lock(&server.sessions).insert("token".into(), session);
@@ -987,6 +1029,46 @@ mod tests {
         assert!(analyst(10, 0, 4).await, "not checked yet");
         assert!(!analyst(10, 0, 6).await);
         assert!(lock(&server.sessions).is_empty());
+    }
+
+    #[tokio::test]
+    async fn admins_have_the_role_until_it_is_taken_away() {
+        let roles = Arc::new(Mutex::new(json!(["analyst", "admins"])));
+        let answer = roles.clone();
+        let elastic = crate::fake::fake(move |_, _| {
+            (
+                200,
+                json!({
+                    "username": "ann", "roles": *lock(&answer), "authentication_type": "realm",
+                    "authentication_realm": { "name": "native1" }
+                }),
+            )
+        })
+        .await;
+        let auth: Auth = "x".to_string().into();
+        for (role, admin) in [(None, false), (Some("other"), false), (Some("Admins"), false), (Some("admins"), true)] {
+            let access =
+                Access::sign_in(elastic.share(), false, None, None).unwrap().with_admins(role.map(String::from));
+            assert_eq!(access.admin_queue().is_some(), role.is_some());
+            let Access::SignIn(server) = access else { unreachable!() };
+            assert_eq!(server.identify(&auth).await.unwrap().admin, admin, "{role:?}");
+        }
+
+        // The session notices at its next check
+        let access = Access::sign_in(elastic, false, None, None).unwrap().with_admins(Some("admins".into()));
+        let Access::SignIn(server) = access else { unreachable!() };
+        let identity = server.identify(&auth).await.unwrap();
+        let dir = crate::store::TestDir::new("admins");
+        let audit = Audit::open(dir.0.join("audit")).unwrap();
+        let address = "192.0.2.1".parse().unwrap();
+        let cookie = server.open_session(&HeaderMap::new(), address, identity, auth, &audit, "password").unwrap();
+        let headers = HeaderMap::from_iter([(header::COOKIE, cookie.split(';').next().unwrap().parse().unwrap())]);
+        assert!(server.analyst(&headers).await.unwrap().is_admin());
+        *lock(&roles) = json!(["analyst"]);
+        for session in lock(&server.sessions).values_mut() {
+            session.checked = Instant::now().checked_sub(6 * MINUTE).expect("computer started recently");
+        }
+        assert!(!server.analyst(&headers).await.unwrap().is_admin());
     }
 
     #[tokio::test]
@@ -1024,7 +1106,7 @@ mod tests {
         .await;
         let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
         let can_read = async |names: &[&str]| {
-            let analyst = Analyst::new(None, None, elastic.share());
+            let analyst = Analyst::new(None, None, false, elastic.share());
             analyst.learn(set(names)).await;
             analyst.can_read(&set(names))
         };
@@ -1044,7 +1126,12 @@ mod tests {
         let elastic = crate::fake::fake(move |path, _| {
             if path.contains("_authenticate") {
                 let key = json!({ "id": "k1", "name": "laptop" });
-                return (200, json!({ "username": "bob", "authentication_type": "api_key", "api_key": key }));
+                return (
+                    200,
+                    json!({
+                        "username": "bob", "roles": ["admins"], "authentication_type": "api_key", "api_key": key
+                    }),
+                );
             }
             assert_eq!(path, "/_security/api_key?id=k1&owner=true");
             let roles = lock(&answer).clone();
@@ -1052,8 +1139,10 @@ mod tests {
             (status, json!({ "api_keys": [{ "realm": "native1", "role_descriptors": roles }] }))
         })
         .await;
-        let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
-        assert_eq!(server.identify(&"x".to_string().into()).await.unwrap().owner, "native1/bob");
+        let access = Access::sign_in(elastic, false, None, None).unwrap().with_admins(Some("admins".into()));
+        let Access::SignIn(server) = access else { unreachable!() };
+        let bob = server.identify(&"x".to_string().into()).await.unwrap();
+        assert_eq!((bob.owner.as_str(), bob.admin), ("native1/bob", false), "keys are never admins");
         for limited in [json!({ "only": {} }), Value::Null] {
             *lock(&roles) = limited;
             assert_eq!(server.identify(&"x".to_string().into()).await.unwrap().owner, "_es_api_key/k1");

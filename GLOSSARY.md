@@ -28,6 +28,7 @@ minimum, shown with a plus sign, such as `4+`.
 |---|---|
 | planning * | Looking up indices, tiers and sizes. |
 | ready * | Planned, and waiting for the analyst to start it. |
+| waiting * | Started, but over a limit that an admin set, or while new searches are paused. It begins by itself. |
 | searching * | Running. Results so far are partial. |
 | stopped * | Cut off part way. It can carry on. |
 | partial, complete | Finished, with that coverage. |
@@ -57,6 +58,8 @@ out without searching, which is not a gap.
 
 | Term | Meaning |
 |---|---|
+| admin * | An analyst who has the Elasticsearch role that `--admin-role` names. Can stop any search and set limits, but reads no more data than before. |
+| low priority * | An admin decided that all other searches go before this one. |
 | filter | A condition that events must pass to be searched, as in Kibana. "No match" says nothing about events that a filter leaves out. |
 | exact * | The whole value is the same, apart from upper and lower case. For a domain, subdomains don't count. |
 | with subdomains * | The domain itself and every name below it. This is how domains are matched unless you choose exact. |

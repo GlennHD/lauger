@@ -14,6 +14,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -96,7 +97,7 @@ impl Index {
     }
 
     /// The fields that a search for this IOC has to look in
-    fn fields_for(&self, ioc: &Ioc) -> Vec<&'static str> {
+    pub fn fields_for(&self, ioc: &Ioc) -> Vec<&'static str> {
         let part = match ioc.group.kind {
             Kind::Ip | Kind::Cidr => "ip",
             Kind::Domain | Kind::Subdomains => "domain",
@@ -135,6 +136,8 @@ pub struct World {
     pub moves: Vec<(usize, String, Move)>,
     /// Every so many requests, reply that the cluster is busy
     pub busy_every: usize,
+    /// How often in a row each request has been told that
+    pub refused: HashMap<u64, u32>,
     /// Real time taken by searches of frozen data
     pub frozen_delay: Duration,
     /// Bytes of filler in each event
@@ -230,7 +233,16 @@ impl World {
             }
         }
         if self.busy_every > 0 && clock.is_multiple_of(self.busy_every) {
-            return error(429, "es_rejected_execution_exception", "busy".into());
+            // The count is shared by requests that arrive in any order, so retries of
+            // one can keep landing on it. Let it through before lauger gives up.
+            let mut request = DefaultHasher::new();
+            (path, query, body).hash(&mut request);
+            let refused = self.refused.entry(request.finish()).or_default();
+            if *refused < 3 {
+                *refused += 1;
+                return error(429, "es_rejected_execution_exception", "busy".into());
+            }
+            *refused = 0;
         }
         if api == "_msearch" {
             return self.msearch(body);
@@ -525,7 +537,7 @@ impl World {
 
     /// Did complete searches for this IOC cover all of the index's time, in every
     /// field that can hold it?
-    fn was_covered(&self, index: &Index, ioc: &Ioc, start: i64, end: i64) -> bool {
+    pub fn was_covered(&self, index: &Index, ioc: &Ioc, start: i64, end: i64) -> bool {
         index.fields_for(ioc).into_iter().all(|field| self.field_was_covered(index, field, &ioc.value, start, end))
     }
 

@@ -102,7 +102,16 @@ th button.icon-only, .pill button.icon-only { width: auto; height: auto; padding
 .sheet td button[name=remove] { display: flex; width: 100%; height: 37px; }
 .sheet .changed, .narrowed { color: var(--partial); font-weight: 600; }
 .sheet .note { margin: 0; padding: 0 12px 7px; font-size: 13px; color: var(--dim); }
-.sheet .note:empty { display: none; }
+.sheet .note:empty, .past:empty { display: none; }
+.sheet .past { margin: 0; padding: 0 12px 7px; font-size: 13px; color: var(--dim); }
+.past span { display: block; margin-bottom: 4px; }
+.past strong { font-size: inherit; white-space: normal; }
+.ioc-name { font-family: var(--mono); font-size: 21px; }
+.data { min-width: 24ch; }
+.limits { min-width: 28ch; }
+.limits span { display: block; font-size: 13.5px; }
+.tools { white-space: nowrap; }
+td a.icon-only { width: 28px; height: 28px; }
 .sheet .bad td { background: color-mix(in srgb, var(--bad) 9%, transparent); }
 .sheet .unmapped .note { color: var(--partial); }
 .sheet .bad .note { color: var(--bad); }
@@ -228,7 +237,7 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 18px 0
 .notice.bad { border-color: var(--bad); }
 pre { margin: 0; padding: 10px 12px; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
-@media (max-width: 760px) { #form { grid-template-columns: minmax(0, 1fr); } .top { gap: 14px; padding: 12px; } nav { gap: 12px; } nav .icon { display: none; } }
+@media (max-width: 760px) { #form { grid-template-columns: minmax(0, 1fr); } .top { flex-wrap: wrap; gap: 8px 14px; padding: 12px; } nav { gap: 12px; } nav .icon { display: none; } }
 
 /* Metrics */
 .saved { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 16px 56px; align-items: end; margin-top: 24px; padding: 26px 28px; background: color-mix(in srgb, var(--accent) 9%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 8px; }
@@ -255,3 +264,11 @@ pre { margin: 0; padding: 10px 12px; font: 12.5px/1.5 var(--mono); white-space: 
 .counting li { max-width: 90ch; margin-bottom: 4px; }
 details[open] > summary { margin-bottom: 10px; }
 @media (max-width: 760px) { .saved { grid-template-columns: minmax(0, 1fr); } }
+
+/* Admin */
+.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; align-items: start; }
+.limits fieldset { min-width: 0; margin: 0; padding: 12px 18px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.limits legend { padding: 0 6px; font-weight: 600; }
+.limits input[type=number] { max-width: 160px; }
+#admin th { position: relative; } /* keeps the hidden heading inside the table */
+#admin .why { width: 34ch; }

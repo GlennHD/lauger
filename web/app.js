@@ -149,18 +149,21 @@ async function act(button, work) {
 // ---- Signing in ----
 
 let user = null; // stays null on a server without sign-in
+let admin = false; // only decides what to show: the server checks each request
 
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "metrics"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
-function showUser(name) {
+function showUser({ user: name, admin: isAdmin }) {
   // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
   user = name;
+  admin = isAdmin === true;
+  $("admin-link").hidden = !admin;
   $("user-name").textContent = name ?? "";
   $("user").hidden = !name;
   $("nav").hidden = false;
@@ -180,7 +183,7 @@ async function signIn() {
     ? { api_key: $("api-key").value }
     : { username: $("username").value, password: $("password").value });
   $("password").value = $("api-key").value = "";
-  showUser(session.user);
+  showUser(session);
 }
 
 /// Go to the company's sign-in page. It comes back to this one.
@@ -212,7 +215,7 @@ async function signOut() {
 async function begin() {
   const session = await api("session");
   drawSso(session.sso);
-  if (session.sign_in && !session.user) showSignIn(); else showUser(session.user);
+  if (session.sign_in && !session.user) showSignIn(); else showUser(session);
   const problem = SSO_PROBLEMS[new URLSearchParams(location.search).get("sso")];
   if (location.search) history.replaceState(null, "", `/${location.hash}`);
   if (problem && !session.user) showError(new Error(problem));
@@ -427,7 +430,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("input", { type: "text", name, value, ariaLabel: label, autocomplete: "off", spellcheck: false });
   const row = el("tr", {},
     num(""),
-    el("td", {}, text("ioc", ioc, "IOC"), el("p", { className: "note" })),
+    el("td", {}, text("ioc", ioc, "IOC"), el("p", { className: "note" }), el("p", { className: "past" })),
     el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
       el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
     el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
@@ -492,6 +495,7 @@ async function checkIocs() {
   else setIcon($("match-all"), "network", "Include subdomains of all domains");
   $("remove-problems").hidden = !reasons.size;
   $("clear-iocs").hidden = records.every(isBlank);
+  lookUpPast(reply.lines);
   return reasons.size;
 }
 
@@ -1096,8 +1100,11 @@ async function drawSearches() {
     clearTimeout(findTimer);
     findTimer = setTimeout(() => findIoc().catch(showError), 250);
   };
+  const mine = searches.filter(({ yours, state }) => yours && ["planning", "waiting", "searching"].includes(state));
+  const waiting = mine.filter(({ state }) => state === "waiting").length;
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
-    ? [el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
+    ? [...(waiting ? [el("p", { className: "notice" }, `${count(mine.length - waiting)} of your ${plural(mine.length, "active search", "active searches")} ${mine.length - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`)] : []),
+      el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
     : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
   draw();
   if (findSearch.value.trim()) await findIoc();
@@ -1157,7 +1164,8 @@ function drawHead() {
         query,
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
-        search.yours !== false && ["planning", "searching"].includes(search.state) && stop)));
+        ["planning", "waiting", "searching"].includes(search.state) && (search.yours !== false ? stop
+          : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")))));
 }
 
 /// The search as one request, for those who want to check it or run it in Kibana
@@ -1359,6 +1367,15 @@ function drawReport() {
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
+  const { stopped_by, low_priority, yours } = search;
+  if (stopped_by) {
+    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
+      yours && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
+  }
+  if (low_priority && state !== "complete") {
+    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
+      el("p", {}, "Other searches go first, so this one takes longer.")));
+  }
   if (message) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, el("p", {}, message)));
   if (plan?.failed_indices) {
     add(el("div", { className: "notice bad" },
@@ -1465,7 +1482,8 @@ function results(report) {
     rows.length ? table([...headings, el("th", {}, el("span", { className: "unseen" }, "Events"))], rows.map((row) => {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
-        el("td", {}, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }))];
+        el("td", { className: "tools" }, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }),
+          el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history")))];
     })) : el("p", { className: "sub" }, "No results fit this view."),
   ];
 }
@@ -1669,7 +1687,7 @@ async function refresh() {
     if (mine !== visit) return; // the analyst moved on
     if (lost) { lost = false; showError(null); }
     drawSearch(latest);
-    if (!["planning", "searching"].includes(latest.state)) return;
+    if (!["planning", "waiting", "searching"].includes(latest.state)) return;
     wait = latest.state === "planning" ? 700 : 1500;
   } catch (error) {
     if (mine !== visit) return;
@@ -1686,16 +1704,20 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches", "metrics"].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search", "metrics"]) $(id).hidden = id !== (page || "new");
+  if (!["", "search", "searches", "ioc", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
+  for (const id of ["new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {
     drawSearches().catch(showError);
+  } else if (page === "ioc") {
+    drawHistory().catch(showError);
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
+  } else if (page === "admin") {
+    openAdmin().catch(showError);
   } else if (page === "search") {
     search = null;
     drawn = "";

@@ -15,7 +15,7 @@ Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
 With it, everything except these requests replies 401 until the analyst has
 signed in.
 
-- `GET /api/session` replies `{"sign_in": true, "user": "bob", "sso": [{"name":
+- `GET /api/session` replies `{"sign_in": true, "user": "bob", "admin": false, "sso": [{"name":
   "lauger-saml", "label": "Company account"}]}`. `sign_in` says whether the server
   uses sign-in. `user` is null if nobody is signed in. `sso` lists the realms for
   single sign-on.
@@ -45,6 +45,7 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 |---|---|---|---|
 | `planning` | Looking up indices, tiers and sizes. | | yes |
 | `ready` | Planned. Waiting for `start`. | yes | |
+| `waiting` | Started, but over a limit or paused by an admin. Begins by itself. `message` says why. | | yes |
 | `searching` | Searching. Results so far are shown. | | yes |
 | `stopped` | Stopped by `stop` or a server restart, maybe before it searched anything. | yes | |
 | `partial` | Finished, but something in scope was not searched. | yes | |
@@ -54,8 +55,8 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 `start` on a stopped, partial or failed search covers only what is missing.
 
 There are no queue positions. All running searches share one limit on requests
-(`--parallel`, 8 unless changed). The search with the fewest requests running goes
-next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
+(`--parallel`, 8 unless changed). The analyst with the fewest requests running goes next,
+and then the search of theirs with the fewest. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
 
 ## Audit log
@@ -63,6 +64,28 @@ half unless changed), so those for faster data don't wait behind them.
 Requests that show results or change something are written to the [audit
 log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
 No request reads the log.
+
+## Admins
+
+With `--admin-role`, analysts with that Elasticsearch role are admins, and `session` says
+`"admin": true`. For everyone else these requests reply 403. Admins still can't see
+matches or events that they have no access to.
+
+- `GET /api/admin` replies with `requests` (`running`, `frozen` for how many of them, and
+  `waiting`), `most` (what the server was started with), `limits`, `set_by`, `set_at`, and
+  `searches`: all that are planning, waiting or searching. Each is as in
+  `GET /api/searches`, with `progress` and `load` (`running` and `waiting` requests, and
+  the `seconds` its finished ones took).
+- `POST /api/admin/limits` replaces all limits: `{"searches_each": 3, "requests_each": null,
+  "searches": null, "requests": 6, "frozen_requests": 2, "paused": null}`. `_each` ones
+  are for each analyst. Null or left out means no other limit. A text in `paused` keeps
+  new searches waiting, and is shown as the reason.
+- `POST /api/admin/searches/{id}/stop` takes `{"reason": "..."}`. Replies 202.
+- `POST /api/admin/searches/{id}/priority` takes `{"low": true, "reason": "..."}`, or
+  `{"low": false}`.
+
+Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each null or
+`{"by": "grace", "reason": "...", "time": "..."}`.
 
 ## Health checks
 
@@ -230,6 +253,69 @@ The reply to the first example:
   You can also send `domain`, which means `domain+subdomains`, as does no type.
 - For a URL, only the host is used, and the URL goes into the comment. Other text
   after an IOC also becomes a comment, unless it holds another IOC.
+
+## Earlier searches of an IOC
+
+Who already searched for an IOC, over what, and what was missed. Everyone sees that a
+search was made. What it found needs the same access as the search itself, and showing
+it is written to the [audit log](AUDIT.md).
+
+An earlier search covers only its own data, range, fields and filters, as far as its
+analyst could read them, and only events that were there at the time. So this never
+says that an IOC needs no search.
+
+`POST /api/history` takes `{"iocs": [{"ioc": "*.bad.example", "ioc_type":
+"domain+subdomains"}]}`, written as `/api/iocs` replies them. It replies the same way,
+without the IOCs that nobody searched for:
+
+```json
+{
+  "iocs": [{
+    "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
+    "searches": 3, "related_searches": 1, "hidden_results": false,
+    "running": null, "latest": {...}, "latest_match": {...}
+  }]
+}
+```
+
+- `searches`: how many searched at least some data for this IOC. `related_searches`
+  looked only for others that say something about it. 1,000 means 1,000 or more.
+- `running`: a search that is planning or searching now, or null.
+- `latest`: the newest that searched something, or null.
+- `latest_match`: the newest with a match that you may see, or null.
+- `hidden_results`: whether you may not see the results of some. Then a null
+  `latest_match` does not mean that there was no match.
+
+`GET /api/history?ioc=*.bad.example&ioc_type=domain%2Bsubdomains` replies with all of
+them, newest first, including those that searched nothing: `{"searches": [...], "next":
+"1766387712000.52"}`. For the next page, add `before` with the value of `next`, until it
+is null. `limit` is 50 unless set, and at most 200.
+
+Each search looks like this:
+
+```json
+{
+  "id": "20261222T031500123Z", "created": "2026-12-22T03:15:00+00:00", "state": "partial",
+  "owner": "bob", "yours": false, "can_read": true,
+  "ioc": "*.bad.example", "ioc_type": "domain+subdomains", "relation": "same", "comment": "C2",
+  "target": "logs-*", "from": "2026-01-01T00:00:00+00:00", "to": "2026-05-01T00:00:00+00:00",
+  "filters": [], "fields": {...}, "ioc_fields": ["*"], "automatic_fields": true, "search_message": false,
+  "searched": true,
+  "indices": { "total": 206, "searched": 180, "partial": 1, "unmapped": 20, "not_searched": 5 },
+  "coverage": "partial", "reasons": ["timed out"], "no_data_before": null,
+  "result": "match", "events": 4, "events_minimum": true,
+  "first_match": "2026-02-01T10:00:00+00:00", "last_match": "2026-02-03T10:00:00+00:00"
+}
+```
+
+- `ioc` is what was searched for. `relation` compares it with what you asked about:
+  `same`, `wider` (it includes yours, such as a range that holds an IP, so its matches
+  can be of something else) or `narrower` (only the exact domain).
+- `searched` is false if no data was searched for this IOC.
+- `indices` counts what the results file confirms for this IOC. `unmapped` ones have no
+  fields for it, or lack one that a filter needs. Null if the file is too old to say.
+- Without access, `coverage` is that of the whole search, and `result`, `events`,
+  `events_minimum`, `first_match`, `last_match`, `reasons` and `no_data_before` are null.
 
 ## POST /api/searches
 

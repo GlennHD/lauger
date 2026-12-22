@@ -88,7 +88,12 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `search` covers events that were indexed when it started.
 - `serve` runs the web page and the API in `API.md`. It refuses to listen beyond
   this computer without `--sign-in` and HTTPS, its own or a proxy's. Each search is a task (`src/api.rs`) around the same code
-  as `search`, and all of them share one limit on requests (`src/queue.rs`).
+  as `search`, and all of them share one limit on requests (`src/queue.rs`),
+  by analyst first, then by search.
+- Admins (`src/admin.rs`) have the Elasticsearch role in `--admin-role`. Their requests go in
+  `admin::router`, which refuses others. Being an admin must never replace `check_access`. A
+  started search is `waiting` until `admin::begin_waiting` gives it a turn, so call
+  that whenever one starts or ends.
 - With `--sign-in` (`src/auth.rs`), analysts use their own Elasticsearch access and
   lauger searches as them. Credentials and sessions are only in memory: never
   write them to disk, logs or errors. Each search has an owner in its results file.
@@ -107,6 +112,11 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
   To add tables, add a step to the end of `STEPS`. Never change a step that is in
   main. Don't keep anything there about coverage that the results files can't confirm.
+- `src/history.rs` indexes the results files in the database: who searched for each IOC, and
+  what that covered. `catch_up` reads new and changed files when the server starts, and
+  `Server::remember` when a search is made or ends. Never write there what a file doesn't
+  confirm. To change its tables, add a step that drops and makes them again, because
+  they fill themselves. `history::indices` says what became of every index in a file.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
