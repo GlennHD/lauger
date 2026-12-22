@@ -15,11 +15,13 @@ mod ioc;
 mod journal;
 mod links;
 mod metrics;
+mod monitor;
 mod page;
 mod plan;
 mod queue;
 mod report;
 mod request;
+mod restart;
 #[cfg(test)]
 mod scale;
 mod search;
@@ -155,6 +157,12 @@ enum Command {
         #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
               value_parser = ["hot", "warm", "cold", "frozen", "none"])]
         confirm: Vec<String>,
+        /// Also serve counters for a monitoring system at this address, as /metrics. It has no sign-in
+        #[arg(long, value_name = "ADDRESS:PORT")]
+        monitor: Option<SocketAddr>,
+        /// Refuse new searches when the disk has less free space than this
+        #[arg(long, value_name = "MB", default_value_t = 1024)]
+        min_free: u64,
     },
     /// Copy the server's folder to a new one, with every search, template and setting. The server can keep running
     Backup {
@@ -450,6 +458,7 @@ impl Elastic {
         }
         let wait = self.first_wait * 2_u32.pow(tries);
         eprintln!("{error:#}; trying again in {}s", wait.as_secs());
+        monitor::retrying(wait);
         tokio::time::sleep(wait).await;
         true
     }
@@ -467,7 +476,9 @@ impl Elastic {
     }
 
     async fn send_once<T: DeserializeOwned>(&self, request: RequestBuilder, frozen: bool) -> Result<T> {
+        let waiting = monitor::waiting();
         let _slot = self.queue.slot(frozen).await; // given back when this function ends
+        let _running = waiting.run(frozen);
         let again = request.try_clone().filter(|_| self.auth.can_renew());
         let mut result = self.send_as(request, None).await;
         if let (Err((error, Some(refused))), Some(again)) = (&result, again)
@@ -475,12 +486,14 @@ impl Elastic {
         {
             result = self.send_as(again, Some(refused)).await; // with a new token
         }
-        result.map_err(|(error, _)| {
+        let result = result.map_err(|(error, _)| {
             if is_unauthorized(&error) {
                 self.refused.notify_one();
             }
             error
-        })
+        });
+        monitor::answered(&result);
+        result
     }
 
     /// An error comes with the credentials that were used. `refused` are ones
@@ -600,6 +613,8 @@ async fn main() -> Result<()> {
             dir,
             limits,
             confirm,
+            monitor,
+            min_free,
         } => {
             let limits = limits.limits(8);
             let web = auth::Web {
@@ -620,7 +635,8 @@ async fn main() -> Result<()> {
                 };
                 Some((sso, account))
             };
-            api::serve(elastic, web, sso, dir, limits, confirm).await
+            let watching = api::Watching { monitor, min_free: min_free.saturating_mul(1 << 20) };
+            api::serve(elastic, web, sso, dir, limits, confirm, watching).await
         }
     }
 }

@@ -1117,6 +1117,7 @@ async function drawSearches() {
   if (!page) return;
   const none = !searches.length && !findSearch.value.trim() && !(user && onlyMine.checked);
   const { active, waiting } = page.yours;
+  const cut = await interruptedNotice(drawSearches);
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
     ? [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]
     : [waiting > 0 && el("p", { className: "notice" }, `${count(active - waiting)} of your ${plural(active, "active search", "active searches")} ${active - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`),
