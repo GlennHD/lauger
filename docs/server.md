@@ -80,6 +80,7 @@ The data goes to `/var/lib/lauger/searches`. To put it on a disk of its own, mou
 The settings hold no Elasticsearch key, because analysts bring their own.
 
 For AWS, see also [lauger on AWS](../deploy/aws.md).
+For a lab with a few testers, a [free Google Cloud VM](../deploy/gcp.md) is enough.
 
 ### As a container
 
