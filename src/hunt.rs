@@ -19,7 +19,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
@@ -32,6 +32,11 @@ const BATCH: usize = 250;
 /// Events saved per IOC. Elasticsearch returns at most 10,000 per search.
 const MAX_SAVED: u64 = 10_000;
 const MAX_RENAMES: u32 = 3;
+/// Elasticsearch takes patterns of up to 1,000 characters. This leaves room for
+/// the start and end.
+const MAX_PATTERN: usize = 980;
+/// Domains with subdomains to count in one search
+const FEW: usize = 2;
 /// Bytes of events that one search piece may hold in memory
 const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 /// Events fetched first, to see how large they are
@@ -926,7 +931,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             Some(caps) => Ok(caps),
             None => self.field_caps(&index).await,
         };
-        if caps.as_ref().is_err_and(is_missing)
+        if caps.as_ref().is_err_and(may_have_moved)
             && let Ok(moved) = self.find_renamed(&index).await
         {
             (index, shards) = moved;
@@ -1123,7 +1128,7 @@ impl<'a, W: Write> Hunt<'a, W> {
                 && self.elastic.wait(tries, &error).await
             {
                 queue.push((piece, tries + 1));
-            } else if is_missing(&error)
+            } else if may_have_moved(&error)
                 && renames < MAX_RENAMES
                 && let Ok((name, shards)) = self.find_renamed(index).await
                 // The number of one shard means nothing if there are fewer now
@@ -1180,12 +1185,20 @@ impl<'a, W: Write> Hunt<'a, W> {
         }
 
         // Something matched: find out which IOCs, and when
-        let reply = self.search(&piece.index, piece.shard, count_each(&filter, batch)).await?;
-        let buckets = &reply["aggregations"]["iocs"]["buckets"];
+        let mut buckets = Map::new();
+        for part in self.narrow(piece, &range).await? {
+            let mut reply = self.search(&piece.index, piece.shard, count_each(&any_ioc(&range, &part), &part)).await?;
+            let Value::Object(part) = reply["aggregations"]["iocs"]["buckets"].take() else {
+                bail!("no counts in search reply");
+            };
+            buckets.extend(part);
+        }
         let mut matches = Vec::new();
         let mut bytes = 0;
         for (i, query) in batch.iter() {
-            let bucket = &buckets[i.to_string()];
+            let Some(bucket) = buckets.get(&i.to_string()) else {
+                continue; // ruled out while narrowing down
+            };
             let count = bucket["doc_count"].as_u64().context("no count for an IOC")?;
             if count == 0 {
                 continue;
@@ -1203,6 +1216,35 @@ impl<'a, W: Write> Hunt<'a, W> {
         let counted: u64 = matches.iter().map(|found| found.count).sum();
         ensure!(counted >= total, "{total} events matched but only {counted} are accounted for");
         Ok((matches, took))
+    }
+
+    /// Something in this piece matched. Counting each IOC on its own is slow for
+    /// domains with subdomains (see `any_of`), so first rule out most of them by
+    /// halving the list. Returns the IOCs that are left, in small groups.
+    async fn narrow(&self, piece: &Piece, range: &[Value]) -> Result<Vec<Vec<(usize, Value)>>> {
+        let (heavy, light): (Vec<_>, Vec<_>) = piece.batch.iter().cloned().partition(|(_, query)| is_heavy(query));
+        let mut groups = Vec::new();
+        if !light.is_empty() {
+            groups.push(light);
+        }
+        let mut queue = if heavy.is_empty() { Vec::new() } else { vec![heavy] };
+        while let Some(mut part) = queue.pop() {
+            // Without light ones, the whole list is already known to match
+            if part.len() < piece.batch.len() {
+                let body = json!({ "size": 0, "track_total_hits": true, "query": any_ioc(range, &part) });
+                let reply = self.search(&piece.index, piece.shard, body).await?;
+                if reply["hits"]["total"]["value"].as_u64().context("no total in search reply")? == 0 {
+                    continue;
+                }
+            }
+            if part.len() > FEW {
+                queue.push(part.split_off(part.len() / 2));
+                queue.push(part);
+            } else {
+                groups.push(part);
+            }
+        }
+        Ok(groups)
     }
 
     /// Fetch events to save, as lines for the results file. `bytes` counts what
@@ -1489,9 +1531,43 @@ fn range(slice: Slice) -> Value {
     }}})
 }
 
+/// Events with any of these IOCs. For a wildcard such as "*.bad.example",
+/// Elasticsearch goes through every distinct value in the index, however short
+/// the slice of time is. So the wildcards on a field are put together in one
+/// pattern, which goes through the values once instead of once per domain.
 fn any_of(batch: &[(usize, Value)]) -> Value {
-    let any: Vec<&Value> = batch.iter().map(|(_, query)| query).collect();
+    let mut any = Vec::new();
+    let mut names: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for clause in batch.iter().filter_map(|(_, query)| query["bool"]["should"].as_array()).flatten() {
+        match wildcard(clause) {
+            // Domains only hold letters, digits, "-", "_" and dots
+            Some((field, name)) => names.entry(field).or_default().push(name.replace('.', "\\.")),
+            None => any.push(clause.clone()),
+        }
+    }
+    for (field, names) in names {
+        let mut patterns: Vec<String> = Vec::new();
+        for name in names {
+            match patterns.last_mut() {
+                Some(pattern) if pattern.len() + name.len() < MAX_PATTERN => *pattern += &format!("|{name}"),
+                _ => patterns.push(name),
+            }
+        }
+        any.extend(patterns.iter().map(|pattern| {
+            json!({ "regexp": { field: { "value": format!(".*\\.({pattern})"), "case_insensitive": true } } })
+        }));
+    }
     json!({ "bool": { "should": any, "minimum_should_match": 1 } })
+}
+
+/// The field and domain of a clause that looks for subdomains
+fn wildcard(clause: &Value) -> Option<(&str, &str)> {
+    let (field, options) = clause["wildcard"].as_object()?.iter().next()?;
+    Some((field, options["value"].as_str()?.strip_prefix("*.")?))
+}
+
+fn is_heavy(query: &Value) -> bool {
+    query["bool"]["should"].as_array().is_some_and(|any| any.iter().any(|clause| wildcard(clause).is_some()))
 }
 
 /// Events in this slice of time that pass the hunt's filters
@@ -1653,6 +1729,13 @@ pub fn original_name(index: &str) -> &str {
 
 fn is_missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<HttpError>().is_some_and(|e| e.status == 404)
+}
+
+/// Once ILM renames an index of a data stream, its old name is no longer part of
+/// the stream. A hunter who can only read the stream is then told that the old
+/// name is forbidden, not that it is missing.
+fn may_have_moved(error: &anyhow::Error) -> bool {
+    is_missing(error) || error.downcast_ref::<HttpError>().is_some_and(|e| e.status == 403)
 }
 
 fn show(millis: i64) -> String {
@@ -2056,21 +2139,25 @@ mod tests {
 
     #[tokio::test]
     async fn renamed_indices_are_followed() {
-        let elastic = fake(|path, body| {
-            if path.starts_with("/day/") {
-                (404, json!({ "error": { "reason": "no such index [day]" } }))
-            } else if path.contains("_settings") {
-                (200, json!({ "partial-day": { "settings": { "index.number_of_shards": "1" } } }))
-            } else if path.contains("_field_caps") {
-                (200, ip_caps())
-            } else {
-                (200, search_reply(body, HOUR))
-            }
-        })
-        .await;
-        let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
-        assert!(results.gaps.is_empty());
+        // 403 is what a hunter gets who can only read the data stream
+        for (status, on_search) in [(404, false), (403, false), (403, true)] {
+            let elastic = fake(move |path, body| {
+                let caps = path.contains("_field_caps");
+                if path.starts_with("/day/") && caps != on_search {
+                    (status, json!({ "error": { "reason": "no such index [day]" } }))
+                } else if path.contains("_settings") {
+                    (200, json!({ "partial-day": { "settings": { "index.number_of_shards": "1" } } }))
+                } else if caps {
+                    (200, ip_caps())
+                } else {
+                    (200, search_reply(body, HOUR))
+                }
+            })
+            .await;
+            let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
+            assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch], "{status}");
+            assert!(results.gaps.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2192,6 +2279,64 @@ mod tests {
         hunt.search_all(vec![row("day")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&scope.iocs[0], &results.found[0], &results, true), Verdict::Partial);
+    }
+
+    #[test]
+    fn subdomains_are_searched_together() {
+        let iocs: Vec<Ioc> = (0..100).flat_map(|n| ioc::parse_list(&format!("bad{n}.example")).unwrap()).collect();
+        let fields = ["url.domain", "source.domain"];
+        let batch: Vec<_> = iocs.iter().map(|ioc| ioc.query(&fields)).enumerate().collect();
+        let query = any_of(&batch);
+        let any = query["bool"]["should"].as_array().unwrap();
+        for field in fields {
+            let patterns: Vec<&str> = any.iter().filter_map(|clause| clause["regexp"][field]["value"].as_str()).collect();
+            assert_eq!(patterns.len(), 2);
+            assert!(patterns.iter().all(|pattern| pattern.len() <= 1_000));
+            let names: Vec<&str> = patterns
+                .iter()
+                .flat_map(|pattern| pattern.strip_prefix(".*\\.(").unwrap().strip_suffix(')').unwrap().split('|'))
+                .collect();
+            assert_eq!(names, (0..100).map(|n| format!("bad{n}\\.example")).collect::<Vec<_>>());
+            // The domains themselves are still looked up one by one
+            assert_eq!(any.iter().filter(|clause| clause["term"][field].is_object()).count(), 100);
+        }
+        assert!(!query.to_string().contains("wildcard"));
+    }
+
+    #[tokio::test]
+    async fn few_domains_are_counted_at_once() {
+        // bad33.example has a subdomain in the data
+        let elastic = fake(|path, body| {
+            if path.contains("_field_caps") {
+                return (200, json!({ "indices": ["day"], "fields": { "url.domain": { "keyword": { "searchable": true } } } }));
+            }
+            let text = body["query"].to_string();
+            let hit = u32::from(text.contains("bad33\\\\.example") || text.contains("*.bad33.example"));
+            let mut reply = json!({
+                "timed_out": false, "took": 1, "_shards": { "total": 1, "successful": 1, "failed": 0 },
+                "hits": { "total": { "value": hit }, "hits": [{ "_index": "day", "_id": "1", "_source": {} }] }
+            });
+            if let Some(filters) = body["aggs"]["iocs"]["filters"]["filters"].as_object() {
+                assert!(filters.len() <= FEW, "{} domains at once", filters.len());
+                let buckets: Value = filters.iter().map(|(i, query)| {
+                    let count = u32::from(query.to_string().contains("bad33"));
+                    (i.clone(), json!({ "doc_count": count, "first": { "value": 5 }, "last": { "value": 5 } }))
+                }).collect();
+                reply["aggregations"]["iocs"]["buckets"] = buckets;
+            }
+            (200, reply)
+        })
+        .await;
+        let list: String = (0..100).map(|n| format!("bad{n}.example\n")).collect();
+        let scope = scope(&ioc::parse_list(&list).unwrap());
+        let options = options();
+        let hunt = Hunt::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        hunt.search_all(vec![row("day")]).await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::new()).await.unwrap();
+        for (ioc, found) in scope.iocs.iter().zip(&results.found) {
+            assert_eq!(found.count, u64::from(ioc.value == "*.bad33.example"), "{}", ioc.value);
+        }
+        assert!(results.gaps.is_empty());
     }
 
     #[test]
