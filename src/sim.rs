@@ -106,6 +106,8 @@ pub struct World {
     pub frozen_delay: Duration,
     /// Bytes of filler in each event
     pub event_size: usize,
+    /// Don't write down what was covered, to save memory
+    pub forget: bool,
     pub requests: BTreeMap<&'static str, usize>,
     pub timeouts: usize,
     /// Bytes
@@ -394,7 +396,7 @@ impl World {
                         .filter(|hit| iocs.contains(&hit.ioc))
                         .map(|hit| (name.clone(), hit.clone())),
                 );
-                if !broken && !timed_out {
+                if !broken && !timed_out && !self.forget {
                     self.covered.entry(index.original.clone()).or_default().push(Covered { shard, from, to, iocs: iocs.clone() });
                 }
             }

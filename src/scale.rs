@@ -325,11 +325,12 @@ async fn noisy_iocs_are_cut_to_fit_in_memory() {
     case.check(&world, &report, &all);
 }
 
-/// Not a test: a server with a large simulated cluster behind it, for trying
-/// the page by hand. Run with: cargo test big_server -- --ignored --nocapture
+/// Not a test: a large simulated cluster, for trying lauger by hand. Run it with
+/// cargo test big_cluster_server -- --ignored --nocapture
+/// and start lauger with ELASTIC_URL set to the address it prints.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn big_server() {
+async fn big_cluster_server() {
     let mut indices = sim::big_cluster(200, 90, Utc::now().timestamp_millis());
     for (n, index) in indices.iter_mut().enumerate() {
         if n % 700 == 3 {
@@ -342,9 +343,7 @@ async fn big_server() {
         }
     }
     let frozen_delay = Duration::from_millis(20);
-    let (_sim, elastic) = sim::start(World { indices, frozen_delay, ..Default::default() }).await;
-    let dir = std::env::temp_dir().join(format!("lauger-big-server-{}", std::process::id()));
-    let limits = Limits { parallel: 8, frozen: 4, timeout: 60 };
-    let web = crate::auth::Web { listen: ([127, 0, 0, 1], 8099).into(), sign_in: false, tls: None };
-    crate::api::serve(elastic, web, dir, limits, vec!["frozen".into()]).await.unwrap();
+    let (_sim, elastic) = sim::start(World { indices, frozen_delay, forget: true, ..Default::default() }).await;
+    println!("{}", elastic.url);
+    std::future::pending::<()>().await;
 }

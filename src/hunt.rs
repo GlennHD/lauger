@@ -1275,8 +1275,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             .iter()
             .find(|(name, _)| name.as_str() != old && original_name(name) == original_name(old))
             .with_context(|| format!("{old} is gone"))?;
-        let shards = index["settings"]["index.number_of_shards"].as_str().and_then(|n| n.parse().ok());
-        Ok((name.clone(), shards.context("no shard count")?))
+        Ok((name.clone(), index.shards))
     }
 
     /// Count matches that no date range can cover, because they have no date.
@@ -1696,7 +1695,7 @@ mod tests {
     async fn finds_and_saves_events() {
         let elastic = fake(|path, body| {
             (200, if path.contains("_settings") {
-                json!({ "day": {} })
+                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
             } else if path.contains("_field_caps") {
                 ip_caps()
             } else {
@@ -1717,7 +1716,7 @@ mod tests {
             if path.contains("_field_caps") {
                 return (200, ip_caps());
             } else if path.contains("_settings") {
-                return (200, json!({ "day": {} }));
+                return (200, json!({ "day": { "settings": { "index.number_of_shards": "1" } } }));
             }
             let mut reply = search_reply(body, HOUR);
             let range = &body["query"]["bool"]["filter"][0]["range"]["@timestamp"];
@@ -1760,7 +1759,7 @@ mod tests {
     async fn failed_shards_are_partial() {
         let elastic = fake(|path, body| {
             if path.contains("_settings") {
-                return (200, json!({ "day": {} }));
+                return (200, json!({ "day": { "settings": { "index.number_of_shards": "1" } } }));
             }
             let mut reply = search_reply(body, -1);
             reply["_shards"] = json!({ "total": 2, "successful": 1, "failed": 1 });
@@ -1918,7 +1917,7 @@ mod tests {
             if path.starts_with("/day/") {
                 (404, json!({ "error": { "reason": "no such index [day]" } }))
             } else if path.contains("_settings") {
-                (200, json!({ "another-day": {} }))
+                (200, json!({ "another-day": { "settings": { "index.number_of_shards": "1" } } }))
             } else {
                 (200, search_reply(body, -1))
             }
@@ -1933,7 +1932,7 @@ mod tests {
     async fn a_kind_no_index_has_a_field_for_is_partial() {
         let elastic = fake(|path, body| {
             (200, if path.contains("_settings") {
-                json!({ "day": {} })
+                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
             } else if path.contains("_field_caps") {
                 ip_caps()
             } else {
@@ -1953,7 +1952,7 @@ mod tests {
             } else if path.contains("_field_caps") {
                 ip_caps()
             } else if path.contains("_settings") {
-                json!({ "day": {} })
+                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
             } else {
                 search_reply(body, -1)
             })
@@ -1973,7 +1972,7 @@ mod tests {
     async fn matches_without_a_time_are_not_no_match() {
         let elastic = fake(|path, body| {
             if path.contains("_settings") {
-                return (200, json!({ "day": {} }));
+                return (200, json!({ "day": { "settings": { "index.number_of_shards": "1" } } }));
             } else if path.contains("_field_caps") {
                 return (200, ip_caps());
             }

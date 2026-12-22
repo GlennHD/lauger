@@ -5,7 +5,7 @@ use crate::search::{self, Slice, is_timeout};
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MAX_ROUNDS: u32 = 10;
@@ -104,19 +104,32 @@ pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) ->
     Ok(())
 }
 
-/// List the indices in the target now, with the settings a plan needs.
-pub async fn list(elastic: &Elastic, target: &str) -> Result<Map<String, Value>> {
+/// The settings of an index that a plan needs
+pub struct Settings {
+    pub shards: usize,
+    tier_preference: Option<String>,
+}
+
+/// List the indices in the target now.
+pub async fn list(elastic: &Elastic, target: &str) -> Result<BTreeMap<String, Settings>> {
     // Elasticsearch follows aliases here and replies with current index names,
     // so restored- and partial- indices are found under their old names.
-    let mut all = Map::new();
+    let mut all = BTreeMap::new();
     for target in split_target(target) {
         let path = format!(
             "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference\
              ?flat_settings=true&expand_wildcards=open,closed"
         );
-        match elastic.get(&path).await? {
-            Value::Object(indices) => all.extend(indices),
-            _ => bail!("no index list in reply"),
+        let Value::Object(indices) = elastic.get(&path).await? else {
+            bail!("no index list in reply");
+        };
+        for (name, index) in indices {
+            let settings = &index["settings"];
+            let text = |key: &str| settings[key].as_str();
+            let shards = text("index.number_of_shards").and_then(|n| n.parse().ok());
+            let shards = shards.with_context(|| format!("no shard count for {name}"))?;
+            let tier_preference = text("index.routing.allocation.include._tier_preference").map(String::from);
+            all.insert(name, Settings { shards, tier_preference });
         }
     }
     Ok(all)
@@ -214,7 +227,7 @@ pub async fn fetch(
 /// for the whole group fail, so halve the group until it is on its own.
 async fn look_up(
     elastic: &Elastic,
-    listed: &Map<String, Value>,
+    listed: &BTreeMap<String, Settings>,
     names: Vec<String>,
     whole: Slice,
     timeout: u64,
@@ -252,7 +265,7 @@ enum Planned {
 /// Plan one group of indices. The answers are in the same order as the names.
 async fn look_up_group(
     elastic: &Elastic,
-    listed: &Map<String, Value>,
+    listed: &BTreeMap<String, Settings>,
     names: &[String],
     whole: Slice,
     timeout: u64,
@@ -268,7 +281,7 @@ async fn look_up_group(
         .zip(events)
         .map(|(name, events)| {
             let tiers = tiers.get(name).map_or(&[][..], |tiers| tiers);
-            build(name, &listed[name]["settings"], tiers, &stats["indices"][name], events?)
+            build(name, &listed[name], tiers, &stats["indices"][name], events?)
         })
         .collect())
 }
@@ -322,11 +335,8 @@ fn read_events(count: &Value, times: &Value, whole: Slice) -> Result<Option<Even
 }
 
 /// Combine what is known about an index, refusing if any of it was not searched.
-fn build(name: &str, settings: &Value, tiers: &[String], stats: &Value, events: Option<Events>) -> Result<Planned> {
-    let shards: usize = settings["index.number_of_shards"]
-        .as_str()
-        .and_then(|n| n.parse().ok())
-        .with_context(|| format!("no shard count for {name}"))?;
+fn build(name: &str, settings: &Settings, tiers: &[String], stats: &Value, events: Option<Events>) -> Result<Planned> {
+    let shards = settings.shards;
     // One entry per primary shard. Closed indices have none.
     ensure!(
         tiers.len() == shards,
@@ -340,7 +350,7 @@ fn build(name: &str, settings: &Value, tiers: &[String], stats: &Value, events: 
     };
     Ok(Planned::Row(Row {
         name: name.into(),
-        requested: requested_tier(settings["index.routing.allocation.include._tier_preference"].as_str()),
+        requested: requested_tier(settings.tier_preference.as_deref()),
         actual,
         first: date(events.first)?,
         last: date(events.last)?,

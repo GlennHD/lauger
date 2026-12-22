@@ -83,8 +83,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 - `src/sim.rs` is a simulated large cluster that knows what each search really
   covered, and `src/scale.rs` uses it. `LAUGER_SEEDS=0..200 cargo test
-  no_false_claims` tries more random failures. `cargo test big_server -- --ignored
-  --nocapture` serves the page with 18,000 indices behind it.
+  no_false_claims` tries more random failures. `cargo test big_cluster_server -- --ignored
+  --nocapture` serves a simulated cluster of 18,000 indices to try lauger on.
 
 ## Build order
 
