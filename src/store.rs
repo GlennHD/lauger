@@ -11,7 +11,7 @@
 //! store.write(|db| ...)   // a Transaction: an error undoes all of it
 //! ```
 
-use crate::{admin, common_values, history, investigations, links, metrics, notify, repeats, templates};
+use crate::{admin, common_values, expiry, history, investigations, links, metrics, notify, repeats, templates};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -47,6 +47,7 @@ const STEPS: &[(&str, Change)] = &[
     ("notifications", notify::make_table),
     ("repeated requests", repeats::make_table),
     ("common values", common_values::make_table),
+    ("expiry", expiry::make_tables),
     ("domains with a dot", history::read_again),
 ];
 

@@ -55,6 +55,9 @@ never deletes it.
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |
 | `open-report` | Someone was shown the combined results of an investigation, with the searches whose results they saw |
 | `export-report` | Someone downloaded that as a report or CSV, with the same |
+| `change-expiry` | An admin changed after how many days saved events are removed, or turned that off, with the limit before |
+| `keep-events` | Someone chose to keep the saved events of a search or investigation longer, with the date and reason, or ended that |
+| `remove-events` | The saved events of a search expired. Written before they are removed, by lauger itself, and also if the search had none: otherwise the log would say which searches had matches |
 | `open-audit-log` | An admin read this log, with what they looked for |
 | `start-server` | lauger started |
 

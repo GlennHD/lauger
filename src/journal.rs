@@ -11,7 +11,8 @@
 //! If a search on a server fails, a "failed" record at the end says why.
 //!
 //! Each run also adds a "plan" record with the indices in scope. If one is
-//! deleted before it was searched, a resumed search can then say so.
+//! deleted before it was searched, a resumed search can then say so. Its "time" is
+//! when that run began, which decides when the events after it expire (see expiry.rs).
 
 use crate::fields::Rules;
 use crate::filter::Filter;
@@ -53,7 +54,10 @@ pub struct Found {
     pub count: u64,
     pub first: i64,
     pub last: i64,
+    /// Events in the results file
     pub saved: u64,
+    /// Events that were in it, until they expired
+    pub removed: u64,
     /// The fields that matched, and in how many of the saved events
     pub fields: BTreeMap<String, u64>,
 }
@@ -64,6 +68,7 @@ impl Found {
         self.last = self.last.max(new.last);
         self.count += new.count;
         self.saved += new.saved;
+        self.removed += new.removed;
         for (field, count) in &new.fields {
             *self.fields.entry(field.clone()).or_default() += count;
         }
@@ -105,6 +110,8 @@ pub struct Journal {
     pub matches: BTreeMap<String, BTreeMap<usize, u64>>,
     /// Indices with results from an earlier search, and which one searched them
     pub reused: BTreeMap<String, String>,
+    /// When events last expired (see expiry.rs), in milliseconds since 1970
+    pub removed_at: Option<i64>,
     /// For the metrics
     pub work: Work,
     /// Bytes of the file to keep
@@ -234,6 +241,9 @@ impl Journal {
                 let searched = self.searched.entry((index()?, batch)).or_default();
                 searched.groups.extend(groups(&record["ioc_types"])?);
                 let slice = Slice { from: millis(&record["from"])?, to: millis(&record["to"])? };
+                if !record["events_removed_at"].is_null() {
+                    self.removed_at = self.removed_at.max(Some(millis(&record["events_removed_at"])?));
+                }
                 let number = |field: &str| record[field].as_u64().map(|number| number as usize);
                 searched.parts.push(Part { slice, shard: number("shard"), shards: number("shards") });
                 for new in record["matches"].as_array().context("no matches")? {
@@ -246,6 +256,7 @@ impl Journal {
                         first: millis(&new["first_match"])?,
                         last: millis(&new["last_match"])?,
                         saved: number("events_saved")?,
+                        removed: new["events_removed"].as_u64().unwrap_or(0),
                         fields: serde_json::from_value(new["fields"].clone()).unwrap_or_default(),
                     });
                 }
@@ -332,7 +343,7 @@ pub fn iso(millis: i64) -> String {
     DateTime::from_timestamp_millis(millis).map_or("?".into(), |time| time.to_rfc3339())
 }
 
-fn millis(value: &Value) -> Result<i64> {
+pub fn millis(value: &Value) -> Result<i64> {
     let text = value.as_str().context("a time is missing")?;
     Ok(DateTime::parse_from_rfc3339(text)?.timestamp_millis())
 }
@@ -400,7 +411,14 @@ mod tests {
             assert_eq!(journal.length, good.len() as u64);
             assert_eq!(
                 journal.found,
-                [Found { count: 2, first: 1, last: 9, saved: 1, fields: BTreeMap::from([("a_ip".into(), 1)]) }]
+                [Found {
+                    count: 2,
+                    first: 1,
+                    last: 9,
+                    saved: 1,
+                    removed: 0,
+                    fields: BTreeMap::from([("a_ip".into(), 1)])
+                }]
             );
         }
     }

@@ -9,6 +9,7 @@ use crate::api::{Entry, Failure, Reply, Server, State, bad, blocking, broken, fa
 use crate::audit::{self, Action, Outcome};
 use crate::auth::Caller;
 use crate::common_values;
+use crate::expiry;
 use crate::history;
 use crate::journal::iso;
 use crate::links::{self, Link};
@@ -196,6 +197,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/limits", post(change_limits))
         .route("/api/admin/webhook", post(webhook::change))
         .route("/api/admin/audit", get(audit_log))
+        .route("/api/admin/expiry", get(expiry::show).post(expiry::change))
         .route("/api/admin/names", post(link_name))
         .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/common-values", post(common_values::add))
@@ -248,6 +250,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
         Some("audit") => Action::OpenAudit,
+        Some("expiry") => Action::ChangeExpiry,
         _ => Action::ChangeLimits,
     };
     let Some(caller) = caller else {

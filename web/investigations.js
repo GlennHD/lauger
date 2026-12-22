@@ -393,7 +393,8 @@ function drawInvHead() {
         file("html", "file-down", "Download report (web page)"), file("csv", "file-spreadsheet", "Download IOC table (CSV)"),
         open ? el("button", { type: "button", onclick: closeInvestigation }, icon("archive"), "Close") : reopen)),
     ...["conclusion", "summary"].filter((name) => inv[name]).map((name) => el("div", { className: "notice" },
-      el("p", {}, el("strong", {}, EDITED[name])), el("p", { className: "note-text" }, inv[name]))));
+      el("p", {}, el("strong", {}, EDITED[name])), el("p", { className: "note-text" }, inv[name]))),
+    ...invExpiry(inv));
 }
 
 function drawInvReport() {
@@ -415,6 +416,7 @@ function drawInvReport() {
     report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}. This says nothing about others.`),
     report.left_out.length > 0 && el("p", {}, `Fields that were not searched: ${report.left_out.join(", ")}.`),
     report.no_data_before && el("p", {}, `At least one search found no data before ${utc(report.no_data_before)} UTC.`),
+    report.events_removed_at && el("p", {}, `Copies of some matching events expired and were removed by ${day(report.events_removed_at)}. The results and counts are from when the data was searched, and have not changed.`),
   ];
   out.push(el("div", { className: `notice ${report.coverage === "complete" ? "" : "warn"}` }, notes.filter(Boolean)),
     report.from && el("p", { className: "sub" }, `${plural(report.indices, "index", "indices")}, with events from ${utc(report.from)} to ${utc(report.to)} UTC.`));

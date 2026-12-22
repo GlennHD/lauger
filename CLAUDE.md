@@ -156,6 +156,11 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   news. What else they say comes from `Server::summaries`, like the list of searches, so
   the access rules are the same. A match is left out for whoever can't read the data. What
   the page asks by itself must not keep a session open (`BY_ITSELF` in `src/auth.rs`).
+- Expiry (`src/expiry.rs`, `web/expiry.js`) removes saved events from results files, and
+  nothing else: counts and coverage stay, and "searched" records say how many events were
+  removed. It is off until an admin has seen a preview. Age counts from when lauger read an event
+  from Elasticsearch, so copied records have `read`. Anything new that saves events, or
+  shows that there are none, must know about `events_removed`.
 - Messages to a channel (`src/webhook.rs`) never say whether something matched. Their address
   is a secret: never put it, or an error that can hold it, in a reply, the audit log or the
   output. They only go to a site from `--webhook-site`, without following redirects.
