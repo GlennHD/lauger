@@ -88,6 +88,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   write them to disk, logs or errors. Each search has an owner in its results file.
 - Everyone sees every search, but anything that returns matches or events must call
   `Server::check_access` first, and anything that changes a search `Server::find_own`.
+- Whatever returns results or changes something is written to the audit log first
+  (`src/audit.rs`, `AUDIT.md`), and must not happen if that fails. Never put
+  credentials or anything from an event in it. A test lists every request and what
+  it writes, so a new request needs a line there.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
 - Results files in `searches/` are the only truth about what was searched and found. A

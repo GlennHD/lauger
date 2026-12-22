@@ -58,6 +58,12 @@ There are no queue positions. All running searches share one limit on requests
 next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
 
+## Audit log
+
+Requests that show results or change something are written to the [audit
+log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
+No request reads the log.
+
 ## Health checks
 
 These need no sign-in. `GET /health` replies `ok` while the program runs. `GET /ready`

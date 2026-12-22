@@ -12,18 +12,17 @@ everything works without internet access or paid services.
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
-| 3 | [Audit log](#3-audit-log) | M | | now |
 | 5 | [Searched before](#5-searched-before) | L | | now |
-| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | 3 | after 3 |
+| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | | now |
 | 7 | [Investigations](#7-investigations) | L | | now |
 | 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
-| 10 | [Expiry](#10-expiry) | M | 3, 6 | after 6 |
+| 10 | [Expiry](#10-expiry) | M | 6 | after 6 |
 | 11 | [Notifications](#11-notifications) | M | | now |
-| 12 | [API for automation](#12-api-for-automation) | S | 3 | after 3 |
+| 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 2, 3 and 9 barely touch each other. After that,
+**Building at the same time.** 2 and 9 barely touch each other. After that,
 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -52,30 +51,6 @@ failures (`LAUGER_SEEDS`) and `lab/check.py` on a real Elasticsearch.
 **Files.** New `.github/workflows/` and `tests/browser/`.
 
 **Test.** A branch that breaks a test, and one that breaks a label, must both fail.
-
-### 3. Audit log
-
-**Problem.** Results hold sensitive log data, and everyone sees every search. After an
-incident, someone will ask who read or exported what. Today only sign-ins are printed.
-
-**What the analyst sees.** Nothing. Admins get a file, and later a page.
-
-**Design.** One JSON line per action in `audit/<month>.ndjson`, with
-[ECS](https://www.elastic.co/docs/reference/ecs) field names, like
-[Kibana's audit events](https://www.elastic.co/docs/reference/kibana/kibana-audit-events).
-
-- Covers sign-in and sign-out, refusals, making, starting and stopping searches,
-  opening results, exports, and later admin changes.
-- Has the user, address, action, search and outcome. Never credentials or events.
-- The line is written before results are sent. If it can't be written, results are
-  not sent.
-- Polling a page counts as opening it once.
-- Elastic Agent can collect the file. lauger never writes to Elasticsearch.
-
-**Files.** New `src/audit.rs`. Short calls in `src/api.rs` and `src/auth.rs`.
-
-**Test.** A list of every route and the line it must write, so a new route without one
-fails. A full disk must block exports.
 
 ### 5. Searched before
 
@@ -124,6 +99,7 @@ a page with running searches, their load, and settings.
   list their roles.
 - Admins can stop any search, pause new ones, set limits and link an old user name to a
   new one. **They can't see results they have no access to.**
+- What admins do goes in the audit log ([AUDIT.md](AUDIT.md)), which needs a page for them.
 - Share the queue by analyst first, then by search. Limit searches running for each
   analyst, and allow frozen data only at set hours if wanted.
 - **Carry on for someone else** makes a new search for what is missing, with the new

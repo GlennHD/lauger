@@ -219,6 +219,9 @@ name that analysts type in the browser, and any chain certificates.
   without that can run the same search as themselves. Only the owner can start or
   stop a search. An API key that was given fewer privileges than its user counts as an
   analyst of its own.
+- **An audit log says who did what:** signed in, searched, opened or exported results.
+  [AUDIT.md](AUDIT.md) says what is in it, who can read it, and how to send it to
+  another system.
 - **Running searches carry on** after the tab closes or the analyst signs out.
   Credentials are only kept in the server's memory. After a restart, analysts sign
   in again and carry on with their searches themselves.

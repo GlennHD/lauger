@@ -1,4 +1,5 @@
 mod api;
+mod audit;
 mod auth;
 mod backup;
 #[cfg(test)]
@@ -100,6 +101,12 @@ enum Command {
         target: String,
         #[command(flatten)]
         rules: RuleArgs,
+    },
+    /// Check that nobody changed the audit log of a server (see AUDIT.md)
+    Audit {
+        /// The server's folder for results files
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
+        dir: PathBuf,
     },
     /// Run the web page and API, on this computer only unless told otherwise (see API.md)
     Serve {
@@ -514,6 +521,7 @@ fn is_one_index(error: &anyhow::Error) -> bool {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Audit { dir } => audit::run(&dir),
         Command::Plan { target, last, limits } => {
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;

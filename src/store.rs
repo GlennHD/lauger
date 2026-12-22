@@ -258,7 +258,7 @@ pub fn lock(dir: &Path) -> Result<File> {
 
 /// Files and folders that lauger makes hold log data, so only its own account may
 /// read them. On Windows they get the access rights of the folder they are in.
-fn private() -> std::fs::OpenOptions {
+pub fn private() -> std::fs::OpenOptions {
     let mut options = File::options();
     options.write(true);
     #[cfg(unix)]
