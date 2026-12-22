@@ -8,7 +8,7 @@
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
 use crate::filter::Filter;
-use crate::ioc::{self, Group, Ioc};
+use crate::ioc::{self, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::search::{self, ShardsFailed, Slice, halve, is_timeout, millis};
@@ -357,6 +357,10 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     }
     plan::print_totals(plan);
     print_data_start(&plan.rows, scope.start);
+    let not_in_text = if scope.search_message { not_in_text(&scope.iocs) } else { None };
+    if let Some(kinds) = &not_in_text {
+        println!("\nRaw message text will not be searched for {kinds}: they can't be looked up in text.");
+    }
     let left = ready.left();
     if options.resume.is_some() {
         let total = plan.rows.len();
@@ -381,6 +385,8 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     print(&iocs, &results, true);
     if !search_message {
         println!("\nRaw message text was not searched. Add --search-message to include it (very heavy).");
+    } else if let Some(kinds) = not_in_text {
+        println!("  Raw message text was not searched for {kinds}.");
     }
     print_undated(&undated);
     println!("\nResults, matching events and gaps are saved in {}", path.display());
@@ -525,6 +531,22 @@ fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
 fn open(path: &Path) -> Result<File> {
     let mut options = File::options();
     options.read(true).write(true).open(path).with_context(|| format!("could not open {}", path.display()))
+}
+
+/// The IOCs that a search of raw message text leaves out, such as "2 domains
+/// with subdomains"
+fn not_in_text(iocs: &[Ioc]) -> Option<String> {
+    let count = |kind| iocs.iter().filter(|ioc| ioc.group.kind == kind).count();
+    let s = |n| if n == 1 { "" } else { "s" };
+    let (domains, ranges) = (count(Kind::Subdomains), count(Kind::Cidr));
+    let mut parts = Vec::new();
+    if domains > 0 {
+        parts.push(format!("{domains} domain{} with subdomains", s(domains)));
+    }
+    if ranges > 0 {
+        parts.push(format!("{ranges} IP range{}", s(ranges)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
 /// Retention may have deleted the start of the range. Say so, because a hunt
@@ -1598,6 +1620,16 @@ mod tests {
         assert!(undated.is_err());
     }
 
+    #[test]
+    fn iocs_left_out_of_message_text_are_named() {
+        let left_out = |list| not_in_text(&ioc::parse_list(list).unwrap());
+        assert_eq!(left_out("198.51.100.1\nbad.example,domain+exact"), None);
+        assert_eq!(
+            left_out("bad.example\nworse.example\n198.51.100.0/24").unwrap(),
+            "2 domains with subdomains and 1 IP range"
+        );
+    }
+
     #[tokio::test]
     async fn a_kind_no_index_has_a_field_for_is_partial() {
         let elastic = fake(|path, body| {
@@ -1627,7 +1659,7 @@ mod tests {
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
-        assert_eq!(results.unmapped, [("day".to_string(), vec![Group::standard(Kind::Domain)])]);
+        assert_eq!(results.unmapped, [("day".to_string(), vec![Group::standard(Kind::Subdomains)])]);
     }
 
     #[tokio::test]
