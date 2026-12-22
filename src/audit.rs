@@ -49,6 +49,8 @@ pub enum Action {
     StopOther,
     ChangePriority,
     ChangeLimits,
+    LinkName,
+    UnlinkName,
 }
 
 impl Action {
@@ -73,6 +75,8 @@ impl Action {
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),
+            Action::LinkName => ("link-user-name", "configuration", "creation"),
+            Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
         }
     }
 

@@ -8,9 +8,12 @@
 use crate::api::{Entry, Failure, Reply, Server, State, bad, broken, failure};
 use crate::audit::{Action, Outcome};
 use crate::auth::Caller;
+use crate::history;
 use crate::journal::iso;
+use crate::links::{self, Link};
 use crate::queue::{Load, Slots};
 use crate::store::Store;
+use crate::templates;
 use anyhow::Result;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as UrlPath, Request, State as Shared};
@@ -162,6 +165,8 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/names", post(link_name))
+        .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
@@ -174,6 +179,8 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
     let action = match request.uri().path().rsplit('/').next() {
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
+        Some("names") => Action::LinkName,
+        Some("remove") => Action::UnlinkName,
         _ => Action::ChangeLimits,
     };
     let Some(caller) = caller else {
@@ -189,6 +196,10 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
     server.learn_live(BTreeSet::new(), &caller).await;
     let setting: Setting = server.store.setting(SETTING).map_err(broken)?;
+    let names = links::all(&server.store).map_err(broken)?;
+    let templates = templates::all(&server.store).map_err(broken)?;
+    let mut owners = history::owners(&server.store).map_err(broken)?;
+    owners.extend(templates.into_iter().filter_map(|saved| saved.owner));
     let (load, frozen) = server.load();
     let searches = server.searches();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
@@ -204,7 +215,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "requests": { "running": load.running, "frozen": frozen, "waiting": load.waiting },
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
-        "searches": active
+        "searches": active, "names": names, "owners": owners
     })))
 }
 
@@ -245,6 +256,50 @@ async fn change_limits(
     server.record(&caller, Action::ChangeLimits, json!({ "limits": setting.limits }))?;
     server.change_limits(&setting).map_err(|error| broken(error.context("could not save the limits")))?;
     Ok(Json(json!({ "limits": setting.limits, "set_by": setting.by, "set_at": setting.time })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLink {
+    old: String,
+    new: String,
+    reason: String,
+}
+
+/// An analyst's user name changed. `links` says what that changes and what it doesn't.
+async fn link_name(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<NewLink>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(NewLink { old, new, reason }) = body?;
+    let (old, new) = (old.trim().to_string(), new.trim().to_string());
+    server.links.check(&old, &new).map_err(bad)?;
+    let Notice { by, reason, time } = notice(&caller, &reason)?;
+    let link = Link { old, new, by, reason, time };
+    server.record(&caller, Action::LinkName, json!({ "old": link.old, "new": link.new, "reason": link.reason }))?;
+    server.links.add(&server.store, &link).map_err(broken)?;
+    Ok(Json(json!(link)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldName {
+    old: String,
+}
+
+async fn unlink_name(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<OldName>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(OldName { old }) = body?;
+    if !server.links.is_linked(&old) {
+        return Err(failure(StatusCode::NOT_FOUND, "this name is not linked"));
+    }
+    server.record(&caller, Action::UnlinkName, json!({ "old": old, "new": server.links.now(&old) }))?;
+    server.links.remove(&server.store, &old).map_err(broken)?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]

@@ -55,18 +55,12 @@ failures (`LAUGER_SEEDS`) and `lab/check.py` on a real Elasticsearch.
 
 Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 
-- **Link an old user name to a new one.** Owners are named by realm, so moving to single
-  sign-on cuts people off from their own searches. An owner sees results without a check
-  of their access, so a link must not skip `check_access`, or an admin could link
-  themselves to anyone.
 - **Carry on for someone else** makes a new search for what is missing, with the new
   analyst's access, linked to the old one. Until then, **Change and search again** starts
   from the beginning.
 - **Frozen data only at set hours,** if the Elastic admins want that.
 - **A page to read the audit log.** Decide first whether every admin should see what
   their colleagues did.
-
-**Test.** An admin without access to the data is refused its events after linking a name.
 
 ### 7. Investigations
 

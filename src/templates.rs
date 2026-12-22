@@ -4,6 +4,7 @@
 //! searches still run with the analyst's own access.
 
 use crate::fields::Rules;
+use crate::links::Links;
 use crate::store::{Store, read_old};
 use anyhow::Result;
 use rusqlite::{Connection, Transaction, params};
@@ -79,6 +80,7 @@ pub fn save(
     target: String,
     fields: Rules,
     owner: &Option<String>,
+    links: &Links,
 ) -> Result<Template, Refusal> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
@@ -87,9 +89,11 @@ pub fn save(
     let fields_text = serde_json::to_string(&fields).map_err(|error| Refusal::NotSaved(error.to_string()))?;
     store.write(|db| {
         let list = list(db)?;
-        if let Some(id) = id {
-            check_own(&list, id, owner)?;
-        }
+        // It keeps its owner, even if that name was linked to a new one
+        let owner = match id {
+            Some(id) => &check_own(&list, id, owner, links)?.owner,
+            None => owner,
+        };
         // Compared here, because SQLite only knows upper and lower case in English
         let same = |other: &Template| other.name.to_lowercase() == name.to_lowercase() && Some(other.id) != id;
         if list.iter().any(same) {
@@ -116,15 +120,20 @@ pub fn save(
 }
 
 /// Returns the one it deleted.
-pub fn delete(store: &Store, id: i64, owner: &Option<String>) -> Result<Template, Refusal> {
+pub fn delete(store: &Store, id: i64, owner: &Option<String>, links: &Links) -> Result<Template, Refusal> {
     store.write(|db| {
-        let template = check_own(&list(db)?, id, owner)?.clone();
+        let template = check_own(&list(db)?, id, owner, links)?.clone();
         db.execute("DELETE FROM template WHERE id = ?1", [id])?;
         Ok(template)
     })
 }
 
-fn check_own<'a>(list: &'a [Template], id: i64, owner: &Option<String>) -> Result<&'a Template, Refusal> {
+fn check_own<'a>(
+    list: &'a [Template],
+    id: i64,
+    owner: &Option<String>,
+    links: &Links,
+) -> Result<&'a Template, Refusal> {
     let template = list.iter().find(|template| template.id == id).ok_or(Refusal::NotFound)?;
-    if template.owner == *owner { Ok(template) } else { Err(Refusal::NotYours) }
+    if template.owner.as_deref().map(|name| links.now(name)) == *owner { Ok(template) } else { Err(Refusal::NotYours) }
 }

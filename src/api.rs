@@ -15,6 +15,7 @@ use crate::filter::Filter;
 use crate::history::{self, Listing, Live};
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
+use crate::links::Links;
 use crate::metrics::{self, Setting, Totals};
 use crate::page;
 use crate::plan::{self, Limits};
@@ -130,6 +131,8 @@ pub struct Server {
     /// If there are admins, the queue they set limits for
     queue: Option<Member>,
     team_limits: Mutex<admin::Limits>,
+    /// User names that changed
+    pub links: Arc<Links>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
 }
@@ -199,7 +202,7 @@ pub async fn serve(
     let access =
         if web.sign_in { Access::sign_in(elastic, tls.is_some(), web.proxy, sso)? } else { Access::local(elastic) };
     let access = access.with_admins(web.admin_role);
-    let server = Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?;
+    let server = Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
     let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
     println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
     match tls {
@@ -291,8 +294,8 @@ impl Server {
         history::catch_up(&store, &dir, &files).context("could not read the saved searches")?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::default();
-        let (unread, queue, team_limits, checking) = Default::default();
-        Ok(Self { limits, confirm, dir, searches, store, unread, audit, queue, team_limits, checking })
+        let (unread, queue, team_limits, links, checking) = Default::default();
+        Ok(Self { limits, confirm, dir, searches, store, unread, audit, queue, team_limits, links, checking })
     }
 
     /// Bring what `history` knows about a search up to date with its file. If that
@@ -352,6 +355,12 @@ impl Server {
         Ok(self)
     }
 
+    fn with_links(mut self, links: Arc<Links>) -> Result<Self> {
+        links.load(&self.store)?;
+        self.links = links;
+        Ok(self)
+    }
+
     fn use_limits(&self, limits: admin::Limits) {
         if let Some(queue) = &self.queue {
             queue.set_slots(admin::slots(&limits, &self.limits));
@@ -394,13 +403,23 @@ impl Server {
         action: Action,
     ) -> Reply<&'a mut Entry> {
         let entry = self.find(searches, id)?;
-        if entry.scope.owner != caller.owner {
+        // With a name that changed they can stop it, but starting it would add results
+        // that whoever has the old name could read
+        let theirs = if action == Action::StartSearch {
+            caller.trusts(&entry.scope.owner)
+        } else {
+            caller.owns(&entry.scope.owner)
+        };
+        if !theirs {
+            let old_name = caller.owns(&entry.scope.owner);
             self.audit.try_write(&caller.who, action, Outcome::Failure, entry.audit_details(id));
             let owner = entry.owner_name().unwrap_or("someone without sign-in".into());
-            return Err(failure(
-                StatusCode::FORBIDDEN,
-                format!("this search belongs to {owner}: make your own copy to run it yourself"),
-            ));
+            let why = if old_name {
+                format!("this search is under your old name, {owner}: make a copy to run it with your access")
+            } else {
+                format!("this search belongs to {owner}: make your own copy to run it yourself")
+            };
+            return Err(failure(StatusCode::FORBIDDEN, why));
         }
         Ok(entry)
     }
@@ -443,7 +462,7 @@ impl Server {
         let sources = {
             let mut searches = self.searches();
             let entry = self.find(&mut searches, id)?;
-            if entry.scope.owner == analyst.owner { BTreeSet::new() } else { entry.sources() }
+            if analyst.trusts(&entry.scope.owner) { BTreeSet::new() } else { entry.sources() }
         };
         analyst.learn(sources).await;
         Ok(())
@@ -452,7 +471,7 @@ impl Server {
     /// The same for these sources, and for all the searches that `history` doesn't know
     /// everything about yet.
     pub async fn learn_live(&self, mut sources: BTreeSet<String>, analyst: &Analyst) {
-        let others = |entry: &&Entry| entry.is_live() && entry.scope.owner != analyst.owner;
+        let others = |entry: &&Entry| entry.is_live() && !analyst.trusts(&entry.scope.owner);
         sources.extend(self.searches().values().filter(others).flat_map(Entry::sources));
         analyst.learn(sources).await;
     }
@@ -709,7 +728,7 @@ impl Entry {
     }
 
     fn can_read(&self, analyst: &Analyst) -> bool {
-        self.scope.owner == analyst.owner || analyst.can_read(&self.sources())
+        analyst.trusts(&self.scope.owner) || analyst.can_read(&self.sources())
     }
 
     /// Which search it is, for the audit log
@@ -730,7 +749,8 @@ impl Entry {
         json!({
             "id": id, "created": metrics::created(id).map(|time| iso(time.and_utc().timestamp_millis())),
             "state": self.state.name(), "coverage": report["coverage"],
-            "owner": self.owner_name(), "yours": self.scope.owner == analyst.owner, "can_read": can_read,
+            "owner": self.owner_name(), "yours": analyst.owns(&self.scope.owner), "can_read": can_read,
+            "can_start": analyst.trusts(&self.scope.owner),
             // Can hold names of data
             "message": self.message.as_ref().filter(|_| can_read),
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
@@ -841,7 +861,7 @@ impl Server {
 fn template_record(template: &Template, analyst: &Analyst) -> Value {
     json!({
         "id": template.id, "name": template.name, "target": template.target, "fields": template.fields,
-        "owner": template.owner.as_deref().and_then(owner_name), "yours": template.owner == analyst.owner
+        "owner": template.owner.as_deref().and_then(owner_name), "yours": analyst.owns(&template.owner)
     })
 }
 
@@ -863,7 +883,7 @@ async fn add_template(
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let saved = templates::save(&server.store, None, &new.name, target, new.fields, &caller.owner);
+    let saved = templates::save(&server.store, None, &new.name, target, new.fields, &caller.owner, &server.links);
     let template = server.record_template(&caller, Action::CreateTemplate, None, saved)?;
     Ok((StatusCode::CREATED, Json(template_record(&template, &caller))))
 }
@@ -877,7 +897,7 @@ async fn change_template(
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let saved = templates::save(&server.store, Some(id), &new.name, target, new.fields, &caller.owner);
+    let saved = templates::save(&server.store, Some(id), &new.name, target, new.fields, &caller.owner, &server.links);
     let template = server.record_template(&caller, Action::ChangeTemplate, Some(id), saved)?;
     Ok(Json(template_record(&template, &caller)))
 }
@@ -887,7 +907,7 @@ async fn delete_template(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<i64>,
 ) -> Reply<Json<Value>> {
-    let deleted = templates::delete(&server.store, id, &caller.owner);
+    let deleted = templates::delete(&server.store, id, &caller.owner, &server.links);
     server.record_template(&caller, Action::DeleteTemplate, Some(id), deleted)?;
     Ok(Json(json!({})))
 }
@@ -911,18 +931,18 @@ async fn show_metrics(
         return Err(bad("days must be from 1 to 36500"));
     }
     let setting: Setting = server.store.setting(metrics::SETTING).map_err(broken)?;
-    let (this, owner) = (server.clone(), analyst.owner.clone());
+    let (this, caller) = (server.clone(), analyst.clone());
     let (totals, sources) = blocking(move || {
         this.read_unread()?;
         let totals = Totals::new(Utc::now().date_naive(), days);
-        let sources = history::sources_of_others(&this.store, &totals, &owner)?;
+        let sources = history::sources_of_others(&this.store, &totals, &caller)?;
         Ok((totals, sources))
     })
     .await?;
     analyst.learn(sources.names()).await;
     let reply = blocking(move || {
         let mut totals = totals;
-        let different = history::add_up(&server.store, &mut totals, &analyst, &sources)?;
+        let different = history::add_up(&server.store, &mut totals, &analyst, &sources, &server.links)?;
         Ok(totals.record(&setting, &different))
     });
     Ok(Json(reply.await?))
@@ -1084,10 +1104,10 @@ async fn many_histories(
 ) -> Reply<Json<Value>> {
     let wanted = body?.0.iocs;
     let live = server.live();
-    let (this, states, owner) = (server.clone(), live.clone(), caller.owner.clone());
+    let (this, states, analyst) = (server.clone(), live.clone(), caller.clone());
     let found = blocking(move || {
         this.read_unread()?;
-        history::find(&this.store, wanted, &states, &owner)
+        history::find(&this.store, wanted, &states, &analyst)
     })
     .await?;
     caller.learn(found.sources().names()).await;
@@ -1115,10 +1135,10 @@ async fn ioc_history(
     let Query(OneIoc { ioc, ioc_type, before, limit }) = query?;
     let (limit, before) = page_of(limit, before)?;
     let live = server.live();
-    let (this, owner) = (server.clone(), caller.owner.clone());
+    let (this, analyst) = (server.clone(), caller.clone());
     let page = blocking(move || {
         this.read_unread()?;
-        history::page(&this.store, &history::Wanted { ioc, ioc_type }, before, limit, &owner)
+        history::page(&this.store, &history::Wanted { ioc, ioc_type }, before, limit, &analyst)
     })
     .await?;
     caller.learn(page.sources().names()).await;
@@ -1271,11 +1291,11 @@ async fn list(
 ) -> Reply<Json<Value>> {
     let Query(Listed { ioc, find, mine, before, limit }) = listed?;
     let (limit, before) = page_of(limit, before)?;
-    let owner = mine.then(|| analyst.owner.clone());
-    let (this, live, caller) = (server.clone(), server.live(), analyst.owner.clone());
+    let owners = mine.then(|| analyst.names());
+    let (this, live, caller) = (server.clone(), server.live(), analyst.clone());
     let list = blocking(move || {
         this.read_unread()?;
-        let mut list = history::list(&this.store, &Listing { ioc, find, owner, before, limit }, &live, &caller)?;
+        let mut list = history::list(&this.store, &Listing { ioc, find, owners, before, limit }, &live, &caller)?;
         for line in &mut list.lines {
             let (stopped_by, low_priority) = this.notices(&line.id)?;
             line.record["stopped_by"] = json!(stopped_by.filter(|_| line.record["state"] == State::Stopped.name()));
@@ -1292,7 +1312,8 @@ async fn list(
         }
         let can_read = list.can_read(&analyst, line);
         let mut record = line.record.clone();
-        record["yours"] = json!(line.owner == analyst.owner);
+        record["yours"] = json!(analyst.owns(&line.owner));
+        record["can_start"] = json!(analyst.trusts(&line.owner));
         record["can_read"] = json!(can_read);
         if !can_read {
             record["message"] = Value::Null; // can hold names of data
@@ -1301,7 +1322,7 @@ async fn list(
         record
     });
     // The page may not hold all of these
-    let states = searches.values().filter(|entry| entry.scope.owner == analyst.owner).map(|entry| entry.state);
+    let states = searches.values().filter(|entry| analyst.owns(&entry.scope.owner)).map(|entry| entry.state);
     let active: Vec<State> = states.filter(|state| state.is_active()).collect();
     let waiting = active.iter().filter(|state| **state == State::Waiting).count();
     Ok(Json(json!({
@@ -1753,7 +1774,7 @@ mod tests {
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
         let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
-        serve(server.with_admins(access.admin_queue()).unwrap(), access).await
+        serve(server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap(), access).await
     }
 
     async fn serve(server: Server, access: Access) -> String {
@@ -2195,6 +2216,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_linked_name_gives_no_access_to_results() {
+        let access = with_admins(elastic_with_users(Arc::default()).await);
+        let test = Test::with_sign_in("names", elastic_with_users(Arc::default()).await).await;
+        let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
+        let search = bob.begin().await;
+        bob.wait(&search, "complete").await;
+        let new = json!({ "name": "daily", "target": "logs" });
+        let (status, template) = bob.post("templates", new.clone()).await;
+        assert_eq!(status, 201, "{template}");
+        let template = format!("templates/{}", template["id"]);
+        assert_eq!(eve.get("admin").await["owners"], json!(["native1/bob"]));
+
+        let link = |old: &str, new: &str| json!({ "old": old, "new": new, "reason": "moved to SSO" });
+        assert_eq!(bob.post("admin/names", link("native1/ann", "native1/bob")).await.0, 403);
+        for bad in [
+            link("native1/bob", "native1/bob"),
+            link("bob", "native1/ann"),
+            json!({ "old": "a/b", "new": "a/c", "reason": "" }),
+        ] {
+            assert_eq!(eve.post("admin/names", bad.clone()).await.0, 400, "{bad}");
+        }
+
+        // An admin who links a name to themselves can manage its searches, but sees no more
+        assert_eq!(eve.post("admin/names", link("native1/bob", "native1/eve")).await.0, 200);
+        assert_eq!(eve.post("admin/names", link("native1/bob", "native1/ann")).await.0, 400);
+        let shown = eve.get(&search).await;
+        assert_eq!(
+            (&shown["yours"], &shown["can_start"], &shown["can_read"], &shown["matches"]),
+            (&json!(true), &json!(false), &json!(false), &Value::Null)
+        );
+        for path in ["events", "timeline", "events.csv", "file"] {
+            assert_eq!(eve.status(&format!("{search}/{path}")).await, 403, "{path}");
+        }
+        let found = eve.get("history?ioc=198.51.100.1&ioc_type=ip").await;
+        assert_eq!((&found["searches"][0]["yours"], &found["searches"][0]["can_read"]), (&json!(true), &json!(false)));
+        assert!(!found.to_string().contains("\"matches\":1"), "{found}");
+        assert_eq!(eve.post(&format!("{search}/stop"), json!({})).await.0, 409, "allowed, but it has finished");
+        // Not even by adding results of their own
+        assert_eq!(eve.post(&format!("{search}/start"), json!({})).await.0, 403);
+        // The old name is checked as well, and bob can't read all of it
+        let shown = bob.get(&search).await;
+        assert_eq!((&shown["yours"], &shown["can_read"]), (&json!(false), &json!(false)));
+        assert_eq!(bob.status(&format!("{search}/events")).await, 403);
+        assert_eq!(bob.post(&format!("{search}/start"), json!({})).await.0, 403);
+        assert_eq!(bob.post(&template, new.clone()).await.0, 403);
+
+        // The right link, which outlasts a restart
+        assert_eq!(eve.post("admin/names/remove", json!({ "old": "native1/bob" })).await.0, 200);
+        assert_eq!(eve.post("admin/names/remove", json!({ "old": "native1/bob" })).await.0, 404);
+        assert_eq!(bob.get(&search).await["can_start"], true);
+        assert_eq!(eve.get(&search).await["yours"], false);
+        assert_eq!(eve.post("admin/names", link("native1/bob", "native1/ann")).await.0, 200);
+        let again = test.restarted(access).await;
+        let (again_ann, again_eve) = (again.browser("ann").await, again.browser("eve").await);
+        for ann in [&ann, &again_ann] {
+            let shown = ann.get(&search).await;
+            assert_eq!(
+                (&shown["yours"], &shown["can_read"], &shown["matches"]),
+                (&json!(true), &json!(true), &json!(1))
+            );
+            let (status, changed) = ann.post(&template, new.clone()).await;
+            assert_eq!((status, &changed["yours"], &changed["owner"]), (200, &json!(true), &json!("bob")));
+            let mine = ann.get("searches?mine=true").await["searches"].clone();
+            assert_eq!(mine.as_array().unwrap().len(), 1);
+            assert_eq!((&mine[0]["yours"], &mine[0]["can_start"]), (&json!(true), &json!(false)));
+        }
+        assert_eq!(again_eve.get("admin").await["names"][0]["reason"], "moved to SSO");
+    }
+
+    #[tokio::test]
     async fn templates_are_shared_but_only_their_owner_changes_them() {
         let test = Test::with_sign_in("templates", elastic_with_users(Arc::default()).await).await;
         assert_eq!(test.status("templates").await, 401);
@@ -2563,7 +2654,7 @@ mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 32] = [
+    const AUDITED: [(&str, &str); 34] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -2603,6 +2694,8 @@ mod tests {
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
         ("POST /api/admin/limits", "change-limits"),
+        ("POST /api/admin/names", "link-user-name"),
+        ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
     ];
@@ -2770,6 +2863,8 @@ mod tests {
         for (request, body) in [
             ("GET /api/admin", Value::Null),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
+            ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
+            ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),
         ] {

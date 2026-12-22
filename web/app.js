@@ -1150,7 +1150,7 @@ function drawSearch(latest) {
   drawReport();
 }
 
-const startable = () => search.yours !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
+const startable = () => search.can_start !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
 
 const downloadLink = (name, tip, href = "") =>
   el("a", { href, download: "", className: "button icon-only", ariaLabel: tip, data: { tip } }, icon(name));
@@ -1380,10 +1380,13 @@ function drawReport() {
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
-  const { stopped_by, low_priority, yours } = search;
+  const { stopped_by, low_priority, yours, can_start } = search;
+  if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
+    add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use Change and search again.`)));
+  }
   if (stopped_by) {
     add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
-      yours && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
+      can_start && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
   }
   if (low_priority && state !== "complete") {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
