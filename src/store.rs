@@ -11,7 +11,7 @@
 //! store.write(|db| ...)   // a Transaction: an error undoes all of it
 //! ```
 
-use crate::{admin, history, metrics, templates};
+use crate::{admin, history, investigations, metrics, templates};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -40,6 +40,7 @@ const STEPS: &[(&str, Change)] = &[
     ("templates", templates::make_table),
     ("history", history::make_table),
     ("admin notices", admin::make_table),
+    ("investigations", investigations::make_tables),
 ];
 
 pub struct Store {

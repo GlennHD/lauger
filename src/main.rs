@@ -10,12 +10,14 @@ mod fields;
 mod filter;
 mod history;
 mod import;
+mod investigations;
 mod ioc;
 mod journal;
 mod metrics;
 mod page;
 mod plan;
 mod queue;
+mod report;
 mod request;
 #[cfg(test)]
 mod scale;

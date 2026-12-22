@@ -10,9 +10,11 @@
 use crate::admin::{self, Notice};
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Web};
+use crate::combined;
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::history::{self, Live};
+use crate::investigations;
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::metrics::{self, Past, Setting, Totals};
@@ -121,6 +123,8 @@ pub struct Server {
     /// Searches whose file has changed since `history` read it, because that failed
     unread: Mutex<BTreeSet<String>>,
     pub audit: Arc<Audit>,
+    /// Results files that a report was made from
+    pub evidence: combined::Cache,
     /// If there are admins, the queue they set limits for
     queue: Option<Member>,
     team_limits: Mutex<admin::Limits>,
@@ -129,7 +133,7 @@ pub struct Server {
 }
 
 /// An error reply
-pub struct Failure(StatusCode, Value);
+pub struct Failure(pub StatusCode, pub Value);
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
@@ -140,6 +144,12 @@ impl IntoResponse for Failure {
 impl From<JsonRejection> for Failure {
     fn from(error: JsonRejection) -> Self {
         bad(error.body_text())
+    }
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Self {
+        broken(error)
     }
 }
 
@@ -237,7 +247,8 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}/events.csv", get(events_csv))
         .route("/api/searches/{id}/file", get(results_file))
         .with_state(server.clone())
-        .merge(admin::router(server))
+        .merge(admin::router(server.clone()))
+        .merge(investigations::router(server))
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
@@ -293,8 +304,8 @@ impl Server {
         admin::load(&store, &mut searches)?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::new(searches);
-        let (unread, queue, team_limits, checking) = Default::default();
-        Ok(Self { limits, confirm, dir, searches, store, unread, audit, queue, team_limits, checking })
+        let (unread, queue, team_limits, checking, evidence) = Default::default();
+        Ok(Self { limits, confirm, dir, searches, store, unread, audit, queue, team_limits, checking, evidence })
     }
 
     /// Bring what `history` knows about a search up to date with its file. If that
@@ -306,7 +317,7 @@ impl Server {
         }
     }
 
-    fn read_unread(&self) -> Result<()> {
+    pub fn read_unread(&self) -> Result<()> {
         let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(id) = unread.first().cloned() {
             history::save(&self.store, &id, &self.path(&id))?;
@@ -316,7 +327,7 @@ impl Server {
     }
 
     /// The states that are newer than what the files say
-    fn live(&self) -> Live {
+    pub fn live(&self) -> Live {
         let live = |entry: &Entry| entry.state.is_active() || entry.state == State::Ready;
         self.searches().iter().filter(|(_, entry)| live(entry)).map(|(id, entry)| (id.clone(), entry.state)).collect()
     }
@@ -427,7 +438,7 @@ impl Server {
         analyst.learn(sources).await;
     }
 
-    fn path(&self, id: &str) -> PathBuf {
+    pub fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.ndjson"))
     }
 
@@ -1024,7 +1035,7 @@ fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
 // Earlier searches of an IOC
 
 /// Do something with files or the database where waiting is allowed.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
     tokio::task::spawn_blocking(work).await.map_err(broken)?.map_err(broken)
 }
 
@@ -1523,23 +1534,22 @@ fn csv_line(record: &Value) -> String {
     let event = &record["event"];
     // Some sources send "@timestamp" as one key and others as a number
     let columns = ["ioc", "ioc_type", "comment", "fields", "index", "id", "event"].map(|column| &record[column]);
-    let cells: Vec<String> = std::iter::once(&event["@timestamp"])
-        .chain(columns)
-        .map(|value| {
-            let mut text = match value {
-                Value::Null => String::new(),
-                Value::String(text) => text.clone(),
-                value => value.to_string(),
-            };
-            // Events can hold an attacker's text. Spreadsheets run cells that
-            // start with these as formulas, and a quote mark prevents it.
-            if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-                text.insert(0, '\'');
-            }
-            format!("\"{}\"", text.replace('"', "\"\""))
-        })
-        .collect();
+    let cells: Vec<String> = std::iter::once(&event["@timestamp"]).chain(columns).map(csv_cell).collect();
     format!("{}\r\n", cells.join(","))
+}
+
+pub fn csv_cell(value: &Value) -> String {
+    let mut text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    };
+    // Events can hold an attacker's text. Spreadsheets run cells that
+    // start with these as formulas, and a quote mark prevents it.
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        text.insert(0, '\'');
+    }
+    format!("\"{}\"", text.replace('"', "\"\""))
 }
 
 async fn results_file(
@@ -1587,7 +1597,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::fake::{fake, fake_with_auth};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1645,9 +1655,9 @@ mod tests {
         })
     }
 
-    struct Test {
+    pub struct Test {
         url: String,
-        dir: PathBuf,
+        pub dir: PathBuf,
         client: reqwest::Client,
     }
 
@@ -1698,15 +1708,15 @@ mod tests {
             Self { url: listen_with(access, &dir).await, dir, client: self.client.clone() }
         }
 
-        async fn get(&self, path: &str) -> Value {
+        pub async fn get(&self, path: &str) -> Value {
             self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().json().await.unwrap()
         }
 
-        async fn text(&self, path: &str) -> String {
+        pub async fn text(&self, path: &str) -> String {
             self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().text().await.unwrap()
         }
 
-        async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        pub async fn post(&self, path: &str, body: Value) -> (u16, Value) {
             let reply = self.client.post(format!("{}/{path}", self.url)).json(&body).send().await.unwrap();
             (reply.status().as_u16(), reply.json().await.unwrap())
         }
@@ -1720,7 +1730,7 @@ mod tests {
         }
 
         /// Wait for a search to get to a state.
-        async fn wait(&self, search: &str, state: &str) -> Value {
+        pub async fn wait(&self, search: &str, state: &str) -> Value {
             for _ in 0..500 {
                 let record = self.get(search).await;
                 if record["state"] == state {
@@ -2002,7 +2012,7 @@ mod tests {
 
     /// A server with sign-in, where Elasticsearch knows ann, bob and eve. `locked`
     /// turns bob away.
-    async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
+    pub async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
         elastic_with(locked, Arc::default()).await
     }
 
@@ -2055,7 +2065,7 @@ mod tests {
     }
 
     impl Test {
-        async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
+        pub async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             Self { url: listen_with(with_admins(elastic), &dir).await, dir, client: reqwest::Client::new() }
         }
@@ -2071,7 +2081,7 @@ mod tests {
         }
 
         /// The same server in a browser of its own, signed in.
-        async fn browser(&self, user: &str) -> Self {
+        pub async fn browser(&self, user: &str) -> Self {
             let reply = self
                 .client
                 .post(format!("{}/sign-in", self.url))
@@ -2089,7 +2099,7 @@ mod tests {
             Self { url: self.url.clone(), dir: PathBuf::new(), client }
         }
 
-        async fn status(&self, path: &str) -> u16 {
+        pub async fn status(&self, path: &str) -> u16 {
             self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().status().as_u16()
         }
     }
@@ -2455,7 +2465,7 @@ mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 32] = [
+    const AUDITED: [(&str, &str); 44] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -2492,6 +2502,21 @@ mod tests {
         ("GET /api/searches/{id}/query", ""),
         ("GET /api/searches/{id}/events.csv", "export-events"),
         ("GET /api/searches/{id}/file", "export-file"),
+        // What the team wrote, and which searches there are
+        ("GET /api/investigations", ""),
+        ("POST /api/investigations", "create-investigation"),
+        // With the notes, which can tell of results
+        ("GET /api/investigations/{id}", "open-investigation"),
+        ("POST /api/investigations/{id}", "change-investigation"),
+        ("POST /api/investigations/{id}/searches", "change-investigation"),
+        ("POST /api/investigations/{id}/notes", "change-investigation"),
+        ("GET /api/investigations/{id}/notes/{note}", "open-investigation"),
+        ("POST /api/investigations/{id}/notes/{note}", "change-investigation"),
+        // It also opens the report
+        ("POST /api/investigations/{id}/marks", "change-investigation"),
+        ("GET /api/investigations/{id}/report", "open-report"),
+        ("GET /api/investigations/{id}/report.html", "export-report"),
+        ("GET /api/investigations/{id}/report.csv", "export-report"),
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
         ("POST /api/admin/limits", "change-limits"),
@@ -2613,6 +2638,8 @@ mod tests {
 
         // The rest, in order. The template has id 1.
         let template = json!({ "name": "Web", "target": "logs" });
+        let id = search.strip_prefix("searches/").unwrap();
+        let mark = json!({ "ioc": "198.51.100.1", "ioc_type": "ip", "mark": "expected", "reason": "say why" });
         let calls = [
             ("GET /api/session", Value::Null),
             ("GET /api/targets", Value::Null),
@@ -2632,8 +2659,18 @@ mod tests {
             ("GET /api/searches/{id}/events.csv", Value::Null),
             ("GET /api/searches/{id}/file", Value::Null),
             ("GET /api/searches/{id}", Value::Null),
+            ("POST /api/investigations", json!({ "title": "say so" })),
+            ("GET /api/investigations", Value::Null),
+            ("GET /api/investigations/{id}", Value::Null),
+            ("POST /api/investigations/{id}", json!({ "version": 1, "summary": "say more" })),
+            ("POST /api/investigations/{id}/searches", json!({ "add": [id] })),
+            ("POST /api/investigations/{id}/notes", json!({ "text": "say 198.51.100.1" })),
+            ("POST /api/investigations/{id}/notes/{note}", json!({ "version": 1, "text": "say it" })),
+            ("GET /api/investigations/{id}/report", Value::Null),
+            ("POST /api/investigations/{id}/marks", mark),
+            ("GET /api/investigations/{id}/report.html", Value::Null),
+            ("GET /api/investigations/{id}/report.csv", Value::Null),
         ];
-        let id = search.strip_prefix("searches/").unwrap();
         // ann hasn't opened anything yet
         let ann = test.browser("ann").await;
         let own = ann.create().await;
@@ -2641,7 +2678,7 @@ mod tests {
         test.new_actions(&mut seen);
         for (request, body) in calls {
             let (method, path) = request.split_once(" /api/").unwrap();
-            let path = path.replace("{id}", if path.starts_with("templates") { "1" } else { id });
+            let path = path.replace("{note}", "1").replace("{id}", if path.starts_with("searches") { id } else { "1" });
             if method == "GET" {
                 assert_eq!(ann.status(&path).await, 200, "{request}");
             } else {
@@ -2700,6 +2737,11 @@ mod tests {
         }
         assert_eq!(test.new_actions(&mut seen), ["bob open-history success"]);
         called.insert("GET /api/history");
+        for _ in 0..2 {
+            assert_eq!(bob.status("investigations/1/notes/1").await, 200);
+        }
+        assert_eq!(test.new_actions(&mut seen), ["bob open-investigation success"]);
+        called.insert("GET /api/investigations/{id}/notes/{note}");
 
         // Refusals
         for path in ["events", "timeline", "events.csv", "file"] {

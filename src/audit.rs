@@ -49,6 +49,11 @@ pub enum Action {
     StopOther,
     ChangePriority,
     ChangeLimits,
+    CreateInvestigation,
+    ChangeInvestigation,
+    OpenInvestigation,
+    OpenReport,
+    ExportReport,
 }
 
 impl Action {
@@ -73,11 +78,23 @@ impl Action {
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),
+            Action::CreateInvestigation => ("create-investigation", "database", "creation"),
+            Action::ChangeInvestigation => ("change-investigation", "database", "change"),
+            Action::OpenInvestigation => ("open-investigation", "database", "access"),
+            Action::OpenReport => ("open-report", "database", "access"),
+            Action::ExportReport => ("export-report", "database", "access"),
         }
     }
 
     fn is_repeated_by_pages(self) -> bool {
-        matches!(self, Action::OpenResults | Action::OpenHistory | Action::OpenEvents)
+        matches!(
+            self,
+            Action::OpenResults
+                | Action::OpenHistory
+                | Action::OpenEvents
+                | Action::OpenInvestigation
+                | Action::OpenReport
+        )
     }
 }
 
@@ -158,7 +175,7 @@ impl Audit {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let visit = action
             .is_repeated_by_pages()
-            .then(|| (who.owner.clone(), who.address, action, outcome, details["search"]["id"].to_string()));
+            .then(|| (who.owner.clone(), who.address, action, outcome, details.to_string()));
         if let Some(visit) = &visit {
             state.opened.retain(|_, opened| opened.elapsed() < SAME_VISIT);
             if state.opened.contains_key(visit) {

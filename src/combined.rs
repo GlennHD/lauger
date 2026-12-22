@@ -180,7 +180,7 @@ impl Input {
         let part = match &evidence {
             None => Part::Lost,
             Some(evidence) if evidence.has_results() && !evidence.can_read(analyst) => Part::Hidden,
-            Some(_) if matches!(state, Some(State::Planning | State::Searching)) => Part::Running,
+            Some(_) if state.is_some_and(State::is_active) => Part::Running,
             Some(evidence) if evidence.indices.is_none() => Part::NothingSearched,
             Some(_) => Part::Counted,
         };
@@ -506,7 +506,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
         if outcome.unchecked {
             reasons.insert("not checked".into());
         }
-        if outcome.searched == 0 && outcome.gaps.is_empty() {
+        if outcome.searched == 0 && reasons.is_empty() {
             reasons.insert(if outcome.total == 0 { "no data" } else { "unmapped" }.into());
         }
         row.complete = reasons.is_empty();
@@ -599,7 +599,7 @@ mod tests {
         let queue = crate::queue::Queue::start(1, 1);
         let elastic =
             crate::Elastic::new(reqwest::Client::new(), "http://127.0.0.1:1", String::new(), Duration::ZERO, queue);
-        Analyst::new(None, None, elastic)
+        Analyst::new(None, None, false, elastic)
     }
 
     /// A finished search of some days, made long after them. Each index has the days in

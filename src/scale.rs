@@ -549,6 +549,7 @@ fn analyst() -> Analyst {
     Analyst::new(
         None,
         None,
+        false,
         Elastic::new(reqwest::Client::new(), "http://127.0.0.1:1", String::new(), Duration::ZERO, queue),
     )
 }

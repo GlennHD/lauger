@@ -834,6 +834,53 @@ impl Page {
     }
 }
 
+/// What everyone may know about a search
+pub struct Brief {
+    pub id: String,
+    pub owner: Option<String>,
+    created: i64,
+    target: String,
+    range: (i64, i64),
+    filters: Value,
+    ioc_count: i64,
+    state: String,
+    coverage: Option<String>,
+}
+
+impl Brief {
+    pub fn record(&self, analyst: &Analyst, live: &Live) -> Value {
+        json!({
+            "id": self.id, "created": (self.created > 0).then(|| iso(self.created)),
+            "owner": self.owner.as_deref().and_then(api::owner_name), "yours": self.owner == analyst.owner,
+            "target": self.target, "from": iso(self.range.0), "to": iso(self.range.1), "filters": self.filters,
+            "ioc_count": self.ioc_count, "coverage": self.coverage,
+            "state": live.get(&self.id).map_or(self.state.as_str(), |state| state.name())
+        })
+    }
+}
+
+/// None if there is no such search.
+pub fn brief(db: &Connection, id: &str) -> Result<Option<Brief>> {
+    let mut find = db.prepare_cached(
+        "SELECT owner, created, target, start, end, filters, ioc_count, state, coverage FROM past_search WHERE id = ?1",
+    )?;
+    let brief = find.query_row([id], |row| {
+        let filters: String = row.get(5)?;
+        Ok(Brief {
+            id: id.into(),
+            owner: row.get(0)?,
+            created: row.get(1)?,
+            target: row.get(2)?,
+            range: (row.get(3)?, row.get(4)?),
+            filters: serde_json::from_str(&filters).unwrap_or_default(),
+            ioc_count: row.get(6)?,
+            state: row.get(7)?,
+            coverage: row.get(8)?,
+        })
+    });
+    Ok(brief.optional()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
