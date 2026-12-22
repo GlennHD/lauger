@@ -1331,7 +1331,10 @@ mod tests {
 
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
-        let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
+        serve(Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap(), access).await
+    }
+
+    async fn serve(server: Server, access: Access) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
         let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
@@ -1551,11 +1554,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_folder_that_cannot_be_written_is_not_ready() {
-        let test = Test::new("ready", fake(|_, _| (500, Value::Null)).await).await;
+        let dir = std::env::temp_dir().join(format!("lauger-test-{}-ready", std::process::id()));
+        let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
+        let mut server = Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap();
+        // Windows can't remove a folder with open files, such as the lock. So the
+        // results go in one below it.
+        let results = dir.join("results");
+        std::fs::create_dir(&results).unwrap();
+        server.dir = results.clone();
+        let access = Access::local(fake(|_, _| (500, Value::Null)).await);
+        let test = Test { url: serve(server, access).await, dir, client: reqwest::Client::new() };
         let url = test.url.replace("/api", "/ready");
         let status = async || test.client.get(&url).send().await.unwrap().status().as_u16();
         assert_eq!(status().await, 200);
-        std::fs::remove_dir_all(&test.dir).unwrap();
+        std::fs::remove_dir(&results).unwrap();
         assert_eq!(status().await, 503);
         let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
         assert_eq!(test.post("searches", body).await.0, 500);
@@ -1920,16 +1932,19 @@ mod tests {
     #[tokio::test]
     async fn only_the_proxy_gets_in() {
         let networks = |text: &str| vec![crate::auth::parse_network(text).unwrap()];
-        for (network, proto, host, status) in [
+        for (n, (network, proto, host, status)) in [
             ("127.0.0.0/8", "https", "lauger.example", 200),
             ("127.0.0.0/8", "http", "lauger.example", 403),
             ("127.0.0.0/8", "https", "evil.example", 403),
             ("10.0.0.0/8", "https", "lauger.example", 403),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let proxy = auth::Proxy::new("https://lauger.example", networks(network)).unwrap();
             let elastic = elastic_with_users(Arc::default()).await;
             let access = Access::sign_in(elastic, false, Some(proxy), None).unwrap();
-            let dir = std::env::temp_dir().join(format!("lauger-test-{}-proxy", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-proxy{n}", std::process::id()));
             let test = Test { url: listen_with(access, &dir).await, dir, client: reqwest::Client::new() };
             let request = test.client.post(format!("{}/sign-in", test.url)).header("host", host);
             let request = request.header("x-forwarded-proto", proto).header("origin", "https://lauger.example");
