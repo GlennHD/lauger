@@ -214,6 +214,18 @@ matches or events that they have no access to.
   the ones that came with lauger.
 - `POST /api/admin/common-values/remove` takes `{"value": "*.corp.example"}`.
 
+- `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
+  nothing: `{"days": null, "starts": null, "set_by": null, "set_at": null, "kept": [...],
+  "last": null, "preview": {"first_removal": "...", "read_before": "...", "searches": 12,
+  "events": 3400, "bytes": 5242880, "hidden_searches": 2, "kept_searches": 1, "oldest":
+  [...]}}`. `days` is the limit now, null if events never expire. `searches` are past the
+  limit on `first_removal` and not kept. `events` and `bytes` leave out the
+  `hidden_searches`, whose data you can't read: they may have events that would go too.
+  `last` is the last removal, with its `problems`.
+- `POST /api/admin/expiry` takes `{"days": 90, "seen": 12}`, with the `searches` of the
+  preview that the admin saw, or `{"days": null}` to turn it off. Replies 409 if it would
+  now remove the events of more searches than that. Removed events can't be brought back.
+
 Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each null or
 `{"by": "grace", "reason": "...", "time": "..."}`.
 
@@ -661,6 +673,14 @@ Poll this while the search is `planning` or `searching`.
   `not_searched_count` counts all of them.
 - `work`: what the metrics count, over all runs of the search. Null in older files
   that did not record it.
+- `expiry` (next to `report`): when the saved events will be removed: `{"days": 90, "removal":
+  "...", "in_open_investigation": false, "kept": {"until": "...", "by": "bob", "reason": "...",
+  "time": "..."}}`. `removal` is null while it is in an open investigation, and `kept` is null
+  if nobody chose to. All of it is null if no events are saved, if events never
+  expire, or if you may not see the results.
+- `events_removed`: how many saved events of a result expired. They did match and are still
+  counted in `events`, but no longer in `events_saved`. Never show them as if there
+  were none. `report.events_removed_at` is when that last happened, or null.
 - `undated_events`: matching events without an `@timestamp`, which are not in the
   results. If there are any, coverage is partial. Null if they have not been checked.
 
@@ -750,17 +770,20 @@ letter) and `after` (the `next` of the page before).
 ```
 
 `next` is null on the last page. While a search is searching, more may still come.
+`events_removed` is how many more there were for this IOC, or for all, that expired.
 
 ## GET /api/searches/{id}/events.csv
 
 The same events as a CSV download, with optional `ioc` and `filters`. Columns: `timestamp`,
-`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON).
+`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON). For events
+that expired there is one line for each IOC, with `NOT IN THIS FILE` and their number as `event`.
 
 ## GET /api/searches/{id}/timeline
 
 How many saved events there are in each step of time, with optional `ioc` and
 `filters`: `{"from": "...", "step_ms": 86400000, "counts": [0, 4], "events": 4,
-"unplaced": 0}`. `unplaced` events have no usable time.
+"unplaced": 0}`. `unplaced` events have no usable time. `events_removed` expired
+and are not in the counts.
 
 ## GET /api/searches/{id}/query
 
@@ -770,6 +793,13 @@ The whole search as one Elasticsearch request, to check it or run it in Kibana:
 ## GET /api/searches/{id}/file
 
 The whole results file (NDJSON), which `lauger search --resume` also accepts.
+
+## POST /api/searches/{id}/keep
+
+`{"until": "2027-07-01T00:00:00Z", "reason": "..."}` keeps its saved events until then, at
+most 366 days from now, or `{"until": null}` lets them expire as usual. Needs access to the
+results. Admins can end it without that. Replies `{"kept": ...}`, as in the search.
+`POST /api/investigations/{id}/keep` does the same for all searches in an investigation.
 
 ## Investigations
 
@@ -833,5 +863,7 @@ hand on, and `report.csv` as a table of IOCs.
   @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
 - `events` is the most that one search saw, because searches can overlap.
 - `filters` and `left_out` (fields) are what all of the searches have in common.
+- `events_removed_at`: when saved events of these searches last expired, or null. Results
+  and counts still include them.
 - `gaps` of a result is the place of its list in `gaps`.
 - `part` is `counted`, `running`, `nothing searched`, `hidden` or `lost`.

@@ -1575,6 +1575,7 @@ function drawReport() {
   if (search.rests_until != null) {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Waiting until ${hour(search.rests_until)} UTC. `), "Only frozen data is left, and an admin set hours for that. The search goes on by itself, and you can close this page.")));
   }
+  add(...expiryNotices(search));
   const noData = plan?.total.indices === 0;
   if (message && !(noData && state === "ready")) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, el("p", {}, message)));
   if (plan?.failed_indices) {
@@ -1671,7 +1672,8 @@ function results(report) {
     fields: foundIn(row, report),
     comment: el("td", { className: "comment" }, row.comment),
     events: num([row.events ? count(row.events) + (row.events_minimum ? "+" : "") : "",
-      row.new_events > 0 && el("span", { className: "why new" }, `${count(row.new_events)} new`)]),
+      row.new_events > 0 && el("span", { className: "why new" }, `${count(row.new_events)} new`),
+      row.events_removed > 0 && el("span", { className: "why" }, `${count(row.events_removed)} expired`)]),
     first: time(row.first_match),
     last: time(row.last_match),
   });
@@ -1835,9 +1837,10 @@ function openEvents(row) {
   const bar = filterBar(filters, reload);
 
   const totals = row ? [row] : search.report.results;
-  const sum = (name) => totals.reduce((total, result) => total + result[name], 0);
+  const sum = (name) => totals.reduce((total, result) => total + (result[name] ?? 0), 0);
   const heading = el("h2", { tabIndex: -1 }, row ? `Events matching ${row.ioc}` : "All matching events");
-  const capped = sum("events_saved") < sum("events");
+  const removed = sum("events_removed");
+  const capped = sum("events_saved") + removed < sum("events");
   const open = ["planning", "searching"].includes(search.state) || search.report.not_searched_count > 0;
   parts.events.replaceChildren(el("div", {},
     el("div", { className: "head" }, heading, el("div", { className: "buttons" }, again, csv,
@@ -1847,7 +1850,8 @@ function openEvents(row) {
       }))),
     open && el("p", { className: "sub" }, "Not everything has been searched, so a gap in the chart does not mean that nothing happened."),
     !row && el("p", { className: "sub" }, "An event that matches several IOCs is listed once for each."),
-    capped && el("p", { className: "sub" }, `${count(sum("events_saved"))} of ${count(sum("events"))} matching events were saved. The chart, the filters and this list cover only those.`),
+    capped && el("p", { className: "sub" }, `${count(sum("events_saved") + removed)} of ${count(sum("events"))} matching events were saved. The chart, the filters and this list cover only those.`),
+    removed > 0 && el("p", { className: "r-partial" }, `${plural(removed, "event")} expired and ${removed === 1 ? "is" : "are"} not in the chart or this list, so a gap does not mean that nothing happened.`),
     bar, chart,
     el("div", { className: "scroll" }, el("table", { className: "events" }, el("thead", {}, headings), list)),
     el("p", {}, more)));

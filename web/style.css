@@ -139,12 +139,14 @@ td a.icon-only { width: 28px; height: 28px; }
 .found { padding: 8px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 .found p { margin: 2px 0; }
 .found .key { display: inline-block; min-width: 68px; color: var(--dim); }
+.num .why { width: auto; }
 .why.wide-why { width: auto; max-width: 60ch; }
 .why.r-bad { color: var(--bad); }
 .why.new { width: auto; color: var(--match); font-weight: 600; }
 .field-notes { margin-top: 12px; }
 .field-notes p { margin: 0 0 8px; }
 h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+h3.kept { margin-top: 20px; }
 details .scroll { margin-top: 10px; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

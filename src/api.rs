@@ -12,6 +12,7 @@ use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
 use crate::combined;
 use crate::common_values;
+use crate::expiry;
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::history::{self, Listing, Live};
@@ -66,6 +67,7 @@ const MAX_REPORT: u64 = 16 * 1024 * 1024;
 const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
+pub const NO_ACCESS: &str = "you need read access in Elasticsearch to all the data this search covers";
 /// How long a search stays in memory after someone used it
 const KEPT: Duration = Duration::from_secs(120);
 
@@ -250,6 +252,7 @@ pub async fn serve(
             clock.check_hours();
         }
     });
+    tokio::spawn(expiry::keep_removing(server.clone()));
     if let Some(address) = watching.monitor {
         let listener = tokio::net::TcpListener::bind(address)
             .await
@@ -323,6 +326,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(server.clone())
         .merge(admin::router(server.clone()))
         .merge(investigations::router(server.clone()))
+        .merge(expiry::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
@@ -342,6 +346,7 @@ impl Server {
     fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
         // This also makes sure that no other server uses the folder
         let store = Store::open(&dir)?;
+        expiry::clean_up(&dir)?;
         let mut files = Vec::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
@@ -380,7 +385,7 @@ impl Server {
 
     /// Bring what `history` knows about a search up to date with its file. If that
     /// fails, `history` can't be asked until it has worked.
-    fn remember(&self, id: &str) {
+    pub fn remember(&self, id: &str) {
         self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert(id.into());
         if let Err(error) = self.read_unread() {
             eprintln!("Could not add {id} to the earlier searches yet: {error:#}");
@@ -439,6 +444,11 @@ impl Server {
         links.load(&self.store)?;
         self.links = links;
         Ok(self)
+    }
+
+    /// Without them, nothing that only admins can change applies.
+    pub fn has_admins(&self) -> bool {
+        self.queue.is_some()
     }
 
     fn use_limits(&self, limits: admin::Limits) {
@@ -515,17 +525,20 @@ impl Server {
     /// Everything that returns matches or events must call this first. It also
     /// writes the audit log.
     async fn check_access(&self, id: &str, caller: &Caller, action: Action) -> Reply<()> {
-        self.learn(id, caller).await?;
-        let (can_read, details) = {
-            let mut searches = self.searches();
-            let entry = self.find(&mut searches, id)?;
-            (entry.can_read(caller), entry.audit_details(id))
-        };
+        let (can_read, details) = self.can_read(id, caller).await?;
         if can_read {
             return self.record(caller, action, details);
         }
         self.audit.try_write(&caller.who, action, Outcome::Failure, details);
-        Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this search covers"))
+        Err(failure(StatusCode::FORBIDDEN, NO_ACCESS))
+    }
+
+    /// Whether they may see the results of a search, and which one it is for the audit log
+    pub async fn can_read(&self, id: &str, caller: &Caller) -> Reply<(bool, Value)> {
+        self.learn(id, caller).await?;
+        let mut searches = self.searches();
+        let entry = self.find(&mut searches, id)?;
+        Ok((entry.can_read(caller), entry.audit_details(id)))
     }
 
     /// Write a line to the audit log. If that fails, whatever it is about must not happen.
@@ -587,9 +600,13 @@ impl Server {
         self.min_free > 0 && monitor::disk(self).is_ok_and(|(free, _)| free < self.min_free)
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     /// Refuse to start anything while stopping, or when the disk is nearly full.
     pub fn check_new_work(&self) -> Reply<()> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.is_stopping() {
             return Err(failure(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping: try again in a minute"));
         }
         if self.disk_is_low() {
@@ -922,6 +939,38 @@ impl Entry {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(()); // an error means it has just finished
         }
+    }
+
+    /// Its events were removed from its file. A plan that was made before counts on the
+    /// old file, so make it again.
+    pub fn replace_report(&mut self, report: Value) {
+        self.report = Arc::new(Mutex::new(report));
+        self.ready = None;
+    }
+
+    /// Saved events that have expired, of one IOC or of all
+    fn events_removed(&self, ioc: Option<&str>) -> u64 {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let results = report["results"].as_array().into_iter().flatten();
+        let wanted = results.filter(|result| ioc.is_none_or(|ioc| result["ioc"] == ioc));
+        wanted.filter_map(|result| result["events_removed"].as_u64()).sum()
+    }
+
+    /// For a CSV file: one line for each IOC with events that have expired
+    fn removed_lines(&self, ioc: Option<&str>) -> Vec<Value> {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let day: String = report["events_removed_at"].as_str().unwrap_or_default().chars().take(10).collect();
+        let results = report["results"].as_array().into_iter().flatten();
+        let wanted = results.filter(|result| ioc.is_none_or(|ioc| result["ioc"] == ioc));
+        wanted
+            .filter_map(|result| {
+                let count = result["events_removed"].as_u64().filter(|count| *count > 0)?;
+                let text = format!("NOT IN THIS FILE: {count} saved events, which expired and were removed by {day}");
+                Some(json!({
+                    "ioc": result["ioc"], "ioc_type": result["ioc_type"], "comment": result["comment"], "event": text
+                }))
+            })
+            .collect()
     }
 
     /// If it can do nothing until frozen data may be searched again, the hour of that
@@ -1562,6 +1611,7 @@ impl Server {
         }
         if !record["report"]["results"].is_null() {
             self.record(caller, Action::OpenResults, entry.audit_details(id))?;
+            record["expiry"] = expiry::of_search(self, id).map_err(broken)?;
         }
         Ok(Json(record))
     }
@@ -1773,8 +1823,9 @@ async fn events(
     }
     let wanted = Wanted::new(page.ioc, page.filters)?;
     let Some(path) = find_file(&server, &id, &caller, Action::OpenEvents).await? else {
-        return Ok(Json(json!({ "events": [], "next": null })));
+        return Ok(Json(json!({ "events": [], "next": null, "events_removed": 0 })));
     };
+    let removed = server.find(&mut server.searches(), &id)?.events_removed(wanted.ioc.as_deref());
     let read = move || {
         let mut events = Vec::new();
         let next = read_events(&path, page.after, &wanted, |mut record| {
@@ -1787,7 +1838,7 @@ async fn events(
             events.push(record);
             true
         })?;
-        Ok::<_, anyhow::Error>(json!({ "events": events, "next": next }))
+        Ok::<_, anyhow::Error>(json!({ "events": events, "next": next, "events_removed": removed }))
     };
     match tokio::task::spawn_blocking(read).await {
         Ok(Ok(page)) => Ok(Json(page)),
@@ -1800,7 +1851,14 @@ async fn events(
 /// it returns false. Returns the position of the event it refused, if any.
 fn read_events(path: &Path, from: u64, wanted: &Wanted, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
     let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(from))?;
+    if from > 0 {
+        // Without this, a list that goes on after events expired could end too early
+        let mut before = [0];
+        ensure!(from < file.metadata()?.len(), "some events were removed meanwhile, so open them again");
+        file.seek(SeekFrom::Start(from - 1))?;
+        file.read_exact(&mut before)?;
+        ensure!(before == *b"\n", "not the start of a record: if events were removed meanwhile, open them again");
+    }
     let mut file = BufReader::new(file);
     let mut position = from;
     let mut line = Vec::new();
@@ -1841,10 +1899,11 @@ async fn timeline(
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
     let path = find_file(&server, &id, &caller, Action::OpenEvents).await?;
-    let (from, to) = {
+    let (from, to, removed) = {
         let mut searches = server.searches();
-        let scope = &server.find(&mut searches, &id)?.scope;
-        (scope.start.timestamp_millis(), scope.end.timestamp_millis())
+        let entry = server.find(&mut searches, &id)?;
+        let removed = entry.events_removed(wanted.ioc.as_deref());
+        (entry.scope.start.timestamp_millis(), entry.scope.end.timestamp_millis(), removed)
     };
     let step = step(to - from);
     let first = from.div_euclid(step);
@@ -1864,7 +1923,8 @@ async fn timeline(
             })?;
         }
         Ok::<_, anyhow::Error>(json!({
-            "from": iso(first * step), "step_ms": step, "counts": counts, "events": events, "unplaced": unplaced
+            "from": iso(first * step), "step_ms": step, "counts": counts, "events": events, "unplaced": unplaced,
+            "events_removed": removed
         }))
     };
     match tokio::task::spawn_blocking(read).await {
@@ -1912,13 +1972,16 @@ async fn events_csv(
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
     let path = find_file(&server, &id, &caller, Action::ExportEvents).await?;
-    let comments: HashMap<String, String> = {
+    let (comments, removed): (HashMap<String, String>, Vec<Value>) = {
         let mut searches = server.searches();
-        let iocs = &server.find(&mut searches, &id)?.scope.iocs;
-        iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
+        let entry = server.find(&mut searches, &id)?;
+        let comments = entry.scope.iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect();
+        (comments, entry.removed_lines(wanted.ioc.as_deref()))
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
         let mut text = String::from("timestamp,ioc,ioc_type,comment,matched_fields,index,id,event\r\n");
+        // An empty file would look as if nothing had matched
+        removed.iter().for_each(|line| text.push_str(&csv_line(line)));
         let mut open = true;
         if let Some(path) = path {
             read_events(&path, 0, &wanted, |mut record| {
@@ -2098,13 +2161,14 @@ pub mod tests {
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
         let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
-        serve(server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap(), access).await
+        serve(Arc::new(server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap()), access)
+            .await
     }
 
-    async fn serve(server: Server, access: Access) -> String {
+    async fn serve(server: impl Into<Arc<Server>>, access: Access) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
-        let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
+        let app = router(server.into(), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, app).await });
         url
     }
@@ -2300,7 +2364,10 @@ pub mod tests {
         let test = Test::new("events", fake(|path, body| (200, answer(path, body))).await).await;
         let search = test.create().await;
         test.wait(&search, "ready").await;
-        assert_eq!(test.get(&format!("{search}/events")).await, json!({ "events": [], "next": null }));
+        assert_eq!(
+            test.get(&format!("{search}/events")).await,
+            json!({ "events": [], "next": null, "events_removed": 0 })
+        );
         test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         test.wait(&search, "complete").await;
 
@@ -2707,13 +2774,19 @@ pub mod tests {
 
         /// The same, after a change to the server
         pub async fn with_server(name: &str, access: Access, change: impl FnOnce(&mut Server)) -> Self {
+            Self::and_server(name, access, change).await.0
+        }
+
+        /// Also gives the server itself, to do what it does by itself after some time.
+        pub async fn and_server(name: &str, access: Access, change: impl FnOnce(&mut Server)) -> (Self, Arc<Server>) {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
             let server = Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap();
-            let server = server.with_admins(access.admin_queue()).unwrap();
-            let mut server = server.with_links(access.links()).unwrap();
+            let mut server = server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap();
             change(&mut server);
-            Self { url: serve(server, access).await, dir, client: reqwest::Client::new() }
+            let server = Arc::new(server);
+            let url = serve(server.clone(), access).await;
+            (Self { url, dir, client: reqwest::Client::new() }, server)
         }
 
         /// As the page does, which has an address
@@ -3548,7 +3621,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 56] = [
+    const AUDITED: [(&str, &str); 60] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3604,6 +3677,11 @@ pub mod tests {
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
         ("GET /api/admin/audit", "open-audit-log"),
+        // Which searches are past a limit. How much they hold needs access to their data
+        ("GET /api/admin/expiry", ""),
+        ("POST /api/admin/expiry", "change-expiry"),
+        ("POST /api/searches/{id}/keep", "keep-events"),
+        ("POST /api/investigations/{id}/keep", "keep-events"),
         ("POST /api/admin/limits", "change-limits"),
         ("POST /api/admin/webhook", "change-webhook"),
         ("POST /api/admin/names", "link-user-name"),
@@ -3678,7 +3756,7 @@ pub mod tests {
 
     impl Test {
         /// The audit log without the lines that say the server started
-        fn audited(&self) -> Vec<Value> {
+        pub fn audited(&self) -> Vec<Value> {
             let mut files: Vec<PathBuf> =
                 std::fs::read_dir(self.dir.join("audit")).unwrap().map(|file| file.unwrap().path()).collect();
             files.sort();
@@ -3768,6 +3846,8 @@ pub mod tests {
         let template = json!({ "name": "Web", "target": "logs" });
         let id = search.strip_prefix("searches/").unwrap();
         let mark = json!({ "ioc": "198.51.100.1", "ioc_type": "ip", "mark": "expected", "reason": "say why" });
+        let soon = iso((Utc::now() + TimeDelta::days(9)).timestamp_millis());
+        let keep = json!({ "until": soon, "reason": "say why" });
         let calls = [
             ("GET /api/session", Value::Null),
             ("GET /api/targets", Value::Null),
@@ -3801,6 +3881,8 @@ pub mod tests {
             ("POST /api/investigations/{id}/marks", mark),
             ("GET /api/investigations/{id}/report.html", Value::Null),
             ("GET /api/investigations/{id}/report.csv", Value::Null),
+            ("POST /api/searches/{id}/keep", json!({ "until": null })),
+            ("POST /api/investigations/{id}/keep", keep),
         ];
         // ann hasn't opened anything yet
         let ann = test.browser("ann").await;
@@ -3829,6 +3911,8 @@ pub mod tests {
         test.new_actions(&mut seen);
         for (request, body) in [
             ("GET /api/admin", Value::Null),
+            ("GET /api/admin/expiry", Value::Null),
+            ("POST /api/admin/expiry", json!({ "days": 90, "seen": 0 })),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
             ("POST /api/admin/webhook", json!({ "address": null })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),

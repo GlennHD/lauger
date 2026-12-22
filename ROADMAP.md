@@ -13,9 +13,9 @@ Plan, search and resume. The web page and its API, sign-in and single sign-on. D
 fields in each index, checks on real hot to frozen data. The audit log, the database and
 backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
 new data, carrying on a colleague's search, investigations, notifications in the page and in
-a channel. An API for scripts. One click to search, one way to search again and a warning for
-very common values. Admins, fair limits and metrics. Automated checks, a container
-image and a guide for AWS.
+a channel. Expiry of saved events. An API for scripts. One click to search, one way to search
+again and a warning for very common values. Admins, fair limits and metrics. Automated checks,
+a container image and a guide for AWS.
 
 ## Order
 
@@ -23,7 +23,6 @@ Most useful first. A team can start using lauger before any of these are built.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 10 | [Expiry](#10-expiry) | M | | now |
 | 13 | [Later](#13-later) | | | |
 
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
@@ -38,34 +37,13 @@ metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
 
-### 10. Expiry
-
-**Problem.** Results files hold copies of log data and grow forever. Some of it may
-have to be deleted by a certain date.
-
-**What the analyst sees.** "Events are deleted on 3 May 2027" on a search, and a way to
-keep one longer with a reason.
-
-**Design.**
-
-- Delete events first, and keep the record of what was searched. Otherwise
-  "searched before" forgets. Whether matches and counts stay is a setting.
-- Off until an admin turns it on, and only after a preview of what it would delete.
-  OpenCTI [does the same](https://filigran.io/docs/opencti/configure/retention/).
-- Investigations that are open, or marked to keep, are never touched. Each deletion
-  goes in the audit log.
-
-**Files.** New `src/retention.rs`. `src/journal.rs` and
-`src/search.rs`, which must know that events were deleted, `src/main.rs`.
-
-**Test.** After expiry, coverage is unchanged,
-and the page says that events were deleted, never that there were none.
-
-
 ### 13. Later
 
 - **Nightly checks:** more random failures (`LAUGER_SEEDS`) and `lab/check.py` on a real
   Elasticsearch. The checks on each push don't run these, to keep them short.
+- **Expiry of matches and counts.** Only saved events expire now. A setting could remove
+  what matched too, if a rule asks for it. What was searched must stay, and the page must say
+  that results were removed, never "no match".
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
 - **More ways to write a value:** domains with a dot at the end, and IPv4 addresses as
@@ -88,7 +66,7 @@ Each has a default, so nothing waits for an answer.
 
 | Decision | Who | Until then |
 |---|---|---|
-| How long to keep events, results and the audit log | Team lead, legal | Keep everything |
+| How long to keep events, results and the audit log | Team lead, legal | Keep everything. Admins can set a limit for saved events |
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |

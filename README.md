@@ -340,7 +340,7 @@ admin can:
 - **Keep the list of very common values,** such as public DNS servers, private addresses
   and your own domains. Analysts get a warning before they search for one. It is still
   searched. The list starts with some that every team has. Without admins it stays as it is.
-
+- **Let saved events expire,** as [below](#expiry-of-saved-events).
 - **Read the [audit log](AUDIT.md),** to see who searched, opened or exported what. That
   they looked is in the log too.
 
@@ -455,6 +455,32 @@ saves, such as templates, investigations and settings.
   after the upgrade is lost, but not searches.
 - **From versions before the database,** `templates.json` and `metrics.json` are taken
   over once and then no longer used.
+
+### Expiry of saved events
+
+Results files hold copies of the events that matched, and lauger keeps them until an admin
+sets a limit. On the **Admin** page, enter a number of days and choose **Show what this
+would remove**. Only then can you turn it on. Nothing in Elasticsearch ever changes.
+
+- **What goes:** the saved events that lauger read longer ago than the limit. This can't
+  be undone.
+- **What stays:** what was searched and what was not, which IOCs matched, how often, in
+  which fields, and when first and last. So a match stays a match, "searched before" still
+  works, and pages and files say that events were removed. There is no setting to remove these
+  too. An IOC can itself say something about a person, so check whether your rules allow that.
+- **When:** the first events go 7 days after the limit was set or made shorter, and then
+  every hour. The page of a search shows its date.
+- **Keeping events longer:** whoever can see the results can choose **Keep them longer**, with
+  a reason and for up to a year at a time. Admins see what is kept, and can end it.
+- **Investigations:** searches in an open one are left alone, and for 14 days after it was closed.
+  After that, a closed one can be kept in the same way.
+- **Search up to now** copies events from the earlier search. They expire as early as the
+  originals do.
+- **Other copies are not touched:** backups, and files that people downloaded. Delete old
+  backups yourself. A restored backup brings back its events, until they expire again.
+
+Without `--admin-role`, nothing expires. If the events of a search can't be removed, for example
+because its file is damaged, the Admin page says so.
 
 ### Back up and restore
 
