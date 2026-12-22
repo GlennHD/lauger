@@ -125,6 +125,35 @@ and 507 when its disk is nearly full.
 `{"action": "dismiss"}` takes them off the list. A search for which data has since
 moved to a tier that needs a choice stays `ready` until it is started.
 
+## Notifications
+
+`GET /api/notifications` replies with the latest news about your own searches and those
+you follow, newest first, at most 50 and from the last 30 days:
+
+```json
+{
+  "notifications": [
+    { "id": 1798016400123, "time": "2026-12-23T09:00:00.123+00:00", "kind": "partial", "read": false, "search": {...} }
+  ],
+  "following": ["20261222T031500123Z"]
+}
+```
+
+- Each search has at most one, about the last thing that happened. `search` is what
+  `GET /api/searches` says about it now, with the same rules for who sees `matches` and
+  `message`.
+- `kind` is `complete`, `partial`, `failed`, `stopped`, `ready` (it was started, but needs
+  a choice about a tier) or `match`: it is still searching, and found its first match.
+  If it repeats an earlier search, only events that the earlier one did not have count.
+- Without read access to the data there is no `match`, and nothing says so.
+- You get no `stopped` for your own search, unless an admin stopped it.
+- `POST /api/notifications/read` takes `{"ids": [1798016400123]}`, at most 50.
+- `POST /api/searches/{id}/follow` takes `{"follow": true}` or `false`, for a colleague's
+  search. It gives no access to results.
+
+A request with the header `X-Lauger-By-Itself` does not count as using the session. The
+page sends it when it asks for notifications, so that a forgotten tab is still signed out.
+
 ## GET /api/targets
 
 What there is to search. `patterns` group standalone indices whose names differ
@@ -565,6 +594,8 @@ The new search has the id of the old one in `earlier`, and its plan and report t
   search are used if nothing changed.
 - `gone`: indices of the earlier search without data in this range now. The new search
   says nothing about them.
+- `new_matches`: only in the report. How many IOCs have matching events so far that the
+  earlier search did not have.
 - `plan.left`: `tiers` and `total` like those of the plan, for what is still to search.
 - `report.results[].new_events`: matching events that the earlier search did not have, once
   the search is finished.

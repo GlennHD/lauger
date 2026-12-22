@@ -26,10 +26,11 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,8 @@ const GAPS_REPORTED: usize = 200;
 const PUBLISH_SHARE: u32 = 20;
 /// A report made this quickly is always shared
 const QUICK: Duration = Duration::from_millis(3);
+/// How often to look for results that were not shared yet
+const LATE: Duration = Duration::from_millis(250);
 
 pub struct Options {
     /// The results file of a search to carry on with. Otherwise, the next three
@@ -249,6 +252,8 @@ struct Search<'a, W> {
     progress: Option<Progress>,
     /// When the last report was shared, and how long that took
     published: Mutex<Option<(Instant, Duration)>>,
+    /// The latest results were not shared, because it was too soon
+    unshared: AtomicBool,
     results: Mutex<Results<W>>,
 }
 
@@ -667,6 +672,13 @@ fn report<W>(
         found.iter_mut().zip(new).for_each(|(record, new)| record["new_events"] = json!(new));
     }
 
+    let earlier = results.reuse.as_ref().map(|reuse| {
+        let mut record = reuse.record(&results.reused);
+        // An index never has more than were found in it so far, so this can only grow
+        record["new_matches"] = json!(new_events(results).map(|new| new.iter().filter(|&&events| events > 0).count()));
+        record
+    });
+
     let mut excluded: BTreeSet<&str> = BTreeSet::new();
     let mut partial: BTreeSet<&str> = BTreeSet::new();
     for gap in &results.gaps {
@@ -717,7 +729,7 @@ fn report<W>(
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
         "fields": survey,
-        "earlier": results.reuse.as_ref().map(|reuse| reuse.record(&results.reused)),
+        "earlier": earlier,
         "work": results.work.record(&searched, &nothing_to_search),
         // Who may see the results depends on these
         "sources": data.names,
@@ -972,6 +984,7 @@ impl<'a, W: Write> Search<'a, W> {
             data: Data::default(),
             progress: None,
             published: Mutex::default(),
+            unshared: AtomicBool::new(false),
             results: Mutex::new(results),
         }
     }
@@ -984,15 +997,35 @@ impl<'a, W: Write> Search<'a, W> {
         };
         let mut published = self.published.lock().expect("a report panicked");
         if !must && published.is_some_and(|(when, took)| took > QUICK && when.elapsed() < took * PUBLISH_SHARE) {
+            self.unshared.store(true, Ordering::Relaxed);
             return;
         }
+        self.unshared.store(false, Ordering::Relaxed);
         let start = Instant::now();
         let report = report(self.iocs, results, self.total, &self.tiers, &self.data, &self.survey, None);
         *progress.lock().expect("a report panicked") = report;
         *published = Some((Instant::now(), start.elapsed()));
     }
 
+    /// Share what `publish` held back, because the next results can take hours. It
+    /// never returns, so that the search decides when to end.
+    async fn publish_late(&self) -> Infallible {
+        loop {
+            tokio::time::sleep(LATE).await;
+            if self.unshared.load(Ordering::Relaxed) {
+                self.publish(&self.results.lock().expect("a search panicked"), false);
+            }
+        }
+    }
+
     async fn search_all(&self, rows: Vec<Row>) -> Result<()> {
+        tokio::select! {
+            done = self.search_rows(rows) => done,
+            never = self.publish_late() => match never {},
+        }
+    }
+
+    async fn search_rows(&self, rows: Vec<Row>) -> Result<()> {
         // Look up the fields of many indices at once, just before they are needed
         let mut rows = rows.into_iter();
         let groups: Vec<Vec<Row>> = request::groups(rows.as_slice().iter().map(|row| row.name.clone()))
@@ -2817,6 +2850,31 @@ mod tests {
         assert!(confirm_tiers(&[], &no).unwrap());
         assert!(confirm_tiers(&[frozen], &yes).unwrap());
         assert!(!confirm_tiers(&[row("partial-day")], &no).unwrap());
+    }
+
+    #[tokio::test]
+    async fn results_that_came_too_soon_are_shared_later() {
+        let elastic = fake(|_, _| (500, Value::Null)).await;
+        let options = options();
+        let scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
+        let mut search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        let progress = Progress::default();
+        search.progress = Some(progress.clone());
+        // The last report was slow to make and only just shared
+        *search.published.lock().unwrap() = Some((Instant::now(), Duration::from_millis(10)));
+        search.publish(&search.results.lock().unwrap(), false);
+        assert!(progress.lock().unwrap().is_null());
+
+        let shared = async {
+            while progress.lock().unwrap().is_null() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = shared => {}
+            never = search.publish_late() => match never {},
+            () = tokio::time::sleep(Duration::from_secs(20)) => panic!("never shared"),
+        }
     }
 
     #[tokio::test]

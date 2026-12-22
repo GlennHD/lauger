@@ -931,6 +931,8 @@ pub struct Listing {
     pub find: Option<String>,
     /// Only those of these owners. None within is someone without sign-in.
     pub owners: Option<Vec<Option<String>>>,
+    /// Only these
+    pub ids: Option<Vec<String>>,
     pub before: Option<Before>,
     pub limit: usize,
 }
@@ -1012,19 +1014,24 @@ pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) ->
         if listing.owners.is_some() {
             wanted += " AND EXISTS (SELECT 1 FROM json_each(?6) o WHERE o.value IS s.owner)";
         }
+        if listing.ids.is_some() {
+            wanted += " AND s.id IN (SELECT value FROM json_each(?8))";
+        }
         // The last condition is always true, but SQLite wants every parameter used
         let mut query = db.prepare_cached(&format!(
             "SELECT s.* FROM past_search s WHERE (s.created, s.number) < (?1, ?2){wanted}
-              AND coalesce(?4, ?5, ?6, ?7) IS NOT NULL
+              AND coalesce(?4, ?5, ?6, ?7, ?8) IS NOT NULL
              ORDER BY s.created DESC, s.number DESC LIMIT ?3"
         ))?;
         let (created, number) = listing.before.unwrap_or((i64::MAX, i64::MAX));
         let owners = serde_json::to_string(&listing.owners)?;
+        let ids = serde_json::to_string(&listing.ids)?;
         let limit = listing.limit;
-        let rows = query.query_map(params![created, number, limit as i64 + 1, ioc, find, owners, states], |row| {
-            let place: Before = (row.get("created")?, row.get("number")?);
-            Ok((place, Listed::read(row)?))
-        })?;
+        let rows =
+            query.query_map(params![created, number, limit as i64 + 1, ioc, find, owners, states, ids], |row| {
+                let place: Before = (row.get("created")?, row.get("number")?);
+                Ok((place, Listed::read(row)?))
+            })?;
         let mut lines = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let more = lines.len() > limit;
         lines.truncate(limit);
@@ -1381,7 +1388,7 @@ mod tests {
             let (mut all, mut before) = (Vec::new(), None);
             loop {
                 let (ioc, find) = (Some(ioc.to_string()), Some(find.to_string()));
-                let listing = Listing { ioc, find, owners: owners.clone(), before, limit: 4 };
+                let listing = Listing { ioc, find, owners: owners.clone(), before, limit: 4, ..Default::default() };
                 let list = list(&folder.store, &listing, &live, &analyst()).unwrap();
                 assert!(list.lines.len() <= 4);
                 all.extend(list.lines.into_iter().map(|line| (line.id, line.record["matches"].clone())));

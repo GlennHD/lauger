@@ -146,6 +146,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `Server.searches` holds only searches that are running or planned, or were used in the last
   minutes. Call `Server::open_search` before `find`, and ask `src/history.rs` for
   anything about all searches.
+- Notifications (`src/notify.rs`, `web/notify.js`) keep one line for each search: its last
+  news. What else they say comes from `Server::summaries`, like the list of searches, so
+  the access rules are the same. A match is left out for whoever can't read the data. What
+  the page asks by itself must not keep a session open (`BY_ITSELF` in `src/auth.rs`).
 - An investigation (`src/investigations.rs`, `web/investigations.js`) only stores what people
   write, and which searches are in it. `src/combined.rs` works out what these covered
   together, from their results files, each time. An IOC is only "no match" if they

@@ -227,6 +227,11 @@ Searches run on the server, so you can close the tab and come back. If the serve
 stops, unfinished searches can be carried on after it restarts. Results are saved in
 the `searches` folder, or the one given with `--dir`. See [Stored data](#stored-data).
 
+The bell tells you when a search ends, needs a choice or finds its first match, and the
+title of the tab shows the state of the open search. On a colleague's search, select
+**Tell me when this search ends**. You hear about matches only if you may read the data.
+If nobody uses the page for an hour, it signs out, and the title says **Sign in**.
+
 In the results you can sort, filter, see matches over time, and open events to
 filter for or filter out their values. **Show query** gives you the search as one
 Elasticsearch request for Kibana. **Change and search again** starts from the same

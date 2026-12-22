@@ -19,6 +19,7 @@ use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::links::Links;
 use crate::metrics::{self, Setting, Totals};
+use crate::notify;
 use crate::page;
 use crate::plan::{self, Limits, Plan};
 use crate::queue::{Load, Member, Watch};
@@ -302,6 +303,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(server.clone())
         .merge(admin::router(server.clone()))
         .merge(investigations::router(server.clone()))
+        .merge(notify::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
@@ -586,6 +588,51 @@ impl Server {
         self.confirm.iter().filter(|tier| left.iter().any(|row| row.is_on(tier))).cloned().collect()
     }
 
+    /// Some searches as this analyst may see them, and the `next` of the page after
+    pub async fn summaries(
+        self: &Arc<Self>,
+        listing: Listing,
+        analyst: &Arc<Analyst>,
+    ) -> Reply<(Vec<Value>, Option<String>)> {
+        let (this, live, caller) = (self.clone(), self.live(), analyst.clone());
+        let list = blocking(move || {
+            this.read_unread()?;
+            let mut list = history::list(&this.store, &listing, &live, &caller)?;
+            for line in &mut list.lines {
+                let (stopped_by, low_priority) = this.notices(&line.id)?;
+                line.record["stopped_by"] = json!(stopped_by.filter(|_| line.record["state"] == State::Stopped.name()));
+                line.record["low_priority"] = json!(low_priority);
+            }
+            Ok(list)
+        })
+        .await?;
+        let mut sources = list.sources().names();
+        {
+            let searches = self.searches();
+            let listed = list.lines.iter().filter_map(|line| searches.get(&line.id));
+            let unsure = listed.filter(|entry| entry.is_live() && analyst.needs_check(&entry.scope.owner));
+            sources.extend(unsure.flat_map(|entry| entry.data().names));
+        }
+        analyst.learn(sources).await;
+        let searches = self.searches();
+        let shown = list.lines.iter().map(|line| {
+            if let Some(entry) = searches.get(&line.id).filter(|entry| entry.is_live()) {
+                return entry.summary(&line.id, analyst);
+            }
+            let can_read = list.can_read(analyst, line);
+            let mut record = line.record.clone();
+            record["yours"] = json!(analyst.owns(&line.owner));
+            record["can_start"] = json!(analyst.trusts(&line.owner));
+            record["can_read"] = json!(can_read);
+            if !can_read {
+                record["message"] = Value::Null; // can hold names of data
+                record["matches"] = Value::Null;
+            }
+            record
+        });
+        Ok((shown.collect(), list.next.clone()))
+    }
+
     fn plan_record(&self, ready: &Ready) -> Value {
         let rows = &ready.plan.rows;
         let mut plan = plan::summary(&ready.plan);
@@ -620,6 +667,10 @@ impl Server {
 
         let (server, id, elastic, caller) = (self.clone(), id.to_string(), analyst.elastic.share(), analyst.clone());
         restart::note(self, &id, Some(&choices));
+        let was_started = choices.is_some();
+        if was_started {
+            notify::started(self, &id);
+        }
         let watch = elastic.queue.watch();
         watch.set_low(entry.low_priority.is_some());
         entry.watch = Some(watch);
@@ -665,6 +716,9 @@ impl Server {
             // One that the server's own stop cut off stays on the list
             if !(stopping && state == State::Stopped) {
                 restart::note(&server, &id, None);
+            }
+            if !(stopping && state == State::Stopped) {
+                notify::ended(&server, &id, state, was_started);
             }
             if let Some(entry) = searches.get_mut(&id) {
                 entry.state = state;
@@ -740,8 +794,11 @@ impl Server {
         // Nothing in the plan is on these, but leave them alone in every other search too
         exclude.extend(self.confirm.iter().filter(|tier| !choices.contains_key(*tier)).cloned());
         let tiers = Tiers { exclude: &exclude, ..Default::default() };
-        let finished =
-            search::search(elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}).await?;
+        let repeats = ready.scope.earlier.is_some();
+        let finished = tokio::select! {
+            finished = search::search(elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}) => finished?,
+            never = notify::watch(self, id, &progress, repeats) => match never {},
+        };
         let state = state_of(&finished.report);
         *progress.lock().unwrap_or_else(PoisonError::into_inner) = finished.report;
         Ok((state, None))
@@ -1471,41 +1528,15 @@ async fn list(
     let Query(Listed { ioc, find, mine, before, limit }) = listed?;
     let (limit, before) = page_of(limit, before)?;
     let owners = mine.then(|| analyst.names());
-    let (this, live, caller) = (server.clone(), server.live(), analyst.clone());
-    let list = blocking(move || {
-        this.read_unread()?;
-        let mut list = history::list(&this.store, &Listing { ioc, find, owners, before, limit }, &live, &caller)?;
-        for line in &mut list.lines {
-            let (stopped_by, low_priority) = this.notices(&line.id)?;
-            line.record["stopped_by"] = json!(stopped_by.filter(|_| line.record["state"] == State::Stopped.name()));
-            line.record["low_priority"] = json!(low_priority);
-        }
-        Ok(list)
-    })
-    .await?;
-    server.learn_live(list.sources().names(), &analyst).await;
+    let listing = Listing { ioc, find, owners, ids: None, before, limit };
+    let (shown, next) = server.summaries(listing, &analyst).await?;
     let searches = server.searches();
-    let shown = list.lines.iter().map(|line| {
-        if let Some(entry) = searches.get(&line.id).filter(|entry| entry.is_live()) {
-            return entry.summary(&line.id, &analyst);
-        }
-        let can_read = list.can_read(&analyst, line);
-        let mut record = line.record.clone();
-        record["yours"] = json!(analyst.owns(&line.owner));
-        record["can_start"] = json!(analyst.trusts(&line.owner));
-        record["can_read"] = json!(can_read);
-        if !can_read {
-            record["message"] = Value::Null; // can hold names of data
-            record["matches"] = Value::Null;
-        }
-        record
-    });
     // The page may not hold all of these
     let states = searches.values().filter(|entry| analyst.owns(&entry.scope.owner)).map(|entry| entry.state);
     let active: Vec<State> = states.filter(|state| state.is_active()).collect();
     let waiting = active.iter().filter(|state| **state == State::Waiting).count();
     Ok(Json(json!({
-        "searches": shown.collect::<Vec<_>>(), "next": list.next,
+        "searches": shown, "next": next,
         "yours": { "active": active.len(), "waiting": waiting }
     })))
 }
@@ -1995,7 +2026,7 @@ pub mod tests {
 
         /// Another server that carries on from the same files, as after a crash. It
         /// gets a copy, because only one server can use a folder.
-        async fn restarted(&self, access: Access) -> Self {
+        pub async fn restarted(&self, access: Access) -> Self {
             self.restarted_without(access, &[]).await
         }
 
@@ -2029,7 +2060,7 @@ pub mod tests {
             (reply.status().as_u16(), reply.json().await.unwrap())
         }
 
-        async fn create(&self) -> String {
+        pub async fn create(&self) -> String {
             let body =
                 json!({ "target": "logs", "iocs": "198.51.100.1\n198.51.100.2", "from": "1970-01-01T00:00:00Z" });
             let (status, search) = self.post("searches", body).await;
@@ -2441,7 +2472,7 @@ pub mod tests {
     }
 
     /// While `busy`, searches of the frozen index never finish.
-    async fn elastic_with(locked: Arc<AtomicBool>, busy: Arc<AtomicBool>) -> Elastic {
+    pub async fn elastic_with(locked: Arc<AtomicBool>, busy: Arc<AtomicBool>) -> Elastic {
         let elastic = fake_with_auth(move |auth, path, body| {
             if path == "/partial-old/_search" && busy.load(Ordering::Relaxed) {
                 return (429, Value::Null);
@@ -2453,7 +2484,7 @@ pub mod tests {
     }
 
     /// eve is an admin of lauger, but can read only one of the two indices.
-    fn with_admins(elastic: Elastic) -> Access {
+    pub fn with_admins(elastic: Elastic) -> Access {
         Access::sign_in(elastic, false, None, None).unwrap().with_admins(Some("lauger_admin".into()))
     }
 
@@ -2495,7 +2526,7 @@ pub mod tests {
         }
 
         /// Make a search and start it, frozen data included.
-        async fn begin(&self) -> String {
+        pub async fn begin(&self) -> String {
             let search = self.create().await;
             self.wait(&search, "ready").await;
             let (status, reply) =
@@ -3117,7 +3148,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 50] = [
+    const AUDITED: [(&str, &str); 53] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3178,6 +3209,10 @@ pub mod tests {
         ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
+        // Like the list of searches, and which of these someone has read or follows
+        ("GET /api/notifications", ""),
+        ("POST /api/notifications/read", ""),
+        ("POST /api/searches/{id}/follow", ""),
         // Which of the caller's own searches a restart cut off
         ("GET /api/interrupted", ""),
         // Carrying on with them. Taking them off the list starts nothing
@@ -3314,6 +3349,9 @@ pub mod tests {
             ("POST /api/templates/{id}/delete", json!({})),
             ("GET /api/searches", Value::Null),
             ("POST /api/history", json!({ "iocs": [{ "ioc": "198.51.100.1", "ioc_type": "ip" }] })),
+            ("GET /api/notifications", Value::Null),
+            ("POST /api/notifications/read", json!({ "ids": [1] })),
+            ("POST /api/searches/{id}/follow", json!({ "follow": true })),
             ("GET /api/searches/{id}/events", Value::Null),
             ("GET /api/searches/{id}/query", Value::Null),
             ("GET /api/searches/{id}/events.csv", Value::Null),

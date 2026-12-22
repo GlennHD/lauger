@@ -98,6 +98,8 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
 - **Sign-ins that never reached Elasticsearch,** because there were too many failures
   or Elasticsearch did not answer. The failures before them are there.
 - **Sessions that ran out.** Only signing out is written.
+- **Which notifications someone got or read, and which searches they follow.** They say no more
+  than the list of searches.
 - **The lists of searches and investigations, metrics, templates and queries.** They show no events, though
   the list says how many IOCs matched, to those with access.
 - **Searches from the command line.**

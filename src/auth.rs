@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 /// A session ends this long after signing in, or after its last request
 const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const SESSION_IDLE: Duration = Duration::from_secs(60 * 60);
+/// The page sends this header with what it asks by itself, on every page. Such a request
+/// does not keep a session open, or one that nobody uses would never end.
+const BY_ITSELF: &str = "x-lauger-by-itself";
 /// How often to ask Elasticsearch whether a session's access still works
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// Failed sign-ins allowed in this window. The limit per user name is low, so
@@ -462,7 +465,9 @@ impl SignIn {
                 sessions.remove(token);
                 return None;
             }
-            session.used = Instant::now();
+            if !headers.contains_key(BY_ITSELF) {
+                session.used = Instant::now();
+            }
             let check = session.checked.elapsed() > RECHECK;
             if check {
                 session.checked = Instant::now();
@@ -1063,6 +1068,28 @@ mod tests {
         // "a:b" with password "c" would read as user "a" with password "b:c"
         assert!(password("a:b").header().is_err());
         assert!(key("a\r\nb").header().is_err());
+    }
+
+    #[tokio::test]
+    async fn what_the_page_asks_by_itself_keeps_no_session_open() {
+        let elastic = crate::fake::fake(|_, _| (500, Value::Null)).await;
+        let Access::SignIn(server) = Access::sign_in(elastic.share(), false, None, None).unwrap() else {
+            panic!("no sign-in");
+        };
+        let analyst = Arc::new(Analyst::new(Some("bob".into()), Some("native1/bob".into()), false, elastic));
+        let began = Instant::now();
+        let session = Session { analyst, began, used: began, checked: began };
+        lock(&server.sessions).insert("secret".into(), session);
+        let used = || lock(&server.sessions)["secret"].used;
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", format!("{}=secret", server.cookie_name()).parse().unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        headers.insert(BY_ITSELF, "1".parse().unwrap());
+        assert!(server.analyst(&headers).await.is_some());
+        assert_eq!(used(), began);
+        headers.remove(BY_ITSELF);
+        assert!(server.analyst(&headers).await.is_some());
+        assert!(used() > began);
     }
 
     #[test]

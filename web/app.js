@@ -128,9 +128,9 @@ function targetName(target) {
   return names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
 }
 
-async function api(path, body) {
-  const options = body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+async function api(path, body, headers = {}) {
+  const options = body === undefined ? { headers } : {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
   };
   let reply;
   try {
@@ -183,6 +183,7 @@ function showSignIn() {
   visit += 1;
   for (const id of ["nav", "user", "new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = true;
   $("sign-in").hidden = false;
+  stopNews();
 }
 
 function showUser({ user: name, admin: isAdmin }) {
@@ -196,6 +197,7 @@ function showUser({ user: name, admin: isAdmin }) {
   $("nav").hidden = false;
   $("sign-in").hidden = true;
   route();
+  checkNews();
 }
 
 const drawWay = () => {
@@ -1188,6 +1190,8 @@ function drawSearch(latest) {
     drawChoices();
   }
   drawReport();
+  drawTitle();
+  if (newState) checkNews();
 }
 
 const startable = () => search.can_start !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
@@ -1225,6 +1229,7 @@ function drawHead() {
         search.can_read !== false && ["stopped", "partial", "complete", "failed"].includes(search.state) && again,
         iconButton("repeat", "Change and search again", () => searchAgain()),
         query,
+        followButton(search),
         investigationButton(search),
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
@@ -1813,6 +1818,7 @@ async function refresh() {
     if (mine !== visit) return;
     lost = true;
     showError(error);
+    drawTitle();
   }
   pollTimer = setTimeout(refresh, wait);
 }
@@ -1855,6 +1861,7 @@ function route() {
   } else if (!targets.length) {
     loadTargets().catch(showError);
   }
+  drawTitle();
 }
 
 $("search").append(parts.head, parts.part, parts.notes, parts.choose, parts.report, parts.events);

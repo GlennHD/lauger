@@ -37,6 +37,17 @@ nav a { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px
 nav a[aria-current] { color: var(--text); font-weight: 600; }
 .user { display: flex; align-items: center; margin-left: auto; color: var(--dim); overflow-wrap: anywhere; }
 .user button { margin-left: 8px; }
+.bell { margin-left: auto; }
+.bell + .news + .user { margin-left: 0; }
+.bell button.icon-only { position: relative; width: 28px; height: 28px; }
+.bell-count { position: absolute; top: -5px; right: -5px; min-width: 18px; padding: 0 5px; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: 12px; font-weight: 600; line-height: 18px; }
+.news { position: fixed; inset: 58px 20px auto auto; width: min(420px, calc(100vw - 24px)); max-height: min(560px, calc(100vh - 80px)); margin: 0; padding: 14px 0 0; overflow: auto; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgb(0 0 0 / .25); }
+.news h2, .news > p { margin: 0; padding: 0 16px 12px; }
+.news ul { margin: 0; padding: 0; list-style: none; }
+.news li { padding: 10px 16px; border-top: 1px solid var(--line); border-left: 3px solid transparent; }
+.news li.new { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.news li p { margin: 0; overflow-wrap: anywhere; }
+.news li strong { white-space: normal; }
 .narrow { max-width: 460px; }
 .sso { display: grid; gap: 8px; margin: 20px 0; padding-bottom: 20px; border-bottom: 1px solid var(--line); }
 .ways { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 20px 0; }
@@ -246,7 +257,7 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 18px 0
 .notice.bad { border-color: var(--bad); }
 pre { margin: 0; padding: 10px 12px; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
-@media (max-width: 760px) { #form { grid-template-columns: minmax(0, 1fr); } .top { flex-wrap: wrap; gap: 8px 14px; padding: 12px; } nav { order: 1; flex-wrap: wrap; gap: 4px 12px; width: 100%; } nav .icon { display: none; } }
+@media (max-width: 760px) { #form { grid-template-columns: minmax(0, 1fr); } .top { flex-wrap: wrap; gap: 8px 14px; padding: 12px; } nav { order: 1; flex-wrap: wrap; gap: 4px 12px; width: 100%; } nav .icon { display: none; } .news { right: 12px; } }
 
 /* Metrics */
 .saved { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 16px 56px; align-items: end; padding: 26px 28px; background: color-mix(in srgb, var(--accent) 9%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 8px; }

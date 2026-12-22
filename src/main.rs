@@ -16,6 +16,7 @@ mod journal;
 mod links;
 mod metrics;
 mod monitor;
+mod notify;
 mod page;
 mod plan;
 mod queue;
