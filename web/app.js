@@ -988,7 +988,7 @@ function coverage(report) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
   }
-  if (user) out.push(el("p", { className: "sub" }, `Covers only the data that ${user} can read in Elasticsearch.`));
+  if (hunt.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${hunt.owner} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
   if (report.undated_events) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
