@@ -1,13 +1,30 @@
 # Web API
 
 `lauger serve` runs hunts on the server, so they carry on when a browser closes.
-It listens on `http://127.0.0.1:8080` only, because there is no sign-in yet, and
-refuses requests that come from other websites.
+It listens on `http://127.0.0.1:8080` by default, and refuses requests that come
+from other websites. Listening beyond this computer needs sign-in and HTTPS.
 
 Requests and replies are JSON. Errors look like `{"error": "..."}` with status
-400 (bad request), 404 (no such hunt), 409 (not possible in the hunt's current
+400 (bad request), 401 (sign in first), 404 (no such hunt), 409 (not possible in the hunt's current
 state) or 502 (Elasticsearch failed). Times are RFC 3339 in UTC. Results use the
 terms in [GLOSSARY.md](GLOSSARY.md).
+
+## Sign-in
+
+Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
+With it, everything except these three requests replies 401 until the hunter has
+signed in. Hunts of other hunters reply 404.
+
+- `GET /api/session` replies `{"sign_in": true, "user": "bob"}`. `sign_in` says
+  whether the server uses sign-in. `user` is null if nobody is signed in.
+- `POST /api/sign-in` takes `{"username": "...", "password": "..."}` or
+  `{"api_key": "..."}` (encoded, or as `id:key`). It replies like `session` and sets
+  a cookie. Refused credentials reply 401, and too many failures 429 with
+  `Retry-After`.
+- `POST /api/sign-out` ends the session. Running hunts carry on.
+
+If Elasticsearch stops accepting the credentials of a running hunt, the hunt
+becomes `failed`. After signing in again, `start` searches what is missing.
 
 ## States
 
@@ -62,7 +79,7 @@ Types are `ip`, `cidr`, `domain`, `md5`, `sha1` and `sha256`.
 
 ## POST /api/hunts
 
-Create a hunt and plan it. Nothing is searched for IOCs until `start`.
+Create a hunt and plan it, as the hunter who is signed in. Nothing is searched for IOCs until `start`.
 
 ```json
 {
