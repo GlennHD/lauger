@@ -11,14 +11,12 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 6 and 12 need some care in `src/auth.rs`.
-`src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
+**Building at the same time.** `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
@@ -29,14 +27,6 @@ of memory. The first start after an upgrade reads every file, which took a minut
 metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
-
-### 6. Admins and fair limits
-
-Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
-
-- **Carry on for someone else** makes a new search for what is missing, with the new
-  analyst's access, linked to the old one. Until then, **Change and search again** starts
-  from the beginning.
 
 
 ### 10. Expiry
