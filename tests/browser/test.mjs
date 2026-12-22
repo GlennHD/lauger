@@ -51,6 +51,22 @@ async function accessible(page, name) {
   }
 }
 
+/// Look at something else until the bell says that the search ended, and go back to it.
+async function hearAboutIt(page) {
+  await page.goto(`${site}/#/searches`);
+  const news = page.locator("#news");
+  await news.getByText("Partial", { exact: true }).waitFor({ state: "attached" });
+  check(/^\(1\) Searches - lauger$/.test(await page.title()), `the title was "${await page.title()}"`);
+  await page.getByRole("button", { name: "Notifications, 1 new" }).click();
+  await news.getByText("not everything was searched").waitFor();
+  await accessible(page, "notifications");
+  const read = page.waitForResponse((reply) => reply.url().endsWith("/notifications") && reply.ok());
+  await news.getByRole("link").click();
+  await page.waitForFunction(() => document.title.startsWith("Partial: "));
+  const { notifications } = await (await read).json();
+  check(notifications.length === 1 && notifications[0].read, "the notification was not marked as read");
+}
+
 /// Put the search in an investigation, and work on that together with a colleague.
 async function investigate(page, id) {
   await page.getByRole("button", { name: "Add to an investigation" }).click();
@@ -138,6 +154,8 @@ async function run() {
     await accessible(page, "coverage");
     for (const box of await page.locator("#search input[type=checkbox]").all()) await box.check();
     await startButton.click();
+    await page.locator("#search .sub strong", { hasText: /^(Waiting|Planning|Searching|Partial)$/ }).waitFor();
+    await hearAboutIt(page);
 
     // The simulated cluster has a broken index, so the search must end as partial
     await page.locator("#search .sub strong", { hasText: /^(Partial|Complete|Failed)$/ }).waitFor();

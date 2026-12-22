@@ -643,6 +643,13 @@ fn report<W>(
         found.iter_mut().zip(new).for_each(|(record, new)| record["new_events"] = json!(new));
     }
 
+    let earlier = results.reuse.as_ref().map(|reuse| {
+        let mut record = reuse.record(&results.reused);
+        // An index never has more than were found in it so far, so this can only grow
+        record["new_matches"] = json!(new_events(results).map(|new| new.iter().filter(|&&events| events > 0).count()));
+        record
+    });
+
     let mut excluded: BTreeSet<&str> = BTreeSet::new();
     let mut partial: BTreeSet<&str> = BTreeSet::new();
     for gap in &results.gaps {
@@ -693,7 +700,7 @@ fn report<W>(
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
         "fields": survey,
-        "earlier": results.reuse.as_ref().map(|reuse| reuse.record(&results.reused)),
+        "earlier": earlier,
         "work": results.work.record(&searched, &nothing_to_search),
         // Who may see the results depends on these
         "sources": sources,

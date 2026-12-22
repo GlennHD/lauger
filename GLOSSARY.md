@@ -55,6 +55,13 @@ out without searching, which is not a gap.
 | not changed * | Nothing was written to the index since the earlier search, and it would be searched in the same way. So its results are used again. |
 | new events * | Matching events that the earlier search did not have. Their `@timestamp` can be old. |
 
+## Notifications
+
+| Term | Meaning |
+|---|---|
+| notification * | The last thing that happened to a search: it ended, needs a choice, or found something while it was still searching. |
+| follow * | Get notifications about a colleague's search. Gives no access to its results. |
+
 ## Investigations
 
 | Term | Meaning |
