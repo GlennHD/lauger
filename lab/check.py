@@ -473,7 +473,7 @@ def users():
 
 def allow_sso():
     """alice and bob have the same access as with a password. mallory has none.
-    lauger's own account has only the privileges that the README lists."""
+    lauger's own account has only the privileges that docs/server.md lists."""
     realms = ["lauger-saml", "lauger-oidc"]
     for name in ("alice", "bob"):
         rules = {"all": [{"field": {"realm.name": realms}}, {"field": {"username": name}}]}

@@ -336,7 +336,8 @@ struct Elastic {
 impl Elastic {
     fn from_env(limits: &plan::Limits) -> Result<Self> {
         let elastic = Self::without_key(limits)?;
-        let key = std::env::var("ELASTIC_API_KEY").context("ELASTIC_API_KEY not set")?;
+        let key = std::env::var("ELASTIC_API_KEY")
+            .context("ELASTIC_API_KEY is not set. Put it in a file named .env in this folder")?;
         Ok(elastic.with_auth(format!("ApiKey {key}")))
     }
 
@@ -346,7 +347,8 @@ impl Elastic {
             Err(error) if !error.not_found() => return Err(error).context("could not load .env"),
             _ => {} // without a file, the settings can come from the environment
         }
-        let url = std::env::var("ELASTIC_URL").context("ELASTIC_URL not set")?;
+        let url = std::env::var("ELASTIC_URL")
+            .context("ELASTIC_URL is not set. Put it in a file named .env in this folder, or in the environment")?;
         let client = Client::builder()
             // Longer than the search's own timeout, so Elasticsearch answers first
             .timeout(Duration::from_secs(180))

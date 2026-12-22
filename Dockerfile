@@ -1,5 +1,5 @@
 # lauger's server in a small image without a shell, running as a normal user.
-# See deploy/README.md. Both images can be replaced by copies in your own registry:
+# See docs/server.md. Both images can be replaced by copies in your own registry:
 #   docker build --build-arg RUST=... --build-arg BASE=... -t lauger .
 ARG RUST=rust:1.97-slim-bookworm
 ARG BASE=gcr.io/distroless/cc-debian12:nonroot

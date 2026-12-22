@@ -1,4 +1,4 @@
-# lauger as a systemd service, for example on EC2. See aws.md in this folder.
+# lauger as a systemd service, for example on EC2. See docs/server.md.
 [Unit]
 Description=lauger, IOC searches in Elasticsearch
 After=network-online.target

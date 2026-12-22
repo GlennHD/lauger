@@ -414,7 +414,9 @@ function drawInvReport() {
       "Your Elasticsearch access does not cover the data. What was found or covered there is left out here and in the files you download, so a colleague may see more."),
     report.coverage === "complete" ? el("p", {}, "Together, these searches covered all of their data for every IOC.")
       : partial.length && partial.every(({ reasons }) => reasons.every((reason) => reason === "hidden")) ? el("p", {}, `From what you can see, ${plural(partial.length, "IOC")} can't be ruled out.`)
-      : el("p", {}, `Not everything was searched for every IOC, so ${plural(partial.length, "IOC")} can't be ruled out${report.matches ? " and there may be more events than shown" : ""}.`),
+      : el("p", {}, `Not everything was searched for every IOC, so ${[
+        partial.length && `${plural(partial.length, "IOC")} can't be ruled out`,
+        report.matches && "there may be more events than shown"].filter(Boolean).join(" and ") || "this is not the whole picture"}.`),
     report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}. This says nothing about others.`),
     report.left_out.length > 0 && el("p", {}, `Fields that were not searched: ${report.left_out.join(", ")}.`),
     report.no_data_before && el("p", {}, `At least one search found no data before ${utc(report.no_data_before)} UTC.`),
@@ -460,7 +462,7 @@ function invRow(row, matches, open) {
         : el("span", { className: "sub" }, "not assessed")),
       num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
       el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
-      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, [one.owner, one.created && utc(one.created).slice(0, 16)].filter(Boolean).join(", ") || "a search")))),
+      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.owner && `${one.owner}${one.created ? ", " : ""}`, el("span", {}, one.created ? utc(one.created).slice(0, 16) : one.owner ? "" : "a search"))))),
     ] : []),
     el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, total ? `${count(searched)} of ${count(total - unmapped)}` : ""),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
