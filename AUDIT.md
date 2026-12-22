@@ -31,6 +31,7 @@ never deletes it.
 |---|---|
 | `sign-in` | Someone signed in, or was refused |
 | `sign-out` | Someone signed out |
+| `use-api-key` | A script sent an API key with a request, or one was refused |
 | `create-search` | A search was made, with its data, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out |
 | `stop-search` | A search was stopped by its owner |
@@ -38,6 +39,7 @@ never deletes it.
 | `admin-stop-search` | An admin stopped a search, with the reason |
 | `change-priority` | An admin gave a search low or normal priority, with the reason |
 | `change-limits` | An admin changed the limits, or paused new searches |
+| `change-webhook` | An admin set or removed the address for messages to a channel. Only its site is written, because the rest is a secret |
 | `link-user-name` | An admin linked an old user name to a new one, with the reason |
 | `unlink-user-name` | An admin removed such a link |
 | `open-results` | Someone opened a search with results that they may see |
@@ -57,6 +59,11 @@ never deletes it.
 
 `event.outcome` is `failure` if lauger refused it, for example because the person has no
 access to the data.
+
+A script sends its key with every request, so `use-api-key` is written once an hour for each
+key and address, and once an hour for each address with refused ones. Its `user.id` is
+`_es_api_key/` and the key's id, and `user.name` has its user and the key's name, such as
+`bob (API key nightly)`. Looking for `bob` on the page finds both.
 
 A page that stays open asks again every few seconds. So `open-results`, `open-history`
 and `open-events` are written once an hour for each person, address and search,
@@ -98,6 +105,8 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
 - **Sign-ins that never reached Elasticsearch,** because there were too many failures
   or Elasticsearch did not answer. The failures before them are there.
 - **Sessions that ran out.** Only signing out is written.
+- **Which notifications someone got or read, and which searches they follow.** They say no more
+  than the list of searches.
 - **The lists of searches and investigations, metrics, templates and queries.** They show no events, though
   the list says how many IOCs matched, to those with access.
 - **Searches from the command line.**

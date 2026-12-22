@@ -22,6 +22,14 @@ minimum, shown with a plus sign, such as `4+`.
 | partial | Something in scope was not searched. |
 | unmapped | The index has none of the fields that hold this type of IOC, or lacks a field that a filter needs. This makes a result partial only if it is true of every index searched. |
 
+## Who searches
+
+| Term | Meaning |
+|---|---|
+| analyst | Whoever is signed in. A script's API key counts as an analyst of its own. |
+| owner * | The analyst who made a search. |
+| script * | A program that sends an API key with each request instead of signing in. |
+
 ## State of a search
 
 | Term | Meaning |
@@ -54,6 +62,13 @@ out without searching, which is not a gap.
 | carry on yourself * | Make a search of your own that goes on where a colleague's ended. In the audit log this is `take-over-search`. |
 | not changed * | Nothing was written to the index since the earlier search, and it would be searched in the same way. So its results are used again. |
 | new events * | Matching events that the earlier search did not have. Their `@timestamp` can be old. |
+
+## Notifications
+
+| Term | Meaning |
+|---|---|
+| notification * | The last thing that happened to a search: it ended, needs a choice, or found something while it was still searching. |
+| follow * | Get notifications about a colleague's search. Gives no access to its results. |
 
 ## Investigations
 

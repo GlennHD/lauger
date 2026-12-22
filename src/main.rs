@@ -13,12 +13,15 @@ mod import;
 mod investigations;
 mod ioc;
 mod journal;
+mod keys;
 mod links;
 mod metrics;
 mod monitor;
+mod notify;
 mod page;
 mod plan;
 mod queue;
+mod repeats;
 mod report;
 mod request;
 mod restart;
@@ -32,6 +35,7 @@ mod sso;
 mod store;
 mod templates;
 mod unseen;
+mod webhook;
 
 use crate::fields::{CLASSES, Class, Rules};
 use anyhow::{Context, Result, bail, ensure};
@@ -152,6 +156,10 @@ enum Command {
         /// Elasticsearch role whose users are lauger's admins: they can stop any search and set limits
         #[arg(long, value_name = "ROLE", requires = "sign_in", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         admin_role: Option<String>,
+        /// Site of a chat, such as https://chat.example.com, where an admin may let lauger
+        /// send a message when a search ends. Can be repeated.
+        #[arg(long, value_name = "URL", requires = "admin_role", value_parser = webhook::parse_site)]
+        webhook_site: Vec<String>,
         /// Folder for results files
         #[arg(long, value_name = "FOLDER", default_value = "searches")]
         dir: PathBuf,
@@ -259,7 +267,8 @@ fn parse_days(text: &str) -> Result<i64, String> {
 /// The target becomes part of a URL, so refuse anything that could change
 /// which Elasticsearch API gets called.
 fn parse_target(text: &str) -> Result<String, String> {
-    if text.is_empty() || text.starts_with('_') {
+    // With "..", the request would go to another path
+    if text.split(',').any(|part| part.is_empty() || part.starts_with('_') || part == "." || part == "..") {
         return Err("use a data stream or index pattern".into());
     }
     match text.chars().find(|c| c.is_whitespace() || "/\\?#%:<>|\"".contains(*c)) {
@@ -616,6 +625,7 @@ async fn main() -> Result<()> {
             proxy,
             sso,
             admin_role,
+            webhook_site,
             dir,
             limits,
             confirm,
@@ -641,7 +651,8 @@ async fn main() -> Result<()> {
                 };
                 Some((sso, account))
             };
-            let watching = api::Watching { monitor, min_free: min_free.saturating_mul(1 << 20) };
+            let watching =
+                api::Watching { monitor, min_free: min_free.saturating_mul(1 << 20), webhook_sites: webhook_site };
             api::serve(elastic, web, sso, dir, limits, confirm, watching).await
         }
     }
@@ -749,7 +760,9 @@ mod tests {
 
     #[test]
     fn targets_that_change_the_url_are_rejected() {
-        for bad in ["", "_all", "a/_doc", "a?x=1", "a#b", "a%2Fb", "other:logs-*", "a b"] {
+        for bad in
+            ["", "_all", "a/_doc", "a?x=1", "a#b", "a%2Fb", "other:logs-*", "a b", "..", ".", "a,..", "a,", "a,_all"]
+        {
             assert!(parse_target(bad).is_err(), "{bad:?} should be rejected");
         }
     }

@@ -12,8 +12,8 @@ lauger only reads from Elasticsearch. It does not enrich or score IOCs.
 
 > **Status:** early. It has been tried on small Elasticsearch 9.5 clusters, with real
 > cold and frozen data, and on a simulated large one. It has not been tried on a real
-> cluster at production scale. Sign-in for teams is new, and has not had an
-> independent security review. See [Limits](#limits).
+> cluster at production scale. Claude, the AI that helped write it, has reviewed its
+> security, but no independent person has. See [Limits](#limits).
 
 ## Set up
 
@@ -110,7 +110,7 @@ lauger search "logs-*" --iocs iocs.txt --last 180d
 ```
 
 - Data streams, single indices and patterns all work, separated by commas. Quote
-  patterns.
+  patterns. If one of several matches nothing you can see, lauger stops and names it.
 - Faster tiers are searched first. lauger asks before searching the frozen tier.
   Use `--yes` to search it without asking, or `--no` to leave it out.
 - `--confirm cold,frozen` changes which tiers it asks about.
@@ -227,6 +227,11 @@ Searches run on the server, so you can close the tab and come back. If the serve
 stops, unfinished searches can be carried on after it restarts. Results are saved in
 the `searches` folder, or the one given with `--dir`. See [Stored data](#stored-data).
 
+The bell tells you when a search ends, needs a choice or finds its first match, and the
+title of the tab shows the state of the open search. On a colleague's search, select
+**Tell me when this search ends**. You hear about matches only if you may read the data.
+If nobody uses the page for an hour, it signs out, and the title says **Sign in**.
+
 In the results you can sort, filter, see matches over time, and open events to
 filter for or filter out their values. **Show query** gives you the search as one
 Elasticsearch request for Kibana. **Change and search again** starts from the same
@@ -249,7 +254,8 @@ extra queries that the same searches would have taken by hand, times the minutes
 each one. Anyone can set the minutes. Searches from older versions don't have all of
 these numbers, and are left out where they don't.
 
-The page uses a JSON API, described in [API.md](API.md).
+The page uses a JSON API, described in [API.md](API.md). Scripts can use it too, with an
+Elasticsearch API key on each request: see [Scripts](API.md#scripts).
 
 ### Share it with a team
 
@@ -315,6 +321,8 @@ admin can:
   begin. Restarting the server stops them, like all searches.
 - **Pause new searches,** for example during an upgrade. Those that are running go on.
 
+- **Send messages to a channel** of the team's chat when a search ends. See
+  [below](#messages-to-a-channel).
 - **Link an old user name to a new one.** lauger names owners by realm, so someone who
   moves to single sign-on is a new user. After the link, their old searches and templates
   are theirs again. They can stop those searches but not start them: **Carry on
@@ -327,6 +335,32 @@ admin can:
 
 Admins see no more data than other analysts: matches and events still need read access to
 all the data that a search covers. What they do is in the audit log.
+
+#### Messages to a channel
+
+lauger can write in a channel of Slack, Mattermost or another chat that takes
+`{"text": "..."}` when a search ends or needs a choice. Whoever runs the server
+first allows the site of the chat:
+
+```
+lauger serve --sign-in --admin-role lauger_admin --webhook-site https://chat.example.com ...
+```
+
+Then an admin sets the address of an incoming webhook on the **Admin** page. It must be on
+that site, so an admin can't make the server send requests to anything else. It is saved
+only if a test message gets there. Before that, and without the option, nothing is sent.
+
+A message has the name of the data, the state and a link. It never says whether
+something matched, because the channel may have readers without access to the data. If
+the names of data streams are a secret too, don't use this.
+
+The address is a secret, because whoever has it can write to the channel. It is kept in
+`lauger.db`, not encrypted, and so in backups too. It is not on the page, in the audit log
+or in the output. If someone may have seen it, make a new one in the chat.
+
+If the chat does not answer, lauger tries twice more and then gives up. The Admin page
+says whether the last message was delivered. A restart loses messages that were not sent
+yet, but the bell in the page still has the news.
 
 #### Behind a load balancer
 
@@ -468,6 +502,9 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
   spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
   there is none.
+- **Other ways to write a value.** A domain that a log stores with a dot at the end
+  (`bad.example.`, as some DNS servers do), and an IPv4 address stored as
+  `::ffff:198.51.100.7` in a text field, are not found.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
@@ -501,9 +538,11 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   page shares one API key and sees every search made that way. Do not put it on a
   network through a proxy or tunnel.
 - **Sign-in protects the page, not the server.** Whoever runs the server can read
-  the results files, and the credentials in its memory. Saved results stay
-  readable to their owner, even if they later lose access to that data but can
-  still sign in.
+  the results files, and the credentials in its memory.
+- **Saved results are checked by name.** An analyst who can no longer read some of the
+  data can't open their old results of it either, within 5 minutes. lauger can't see
+  that for data they could only read through an alias, or if they now see fewer
+  documents or fields of it.
 - **IOCs are shared.** Everyone who can sign in sees the IOCs, comments and filters
   of every search, so keep secrets out of them.
 - **Single sign-on is only tested with Keycloak,** through a real Elasticsearch. Okta,

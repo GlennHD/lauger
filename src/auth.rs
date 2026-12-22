@@ -6,6 +6,7 @@
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
 use crate::audit::{Action, Audit, Outcome, Who};
+use crate::keys::{self, Keys};
 use crate::links::Links;
 use crate::queue::{Member, Queue};
 use crate::sso::{self, Auth, Kind, Realm};
@@ -21,9 +22,9 @@ use base64::Engine;
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use ipnet::IpNet;
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,9 @@ use std::time::{Duration, Instant};
 /// A session ends this long after signing in, or after its last request
 const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const SESSION_IDLE: Duration = Duration::from_secs(60 * 60);
+/// The page sends this header with what it asks by itself, on every page. Such a request
+/// does not keep a session open, or one that nobody uses would never end.
+const BY_ITSELF: &str = "x-lauger-by-itself";
 /// How often to ask Elasticsearch whether a session's access still works
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// Failed sign-ins allowed in this window. The limit per user name is low, so
@@ -126,8 +130,57 @@ impl Web {
     }
 }
 
-fn is_this_computer(host: &str) -> bool {
+pub fn is_this_computer(host: &str) -> bool {
     ["127.0.0.1", "localhost", "[::1]"].contains(&host)
+}
+
+/// The data that a search touched, by `search::source_name`. Who may see its results
+/// depends on this.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Data {
+    pub names: BTreeSet<String>,
+    /// Those that Elasticsearch did not call readable when the owner searched them. It
+    /// only goes by names, so that includes data they read through an alias. It can't
+    /// say either whether they lost access to these.
+    pub unconfirmed: BTreeSet<String>,
+}
+
+impl Data {
+    /// From the report of a search
+    pub fn of(report: &Value) -> Self {
+        let names = |field: &str| {
+            let names = report[field].as_array().into_iter().flatten();
+            names.filter_map(|name| name.as_str().map(String::from)).collect()
+        };
+        Self { names: names("sources"), unconfirmed: names("unconfirmed_sources") }
+    }
+}
+
+/// What someone can read of a data stream or index
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reads {
+    Everything,
+    /// A role hides some documents or fields, here or elsewhere
+    Part,
+    Nothing,
+}
+
+/// Ask Elasticsearch which of these the user can read. Those it says nothing about are left out.
+async fn readable(elastic: &Elastic, names: &BTreeSet<String>) -> Result<BTreeMap<String, bool>> {
+    let question = json!({ "index": [{ "names": names, "privileges": ["read"] }] });
+    let ask = elastic.post_once("_security/user/_has_privileges", &question);
+    let reply = tokio::time::timeout(CHECK_TIMEOUT, ask).await??;
+    Ok(names.iter().filter_map(|name| Some((name.clone(), reply["index"][name]["read"].as_bool()?))).collect())
+}
+
+/// Those of the names that Elasticsearch doesn't call readable, for `Data`
+pub async fn unconfirmed(elastic: &Elastic, mut names: BTreeSet<String>) -> BTreeSet<String> {
+    if !names.is_empty()
+        && let Ok(readable) = readable(elastic, &names).await
+    {
+        names.retain(|name| readable.get(name) != Some(&true));
+    }
+    names
 }
 
 /// The person making a request
@@ -136,6 +189,9 @@ pub struct Analyst {
     pub name: Option<String>,
     /// Who their searches belong to. None without sign-in.
     pub owner: Option<String>,
+    /// The user name in Elasticsearch, also behind an API key. Limits for each analyst count
+    /// by it, or everyone could get around them with more keys. Empty without sign-in.
+    pub user: String,
     /// Checked again with the session
     admin: AtomicBool,
     links: Arc<Links>,
@@ -143,15 +199,23 @@ pub struct Analyst {
     pub elastic: Elastic,
     /// The same access, without waiting for running searches
     checks: Elastic,
-    /// Data they can or can't read, and when that was checked
-    readable: Mutex<HashMap<String, (Instant, bool)>>,
+    /// What they can read, and when that was checked
+    readable: Mutex<HashMap<String, (Instant, Reads)>>,
 }
 
 impl Analyst {
     pub fn new(name: Option<String>, owner: Option<String>, admin: bool, mut elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
-        elastic.queue = elastic.queue.join_as(owner.as_deref().unwrap_or_default());
-        Self { name, owner, admin: admin.into(), links: Arc::default(), elastic, checks, readable: Mutex::default() }
+        let user = owner.as_deref().and_then(|owner| owner.split_once('/')).map_or("", |(_, user)| user).to_string();
+        elastic.queue = elastic.queue.join_as(&user);
+        let (links, readable) = Default::default();
+        Self { name, owner, user, admin: admin.into(), links, elastic, checks, readable }
+    }
+
+    fn with_user(mut self, user: String) -> Self {
+        self.elastic.queue = self.elastic.queue.join_as(&user);
+        self.user = user;
+        self
     }
 
     fn with_links(mut self, links: &Arc<Links>) -> Self {
@@ -171,8 +235,7 @@ impl Analyst {
         old.chain([self.owner.clone()]).filter(|owner| self.owns(owner)).collect()
     }
 
-    /// Can they see this owner's results without a check? Only their own, and not after
-    /// the name was linked to another.
+    /// Are this owner's results theirs? Not after the name was linked to another.
     pub fn trusts(&self, owner: &Option<String>) -> bool {
         *owner == self.owner && owner.as_ref().is_none_or(|owner| !self.links.is_linked(owner))
     }
@@ -186,16 +249,29 @@ impl Analyst {
         Who { name: self.name.clone(), owner: self.owner.clone(), address: Some(address) }
     }
 
-    /// Can they read all of this data? Only `learn` finds out.
-    pub fn can_read(&self, sources: &BTreeSet<String>) -> bool {
-        let readable = lock(&self.readable);
-        !sources.is_empty() && sources.iter().all(|name| matches!(readable.get(name), Some((_, true))))
+    /// Must `learn` run before `can_read`? Not without sign-in, where everything that was
+    /// searched without it belongs to whoever has the API key.
+    pub fn needs_check(&self, owner: &Option<String>) -> bool {
+        self.owner.is_some() || !self.trusts(owner)
+    }
+
+    /// Can they see the results of a search of this data, made by this owner? Others must
+    /// be able to read all of it. The owner has seen the results already, but not
+    /// after losing access to any of it. Only `learn` finds out.
+    pub fn can_read(&self, owner: &Option<String>, data: &Data) -> bool {
+        let known = lock(&self.readable);
+        let reads = |name: &String| known.get(name).map(|(_, reads)| *reads);
+        if !self.trusts(owner) {
+            return !data.names.is_empty() && data.names.iter().all(|name| reads(name) == Some(Reads::Everything));
+        }
+        !self.needs_check(owner)
+            || !data.names.difference(&data.unconfirmed).any(|name| reads(name) == Some(Reads::Nothing))
     }
 
     /// Ask Elasticsearch which of these data streams and indices they can read.
-    /// If it doesn't answer, the answer is no.
+    /// What it doesn't answer stays unknown, and is asked again the next time.
     pub async fn learn(&self, sources: BTreeSet<String>) {
-        let new: Vec<String> = {
+        let new: BTreeSet<String> = {
             let mut readable = lock(&self.readable);
             readable.retain(|_, (checked, _)| checked.elapsed() < READABLE_LIFETIME);
             sources.into_iter().filter(|name| !readable.contains_key(name)).collect()
@@ -203,25 +279,25 @@ impl Analyst {
         if new.is_empty() {
             return;
         }
-        let question = json!({ "index": [{ "names": new, "privileges": ["read"] }] });
+        let Ok(answer) = readable(&self.checks, &new).await else {
+            return;
+        };
         let ask = async {
-            let answer = self.checks.post_once("_security/user/_has_privileges", &question).await?;
             // A role can also hide some documents or fields. The first answer
             // doesn't say so, and saved results can't be filtered afterwards.
             let roles = self.checks.get_once("_security/user/_privileges").await?;
             let roles = roles["indices"].as_array().context("no index privileges in the reply")?.clone();
             let set = |value: &Value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty());
             let sees_all = !roles.iter().any(|role| set(&role["query"]) || set(&role["field_security"]));
-            Ok::<_, anyhow::Error>((answer, sees_all))
+            Ok::<_, anyhow::Error>(if sees_all { Reads::Everything } else { Reads::Part })
         };
-        if let Ok(Ok((answer, sees_all))) = tokio::time::timeout(CHECK_TIMEOUT, ask).await {
-            let now = Instant::now();
-            let answers = new.into_iter().map(|name| {
-                let can = sees_all && answer["index"][&name]["read"] == json!(true);
-                (name, (now, can))
-            });
-            lock(&self.readable).extend(answers);
-        }
+        let most = tokio::time::timeout(CHECK_TIMEOUT, ask).await.ok().and_then(Result::ok);
+        let now = Instant::now();
+        let answers = answer.into_iter().filter_map(|(name, can)| {
+            let reads = if can { most? } else { Reads::Nothing };
+            Some((name, (now, reads)))
+        });
+        lock(&self.readable).extend(answers);
     }
 }
 
@@ -263,6 +339,8 @@ pub struct SignIn {
     links: Arc<Links>,
     /// By the secret in the analyst's cookie
     sessions: Mutex<HashMap<String, Session>>,
+    /// Sent with requests, instead of a cookie
+    keys: Keys,
     /// Recent failed sign-ins, by user name and by address
     failures: Mutex<HashMap<String, Vec<Instant>>>,
 }
@@ -317,7 +395,7 @@ impl Access {
             }
             None => None,
         };
-        let (sessions, failures) = Default::default();
+        let (sessions, keys, failures) = Default::default();
         let https = https || proxy.is_some();
         Ok(Self::SignIn(Box::new(SignIn {
             elastic,
@@ -328,6 +406,7 @@ impl Access {
             admin_role: None,
             links: Arc::default(),
             sessions,
+            keys,
             failures,
         })))
     }
@@ -356,11 +435,21 @@ impl Access {
         }
     }
 
-    async fn analyst(&self, headers: &HeaderMap) -> Option<Arc<Analyst>> {
-        match self {
-            Self::Local(analyst) => Some(analyst.clone()),
-            Self::SignIn(sign_in) => sign_in.analyst(headers).await,
-        }
+    /// Who is making this request. None if nobody is signed in. An API key goes before a
+    /// session, and one that can't be used is an error, never someone else's access.
+    async fn caller(&self, headers: &HeaderMap, peer: SocketAddr, audit: &Audit) -> Result<Option<Caller>, Response> {
+        let client = self.client(peer, headers);
+        let analyst = match (self, keys::sent(headers)) {
+            (Self::Local(analyst), None) => Some(analyst.clone()),
+            (Self::Local(_), Some(_)) => {
+                let why =
+                    "this server runs without sign-in and has a key of its own: leave out the Authorization header";
+                return Err(error(StatusCode::BAD_REQUEST, why));
+            }
+            (Self::SignIn(sign_in), None) => sign_in.analyst(headers).await,
+            (Self::SignIn(sign_in), Some(key)) => Some(sign_in.key_analyst(key, client, audit).await?),
+        };
+        Ok(analyst.map(|analyst| Caller { who: analyst.who(client), analyst }))
     }
 
     fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
@@ -387,6 +476,8 @@ impl Access {
 struct Identity {
     name: String,
     owner: String,
+    /// The user name alone, also for an API key
+    user: String,
     admin: bool,
 }
 
@@ -401,7 +492,9 @@ impl SignIn {
                 sessions.remove(token);
                 return None;
             }
-            session.used = Instant::now();
+            if !headers.contains_key(BY_ITSELF) {
+                session.used = Instant::now();
+            }
             let check = session.checked.elapsed() > RECHECK;
             if check {
                 session.checked = Instant::now();
@@ -426,8 +519,61 @@ impl SignIn {
         Some(analyst)
     }
 
+    /// Who an API key that came with a request stands for.
+    async fn key_analyst(&self, key: &str, client: IpAddr, audit: &Audit) -> Result<Arc<Analyst>, Response> {
+        let header = Credentials::ApiKey { api_key: key.into() }.header();
+        let header = header.map_err(|text| error(StatusCode::UNAUTHORIZED, text))?;
+        let ask = async || {
+            // Not counted with sign-ins, or a script with an old key could lock out the
+            // people who share its address
+            let limit = [(format!("keys from {}", address_key(client)), FAILURES_PER_ADDRESS)];
+            self.begin_attempt(&limit).map_err(too_many)?;
+            let auth = Auth::Fixed(header.clone());
+            let identity = match self.identify_as(&auth, true).await {
+                Ok(identity) => identity,
+                Err(problem) if is_refusal(&problem) => {
+                    println!("API key from {client} refused: {problem:#}");
+                    return Ok(None);
+                }
+                // Saved results don't come from Elasticsearch, so a key that can't be
+                // checked is not used
+                Err(problem) => {
+                    self.forgive(&limit);
+                    eprintln!("Could not check an API key from {client}: {problem:#}");
+                    let why = "Elasticsearch could not check the API key. The server's output says why.";
+                    return Err(error(StatusCode::BAD_GATEWAY, why));
+                }
+            };
+            self.forgive(&limit);
+            Ok(Some(Arc::new(self.new_analyst(identity, auth))))
+        };
+        let Some(analyst) = self.keys.find(&header, ask).await? else {
+            let who = Who { address: Some(client), ..Default::default() };
+            audit.try_write(&who, Action::UseKey, Outcome::Failure, json!({}));
+            return Err(error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept this API key"));
+        };
+        // Once an hour for each address
+        audit.write(&analyst.who(client), Action::UseKey, Outcome::Success, json!({})).map_err(|problem| {
+            eprintln!("Could not write to the audit log: {problem}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "could not write the audit log, so API keys can't be used")
+        })?;
+        Ok(analyst)
+    }
+
+    fn new_analyst(&self, identity: Identity, auth: Auth) -> Analyst {
+        let Identity { name, owner, user, admin } = identity;
+        let analyst = Analyst::new(Some(name), Some(owner), admin, self.elastic.with_auth(auth));
+        analyst.with_user(user).with_links(&self.links)
+    }
+
     /// Ask Elasticsearch who these credentials belong to.
     async fn identify(&self, auth: &Auth) -> Result<Identity> {
+        self.identify_as(auth, false).await
+    }
+
+    /// The same. With `apart`, an API key is never the same as its user: it keeps the
+    /// privileges that they had when it was made, so they may see more by now.
+    async fn identify_as(&self, auth: &Auth, apart: bool) -> Result<Identity> {
         let elastic = self.checks.with_auth(auth.clone());
         let ask =
             async {
@@ -447,26 +593,41 @@ impl SignIn {
                     // Only tokens that lauger was given itself
                     Some(kind) if kind == "realm" || (kind == "token" && auth.can_renew()) => {
                         let realm = user["authentication_realm"]["name"].as_str().context("no realm in the reply")?;
-                        Ok(Identity { name: username.into(), owner: format!("{realm}/{username}"), admin })
+                        Ok(Identity {
+                            name: username.into(),
+                            owner: format!("{realm}/{username}"),
+                            user: username.into(),
+                            admin,
+                        })
                     }
                     Some("api_key") => {
                         let id = user["api_key"]["id"].as_str().context("no API key id in the reply")?;
-                        let key = match elastic.get_once(&format!("_security/api_key?id={id}&owner=true")).await {
-                            Ok(reply) => reply["api_keys"][0].clone(),
-                            // Not allowed to look itself up
-                            Err(error) if error.is::<HttpError>() => Value::Null,
-                            Err(error) => return Err(error),
+                        let key = if apart {
+                            Value::Null
+                        } else {
+                            match elastic.get_once(&format!("_security/api_key?id={id}&owner=true")).await {
+                                Ok(reply) => reply["api_keys"][0].clone(),
+                                // Not allowed to look itself up
+                                Err(error) if error.is::<HttpError>() => Value::Null,
+                                Err(error) => return Err(error),
+                            }
                         };
                         // A key without limits of its own stands for its user. One
                         // with limits must not show searches that saw more than it can.
                         let unlimited = key["role_descriptors"].as_object().is_some_and(|roles| roles.is_empty());
                         if let (true, Some(realm)) = (unlimited, key["realm"].as_str()) {
-                            return Ok(Identity { name: username.into(), owner: format!("{realm}/{username}"), admin });
+                            return Ok(Identity {
+                                name: username.into(),
+                                owner: format!("{realm}/{username}"),
+                                user: username.into(),
+                                admin,
+                            });
                         }
                         let label = user["api_key"]["name"].as_str().unwrap_or(id);
                         Ok(Identity {
                             name: format!("{username} (API key {label})"),
                             owner: format!("_es_api_key/{id}"),
+                            user: username.into(),
                             admin,
                         })
                     }
@@ -529,17 +690,13 @@ impl SignIn {
             .context("could not write the audit log, so nobody can sign in")?;
         println!("{:?} signed in from {client}", identity.owner);
         let now = Instant::now();
-        let analyst =
-            Analyst::new(Some(identity.name), Some(identity.owner), identity.admin, self.elastic.with_auth(auth));
+        let analyst = self.new_analyst(identity, auth);
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, session| !session.is_over());
         if let Some(old) = cookie(headers, self.cookie_name()) {
             sessions.remove(old);
         }
-        sessions.insert(
-            token.clone(),
-            Session { analyst: Arc::new(analyst.with_links(&self.links)), began: now, used: now, checked: now },
-        );
+        sessions.insert(token.clone(), Session { analyst: Arc::new(analyst), began: now, used: now, checked: now });
         Ok(self.cookie(&token, SESSION_LIFETIME.as_secs()))
     }
 
@@ -637,8 +794,13 @@ fn error(status: StatusCode, text: impl std::fmt::Display) -> Response {
 // Request handlers
 
 /// GET /api/session
-pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -> Json<Value> {
-    let analyst = access.analyst(&headers).await;
+pub async fn session(
+    Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Response> {
+    let analyst = access.caller(&headers, peer, &audit).await?;
     let user = analyst.as_ref().and_then(|analyst| analyst.name.as_deref());
     let realms = match &*access {
         Access::SignIn(server) => server.sso.as_ref().map_or(&[][..], |sso| &sso.realms),
@@ -646,7 +808,7 @@ pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) ->
     };
     let realms: Vec<Value> = realms.iter().map(|realm| json!({ "name": realm.name, "label": realm.label })).collect();
     let admin = analyst.as_ref().is_some_and(|analyst| analyst.is_admin());
-    Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms }))
+    Ok(Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms })))
 }
 
 fn too_many(wait: Duration) -> Response {
@@ -695,7 +857,12 @@ pub async fn sign_in(
         }
         Err(problem) => {
             server.forgive(&keys);
-            return error(StatusCode::BAD_GATEWAY, format!("could not check the sign-in: {problem:#}"));
+            // The details can say where Elasticsearch is, and anyone can get here
+            eprintln!("Could not check a sign-in from {client}: {problem:#}");
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Elasticsearch could not check the sign-in. The server's output says why.",
+            );
         }
     };
     server.forgive(&keys);
@@ -867,19 +1034,21 @@ pub async fn sign_out(
 
 // Middleware
 
-/// Let only signed-in analysts through, and tell the handler who it is.
+/// Let only signed-in analysts and API keys through, and tell the handler who it is.
 pub async fn require(
     Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(analyst) = access.analyst(request.headers()).await else {
-        return error(StatusCode::UNAUTHORIZED, "sign in first");
+    let caller = match access.caller(request.headers(), peer, &audit).await {
+        Ok(Some(caller)) => caller,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "sign in first"),
+        Err(refused) => return refused,
     };
-    let who = analyst.who(access.client(peer, request.headers()));
-    request.extensions_mut().insert(Caller { analyst: analyst.clone(), who });
-    request.extensions_mut().insert(analyst);
+    request.extensions_mut().insert(caller.analyst.clone());
+    request.extensions_mut().insert(caller);
     next.run(request).await
 }
 
@@ -997,6 +1166,28 @@ mod tests {
         // "a:b" with password "c" would read as user "a" with password "b:c"
         assert!(password("a:b").header().is_err());
         assert!(key("a\r\nb").header().is_err());
+    }
+
+    #[tokio::test]
+    async fn what_the_page_asks_by_itself_keeps_no_session_open() {
+        let elastic = crate::fake::fake(|_, _| (500, Value::Null)).await;
+        let Access::SignIn(server) = Access::sign_in(elastic.share(), false, None, None).unwrap() else {
+            panic!("no sign-in");
+        };
+        let analyst = Arc::new(Analyst::new(Some("bob".into()), Some("native1/bob".into()), false, elastic));
+        let began = Instant::now();
+        let session = Session { analyst, began, used: began, checked: began };
+        lock(&server.sessions).insert("secret".into(), session);
+        let used = || lock(&server.sessions)["secret"].used;
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", format!("{}=secret", server.cookie_name()).parse().unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        headers.insert(BY_ITSELF, "1".parse().unwrap());
+        assert!(server.analyst(&headers).await.is_some());
+        assert_eq!(used(), began);
+        headers.remove(BY_ITSELF);
+        assert!(server.analyst(&headers).await.is_some());
+        assert!(used() > began);
     }
 
     #[test]
@@ -1155,7 +1346,7 @@ mod tests {
         let can_read = async |names: &[&str]| {
             let analyst = Analyst::new(None, None, false, elastic.share());
             analyst.learn(set(names)).await;
-            analyst.can_read(&set(names))
+            analyst.can_read(&Some("native1/bob".into()), &Data { names: set(names), ..Data::default() })
         };
         assert!(can_read(&["logs"]).await);
         assert!(!can_read(&["logs", "hr"]).await);
@@ -1164,6 +1355,62 @@ mod tests {
             *lock(&role) = limited;
             assert!(!can_read(&["logs"]).await);
         }
+    }
+
+    #[tokio::test]
+    async fn revoked_keys_stop_working_in_minutes() {
+        let status = Arc::new(Mutex::new(200));
+        let asked = Arc::new(Mutex::new(0));
+        let (answer, count) = (status.clone(), asked.clone());
+        let elastic = crate::fake::fake(move |path, _| {
+            assert_eq!(path, "/_security/_authenticate");
+            *lock(&count) += 1;
+            let key = json!({ "id": "k1", "name": "nightly" });
+            (*lock(&answer), json!({ "username": "bob", "authentication_type": "api_key", "api_key": key }))
+        })
+        .await;
+        let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
+        let dir = crate::store::TestDir::new("keys");
+        let audit = Audit::open(dir.0.join("audit")).unwrap();
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        let try_from = async |key: &str, address: IpAddr| match server.key_analyst(key, address, &audit).await {
+            Ok(analyst) => {
+                assert_eq!((analyst.owner.as_deref(), analyst.user.as_str()), (Some("_es_api_key/k1"), "bob"));
+                200
+            }
+            Err(reply) => reply.status().as_u16(),
+        };
+        let try_key = async |key: &str| try_from(key, address).await;
+        assert_eq!((try_key("id:key").await, try_key("aWQ6a2V5").await), (200, 200));
+        assert_eq!(*lock(&asked), 1, "both ways to write a key are the same one");
+        *lock(&status) = 401;
+        server.keys.age(4 * MINUTE);
+        assert_eq!(try_key("id:key").await, 200);
+        server.keys.age(MINUTE);
+        assert_eq!((try_key("id:key").await, try_key("id:key").await), (401, 401));
+        assert_eq!(*lock(&asked), 2);
+        // One that can't be checked is not used either
+        *lock(&status) = 200;
+        server.keys.age(5 * MINUTE);
+        assert_eq!(try_key("id:key").await, 200);
+        *lock(&status) = 500;
+        server.keys.age(5 * MINUTE);
+        assert_eq!(try_key("id:key").await, 502);
+
+        // Guessing is cut off, but not for a key that is known, or for signing in
+        *lock(&status) = 200;
+        assert_eq!(try_key("id:key").await, 200);
+        *lock(&status) = 401;
+        for n in 1..FAILURES_PER_ADDRESS {
+            assert_eq!(try_key(&format!("wrong{n}")).await, 401);
+        }
+        assert_eq!((try_key("another").await, try_key("id:key").await), (429, 200));
+        let password = Credentials::Password { username: "bob".into(), password: "x".into() };
+        assert!(server.begin_attempt(&limits(&password, address)).is_ok());
+
+        // Without the audit log, no key gets in
+        std::fs::rename(dir.0.join("audit"), dir.0.join("aside")).unwrap();
+        assert_eq!(try_from("id:key", "192.0.2.2".parse().unwrap()).await, 500);
     }
 
     #[tokio::test]

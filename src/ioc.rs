@@ -2,9 +2,8 @@
 
 use crate::fields::{AUTOMATIC, Field, How, check_pattern};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -197,7 +196,7 @@ impl Kind {
 }
 
 /// One row of an IOC list. Only the IOC is needed; the rest is worked out.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Row {
     pub ioc: String,
@@ -301,21 +300,20 @@ fn join(a: &str, b: &str) -> String {
 /// The IOCs, sorted and without duplicates. A duplicate adds its fields and
 /// comment to the first one.
 pub fn merge(iocs: impl IntoIterator<Item = Ioc>) -> Vec<Ioc> {
-    let mut merged: BTreeMap<(Kind, String), Ioc> = BTreeMap::new();
-    for ioc in iocs {
-        match merged.entry((ioc.group.kind, ioc.value.clone())) {
-            Entry::Vacant(entry) => {
-                entry.insert(ioc);
-            }
-            Entry::Occupied(mut entry) => {
-                let first = entry.get_mut();
-                let fields = first.group.fields.drain(..).chain(ioc.group.fields).collect();
-                first.group.fields = in_order(ioc.group.kind, fields);
-                first.comment = join(&first.comment, &ioc.comment);
-            }
-        }
+    // The fields and comments are joined at the end. A list can repeat one IOC very
+    // often, and copying them each time would take minutes.
+    let mut merged: BTreeMap<(Kind, String), (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+    for Ioc { value, group, comment } in iocs {
+        let (fields, comments) = merged.entry((group.kind, value)).or_default();
+        fields.extend(group.fields);
+        comments.push(comment);
     }
-    merged.into_values().collect()
+    let whole = |((kind, value), (fields, comments)): (_, (_, Vec<String>))| {
+        let mut seen = BTreeSet::from([""]);
+        let comments: Vec<&str> = comments.iter().map(String::as_str).filter(|comment| seen.insert(comment)).collect();
+        Ioc { value, group: Group { kind, fields: in_order(kind, fields) }, comment: comments.join("; ") }
+    };
+    merged.into_iter().map(whole).collect()
 }
 
 /// Read a list for a search. Anything not understood is an error, so no IOC is
@@ -534,6 +532,15 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_repeated_ioc_takes_no_longer() {
+        let text: String = (0..200_000).map(|n| format!("198.51.100.1,ip,comment {n}\n")).collect();
+        let start = std::time::Instant::now();
+        let iocs = parse_list(&text).unwrap();
+        assert!(iocs.len() == 1 && iocs[0].comment.ends_with("; comment 199999"));
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]
