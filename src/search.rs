@@ -26,10 +26,11 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,8 @@ const GAPS_REPORTED: usize = 200;
 const PUBLISH_SHARE: u32 = 20;
 /// A report made this quickly is always shared
 const QUICK: Duration = Duration::from_millis(3);
+/// How often to look for results that were not shared yet
+const LATE: Duration = Duration::from_millis(250);
 
 pub struct Options {
     /// The results file of a search to carry on with. Otherwise, the next three
@@ -125,6 +128,55 @@ struct Piece {
 impl Piece {
     fn events(&self) -> f64 {
         self.density * (self.slice.to - self.slice.from) as f64
+    }
+}
+
+/// How large a piece one tier can manage, going by what lately worked or timed out.
+///
+/// Smaller pieces are not always faster: to find domains with their subdomains,
+/// Elasticsearch reads every distinct name, however short the slice. So larger ones are
+/// tried now and then even if small ones are slow, but less often each time that fails.
+struct Manageable {
+    /// In events
+    most: f64,
+    slow_in_a_row: u32,
+    /// Try larger pieces after this many slow ones
+    patience: u32,
+    trying_larger: bool,
+}
+
+const PATIENCE: u32 = 4;
+
+impl Default for Manageable {
+    fn default() -> Self {
+        Self { most: f64::MAX, slow_in_a_row: 0, patience: PATIENCE, trying_larger: false }
+    }
+}
+
+impl Manageable {
+    fn timed_out(&mut self, events: f64) {
+        self.most = self.most.min(events / 2.0);
+        self.slow_in_a_row = 0;
+        if self.trying_larger {
+            self.patience = self.patience.saturating_mul(2);
+            self.trying_larger = false;
+        }
+    }
+
+    fn worked(&mut self, events: f64, plenty_of_time_left: bool) {
+        if events <= self.most / 4.0 {
+            return; // says nothing about larger ones
+        }
+        if self.trying_larger && events > self.most / 2.0 {
+            self.patience = PATIENCE;
+            self.trying_larger = false;
+        }
+        self.slow_in_a_row += 1;
+        if plenty_of_time_left || self.slow_in_a_row >= self.patience {
+            self.most *= 2.0;
+            self.slow_in_a_row = 0;
+            self.trying_larger = true;
+        }
     }
 }
 
@@ -224,6 +276,8 @@ pub struct Results<W> {
     reused: BTreeMap<String, String>,
     /// How this search compares with the one it follows
     reuse: Option<Reuse>,
+    /// When events of earlier runs, or of an earlier search, expired
+    removed_at: Option<i64>,
 }
 
 struct Search<'a, W> {
@@ -244,7 +298,7 @@ struct Search<'a, W> {
     /// Tiers the analyst chose not to search
     excluded: Vec<String>,
     /// How many events one search can cover before it times out, by tier
-    manageable: Mutex<HashMap<Arc<str>, f64>>,
+    manageable: Mutex<HashMap<Arc<str>, Manageable>>,
     /// How many patterns to use in one search
     most_patterns: AtomicUsize,
     /// All the data this search has touched, by `source_name`
@@ -252,6 +306,8 @@ struct Search<'a, W> {
     progress: Option<Progress>,
     /// When the last report was shared, and how long that took
     published: Mutex<Option<(Instant, Duration)>>,
+    /// The latest results were not shared, because it was too soon
+    unshared: AtomicBool,
     results: Mutex<Results<W>>,
 }
 
@@ -360,6 +416,11 @@ impl Ready {
         let mut rows: Vec<Row> = self.plan.rows.iter().filter(left).cloned().collect();
         rows.sort_by_key(Row::cost);
         rows
+    }
+
+    /// Nothing is in range and nothing was searched before, so there is nothing to say.
+    pub fn is_empty(&self) -> bool {
+        self.plan.rows.is_empty() && self.plan.failed.is_empty() && self.journal.planned.is_empty()
     }
 
     /// How this search compares with the earlier one, for the web API. Null if there is none.
@@ -506,7 +567,10 @@ fn save_plan(
     writeln!(
         file,
         "{}",
-        json!({ "type": "plan", "unconfirmed": unconfirmed, "limited": limited, "indices": indices })
+        json!({
+            "type": "plan", "time": iso(Utc::now().timestamp_millis()),
+            "unconfirmed": unconfirmed, "limited": limited, "indices": indices
+        })
     )?;
 
     let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
@@ -758,6 +822,7 @@ fn report<W>(
         // Who may see the results depends on these
         "sources": data.names,
         "unconfirmed_sources": data.unconfirmed,
+        "events_removed_at": results.removed_at.map(iso),
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
     })
 }
@@ -777,7 +842,7 @@ fn result_record<W>(
         "matched_fields": found.fields, "indices_without_fields": without.get(&ioc.group).unwrap_or(&0),
         "result": verdict.name(), "coverage": if covered { "complete" } else { "partial" },
         "events": found.count, "events_minimum": verdict == Verdict::Match && !covered,
-        "events_saved": found.saved
+        "events_saved": found.saved, "events_removed": found.removed
     });
     if finished && !covered {
         record["reasons"] = json!(reasons(ioc, results));
@@ -917,7 +982,7 @@ type Earlier = HashMap<(String, usize), Searched>;
 impl<W> Results<W> {
     /// Start from what an earlier run found.
     fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
-        let Journal { done: finished, searched: earlier, found, work, matches, reused, .. } = journal;
+        let Journal { done: finished, searched: earlier, found, work, matches, reused, removed_at, .. } = journal;
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
@@ -945,6 +1010,7 @@ impl<W> Results<W> {
             matches,
             reused,
             reuse: None,
+            removed_at,
         };
         (results, earlier)
     }
@@ -1008,6 +1074,7 @@ impl<'a, W: Write> Search<'a, W> {
             data: Data::default(),
             progress: None,
             published: Mutex::default(),
+            unshared: AtomicBool::new(false),
             results: Mutex::new(results),
         }
     }
@@ -1020,15 +1087,35 @@ impl<'a, W: Write> Search<'a, W> {
         };
         let mut published = self.published.lock().expect("a report panicked");
         if !must && published.is_some_and(|(when, took)| took > QUICK && when.elapsed() < took * PUBLISH_SHARE) {
+            self.unshared.store(true, Ordering::Relaxed);
             return;
         }
+        self.unshared.store(false, Ordering::Relaxed);
         let start = Instant::now();
         let report = report(self.iocs, results, self.total, &self.tiers, &self.data, &self.survey, None);
         *progress.lock().expect("a report panicked") = report;
         *published = Some((Instant::now(), start.elapsed()));
     }
 
+    /// Share what `publish` held back, because the next results can take hours. It
+    /// never returns, so that the search decides when to end.
+    async fn publish_late(&self) -> Infallible {
+        loop {
+            tokio::time::sleep(LATE).await;
+            if self.unshared.load(Ordering::Relaxed) {
+                self.publish(&self.results.lock().expect("a search panicked"), false);
+            }
+        }
+    }
+
     async fn search_all(&self, rows: Vec<Row>) -> Result<()> {
+        tokio::select! {
+            done = self.search_rows(rows) => done,
+            never = self.publish_late() => match never {},
+        }
+    }
+
+    async fn search_rows(&self, rows: Vec<Row>) -> Result<()> {
         // Look up the fields of many indices at once, just before they are needed
         let mut rows = rows.into_iter();
         let groups: Vec<Vec<Row>> = request::groups(rows.as_slice().iter().map(|row| row.name.clone()))
@@ -1291,13 +1378,13 @@ impl<'a, W: Write> Search<'a, W> {
     /// Is this piece larger than what lately worked on its tier?
     fn is_unmanageable(&self, piece: &Piece) -> bool {
         let manageable = self.manageable.lock().expect("a search panicked");
-        manageable.get(&piece.tier).is_some_and(|most| piece.events() > *most)
+        manageable.get(&piece.tier).is_some_and(|lately| piece.events() > lately.most)
     }
 
     /// Is it so large that one no larger has timed out? `learn` then allows half.
     fn is_as_large_as_a_timeout(&self, piece: &Piece) -> bool {
         let manageable = self.manageable.lock().expect("a search panicked");
-        manageable.get(&piece.tier).is_some_and(|most| piece.events() >= *most * 2.0)
+        manageable.get(&piece.tier).is_some_and(|lately| piece.events() >= lately.most * 2.0)
     }
 
     /// Note that a piece was too much for one search.
@@ -1311,15 +1398,10 @@ impl<'a, W: Write> Search<'a, W> {
 
     fn learn(&self, piece: &Piece, timed_out: bool, took: Duration) {
         let mut manageable = self.manageable.lock().expect("a search panicked");
-        let events = piece.events();
         if timed_out {
-            let most = manageable.entry(piece.tier.clone()).or_insert(f64::MAX);
-            *most = most.min(events / 2.0);
-        } else if took < Duration::from_secs(self.timeout) / 4
-            && let Some(most) = manageable.get_mut(&piece.tier)
-            && events > *most / 4.0
-        {
-            *most *= 2.0; // plenty of time left, so try larger ones
+            manageable.entry(piece.tier.clone()).or_default().timed_out(piece.events());
+        } else if let Some(lately) = manageable.get_mut(&piece.tier) {
+            lately.worked(piece.events(), took < Duration::from_secs(self.timeout) / 4);
         }
     }
 
@@ -1667,7 +1749,7 @@ impl<'a, W: Write> Search<'a, W> {
                 "ioc": new.ioc, "events": new.count, "events_saved": saved, "fields": fields,
                 "first_match": iso(new.first), "last_match": iso(new.last)
             }));
-            found.add(&Found { count: new.count, first: new.first, last: new.last, saved, fields });
+            found.add(&Found { count: new.count, first: new.first, last: new.last, saved, removed: 0, fields });
             let index = results.matches.entry(original_name(&piece.index).into()).or_default();
             *index.entry(new.ioc).or_default() += new.count;
         }
@@ -2118,11 +2200,13 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
             Verdict::Match => (show(found.first), show(found.last)),
             _ => Default::default(),
         };
-        let capped = if found.count > found.saved {
-            format!("  (capped: saved {} of {})", found.saved, found.count)
-        } else {
-            String::new()
-        };
+        let mut capped = String::new();
+        if found.count > found.saved + found.removed {
+            capped = format!("  (capped: saved {} of {})", found.saved + found.removed, found.count);
+        }
+        if found.removed > 0 {
+            capped += &format!("  ({} saved events have expired and were removed)", found.removed);
+        }
         let mut count = found.count.to_string();
         if verdict == Verdict::Match && !covered(ioc, results) {
             count.push('+');
@@ -2206,6 +2290,36 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     const HOUR: i64 = 3_600_000;
+
+    /// How many requests it takes to search a million events, if pieces up to `limit`
+    /// work but are always slow, after one of 100 events was the first to work
+    fn slow_requests(limit: f64) -> (u32, u32) {
+        let mut lately = Manageable::default();
+        lately.timed_out(200.0);
+        let (mut left, mut worked, mut timed_out) = (1e6, 0, 0);
+        while left > 0.0 {
+            let events = lately.most;
+            if events > limit {
+                lately.timed_out(events);
+                timed_out += 1;
+            } else {
+                lately.worked(events, false);
+                left -= events;
+                worked += 1;
+            }
+        }
+        (worked, timed_out)
+    }
+
+    #[test]
+    fn slow_pieces_do_not_stay_small() {
+        // Where the size makes no difference, this used to take 10,000 requests
+        let (worked, timed_out) = slow_requests(f64::MAX);
+        assert!(worked < 60 && timed_out == 0, "{worked}, {timed_out}");
+        // Where it does, few requests are wasted on larger ones
+        let (worked, timed_out) = slow_requests(100.0);
+        assert!(worked == 10_000 && timed_out < 15, "{worked}, {timed_out}");
+    }
 
     fn row(name: &str) -> Row {
         let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
@@ -2331,6 +2445,7 @@ mod tests {
                 first: HOUR,
                 last: HOUR,
                 saved: 1,
+                removed: 0,
                 fields: BTreeMap::from([("destination.ip".into(), 1)])
             }
         );
@@ -2517,7 +2632,14 @@ mod tests {
         assert!(results.gaps.is_empty());
         assert_eq!(
             results.found[0],
-            Found { count: 2, first: HOUR, last: 2 * HOUR, saved: 2, fields: results.found[0].fields.clone() }
+            Found {
+                count: 2,
+                first: HOUR,
+                last: 2 * HOUR,
+                saved: 2,
+                removed: 0,
+                fields: results.found[0].fields.clone()
+            }
         );
         let (_, journal) = journal::read(results.out.as_slice()).unwrap();
         assert!(journal.done.contains_key("day"));
@@ -2853,6 +2975,31 @@ mod tests {
         assert!(confirm_tiers(&[], &no).unwrap());
         assert!(confirm_tiers(&[frozen], &yes).unwrap());
         assert!(!confirm_tiers(&[row("partial-day")], &no).unwrap());
+    }
+
+    #[tokio::test]
+    async fn results_that_came_too_soon_are_shared_later() {
+        let elastic = fake(|_, _| (500, Value::Null)).await;
+        let options = options();
+        let scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
+        let mut search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        let progress = Progress::default();
+        search.progress = Some(progress.clone());
+        // The last report was slow to make and only just shared
+        *search.published.lock().unwrap() = Some((Instant::now(), Duration::from_millis(10)));
+        search.publish(&search.results.lock().unwrap(), false);
+        assert!(progress.lock().unwrap().is_null());
+
+        let shared = async {
+            while progress.lock().unwrap().is_null() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = shared => {}
+            never = search.publish_late() => match never {},
+            () = tokio::time::sleep(Duration::from_secs(20)) => panic!("never shared"),
+        }
     }
 
     #[tokio::test]

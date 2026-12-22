@@ -11,6 +11,7 @@
 
 use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
+use crate::expiry::{self, Run};
 use crate::ioc::{Group, Ioc, Kind, refang};
 use crate::journal::{Scope, iso};
 use crate::links::Links;
@@ -246,6 +247,8 @@ struct Past {
     groups: Vec<Group>,
     /// For each group. None if the file doesn't say.
     tallies: Option<Vec<Tally>>,
+    /// When its events were read. None if the file is damaged.
+    runs: Option<Vec<Run>>,
 }
 
 fn stat(path: &Path) -> Result<(i64, i64)> {
@@ -254,7 +257,7 @@ fn stat(path: &Path) -> Result<(i64, i64)> {
     Ok((file.len() as i64, modified.as_nanos() as i64))
 }
 
-fn read(path: &Path) -> Result<Past> {
+fn read(id: &str, path: &Path) -> Result<Past> {
     // If it changes while being read, this no longer fits and it is read again
     let (size, modified) = stat(path)?;
     let mut line = Vec::new();
@@ -277,7 +280,12 @@ fn read(path: &Path) -> Result<Past> {
         }
         tallies
     });
-    Ok(Past { size, modified, asked: Sha256::digest(&line).to_vec(), scope, state, message, report, groups, tallies })
+    let runs = expiry::runs(id, path);
+    if let Err(error) = &runs {
+        eprintln!("Events in {id}.ndjson can't expire: {error:#}");
+    }
+    let (asked, runs) = (Sha256::digest(&line).to_vec(), runs.ok());
+    Ok(Past { size, modified, asked, scope, state, message, report, groups, tallies, runs })
 }
 
 // Keeping the index up to date
@@ -285,7 +293,7 @@ fn read(path: &Path) -> Result<Past> {
 /// Read a search's file into the index, again if it is there already. If the file
 /// can't be read, nothing is claimed about it.
 pub fn save(store: &Store, id: &str, path: &Path) -> Result<()> {
-    match read(path) {
+    match read(id, path) {
         Ok(past) => store.write(|db| insert(db, id, &past)),
         Err(error) => {
             eprintln!("Ignoring {id}.ndjson: {error:#}");
@@ -333,16 +341,16 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
         .prepare_cached(
             "INSERT INTO past_search (id, size, modified, asked, created, owner, target, start, end, filters, fields,
               search_message, state, message, coverage, no_data_before, ioc_count, matches, groups, work, sources,
-              checked, matching_events)
+              checked, matching_events, runs)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-              ?22, ?23)
+              ?22, ?23, ?24)
              ON CONFLICT (id) DO UPDATE SET size = excluded.size, modified = excluded.modified, asked = excluded.asked,
               owner = excluded.owner, target = excluded.target, start = excluded.start, end = excluded.end,
               filters = excluded.filters, fields = excluded.fields, search_message = excluded.search_message,
               state = excluded.state, message = excluded.message, coverage = excluded.coverage,
               no_data_before = excluded.no_data_before, ioc_count = excluded.ioc_count, matches = excluded.matches,
               groups = excluded.groups, work = excluded.work, sources = excluded.sources,
-              checked = excluded.checked, matching_events = excluded.matching_events
+              checked = excluded.checked, matching_events = excluded.matching_events, runs = excluded.runs
              RETURNING number",
         )?
         .query_row(
@@ -369,7 +377,8 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
                 report["work"].to_string(),
                 sources,
                 checked.iter().filter(|checked| **checked).count() as i64,
-                events
+                events,
+                past.runs.as_ref().map(serde_json::to_string).transpose()?
             ],
             |row| row.get(0),
         )?;
@@ -463,7 +472,7 @@ pub fn catch_up(store: &Store, dir: &Path, ids: &[String]) -> Result<()> {
         let read: Vec<(&str, Result<Past>)> = std::thread::scope(|scope| {
             let some = ids.chunks(ids.len().div_ceil(threads));
             let parts: Vec<_> = some
-                .map(|ids| scope.spawn(move || ids.iter().map(|id| (*id, read(&path(id)))).collect::<Vec<_>>()))
+                .map(|ids| scope.spawn(move || ids.iter().map(|id| (*id, read(id, &path(id)))).collect::<Vec<_>>()))
                 .collect();
             parts.into_iter().flat_map(|part| part.join().expect("reading a file panicked")).collect()
         });
@@ -618,7 +627,7 @@ pub struct Found {
 pub struct Sources(HashMap<i64, Data>);
 
 impl Sources {
-    fn read(db: &Connection, numbers: impl IntoIterator<Item = i64>) -> Result<Self> {
+    pub fn read(db: &Connection, numbers: impl IntoIterator<Item = i64>) -> Result<Self> {
         let mut all = HashMap::new();
         let mut find = db.prepare_cached("SELECT names FROM past_sources WHERE number = ?1")?;
         for number in numbers.into_iter().collect::<BTreeSet<_>>() {
@@ -634,7 +643,7 @@ impl Sources {
     }
 
     /// The same rule as for the search itself
-    fn can_read(&self, analyst: &Analyst, owner: &Option<String>, sources: Option<i64>) -> bool {
+    pub fn can_read(&self, analyst: &Analyst, owner: &Option<String>, sources: Option<i64>) -> bool {
         let data = sources.and_then(|number| self.0.get(&number));
         analyst.can_read(owner, data.unwrap_or(&Data::default()))
     }

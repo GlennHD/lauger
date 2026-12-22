@@ -162,6 +162,14 @@ fn verdict(report: &Value) -> String {
     if report["no_data_before"].is_string() {
         let _ = write!(out, "<p>At least one search found no data before {}.</p>", time(&report["no_data_before"]));
     }
+    if report["events_removed_at"].is_string() {
+        let _ = write!(
+            out,
+            "<p>Copies of some matching events were removed from lauger by {}, because they had expired. The results \
+             and counts here are from when the data was searched, and are unchanged.</p>",
+            day(&report["events_removed_at"])
+        );
+    }
     format!("<div class=\"box {}\">{out}</div>", if complete { "good" } else { "warn" })
 }
 

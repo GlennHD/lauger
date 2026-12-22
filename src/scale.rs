@@ -3,6 +3,7 @@
 use crate::Elastic;
 use crate::auth::Analyst;
 use crate::combined::{self, Evidence, Input};
+use crate::expiry;
 use crate::filter::{Filter, Operator};
 use crate::history::{self, Status};
 use crate::ioc::{self, Ioc};
@@ -442,6 +443,10 @@ async fn chaos(seed: u64) {
     println!("seed {seed}: {}", report["coverage"]);
     case.check(&sim.lock().unwrap(), &report, &all);
 
+    if seed.is_multiple_of(2) {
+        expiry::check_file(&case.path);
+        case.check_history(&sim.lock().unwrap(), &report, &all);
+    }
     // The cluster recovers, and the analyst carries on
     for index in &mut sim.lock().unwrap().indices {
         index.trouble.clear();
@@ -493,6 +498,9 @@ async fn chaos(seed: u64) {
             world.indices.push(Index::new(&name, "hot", first, first + DAY - 1));
             world.names.clear();
             world.busy_every = random.below(2) * 15;
+        }
+        if (seed / 2 + round as u64).is_multiple_of(2) {
+            expiry::check_file(&earlier.path);
         }
         let next = earlier.follow(&format!("chaos{seed}-{round}"), END + round * DAY - 1);
         let ready = next.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));

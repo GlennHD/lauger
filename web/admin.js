@@ -6,10 +6,10 @@ let adminState = null;
 let adminParts = {};
 
 /// Ask why before changing someone's search, because its owner is told.
-function askReason(title, text, button, work) {
+function askReason(title, text, button, picture, work) {
   const reason = el("input", { type: "text", id: "reason", maxLength: 300, autocomplete: "off", required: true });
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
-  const go = el("button", { className: "primary" }, button);
+  const go = el("button", { className: "primary" }, icon(picture), button);
   openDialog(title, el("form", { onsubmit: async (event) => {
     event.preventDefault();
     go.disabled = true;
@@ -32,18 +32,19 @@ function askReason(title, text, button, work) {
 /// `after` draws the page again.
 const askToStop = ({ id, owner }, after) =>
   askReason("Stop this search", `${owner ?? "Its owner"} will see your name and the reason, and can carry on later. What was found so far is kept.`,
-    "Stop search", async (reason) => {
+    "Stop search", "square", async (reason) => {
       await api(`admin/searches/${id}/stop`, { reason });
       await after();
     });
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), names: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
-      el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("list"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.names);
+      el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
+    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.names);
+  drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
 
@@ -58,11 +59,16 @@ async function refreshAdmin() {
     if (lost) { lost = false; showError(null); }
     const newLimits = adminState?.set_at !== latest.set_at;
     const first = !adminState;
+    const oldWebhook = JSON.stringify(adminState?.webhook.set);
     const oldNames = JSON.stringify(adminState?.names);
+    const oldCommon = JSON.stringify(adminState?.common_values);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
+    if (first || JSON.stringify(latest.webhook.set) !== oldWebhook) drawWebhook();
+    drawLastMessage();
     if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
+    if (first || JSON.stringify(latest.common_values) !== oldCommon) drawCommonValues();
   } catch (error) {
     if (mine !== visit) return;
     lost = true;
@@ -86,21 +92,21 @@ function drawLoad() {
     }), { data: { key: `priority ${id}` } });
     const lower = iconButton("arrow-down", "Lower its priority", () =>
       askReason("Lower the priority of this search", "It goes on only when no other search has a request waiting. Its owner sees your name and the reason.",
-        "Lower priority", async (reason) => {
+        "Lower priority", "arrow-down", async (reason) => {
           await api(`admin/searches/${id}/priority`, { low: true, reason });
           await refreshAdmin();
         }), { data: { key: `priority ${id}` } });
     return [
       search.yours ? "You" : search.owner ?? "",
-      el("td", {}, el("a", { href: `#/search/${id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
+      dataCell(id, search.target),
       el("td", {}, search.rests_until == null ? search.state : `waiting for frozen hours, from ${hour(search.rests_until)} UTC`,
         low && el("span", { className: "why" }, `Low priority, by ${low.by}: ${low.reason}`)),
       num(progress?.total ? `${count(progress.done)} of ${count(progress.total)}` : ""),
       num(count(load.running)),
       num(count(load.waiting)),
       num(load.seconds < 60 ? `${load.seconds} s` : duration(Math.round(load.seconds / 60)).join(" ")),
-      el("td", {}, el("div", { className: "row" }, low ? normal : lower,
-        iconButton("square", "Stop", () => askToStop(search, refreshAdmin), { data: { key: `stop ${id}` } }))),
+      el("td", { className: "tools" }, low ? normal : lower,
+        iconButton("square", "Stop", () => askToStop(search, refreshAdmin), { data: { key: `stop ${id}` } })),
     ];
   });
   adminParts.load.replaceChildren(
@@ -110,8 +116,8 @@ function drawLoad() {
       stat(count(searches.length - waiting), "Searches running", waiting ? `${count(waiting)} waiting for a turn` : "none waiting for a turn")),
     el("h2", {}, "Running and waiting searches"),
     rows.length
-      ? table(["Analyst", "Data", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), el("th", {}, el("span", { className: "unseen" }, "Actions"))], rows)
-      : el("p", { className: "sub" }, "Nothing is running."));
+      ? table(["Analyst", "Data", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), actionsHead()], rows)
+      : empty("Nothing is running."));
   if (focus) [...adminParts.load.querySelectorAll("button")].find((button) => button.dataset.key === focus)?.focus();
 }
 
@@ -146,7 +152,7 @@ function drawLimits() {
   const resume = el("button", { type: "button", onclick: () => act(resume, () => saveLimits({ paused: null })) }, icon("play"), "Let searches begin again");
   const pause = el("button", { type: "button", onclick: () =>
     askReason("Pause new searches", "Searches that are running go on. New ones wait, and begin by themselves once you end the pause. Analysts see the reason.",
-      "Pause new searches", (paused) => saveLimits({ paused })) }, icon("pause"), "Pause new searches");
+      "Pause new searches", "pause", (paused) => saveLimits({ paused })) }, icon("pause"), "Pause new searches");
   adminParts.limits.replaceChildren(
     el("h2", {}, "Limits"),
     ...(limits.paused ? [el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "New searches are paused. "), limits.paused), el("p", {}, resume))] : []),
@@ -170,6 +176,53 @@ function drawLimits() {
       set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
 }
 
+/// Messages to a channel of the team. The server never sends the address back.
+function drawWebhook() {
+  const { sites, set } = adminState.webhook;
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  // Problems stay next to the form, because the page is asked again every few seconds
+  const change = async (button, body) => {
+    button.disabled = true;
+    problem.hidden = true;
+    try {
+      await api("admin/webhook", body);
+      await refreshAdmin();
+    } catch (error) {
+      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.hidden = false;
+    }
+    button.disabled = false;
+  };
+  const address = el("input", { type: "password", id: "webhook-address", autocomplete: "off", required: true });
+  address.setAttribute("aria-describedby", "hint-webhook");
+  const save = el("button", { className: "primary" }, icon("check"), set ? "Replace the address" : "Send a test and save");
+  const remove = set && el("button", { type: "button", className: "danger", onclick: () => change(remove, { address: null }) }, icon("bell-off"), "Turn off");
+  adminParts.webhook.replaceChildren(
+    el("h2", {}, "Messages to a channel"),
+    el("p", { className: "sub" }, set
+      ? `When a search ends, a message goes to ${set.site}. Set by ${set.by} on ${utc(set.time)} UTC.`
+      : "Off. lauger can write in a channel of your team's chat when a search ends."),
+    el("p", { className: "sub" }, "Messages have the name of the data, the state and a link. They never say whether something matched, because the channel may have readers without access to the data."),
+    adminParts.last,
+    ...(sites.length || set ? [el("form", { className: "limits", onsubmit: (event) => {
+      event.preventDefault();
+      change(save, { address: address.value });
+    } },
+    el("fieldset", {}, el("legend", {}, "Address"),
+      el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: address.id }, "Incoming webhook")), address,
+        el("p", { className: "hint", id: "hint-webhook" }, sites.length ? `From Slack, Mattermost or similar, starting with ${sites.map((site) => `${site}/`).join(" or ")}. It is a secret, so it is not shown again.` : "Whoever runs the server no longer allows any site, so no messages are sent."))),
+    problem,
+    el("p", { className: "actions" }, save, remove))]
+      : [el("p", { className: "hint" }, "To use this, whoever runs the server must first allow the site of your chat with --webhook-site.")]));
+}
+
+function drawLastMessage() {
+  const { last, set } = adminState.webhook;
+  adminParts.last.hidden = !last || !set;
+  adminParts.last.className = last?.problem ? "hint warn" : "sub";
+  adminParts.last.textContent = !last ? "" : last.problem ? `The last message, on ${utc(last.time)} UTC, was not delivered: ${last.problem}.` : `The last message was delivered on ${utc(last.time)} UTC.`;
+}
+
 /// User names that changed, for example with single sign-on
 function drawNames() {
   const { names, owners } = adminState;
@@ -190,12 +243,12 @@ function drawNames() {
       await api("admin/names/remove", { old: link.old });
       await refreshAdmin();
     }));
-    return [link.old, link.new, link.reason, `${link.by} on ${utc(link.time)} UTC`, el("td", {}, remove)];
+    return [link.old, link.new, link.reason, `${link.by} on ${utc(link.time)} UTC`, el("td", { className: "tools" }, remove)];
   });
   adminParts.names.replaceChildren(
     el("h2", {}, "Changed user names"),
     el("p", { className: "sub" }, "Moving to single sign-on gives analysts a new name. Link the old one, and its searches and templates are theirs again. This gives nobody access to results: under a linked name, everyone needs read access to the data."),
-    ...(rows.length ? [table(["Old name", "New name", "Reason", "Linked by", el("th", {}, el("span", { className: "unseen" }, "Actions"))], rows)] : []),
+    ...(rows.length ? [table(["Old name", "New name", "Reason", "Linked by", actionsHead()], rows)] : []),
     el("form", { className: "limits", onsubmit: async (event) => {
       event.preventDefault();
       save.disabled = true;

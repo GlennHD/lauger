@@ -33,12 +33,13 @@ never deletes it.
 | `sign-out` | Someone signed out |
 | `use-api-key` | A script sent an API key with a request, or one was refused |
 | `create-search` | A search was made, with its data, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
-| `start-search` | A search was started or carried on, with the tiers left out |
+| `start-search` | A search was started or carried on, with the tiers left out. A new search that starts by itself has this right after `create-search` |
 | `stop-search` | A search was stopped by its owner |
 | `take-over-search` | Someone carries on with a search that is not theirs, and gets its results. The new search is in the next entry, `create-search` |
 | `admin-stop-search` | An admin stopped a search, with the reason |
 | `change-priority` | An admin gave a search low or normal priority, with the reason |
 | `change-limits` | An admin changed the limits, or paused new searches |
+| `change-webhook` | An admin set or removed the address for messages to a channel. Only its site is written, because the rest is a secret |
 | `link-user-name` | An admin linked an old user name to a new one, with the reason |
 | `unlink-user-name` | An admin removed such a link |
 | `open-results` | Someone opened a search with results that they may see |
@@ -48,16 +49,24 @@ never deletes it.
 | `export-file` | Someone downloaded the results file |
 | `create-template`, `change-template`, `delete-template` | A template was changed |
 | `change-setting` | A setting for the whole team was changed |
+| `change-common-values` | An admin changed the list of very common values, with the value |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |
 | `open-report` | Someone was shown the combined results of an investigation, with the searches whose results they saw |
 | `export-report` | Someone downloaded that as a report or CSV, with the same |
+| `change-expiry` | An admin changed after how many days saved events are removed, or turned that off, with the limit before |
+| `keep-events` | Someone chose to keep the saved events of a search or investigation longer, with the date and reason, or ended that |
+| `remove-events` | The saved events of a search expired. Written before they are removed, by lauger itself, and also if the search had none: otherwise the log would say which searches had matches |
 | `open-audit-log` | An admin read this log, with what they looked for |
 | `start-server` | lauger started |
 
 `event.outcome` is `failure` if lauger refused it, for example because the person has no
 access to the data.
+
+In lauger, opening an investigation shows as one line, though it is two entries here:
+`open-investigation` and `open-report`. Names are short there, with the realm only where
+two people have the same name. Point at a name to see all of it.
 
 A script sends its key with every request, so `use-api-key` is written once an hour for each
 key and address, and once an hour for each address with refused ones. Its `user.id` is

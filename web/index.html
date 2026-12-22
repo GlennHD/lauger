@@ -9,10 +9,12 @@
 <script src="/metrics.js" defer></script>
 <script src="/admin.js" defer></script>
 <script src="/audit.js" defer></script>
+<script src="/common-values.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/import.js" defer></script>
 <script src="/history.js" defer></script>
 <script src="/investigations.js" defer></script>
+<script src="/expiry.js" defer></script>
 <script src="/restart.js" defer></script>
 <script src="/notify.js" defer></script>
 </head>
@@ -68,6 +70,7 @@
         <button id="import-iocs" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#file-up"/></svg> Import file</button>
         <input id="import-file" type="file" accept=".csv,.tsv,.json,.stix,.stix2,.txt" hidden>
         <button id="match-all" type="button" class="icon-only" hidden></button>
+        <button id="remove-common" type="button" class="icon-only" aria-label="Remove rows with very common values" data-tip="Remove rows with very common values" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
         <button id="remove-problems" type="button" class="icon-only" aria-label="Remove rows with problems" data-tip="Remove rows with problems" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#eraser"/></svg></button>
         <button id="clear-iocs" type="button" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#trash-2"/></svg> Clear table</button>
       </p>
@@ -81,6 +84,7 @@
         </div>
         <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
         <div id="picked" class="chips"></div>
+        <p id="as-last-time" class="hint" hidden>The same data as in your last search.</p>
         <p id="not-listed" class="hint warn" hidden></p>
         <div class="select-row">
           <button id="select-all" type="button" class="icon-only" aria-label="Select all" data-tip="Select all"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-checks"/></svg></button>
@@ -114,8 +118,9 @@
       </section>
       <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>
     </div>
-    <p class="actions"><button id="check" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search-check"/></svg> Check coverage</button>
-      <span class="hint">Shows what the search would cover. Nothing is searched for IOCs yet.</span></p>
+    <p class="actions"><button id="go" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> Search</button>
+      <button id="check" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search-check"/></svg> Check coverage first</button>
+      <span id="go-hint" class="hint">Always asks before it searches slow, frozen data.</span></p>
   </form>
 </main>
 

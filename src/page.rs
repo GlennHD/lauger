@@ -13,11 +13,13 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/import.js", get(|| async { file("text/javascript", include_str!("../web/import.js")) }))
         .route("/admin.js", get(|| async { file("text/javascript", include_str!("../web/admin.js")) }))
         .route("/audit.js", get(|| async { file("text/javascript", include_str!("../web/audit.js")) }))
+        .route("/common-values.js", get(|| async { file("text/javascript", include_str!("../web/common-values.js")) }))
         .route("/history.js", get(|| async { file("text/javascript", include_str!("../web/history.js")) }))
         .route(
             "/investigations.js",
             get(|| async { file("text/javascript", include_str!("../web/investigations.js")) }),
         )
+        .route("/expiry.js", get(|| async { file("text/javascript", include_str!("../web/expiry.js")) }))
         .route("/notify.js", get(|| async { file("text/javascript", include_str!("../web/notify.js")) }))
         .route("/restart.js", get(|| async { file("text/javascript", include_str!("../web/restart.js")) }))
         .route("/metrics.js", get(|| async { file("text/javascript", include_str!("../web/metrics.js")) }))

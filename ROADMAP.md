@@ -12,9 +12,10 @@ everything works without internet access or paid services.
 Plan, search and resume. The web page and its API, sign-in and single sign-on. Different
 fields in each index, checks on real hot to frozen data. The audit log, the database and
 backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
-new data, carrying on a colleague's search, investigations, notifications in the page. An API
-for scripts. Admins, fair limits and metrics. Automated checks, a container image and a guide
-for AWS.
+new data, carrying on a colleague's search, investigations, notifications in the page and in
+a channel. Expiry of saved events. An API for scripts. One click to search, one way to search
+again and a warning for very common values. Admins, fair limits and metrics. Automated checks,
+a container image and a guide for AWS.
 
 ## Order
 
@@ -22,13 +23,7 @@ Most useful first. A team can start using lauger before any of these are built.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 10 | [Expiry](#10-expiry) | M | | now |
-| 14 | [A simpler search page](#14-a-simpler-search-page) | S | | now |
-| 11 | [Notifications by webhook](#11-notifications-by-webhook) | S | | now |
 | 13 | [Later](#13-later) | | | |
-
-**Building at the same time.** These can all go together: 10 is in the results files, 14
-in the page and 11 in `src/notify.rs`.
 
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -42,70 +37,13 @@ metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
 
-### 10. Expiry
-
-**Problem.** Results files hold copies of log data and grow forever. Some of it may
-have to be deleted by a certain date.
-
-**What the analyst sees.** "Events are deleted on 3 May 2027" on a search, and a way to
-keep one longer with a reason.
-
-**Design.**
-
-- Delete events first, and keep the record of what was searched. Otherwise
-  "searched before" forgets. Whether matches and counts stay is a setting.
-- Off until an admin turns it on, and only after a preview of what it would delete.
-  OpenCTI [does the same](https://filigran.io/docs/opencti/configure/retention/).
-- Investigations that are open, or marked to keep, are never touched. Each deletion
-  goes in the audit log.
-
-**Files.** New `src/retention.rs`. `src/journal.rs` and
-`src/search.rs`, which must know that events were deleted, `src/main.rs`.
-
-**Test.** After expiry, coverage is unchanged,
-and the page says that events were deleted, never that there were none.
-
-### 11. Notifications by webhook
-
-**Problem.** The bell in the page only reaches analysts who have it open and are signed in.
-
-**What the analyst sees.** A message in the team's channel when a search ends.
-
-**Design.** One webhook set by an admin, to an
-address inside the network. It sends the search's link and state only, because whoever
-reads the channel may not have access to the data. Partial is never worded as done.
-
-**Files.** `src/notify.rs`, which is already called where a search ends, and `web/admin.js`.
-
-**Test.** A webhook that hangs must not slow a search. Someone without access gets no
-message about a match.
-
-### 14. A simpler search page
-
-**Problem.** The page grew quickly, and using it for a day as an analyst, a team lead and an
-admin showed parts that overlap.
-
-**What the analyst sees.**
-
-- One **Search again** button instead of three that sound alike: **Search new data**,
-  **Change and search again** and **Search what is missing**. It offers what makes sense for
-  that search, and says what each choice reads again.
-- A warning, before searching, for IOCs that would match nearly everything, such as `8.8.8.8`,
-  a private range or the team's own domain. Admins keep the list. The analyst can search
-  anyway.
-- In the audit log, one line for opening an investigation instead of two, and the
-  same user names as on other pages, with the realm only where two are alike.
-
-**Files.** `web/app.js`, `web/audit.js`, `src/audit.rs`. New `src/harmless.rs` with a step in
-`src/store.rs`.
-
-**Test.** Every state of a search offers only choices that work. An IOC on the
-list is still searched and reported like any other.
-
 ### 13. Later
 
 - **Nightly checks:** more random failures (`LAUGER_SEEDS`) and `lab/check.py` on a real
   Elasticsearch. The checks on each push don't run these, to keep them short.
+- **Expiry of matches and counts.** Only saved events expire now. A setting could remove
+  what matched too, if a rule asks for it. What was searched must stay, and the page must say
+  that results were removed, never "no match".
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
 - **More ways to write a value:** domains with a dot at the end, and IPv4 addresses as
@@ -128,12 +66,12 @@ Each has a default, so nothing waits for an answer.
 
 | Decision | Who | Until then |
 |---|---|---|
-| How long to keep events, results and the audit log | Team lead, legal | Keep everything |
+| How long to keep events, results and the audit log | Team lead, legal | Keep everything. Admins can set a limit for saved events |
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
-| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search new data** |
-| Where messages may be sent | Team lead | Only in the page |
+| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search up to now** |
+| Whether searches are announced in a channel, and where (`--webhook-site`) | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |
 
 ### Options for scheduled searches
@@ -144,7 +82,7 @@ results, but no way into Elasticsearch. Every option but the first gives that up
 
 | Option | What it gives | What it costs |
 |---|---|---|
-| **1. Remind, don't run** | An analyst chooses "every week". The page shows what is due, and one click runs it with **Search new data**. | No stored credentials. Someone has to click, so nothing runs in a holiday. |
+| **1. Remind, don't run** | An analyst chooses "every week". The page shows what is due, and one click runs it with **Search up to now**. | No stored credentials. Someone has to click, so nothing runs in a holiday. |
 | **2. One key for lauger** | The Elastic admins make a read-only API key for scheduled searches. It comes from the server's environment or a secret store, not from lauger's database. | Whoever takes over the server can read all that the key can, until it is revoked. Elasticsearch's audit log shows the key, not the person. lauger must check that whoever made the schedule may read the data, or the key becomes a way around access rules. |
 | **3. A key for each analyst** | lauger makes an API key as the analyst, with read access to only the data in that schedule and an end date. | Many keys to protect, encrypted on disk with a secret that is kept elsewhere. A key keeps the access that the analyst had when it was made, also after they change jobs or leave, until it ends or is revoked. Analysts need `manage_own_api_key`. |
 | **4. Store passwords or refresh tokens** | Nothing that 3 does not do better. | A stolen password works everywhere. Don't. |

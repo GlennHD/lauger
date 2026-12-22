@@ -51,10 +51,12 @@ pub enum Action {
     ChangeTemplate,
     DeleteTemplate,
     ChangeSetting,
+    ChangeCommonValues,
     /// By an admin, unlike the others
     StopOther,
     ChangePriority,
     ChangeLimits,
+    ChangeWebhook,
     CreateInvestigation,
     ChangeInvestigation,
     OpenInvestigation,
@@ -63,6 +65,10 @@ pub enum Action {
     LinkName,
     UnlinkName,
     OpenAudit,
+    ChangeExpiry,
+    KeepEvents,
+    /// By the server itself
+    RemoveEvents,
 }
 
 impl Action {
@@ -86,9 +92,11 @@ impl Action {
             Action::ChangeTemplate => ("change-template", "configuration", "change"),
             Action::DeleteTemplate => ("delete-template", "configuration", "deletion"),
             Action::ChangeSetting => ("change-setting", "configuration", "change"),
+            Action::ChangeCommonValues => ("change-common-values", "configuration", "change"),
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),
+            Action::ChangeWebhook => ("change-webhook", "configuration", "change"),
             Action::CreateInvestigation => ("create-investigation", "database", "creation"),
             Action::ChangeInvestigation => ("change-investigation", "database", "change"),
             Action::OpenInvestigation => ("open-investigation", "database", "access"),
@@ -97,6 +105,9 @@ impl Action {
             Action::LinkName => ("link-user-name", "configuration", "creation"),
             Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
             Action::OpenAudit => ("open-audit-log", "database", "access"),
+            Action::ChangeExpiry => ("change-expiry", "configuration", "change"),
+            Action::KeepEvents => ("keep-events", "database", "change"),
+            Action::RemoveEvents => ("remove-events", "database", "deletion"),
         }
     }
 
@@ -526,6 +537,7 @@ mod tests {
             (Wanted { search: text("a"), ..Default::default() }, vec![5, 4, 2]),
             (Wanted { user: text("BOB"), search: text("b"), ..Default::default() }, vec![3]),
             (Wanted { user: text("eve"), ..Default::default() }, vec![]),
+            (Wanted { user: text("api key"), ..Default::default() }, vec![]),
             (Wanted { action: text("start-server"), ..Default::default() }, vec![1]),
             (Wanted { outcome: text("failure"), ..Default::default() }, vec![]),
             (Wanted { to: NaiveDate::from_ymd_opt(2020, 1, 1), ..Default::default() }, vec![]),

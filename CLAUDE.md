@@ -76,8 +76,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Elasticsearch needs about 0.4 MB of memory for each domain and field, on each shard.
   `search_piece` looks for fewer IOCs at once if there are many fields, or if a search
   was too heavy. Runtime fields refuse `case_insensitive` patterns.
-- `search` remembers how large a request each tier can manage. If even the smallest
-  slice times out, it stops cutting up its neighbours, or one stuck index could
+- `search` remembers how large a request each tier can manage (`Manageable`), and tries
+  larger ones now and then, because smaller slices are not faster for domains. If even the
+  smallest slice times out, it stops cutting up its neighbours, or one stuck index could
   take days.
 - The results file lists the indices in scope ("plan" record), so a resumed search
   can tell if one was deleted before it was searched.
@@ -116,6 +117,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   write them to disk, logs or errors. Each search has an owner in its results file.
 - Everyone sees every search, but anything that returns matches or events must call
   `Server::check_access` first, and anything that changes a search `Server::find_own`.
+- Elasticsearch doesn't say when a role hides documents or fields. `auth::limited` finds out
+  before each search, and such an index gets a gap ("limited by a role"), though it is searched.
 - Whatever returns results or changes something is written to the audit log first
   (`src/audit.rs`, `AUDIT.md`), and must not happen if that fails. Never put
   credentials or anything from an event in it. A test lists every request and what
@@ -136,7 +139,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
   To add tables, add a step to the end of `STEPS`. Never change a step that is in
   main. Don't keep anything there about coverage that the results files can't confirm.
-- `src/reuse.rs` decides what a repeated search (`--again`, "Search new data") can take from
+- `src/reuse.rs` decides what a repeated search (`--again`, "Search up to now") can take from
   the earlier one, which `earlier` in its first record names. An index counts as unchanged by
   its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
   records have `reused` or `partly_reused`. The earlier search can be a colleague's, so
@@ -154,6 +157,14 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   news. What else they say comes from `Server::summaries`, like the list of searches, so
   the access rules are the same. A match is left out for whoever can't read the data. What
   the page asks by itself must not keep a session open (`BY_ITSELF` in `src/auth.rs`).
+- Expiry (`src/expiry.rs`, `web/expiry.js`) removes saved events from results files, and
+  nothing else: counts and coverage stay, and "searched" records say how many events were
+  removed. It is off until an admin has seen a preview. Age counts from when lauger read an event
+  from Elasticsearch, so copied records have `read`. Anything new that saves events, or
+  shows that there are none, must know about `events_removed`.
+- Messages to a channel (`src/webhook.rs`) never say whether something matched. Their address
+  is a secret: never put it, or an error that can hold it, in a reply, the audit log or the
+  output. They only go to a site from `--webhook-site`, without following redirects.
 - An investigation (`src/investigations.rs`, `web/investigations.js`) only stores what people
   write, and which searches are in it. `src/combined.rs` works out what these covered
   together, from their results files, each time. An IOC is only "no match" if they
@@ -164,6 +175,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   reply is 409 with the `current` one, and nothing is saved.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
+- An IOC that would find a very common value (`src/common_values.rs`, `web/common-values.js`)
+  gets a warning, and never anything else: it must be searched and reported like any other.
+- `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
+  has every state in it.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
   it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
@@ -182,8 +197,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 - `lab/` is a throwaway Elasticsearch with real hot, warm, cold and frozen nodes, and
   Keycloak. Anything in it may be changed. `lab/check.py` compares lauger with what
-  was planted, and `lab/schemas.py` does the same for many ways to map the same fields.
-  Run both after changing how `search`, `plan` or sign-in talk to Elasticsearch.
+  was planted, and `lab/schemas.py` does the same for many ways to map the same fields,
+  `lab/team.py` for analysts with different access, and `lab/keys.py` for API keys.
+  Run them after changing how `search`, `plan` or sign-in talk to Elasticsearch.
 
 ## Build order
 

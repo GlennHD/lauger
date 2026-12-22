@@ -4,6 +4,8 @@ mod audit;
 mod auth;
 mod backup;
 mod combined;
+mod common_values;
+mod expiry;
 #[cfg(test)]
 mod fake;
 mod fields;
@@ -35,6 +37,7 @@ mod sso;
 mod store;
 mod templates;
 mod unseen;
+mod webhook;
 
 use crate::fields::{CLASSES, Class, Rules};
 use anyhow::{Context, Result, bail, ensure};
@@ -155,6 +158,10 @@ enum Command {
         /// Elasticsearch role whose users are lauger's admins: they can stop any search and set limits
         #[arg(long, value_name = "ROLE", requires = "sign_in", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         admin_role: Option<String>,
+        /// Site of a chat, such as https://chat.example.com, where an admin may let lauger
+        /// send a message when a search ends. Can be repeated.
+        #[arg(long, value_name = "URL", requires = "admin_role", value_parser = webhook::parse_site)]
+        webhook_site: Vec<String>,
         /// Folder for results files
         #[arg(long, value_name = "FOLDER", default_value = "searches")]
         dir: PathBuf,
@@ -620,6 +627,7 @@ async fn main() -> Result<()> {
             proxy,
             sso,
             admin_role,
+            webhook_site,
             dir,
             limits,
             confirm,
@@ -645,7 +653,8 @@ async fn main() -> Result<()> {
                 };
                 Some((sso, account))
             };
-            let watching = api::Watching { monitor, min_free: min_free.saturating_mul(1 << 20) };
+            let watching =
+                api::Watching { monitor, min_free: min_free.saturating_mul(1 << 20), webhook_sites: webhook_site };
             api::serve(elastic, web, sso, dir, limits, confirm, watching).await
         }
     }

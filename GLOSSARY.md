@@ -55,12 +55,15 @@ minimum, shown with a plus sign, such as `4+`.
 lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
 out without searching, which is not a gap.
 
-## Searching new data
+## Searching again
 
 | Term | Meaning |
 |---|---|
+| the rest * | What a search has not searched yet. It goes on with the same search. |
+| up to now * | A new search for the same, that keeps the results of data that has not changed. |
+| with changes * | A new search, from the form filled in with the old one. It reads everything again. |
 | earlier search * | The search that this one repeats, up to a later time. |
-| carry on yourself * | Make a search of your own that goes on where a colleague's ended. In the audit log this is `take-over-search`. |
+| take over * | Make a search of your own that goes on where a colleague's ended, up to now. In the audit log this is `take-over-search`. |
 | not changed * | Nothing was written to the index since the earlier search, and it would be searched in the same way. So its results are used again. |
 | new events * | Matching events that the earlier search did not have. Their `@timestamp` can be old. |
 
@@ -96,12 +99,16 @@ out without searching, which is not a gap.
 | Term | Meaning |
 |---|---|
 | admin * | An analyst who has the Elasticsearch role that `--admin-role` names. Can stop any search and set limits, but reads no more data than before. |
+| expiry * | Removing the copies of events in results files after a number of days that an admin sets. Results, counts and coverage stay. |
+| expired * | Said of an event that matched and was saved, but whose copy was removed since. It never means that there was no match. |
+| kept * | Said of a search or investigation whose saved events don't expire until a date, because someone gave a reason. |
 | linked name * | An old user name whose searches and templates belong to a new one, because an admin said they are the same person. Gives no access to results. |
 | frozen hours * | The hours, in UTC, in which frozen data may be searched. An admin sets them. |
 | low priority * | An admin decided that all other searches go before this one. |
 | filter | A condition that events must pass to be searched, as in Kibana. "No match" says nothing about events that a filter leaves out. |
 | exact * | The whole value is the same, apart from upper and lower case. For a domain, subdomains don't count. |
 | with subdomains * | The domain itself and every name below it. This is how domains are matched unless you choose exact. |
+| very common value * | Something that is in nearly every log, such as 8.8.8.8 or the team's own domain. Admins keep the list. An IOC that would find one gets a warning, and is searched and reported like any other. |
 | automatic fields * | The fields that lauger finds in the mapping of each index for a type of IOC: by type for IPs, and by name. Templates and searches can add to them or leave some out. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |

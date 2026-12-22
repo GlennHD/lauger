@@ -11,6 +11,8 @@ use crate::admin::{self, Notice};
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
 use crate::combined;
+use crate::common_values;
+use crate::expiry;
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::history::{self, Listing, Live};
@@ -28,6 +30,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
+use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
 use anyhow::{Context, Result, ensure};
@@ -64,6 +67,7 @@ const MAX_REPORT: u64 = 16 * 1024 * 1024;
 const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
+pub const NO_ACCESS: &str = "you need read access in Elasticsearch to all the data this search covers";
 /// How long a search stays in memory after someone used it
 const KEPT: Duration = Duration::from_secs(120);
 
@@ -148,6 +152,8 @@ pub struct Server {
     checking: tokio::sync::Mutex<()>,
     /// Bytes that must stay free for a new search
     pub min_free: u64,
+    /// Messages to a channel of the team
+    pub webhook: Webhook,
     /// Told to stop, so no new work is taken
     pub stopping: AtomicBool,
 }
@@ -206,6 +212,8 @@ pub struct Watching {
     pub monitor: Option<SocketAddr>,
     /// Bytes that must stay free for a new search
     pub min_free: u64,
+    /// Where admins may send messages to
+    pub webhook_sites: Vec<String>,
 }
 
 pub async fn serve(
@@ -235,6 +243,7 @@ pub async fn serve(
     let mut server =
         Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
     server.min_free = watching.min_free;
+    server.webhook = Webhook::new(watching.webhook_sites)?;
     let server = Arc::new(server);
     let clock = server.clone();
     tokio::spawn(async move {
@@ -243,6 +252,7 @@ pub async fn serve(
             clock.check_hours();
         }
     });
+    tokio::spawn(expiry::keep_removing(server.clone()));
     if let Some(address) = watching.monitor {
         let listener = tokio::net::TcpListener::bind(address)
             .await
@@ -316,6 +326,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(server.clone())
         .merge(admin::router(server.clone()))
         .merge(investigations::router(server.clone()))
+        .merge(expiry::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
@@ -335,6 +346,7 @@ impl Server {
     fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
         // This also makes sure that no other server uses the folder
         let store = Store::open(&dir)?;
+        expiry::clean_up(&dir)?;
         let mut files = Vec::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
@@ -366,13 +378,14 @@ impl Server {
             checking,
             evidence,
             min_free: 0,
+            webhook: Webhook::new(Vec::new())?,
             stopping: AtomicBool::new(false),
         })
     }
 
     /// Bring what `history` knows about a search up to date with its file. If that
     /// fails, `history` can't be asked until it has worked.
-    fn remember(&self, id: &str) {
+    pub fn remember(&self, id: &str) {
         self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert(id.into());
         if let Err(error) = self.read_unread() {
             eprintln!("Could not add {id} to the earlier searches yet: {error:#}");
@@ -431,6 +444,11 @@ impl Server {
         links.load(&self.store)?;
         self.links = links;
         Ok(self)
+    }
+
+    /// Without them, nothing that only admins can change applies.
+    pub fn has_admins(&self) -> bool {
+        self.queue.is_some()
     }
 
     fn use_limits(&self, limits: admin::Limits) {
@@ -507,17 +525,20 @@ impl Server {
     /// Everything that returns matches or events must call this first. It also
     /// writes the audit log.
     async fn check_access(&self, id: &str, caller: &Caller, action: Action) -> Reply<()> {
-        self.learn(id, caller).await?;
-        let (can_read, details) = {
-            let mut searches = self.searches();
-            let entry = self.find(&mut searches, id)?;
-            (entry.can_read(caller), entry.audit_details(id))
-        };
+        let (can_read, details) = self.can_read(id, caller).await?;
         if can_read {
             return self.record(caller, action, details);
         }
         self.audit.try_write(&caller.who, action, Outcome::Failure, details);
-        Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this search covers"))
+        Err(failure(StatusCode::FORBIDDEN, NO_ACCESS))
+    }
+
+    /// Whether they may see the results of a search, and which one it is for the audit log
+    pub async fn can_read(&self, id: &str, caller: &Caller) -> Reply<(bool, Value)> {
+        self.learn(id, caller).await?;
+        let mut searches = self.searches();
+        let entry = self.find(&mut searches, id)?;
+        Ok((entry.can_read(caller), entry.audit_details(id)))
     }
 
     /// Write a line to the audit log. If that fails, whatever it is about must not happen.
@@ -579,9 +600,13 @@ impl Server {
         self.min_free > 0 && monitor::disk(self).is_ok_and(|(free, _)| free < self.min_free)
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     /// Refuse to start anything while stopping, or when the disk is nearly full.
     pub fn check_new_work(&self) -> Reply<()> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.is_stopping() {
             return Err(failure(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping: try again in a minute"));
         }
         if self.disk_is_low() {
@@ -741,6 +766,9 @@ impl Server {
                 entry.used = Instant::now();
                 (entry.stop, entry.waiting, entry.watch) = (None, None, None);
                 entry.has_turn = false;
+                if was_started && !(stopping && state == State::Stopped) {
+                    webhook::tell(&server, &id, entry);
+                }
             }
             if !stopping {
                 server.begin_waiting(&mut searches);
@@ -793,10 +821,13 @@ impl Server {
             let mut searches = self.searches();
             let entry = searches.get_mut(id).context("the search is gone")?;
             entry.plan = plan;
-            if choices.is_none() || !missing.is_empty() {
+            if choices.is_none() || !missing.is_empty() || ready.is_empty() {
+                let message = if !missing.is_empty() {
+                    Some(format!("some data is on {}: choose to search or exclude it", missing.join("/")))
+                } else {
+                    choices.map(|_| "there is no data in this time range, so there is nothing to search".into())
+                };
                 entry.ready = Some((Instant::now(), ready));
-                let message = (!missing.is_empty())
-                    .then(|| format!("some data is now on {}: choose to search or exclude it", missing.join("/")));
                 return Ok((State::Ready, message));
             }
             entry.state = State::Searching;
@@ -908,6 +939,38 @@ impl Entry {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(()); // an error means it has just finished
         }
+    }
+
+    /// Its events were removed from its file. A plan that was made before counts on the
+    /// old file, so make it again.
+    pub fn replace_report(&mut self, report: Value) {
+        self.report = Arc::new(Mutex::new(report));
+        self.ready = None;
+    }
+
+    /// Saved events that have expired, of one IOC or of all
+    fn events_removed(&self, ioc: Option<&str>) -> u64 {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let results = report["results"].as_array().into_iter().flatten();
+        let wanted = results.filter(|result| ioc.is_none_or(|ioc| result["ioc"] == ioc));
+        wanted.filter_map(|result| result["events_removed"].as_u64()).sum()
+    }
+
+    /// For a CSV file: one line for each IOC with events that have expired
+    fn removed_lines(&self, ioc: Option<&str>) -> Vec<Value> {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let day: String = report["events_removed_at"].as_str().unwrap_or_default().chars().take(10).collect();
+        let results = report["results"].as_array().into_iter().flatten();
+        let wanted = results.filter(|result| ioc.is_none_or(|ioc| result["ioc"] == ioc));
+        wanted
+            .filter_map(|result| {
+                let count = result["events_removed"].as_u64().filter(|count| *count > 0)?;
+                let text = format!("NOT IN THIS FILE: {count} saved events, which expired and were removed by {day}");
+                Some(json!({
+                    "ioc": result["ioc"], "ioc_type": result["ioc_type"], "comment": result["comment"], "event": text
+                }))
+            })
+            .collect()
     }
 
     /// If it can do nothing until frozen data may be searched again, the hour of that
@@ -1271,14 +1334,20 @@ struct IocList {
     iocs: List,
 }
 
-async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Value>> {
+async fn check_iocs(
+    Shared(server): Shared<Arc<Server>>,
+    body: Result<Json<IocList>, JsonRejection>,
+) -> Reply<Json<Value>> {
     let checked = body?.0.iocs.check();
     let rejected = rejected_records(&checked);
+    let common = common_values::List::load(&server.store)?;
     let lines: Vec<Value> = checked
         .iter()
         .filter_map(|row| {
-            let mut record = ioc_record(row.ioc.as_ref().ok()?);
+            let ioc = row.ioc.as_ref().ok()?;
+            let mut record = ioc_record(ioc);
             record["line"] = json!(row.line);
+            record["common"] = common.found_by(ioc);
             Some(record)
         })
         .collect();
@@ -1375,6 +1444,9 @@ struct NewSearch {
     /// Which fields hold IPs, domains and hashes, besides lauger's own
     #[serde(default)]
     fields: Rules,
+    /// Start it as soon as it is planned, unless there is something to choose first
+    #[serde(default)]
+    start: bool,
 }
 
 impl NewSearch {
@@ -1433,18 +1505,20 @@ async fn create(
         earlier: None,
         owner: caller.owner.clone(),
     };
-    server.make(&caller, scope, repeat).await
+    server.make(&caller, scope, repeat, new.start).await
 }
 
 impl Server {
-    /// Save a new search and start planning it, or show the one that an earlier try made.
+    /// Save a new search and plan it, or show the one that an earlier try made. With
+    /// `at_once`, it then goes on by itself, unless there is a tier to choose about or no data.
     async fn make(
         self: &Arc<Self>,
         caller: &Caller,
         scope: Scope,
         repeat: Option<Repeat>,
+        at_once: bool,
     ) -> Reply<(StatusCode, Json<Value>)> {
-        match self.make_once(caller, scope, repeat)? {
+        match self.make_once(caller, scope, repeat, at_once)? {
             (_, Some(record)) => Ok((StatusCode::CREATED, Json(record))),
             (id, None) => Ok((StatusCode::OK, self.show(&id, caller).await?)),
         }
@@ -1456,6 +1530,7 @@ impl Server {
         caller: &Caller,
         scope: Scope,
         repeat: Option<Repeat>,
+        at_once: bool,
     ) -> Reply<(String, Option<Value>)> {
         // Held until the end, so that two tries at once can't make two
         let mut searches = self.searches();
@@ -1500,7 +1575,12 @@ impl Server {
         // A search that is not in the index would be missing from the list
         let saved = history::save(&self.store, &id, &path)
             .map_err(|error| broken(error.context("could not save the search")))
-            .and_then(|()| self.record(caller, Action::CreateSearch, details));
+            .and_then(|()| self.record(caller, Action::CreateSearch, details))
+            .and_then(|()| {
+                let mut details = entry.audit_details(&id);
+                details["search"]["excluded_tiers"] = json!([]);
+                if at_once { self.record(caller, Action::StartSearch, details) } else { Ok(()) }
+            });
         if let Err(refused) = saved {
             let _ = std::fs::remove_file(&path);
             if let Err(error) = history::forget(&self.store, &HashSet::from([id.as_str()])) {
@@ -1509,8 +1589,9 @@ impl Server {
             return Err(refused);
         }
         let entry = searches.entry(id.clone()).or_insert(entry);
-        self.run(caller, &id, entry, None);
-        let record = entry.record(&id, caller);
+        self.run(caller, &id, entry, at_once.then(Choices::new));
+        self.begin_waiting(&mut searches);
+        let record = self.find(&mut searches, &id)?.record(&id, caller);
         Ok((id, Some(record)))
     }
 
@@ -1521,8 +1602,16 @@ impl Server {
         let mut record = entry.record(id, caller);
         let limits = self.team_limits.lock().unwrap_or_else(PoisonError::into_inner);
         record["frozen_hours"] = json!(limits.frozen_hours);
+        if entry.state == State::Ready {
+            // The last chance to notice, because the search can be very heavy
+            let list = common_values::List::load(&self.store)?;
+            let common = entry.scope.iocs.iter().map(|ioc| (ioc, list.found_by(ioc)));
+            let common = common.filter(|(_, found)| !found.is_null());
+            record["common"] = common.map(|(ioc, found)| json!({ "ioc": ioc.value, "common": found })).collect();
+        }
         if !record["report"]["results"].is_null() {
             self.record(caller, Action::OpenResults, entry.audit_details(id))?;
+            record["expiry"] = expiry::of_search(self, id).map_err(broken)?;
         }
         Ok(Json(record))
     }
@@ -1554,7 +1643,7 @@ async fn again(
         // Its results go into the new search
         server.check_access(&id, &caller, Action::TakeOver).await?;
     }
-    server.make(&caller, scope, repeat).await
+    server.make(&caller, scope, repeat, false).await
 }
 
 #[derive(Deserialize)]
@@ -1734,8 +1823,9 @@ async fn events(
     }
     let wanted = Wanted::new(page.ioc, page.filters)?;
     let Some(path) = find_file(&server, &id, &caller, Action::OpenEvents).await? else {
-        return Ok(Json(json!({ "events": [], "next": null })));
+        return Ok(Json(json!({ "events": [], "next": null, "events_removed": 0 })));
     };
+    let removed = server.find(&mut server.searches(), &id)?.events_removed(wanted.ioc.as_deref());
     let read = move || {
         let mut events = Vec::new();
         let next = read_events(&path, page.after, &wanted, |mut record| {
@@ -1748,7 +1838,7 @@ async fn events(
             events.push(record);
             true
         })?;
-        Ok::<_, anyhow::Error>(json!({ "events": events, "next": next }))
+        Ok::<_, anyhow::Error>(json!({ "events": events, "next": next, "events_removed": removed }))
     };
     match tokio::task::spawn_blocking(read).await {
         Ok(Ok(page)) => Ok(Json(page)),
@@ -1761,7 +1851,14 @@ async fn events(
 /// it returns false. Returns the position of the event it refused, if any.
 fn read_events(path: &Path, from: u64, wanted: &Wanted, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
     let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(from))?;
+    if from > 0 {
+        // Without this, a list that goes on after events expired could end too early
+        let mut before = [0];
+        ensure!(from < file.metadata()?.len(), "some events were removed meanwhile, so open them again");
+        file.seek(SeekFrom::Start(from - 1))?;
+        file.read_exact(&mut before)?;
+        ensure!(before == *b"\n", "not the start of a record: if events were removed meanwhile, open them again");
+    }
     let mut file = BufReader::new(file);
     let mut position = from;
     let mut line = Vec::new();
@@ -1802,10 +1899,11 @@ async fn timeline(
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
     let path = find_file(&server, &id, &caller, Action::OpenEvents).await?;
-    let (from, to) = {
+    let (from, to, removed) = {
         let mut searches = server.searches();
-        let scope = &server.find(&mut searches, &id)?.scope;
-        (scope.start.timestamp_millis(), scope.end.timestamp_millis())
+        let entry = server.find(&mut searches, &id)?;
+        let removed = entry.events_removed(wanted.ioc.as_deref());
+        (entry.scope.start.timestamp_millis(), entry.scope.end.timestamp_millis(), removed)
     };
     let step = step(to - from);
     let first = from.div_euclid(step);
@@ -1825,7 +1923,8 @@ async fn timeline(
             })?;
         }
         Ok::<_, anyhow::Error>(json!({
-            "from": iso(first * step), "step_ms": step, "counts": counts, "events": events, "unplaced": unplaced
+            "from": iso(first * step), "step_ms": step, "counts": counts, "events": events, "unplaced": unplaced,
+            "events_removed": removed
         }))
     };
     match tokio::task::spawn_blocking(read).await {
@@ -1873,13 +1972,16 @@ async fn events_csv(
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
     let path = find_file(&server, &id, &caller, Action::ExportEvents).await?;
-    let comments: HashMap<String, String> = {
+    let (comments, removed): (HashMap<String, String>, Vec<Value>) = {
         let mut searches = server.searches();
-        let iocs = &server.find(&mut searches, &id)?.scope.iocs;
-        iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
+        let entry = server.find(&mut searches, &id)?;
+        let comments = entry.scope.iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect();
+        (comments, entry.removed_lines(wanted.ioc.as_deref()))
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
         let mut text = String::from("timestamp,ioc,ioc_type,comment,matched_fields,index,id,event\r\n");
+        // An empty file would look as if nothing had matched
+        removed.iter().for_each(|line| text.push_str(&csv_line(line)));
         let mut open = true;
         if let Some(path) = path {
             read_events(&path, 0, &wanted, |mut record| {
@@ -2044,7 +2146,7 @@ pub mod tests {
     }
 
     pub struct Test {
-        url: String,
+        pub url: String,
         pub dir: PathBuf,
         client: reqwest::Client,
     }
@@ -2062,13 +2164,14 @@ pub mod tests {
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
         let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
-        serve(server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap(), access).await
+        serve(Arc::new(server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap()), access)
+            .await
     }
 
-    async fn serve(server: Server, access: Access) -> String {
+    async fn serve(server: impl Into<Arc<Server>>, access: Access) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
-        let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
+        let app = router(server.into(), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, app).await });
         url
     }
@@ -2082,14 +2185,21 @@ pub mod tests {
         /// Another server that carries on from the same files, as after a crash. It
         /// gets a copy, because only one server can use a folder.
         pub async fn restarted(&self, access: Access) -> Self {
+            self.restarted_without(access, &[]).await
+        }
+
+        /// The same after some of the files were lost
+        async fn restarted_without(&self, access: Access, lost: &[&str]) -> Self {
             static COPIES: AtomicUsize = AtomicUsize::new(0);
             let name = format!("{}-{}", self.dir.display(), COPIES.fetch_add(1, Ordering::Relaxed));
             let dir = PathBuf::from(name);
+            let _ = std::fs::remove_dir_all(&dir); // left by an earlier run
             std::fs::create_dir(&dir).unwrap();
             for file in std::fs::read_dir(&self.dir).unwrap() {
                 let file = file.unwrap();
-                if file.path().is_dir() {
-                    continue; // the audit log, which starts again
+                // The audit log starts again
+                if file.path().is_dir() || lost.iter().any(|name| file.file_name() == *name) {
+                    continue;
                 }
                 std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
             }
@@ -2168,11 +2278,99 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_search_can_start_by_itself() {
+        let test = Test::with_sign_in("at-once", elastic_with_users(Arc::default()).await).await;
+        let bob = test.browser("bob").await;
+        let create = async |target: &str, start: bool| {
+            let body =
+                json!({ "target": target, "iocs": "198.51.100.1", "from": "1970-01-01T00:00:00Z", "start": start });
+            let (status, search) = bob.post("searches", body).await;
+            assert_eq!(status, 201, "{search}");
+            format!("searches/{}", search["id"].as_str().unwrap())
+        };
+        let mut seen = test.audited().len();
+        // Frozen data always needs a choice first
+        let search = create("logs", true).await;
+        assert_eq!(test.new_actions(&mut seen), ["bob create-search success", "bob start-search success"]);
+        let asked = bob.wait(&search, "ready").await;
+        assert_eq!(asked["plan"]["needs_choice"], json!(["frozen"]));
+        assert!(asked["message"].as_str().unwrap().contains("choose to search or exclude it"), "{asked}");
+        assert_eq!(asked["report"], Value::Null, "nothing may be searched yet");
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&search, "complete").await;
+    }
+
+    /// If no tier needs a choice, nothing is left to ask, and without any data there is nothing to say.
+    #[tokio::test]
+    async fn a_search_that_starts_by_itself_says_nothing_about_no_data() {
+        for (events, state) in [(1, "complete"), (0, "ready")] {
+            let elastic = fake(move |path, body| {
+                let mut reply = answer(path, body);
+                if path.contains("_msearch") {
+                    for part in reply["responses"].as_array_mut().unwrap() {
+                        part["hits"]["total"]["value"] = json!(events);
+                    }
+                }
+                (200, reply)
+            })
+            .await;
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-at-once-{state}", std::process::id()));
+            let server = Server::open(dir.clone(), Limits { parallel: 4, frozen: 4, timeout: 60 }, Vec::new()).unwrap();
+            let url = serve(server, Access::local(elastic)).await;
+            let test = Test { url, dir, client: reqwest::Client::new() };
+            let body =
+                json!({ "target": "logs", "iocs": "198.51.100.2", "from": "1970-01-01T00:00:00Z", "start": true });
+            let search = format!("searches/{}", test.post("searches", body).await.1["id"].as_str().unwrap());
+            let record = test.wait(&search, state).await;
+            assert_eq!(record["report"].is_null(), state == "ready", "{record}");
+        }
+    }
+
+    #[tokio::test]
+    async fn common_values_only_warn() {
+        let test = Test::with_sign_in("common", elastic_with_users(Arc::default()).await).await;
+        let (ann, eve) = (test.browser("ann").await, test.browser("eve").await);
+        let list = json!({ "iocs": "198.51.100.1\n8.8.8.8\nhost.corp.example\n10.0.0.0/8" });
+        let warned = async || -> Vec<Value> {
+            let (_, reply) = ann.post("iocs", list.clone()).await;
+            assert_eq!((&reply["iocs"].as_array().unwrap().len(), &reply["rejected"]), (&4, &json!([])));
+            reply["lines"].as_array().unwrap().iter().map(|line| line["common"]["what"].clone()).collect()
+        };
+        assert_eq!(warned().await, [json!(null), json!("Google public DNS"), json!(null), json!("Private addresses")]);
+
+        // Admins keep the list
+        assert_eq!(eve.post("admin/common-values", json!({ "value": "nonsense", "what": "x" })).await.0, 400);
+        assert_eq!(eve.post("admin/common-values", json!({ "value": "10.0.0.1", "what": "" })).await.0, 400);
+        for what in ["us", "Our own domain"] {
+            let (status, saved) =
+                eve.post("admin/common-values", json!({ "value": "*.Corp.example", "what": what })).await;
+            assert_eq!((status, &saved["value"], &saved["by"]), (200, &json!("*.corp.example"), &json!("eve")));
+        }
+        assert_eq!(eve.get("admin").await["common_values"][0]["what"], "Our own domain");
+        assert_eq!(eve.post("admin/common-values/remove", json!({ "value": "8.8.8.8" })).await.0, 200);
+        assert_eq!(eve.post("admin/common-values/remove", json!({ "value": "8.8.8.8" })).await.0, 404);
+        assert_eq!(warned().await, [json!(null), json!(null), json!("Our own domain"), json!("Private addresses")]);
+
+        // The IOC is searched and reported like any other
+        assert_eq!(eve.post("admin/common-values", json!({ "value": "198.51.100.1", "what": "A test" })).await.0, 200);
+        let search = ann.create().await;
+        let planned = ann.wait(&search, "ready").await;
+        let expected = json!({ "ioc": "198.51.100.1", "common": { "value": "198.51.100.1", "what": "A test" } });
+        assert_eq!(planned["common"], json!([expected]));
+        ann.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = ann.wait(&search, "complete").await;
+        assert_eq!((&done["report"]["results"][0]["result"], &done["common"]), (&json!("match"), &Value::Null));
+    }
+
+    #[tokio::test]
     async fn events_come_in_pages_and_as_csv() {
         let test = Test::new("events", fake(|path, body| (200, answer(path, body))).await).await;
         let search = test.create().await;
         test.wait(&search, "ready").await;
-        assert_eq!(test.get(&format!("{search}/events")).await, json!({ "events": [], "next": null }));
+        assert_eq!(
+            test.get(&format!("{search}/events")).await,
+            json!({ "events": [], "next": null, "events_removed": 0 })
+        );
         test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         test.wait(&search, "complete").await;
 
@@ -2490,7 +2688,7 @@ pub mod tests {
             reply["lines"],
             json!([{
                 "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
-                "fields": ["url.domain"], "automatic_fields": false, "comment": "C2"
+                "fields": ["url.domain"], "automatic_fields": false, "comment": "C2", "common": null
             }])
         );
         assert_eq!(reply["rejected"][0]["line"], 3);
@@ -2575,6 +2773,30 @@ pub mod tests {
         pub async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             Self { url: listen_with(with_admins(elastic), &dir).await, dir, client: reqwest::Client::new() }
+        }
+
+        /// The same, after a change to the server
+        pub async fn with_server(name: &str, access: Access, change: impl FnOnce(&mut Server)) -> Self {
+            Self::and_server(name, access, change).await.0
+        }
+
+        /// Also gives the server itself, to do what it does by itself after some time.
+        pub async fn and_server(name: &str, access: Access, change: impl FnOnce(&mut Server)) -> (Self, Arc<Server>) {
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
+            let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
+            let server = Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap();
+            let mut server = server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap();
+            change(&mut server);
+            let server = Arc::new(server);
+            let url = serve(server.clone(), access).await;
+            (Self { url, dir, client: reqwest::Client::new() }, server)
+        }
+
+        /// As the page does, which has an address
+        pub async fn post_from(&self, origin: &str, path: &str, body: Value) -> (u16, Value) {
+            let request = self.client.post(format!("{}/{path}", self.url)).header("origin", origin);
+            let reply = request.json(&body).send().await.unwrap();
+            (reply.status().as_u16(), reply.json().await.unwrap())
         }
 
         /// Make a search and start it, frozen data included.
@@ -2734,7 +2956,12 @@ pub mod tests {
                     folders.push(path);
                     continue;
                 }
-                let bytes = std::fs::read(&path).unwrap();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                // Locked on Windows. They hold positions and locks, no content.
+                if cfg!(windows) && (name.ends_with(".lock") || name.ends_with("-shm")) {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
                 for secret in ["YTE6eA", "a1:x"] {
                     let found = bytes.windows(secret.len()).any(|part| part == secret.as_bytes());
                     assert!(!found, "{}", path.display());
@@ -3345,11 +3572,8 @@ pub mod tests {
         // A server that lost its database, or kept it, says the same
         for lose in [false, true] {
             let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
-            if lose {
-                let _ = std::fs::remove_file(test.dir.join("lauger.db-wal"));
-                std::fs::remove_file(test.dir.join("lauger.db")).unwrap();
-            }
-            let again = test.restarted(access).await;
+            let lost: &[&str] = if lose { &["lauger.db", "lauger.db-wal", "lauger.db-shm"] } else { &[] };
+            let again = test.restarted_without(access, lost).await;
             assert_eq!(ask(&again.browser("ann").await).await, seen);
             assert_eq!(ask(&again.browser("eve").await).await, hidden);
         }
@@ -3400,7 +3624,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 53] = [
+    const AUDITED: [(&str, &str); 60] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3456,9 +3680,17 @@ pub mod tests {
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
         ("GET /api/admin/audit", "open-audit-log"),
+        // Which searches are past a limit. How much they hold needs access to their data
+        ("GET /api/admin/expiry", ""),
+        ("POST /api/admin/expiry", "change-expiry"),
+        ("POST /api/searches/{id}/keep", "keep-events"),
+        ("POST /api/investigations/{id}/keep", "keep-events"),
         ("POST /api/admin/limits", "change-limits"),
+        ("POST /api/admin/webhook", "change-webhook"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
+        ("POST /api/admin/common-values", "change-common-values"),
+        ("POST /api/admin/common-values/remove", "change-common-values"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
         // Like the list of searches, and which of these someone has read or follows
@@ -3527,7 +3759,7 @@ pub mod tests {
 
     impl Test {
         /// The audit log without the lines that say the server started
-        fn audited(&self) -> Vec<Value> {
+        pub fn audited(&self) -> Vec<Value> {
             let mut files: Vec<PathBuf> =
                 std::fs::read_dir(self.dir.join("audit")).unwrap().map(|file| file.unwrap().path()).collect();
             files.sort();
@@ -3617,6 +3849,8 @@ pub mod tests {
         let template = json!({ "name": "Web", "target": "logs" });
         let id = search.strip_prefix("searches/").unwrap();
         let mark = json!({ "ioc": "198.51.100.1", "ioc_type": "ip", "mark": "expected", "reason": "say why" });
+        let soon = iso((Utc::now() + TimeDelta::days(9)).timestamp_millis());
+        let keep = json!({ "until": soon, "reason": "say why" });
         let calls = [
             ("GET /api/session", Value::Null),
             ("GET /api/targets", Value::Null),
@@ -3650,6 +3884,8 @@ pub mod tests {
             ("POST /api/investigations/{id}/marks", mark),
             ("GET /api/investigations/{id}/report.html", Value::Null),
             ("GET /api/investigations/{id}/report.csv", Value::Null),
+            ("POST /api/searches/{id}/keep", json!({ "until": null })),
+            ("POST /api/investigations/{id}/keep", keep),
         ];
         // ann hasn't opened anything yet
         let ann = test.browser("ann").await;
@@ -3678,9 +3914,14 @@ pub mod tests {
         test.new_actions(&mut seen);
         for (request, body) in [
             ("GET /api/admin", Value::Null),
+            ("GET /api/admin/expiry", Value::Null),
+            ("POST /api/admin/expiry", json!({ "days": 90, "seen": 0 })),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
+            ("POST /api/admin/webhook", json!({ "address": null })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
+            ("POST /api/admin/common-values", json!({ "value": "*.corp.example", "what": "our own" })),
+            ("POST /api/admin/common-values/remove", json!({ "value": "*.corp.example" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),
         ] {

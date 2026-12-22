@@ -518,7 +518,7 @@ def check_sso():
     allow_sso()
     account = {"ELASTIC_SSO_USER": "lauger-sso", "ELASTIC_SSO_PASSWORD": lab.PASSWORD}
     delay = Proxy(lambda path, body: time.sleep(0.8) if "/_search" in path and "partial-" in path else None)
-    with Server("--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
+    with Server("--admin-role", "lab-admin", "--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
         running = {}
         for realm in ("lauger-saml", "lauger-oidc"):
             alice = SsoAnalyst(server, "alice", realm)
@@ -532,7 +532,7 @@ def check_sso():
             seen = {search["id"]: search for search in bob.json("GET", "/api/searches")["searches"]}[id]
             assert seen["can_read"] is False and seen["owner"] == "alice", seen
             bob.json("GET", f"/api/searches/{id}/events", status=403)
-            assert bob.plan()[1]["plan"]["total"]["indices"] == 7
+            assert bob.plan("logs-web.lab-default")[1]["plan"]["total"]["indices"] == 7
             print(f"  signed in with {realm}")
             mallory = SsoAnalyst(server, "mallory", realm)
             assert "sso=failed" in mallory.landed and not mallory.cookie, "someone without a role got in"
@@ -540,13 +540,34 @@ def check_sso():
             search = alice.wait(id, "complete")
             assert counts(search["report"]) == expected()
             print(f"  a search with single sign-on took {time.time() - began:.0f}s, with tokens that last 40s")
+
+        # The same person with another way to sign in is a colleague, until an admin links the names
+        first, (alice, _) = next(iter(running.items()))
+        other = SsoAnalyst(server, "alice", "lauger-oidc")
+        assert not other.json("GET", f"/api/searches/{first}")["yours"]
+        id = other.json("POST", f"/api/searches/{first}/again", {}, 201)["id"]
+        other.wait(id, "ready")
+        report = other.start(id, "search", "complete")["report"]
+        assert report["earlier"]["indices"] == len(lab.tiers_now()) and counts(report) == expected(), report["earlier"]
+        SsoAnalyst(server, "bob", "lauger-oidc").json("POST", f"/api/searches/{first}/again", {}, 403)
+        erin = Analyst(server, "erin")
+        link = {"old": "lauger-saml/alice", "new": "lauger-oidc/alice"}
+        assert {*link.values()} <= {*erin.json("GET", "/api/admin")["owners"]}
+        erin.json("POST", "/api/admin/names", {**link, "reason": "lab"})
+        search = other.json("GET", f"/api/searches/{first}")
+        assert search["yours"] and search["can_read"] and counts(search["report"]) == expected()
+        print("  the same analyst through SAML and OpenID Connect was linked by an admin")
+
+        for alice, _ in running.values():
             alice.json("POST", "/api/sign-out")
             alice.json("GET", "/api/searches", status=401)
 
 
 def check_web():
     users()
-    with Server() as server:
+    slow = threading.Event()
+    delay = Proxy(lambda path, body: time.sleep(0.5) if slow.is_set() and "/_search?" in f"{path}?" else None)
+    with Server(elastic=delay.url) as server:
         alice = Analyst(server, "alice")
         id, search = alice.plan()
         assert search["plan"]["needs_choice"] == ["frozen"] and search["plan"]["total"]["indices"] == 25, search["plan"]
@@ -561,6 +582,7 @@ def check_web():
 
         # Stop one in the middle, and carry on after a restart
         stopped, _ = alice.plan()
+        slow.set()
         alice.json("POST", f"/api/searches/{stopped}/start", {"tiers": {"frozen": "search"}}, 202)
         lab.wait_for("some progress", lambda: ((alice.json("GET", f"/api/searches/{stopped}")["report"] or {}).get("progress") or {}).get("done", 0) > 2)
         alice.json("POST", f"/api/searches/{stopped}/stop", status=202)

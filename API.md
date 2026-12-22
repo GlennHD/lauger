@@ -191,15 +191,40 @@ matches or events that they have no access to.
   reads the audit log, newest first. All of these are optional, and `user` can be a part
   of the name. Replies `{"entries": [{"number": 42, "time": "...", "user": "native1/bob",
   "user_name": "bob", "address": "...", "action": "export-events", "refused": false, "details": {...}}],
-  "next": 17, "back_to": "...", "damaged": 0}`. With a `next`, there is more to look at:
+  "next": 17, "back_to": "...", "damaged": 0, "owners": [...]}`. With a `next`, there is more to look at:
   pass it as `before`, even if there are no entries. `back_to` is how far it looked,
   and `damaged` counts lines that could not be read. AUDIT.md explains the actions.
+  `owners` is everyone who has made a search or template, to see which names look alike.
+- `POST /api/admin/webhook` takes `{"address": "https://chat.example.com/hooks/..."}`, or
+  null to turn messages off. The address must be on a site given with `--webhook-site`. It
+  is saved only if a test message gets there, or else the reply is 502. The request needs
+  an `Origin` header, which is used for the links in the messages. `GET /api/admin` has
+  `webhook`: the allowed `sites`, `set` (null, or the `site`, `by` and `time`, never the
+  address) and `last` (the `time` of the last message, and the `problem` or null).
 - `POST /api/admin/names` takes `{"old": "native1/bob", "new": "saml1/bob", "reason": "..."}`
   and links a user name that changed. `yours` is then true for the new one. Results under
   a linked name need read access from everyone, and its searches can't be started:
   `can_start` is false. `GET /api/admin` lists the links as `names`, and as `owners`
   everyone who has made a search or template.
 - `POST /api/admin/names/remove` takes `{"old": "native1/bob"}`.
+- `POST /api/admin/common-values` takes `{"value": "*.corp.example", "what": "Our own domain"}`
+  and adds a [very common value](#very-common-values), or changes what is said about it.
+  `corp.example` is only that name, and `*.corp.example` every name below it too.
+  `GET /api/admin` lists them as `common_values`, with `by` and `time`, which are null for
+  the ones that came with lauger.
+- `POST /api/admin/common-values/remove` takes `{"value": "*.corp.example"}`.
+
+- `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
+  nothing: `{"days": null, "starts": null, "set_by": null, "set_at": null, "kept": [...],
+  "last": null, "preview": {"first_removal": "...", "read_before": "...", "searches": 12,
+  "events": 3400, "bytes": 5242880, "hidden_searches": 2, "kept_searches": 1, "oldest":
+  [...]}}`. `days` is the limit now, null if events never expire. `searches` are past the
+  limit on `first_removal` and not kept. `events` and `bytes` leave out the
+  `hidden_searches`, whose data you can't read: they may have events that would go too.
+  `last` is the last removal, with its `problems`.
+- `POST /api/admin/expiry` takes `{"days": 90, "seen": 12}`, with the `searches` of the
+  preview that the admin saw, or `{"days": null}` to turn it off. Replies 409 if it would
+  now remove the events of more searches than that. Removed events can't be brought back.
 
 Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each null or
 `{"by": "grace", "reason": "...", "time": "..."}`.
@@ -374,6 +399,14 @@ The reply:
 only be searched if the analyst asks. `columns` is empty except for plain CSV.
 Everything in the file that could be an IOC is in `iocs` or in `problems`.
 
+## Very common values
+
+Some values are in nearly every log, such as `8.8.8.8` or a private address. If an IOC
+would find one, `POST /api/iocs` has `"common": {"value": "10.0.0.0/8", "what": "Private
+addresses"}` on its line, and otherwise null. A search that is `ready` lists them in
+`common`, as `[{"ioc": "10.1.2.3", "common": {...}}]`. This is only a warning: they are
+searched and reported like any other.
+
 ## POST /api/iocs
 
 Check an IOC list without searching. The list is either text or rows.
@@ -479,7 +512,9 @@ Each search looks like this:
 
 ## POST /api/searches
 
-Create a search and plan it, as the analyst who is signed in. Nothing is searched for IOCs until `start`.
+Create a search and plan it, as the analyst who is signed in. Nothing is searched for IOCs until `start`,
+unless `"start": true` is in the request. It then goes on by itself, but stays `ready` if a
+tier needs a choice or there is no data in the range, and `message` says so.
 
 ```json
 {
@@ -638,6 +673,14 @@ Poll this while the search is `planning` or `searching`.
   `not_searched_count` counts all of them.
 - `work`: what the metrics count, over all runs of the search. Null in older files
   that did not record it.
+- `expiry` (next to `report`): when the saved events will be removed: `{"days": 90, "removal":
+  "...", "in_open_investigation": false, "kept": {"until": "...", "by": "bob", "reason": "...",
+  "time": "..."}}`. `removal` is null while it is in an open investigation, and `kept` is null
+  if nobody chose to. All of it is null if no events are saved, if events never
+  expire, or if you may not see the results.
+- `events_removed`: how many saved events of a result expired. They did match and are still
+  counted in `events`, but no longer in `events_saved`. Never show them as if there
+  were none. `report.events_removed_at` is when that last happened, or null.
 - `undated_events`: matching events without an `@timestamp`, which are not in the
   results. If there are any, coverage is partial. Null if they have not been checked.
 
@@ -727,17 +770,20 @@ letter) and `after` (the `next` of the page before).
 ```
 
 `next` is null on the last page. While a search is searching, more may still come.
+`events_removed` is how many more there were for this IOC, or for all, that expired.
 
 ## GET /api/searches/{id}/events.csv
 
 The same events as a CSV download, with optional `ioc` and `filters`. Columns: `timestamp`,
-`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON).
+`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON). For events
+that expired there is one line for each IOC, with `NOT IN THIS FILE` and their number as `event`.
 
 ## GET /api/searches/{id}/timeline
 
 How many saved events there are in each step of time, with optional `ioc` and
 `filters`: `{"from": "...", "step_ms": 86400000, "counts": [0, 4], "events": 4,
-"unplaced": 0}`. `unplaced` events have no usable time.
+"unplaced": 0}`. `unplaced` events have no usable time. `events_removed` expired
+and are not in the counts.
 
 ## GET /api/searches/{id}/query
 
@@ -747,6 +793,13 @@ The whole search as one Elasticsearch request, to check it or run it in Kibana:
 ## GET /api/searches/{id}/file
 
 The whole results file (NDJSON), which `lauger search --resume` also accepts.
+
+## POST /api/searches/{id}/keep
+
+`{"until": "2027-07-01T00:00:00Z", "reason": "..."}` keeps its saved events until then, at
+most 366 days from now, or `{"until": null}` lets them expire as usual. Needs access to the
+results. Admins can end it without that. Replies `{"kept": ...}`, as in the search.
+`POST /api/investigations/{id}/keep` does the same for all searches in an investigation.
 
 ## Investigations
 
@@ -810,5 +863,7 @@ hand on, and `report.csv` as a table of IOCs.
   @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
 - `events` is the most that one search saw, because searches can overlap.
 - `filters` and `left_out` (fields) are what all of the searches have in common.
+- `events_removed_at`: when saved events of these searches last expired, or null. Results
+  and counts still include them.
 - `gaps` of a result is the place of its list in `gaps`.
 - `part` is `counted`, `running`, `nothing searched`, `hidden` or `lost`.

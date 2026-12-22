@@ -74,7 +74,7 @@ function newsText({ kind, search }) {
     case "complete": return `Complete: ${hidden || (some ? `${some}, of ${count(ioc_count)}.` : `no match for ${plural(ioc_count, "IOC")}.`)}`;
     case "partial": return `Partial: not everything was searched. ${hidden || (some ? `${some} so far.` : "No match so far.")}`;
     case "failed": return `Failed${message ? `: ${message.replace(/\.$/, "")}` : ""}.${some ? ` ${some} before that.` : ""}`;
-    case "ready": return `Needs a choice before it can go on${message ? `: ${message.replace(/\.$/, "")}` : ""}.`;
+    case "ready": return message ? `${message[0].toUpperCase()}${message.slice(1).replace(/\.$/, "")}.` : "Needs a choice before it can go on.";
     case "stopped": return `Stopped ${stopped_by ? `by ${stopped_by.by}, an admin: ${stopped_by.reason.replace(/\.$/, "")}` : "before it was finished"}.`;
     default: return kind;
   }
