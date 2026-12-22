@@ -133,6 +133,8 @@ keep the server's administrators out of that data. Then nobody can change both c
   lose the last few seconds.
 - An entry says that lauger was about to send something. It can't know whether the
   download arrived.
+- `lauger backup` copies the log too. A server that starts from a restored backup carries
+  on from the last line in it, so its numbers repeat some that were already used.
 - Old months can be moved away. The check then says which number the log starts with.
 - If the server stops in the middle of a line, the next start removes that part and says so in
   `start-server`, under `lauger.unfinished_bytes_removed`.

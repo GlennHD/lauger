@@ -11,19 +11,18 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
-| 5 | [Searched before](#5-searched-before) | L | 1 | after 1 |
+| 5 | [Searched before](#5-searched-before) | L | | now |
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | | now |
-| 7 | [Investigations](#7-investigations) | L | 1 | after 1 |
+| 7 | [Investigations](#7-investigations) | L | | now |
 | 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
-| 10 | [Backup and expiry](#10-backup-and-expiry) | M | 1, 6 | after 6 |
-| 11 | [Notifications](#11-notifications) | M | 1 | after 1 |
+| 10 | [Expiry](#10-expiry) | M | 6 | after 6 |
+| 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 1, 2 and 9 barely touch each other. After that,
+**Building at the same time.** 2 and 9 barely touch each other. After that,
 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -36,15 +35,6 @@ memory. The list was one 2.5 MB reply without pages. It works, but memory grows 
 every search ever made.
 
 ## The pieces
-
-### 1. Safe storage
-
-The database (`src/store.rs`) is done. Left to do: `lauger backup <folder>`, which makes
-a consistent copy while the server runs, and `lauger restore`, which checks one before
-using it.
-
-An index of the results files belongs to piece 5, which knows what it has to hold. It
-must be possible to delete it and build it again from the files.
 
 ### 2. Tests on every change
 
@@ -72,7 +62,8 @@ same frozen data. This is the most expensive waste left, and nobody can answer
 1 Jan to 1 May, 12 of 40 data streams, complete". A page for each IOC lists every
 search of it. The list of searches comes in pages.
 
-**Design.** Index each IOC with its search, target, range, fields, filters and coverage.
+**Design.** Index the results files in the database. It must be possible to delete the
+index and build it again from the files. It has each IOC with its search, target, range, fields, filters and coverage.
 TheHive shows where else an [observable was seen](https://docs.strangebee.com/thehive/user-guides/analyst-corner/cases/observables/about-observables/)
 in a similar way, but does not track coverage, which matters most here.
 
@@ -194,18 +185,16 @@ searches with one button to carry on with all of them.
 **Test.** Build the image and run a search in it. Stop it during one, upgrade, carry on,
 and compare with a search that was never stopped. Fill the disk.
 
-### 10. Backup and expiry
+### 10. Expiry
 
 **Problem.** Results files hold copies of log data and grow forever. Some of it may
-have to be deleted by a certain date, and none of it is backed up.
+have to be deleted by a certain date.
 
 **What the analyst sees.** "Events are deleted on 3 May 2027" on a search, and a way to
 keep one longer with a reason.
 
 **Design.**
 
-- `lauger backup <folder>` makes a consistent copy while the server runs, and
-  `lauger restore` checks one before using it. Snapshots of the disk also work.
 - Delete events first, and keep the record of what was searched. Otherwise
   "searched before" forgets. Whether matches and counts stay is a setting.
 - Off until an admin turns it on, and only after a preview of what it would delete.
@@ -213,10 +202,10 @@ keep one longer with a reason.
 - Investigations that are open, or marked to keep, are never touched. Each deletion
   goes in the audit log.
 
-**Files.** New `src/retention.rs` and `src/backup.rs`. `src/journal.rs` and
+**Files.** New `src/retention.rs`. `src/journal.rs` and
 `src/search.rs`, which must know that events were deleted, `src/main.rs`.
 
-**Test.** Restore a backup taken during heavy use. After expiry, coverage is unchanged,
+**Test.** After expiry, coverage is unchanged,
 and the page says that events were deleted, never that there were none.
 
 ### 11. Notifications
