@@ -5,11 +5,17 @@
 //! other systems can read it. It never holds credentials or anything from an event.
 //! Each line also holds a number and the hash of the line before. Changing, removing
 //! or adding a line breaks that chain, which `check` finds.
+//!
+//! To write something new here, add an `Action` and its names, then call
+//! `Server::record` in `src/api.rs` before doing it. `Audit::try_write` is for
+//! refusals. The test `every_request_that_matters_is_in_the_audit_log` lists every
+//! request and what it writes, and AUDIT.md has the same list for readers.
 
+use crate::store;
 use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::digest::{SHA256, digest};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -103,7 +109,7 @@ type Visit = (Option<String>, Option<IpAddr>, Action, Outcome, String);
 impl Audit {
     /// Carry on with the log in this folder, or begin one.
     pub fn open(dir: PathBuf) -> Result<Self> {
-        create_dir(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        store::create_dir(&dir)?;
         let mut state = State::default();
         let mut cut = 0;
         for name in files(&dir)?.into_iter().rev() {
@@ -204,11 +210,7 @@ fn line(
 /// The file is opened each time, so that a log that was moved away starts again
 /// instead of going on unseen.
 fn append(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut options = File::options();
-    options.append(true).create(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
+    let mut file = store::private().append(true).create(true).open(path)?;
     let before = file.metadata()?.len();
     let written = file.write_all(format!("{line}\n").as_bytes());
     if written.is_err() {
@@ -216,14 +218,6 @@ fn append(path: &Path, line: &str) -> std::io::Result<()> {
         let _ = file.set_len(before);
     }
     written
-}
-
-fn create_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
 }
 
 /// The log's files, oldest first
@@ -247,7 +241,7 @@ fn number(line: &[u8]) -> Result<u64> {
 }
 
 fn hash(line: &[u8]) -> String {
-    digest(&SHA256, line).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(line).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What `check` found in a log without breaks

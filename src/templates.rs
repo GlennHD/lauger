@@ -4,16 +4,17 @@
 //! searches still run with the analyst's own access.
 
 use crate::fields::Rules;
-use anyhow::{Context, Result};
+use crate::store::{Store, read_old};
+use anyhow::Result;
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::path::Path;
 
 const MAX_NAME: usize = 80;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Template {
-    pub id: u64,
+    pub id: i64,
     pub name: String,
     pub target: String,
     #[serde(default)]
@@ -32,82 +33,95 @@ pub enum Refusal {
     NotSaved(String),
 }
 
-pub struct Templates {
-    path: PathBuf,
-    list: Mutex<Vec<Template>>,
+impl From<rusqlite::Error> for Refusal {
+    fn from(error: rusqlite::Error) -> Self {
+        Refusal::NotSaved(error.to_string())
+    }
 }
 
-impl Templates {
-    /// A file that can't be read is an error, so that saving never wipes it.
-    pub fn open(path: PathBuf) -> Result<Self> {
-        let list = if path.exists() {
-            let text = std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
-            serde_json::from_slice(&text).with_context(|| format!("{} is damaged", path.display()))?
-        } else {
-            Vec::new()
-        };
-        Ok(Self { path, list: Mutex::new(list) })
+/// For `store::STEPS`. Before the database, templates were in `templates.json`.
+pub fn make_table(db: &Transaction, dir: &Path) -> Result<()> {
+    // AUTOINCREMENT never gives the number of a deleted template to another
+    db.execute_batch(
+        "CREATE TABLE template
+         (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, target TEXT NOT NULL,
+          fields TEXT NOT NULL, owner TEXT) STRICT",
+    )?;
+    let old: Vec<Template> = read_old(&dir.join("templates.json"))?.unwrap_or_default();
+    for Template { id, name, target, fields, owner } in old {
+        db.execute(
+            "INSERT INTO template (id, name, target, fields, owner) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, target, serde_json::to_string(&fields)?, owner],
+        )?;
     }
+    Ok(())
+}
 
-    pub fn all(&self) -> Vec<Template> {
-        self.list.lock().unwrap_or_else(PoisonError::into_inner).clone()
+pub fn all(store: &Store) -> rusqlite::Result<Vec<Template>> {
+    store.read(list)
+}
+
+fn list(db: &Connection) -> rusqlite::Result<Vec<Template>> {
+    let read = |row: &rusqlite::Row| {
+        let fields: String = row.get(3)?;
+        let fields = serde_json::from_str(&fields)
+            .map_err(|error| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, error.into()))?;
+        Ok(Template { id: row.get(0)?, name: row.get(1)?, target: row.get(2)?, fields, owner: row.get(4)? })
+    };
+    db.prepare("SELECT id, name, target, fields, owner FROM template ORDER BY id")?.query_map([], read)?.collect()
+}
+
+/// Add a template, or change the one with this id.
+pub fn save(
+    store: &Store,
+    id: Option<i64>,
+    name: &str,
+    target: String,
+    fields: Rules,
+    owner: &Option<String>,
+) -> Result<Template, Refusal> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(Refusal::BadName);
     }
-
-    /// Add a template, or change the one with this id.
-    pub fn save(
-        &self,
-        id: Option<u64>,
-        name: &str,
-        target: String,
-        fields: Rules,
-        owner: &Option<String>,
-    ) -> Result<Template, Refusal> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
-            return Err(Refusal::BadName);
+    let fields_text = serde_json::to_string(&fields).map_err(|error| Refusal::NotSaved(error.to_string()))?;
+    store.write(|db| {
+        let list = list(db)?;
+        if let Some(id) = id {
+            check_own(&list, id, owner)?;
         }
-        self.change(|list| {
-            let place = id.map(|id| find_own(list, id, owner)).transpose()?;
-            let same = |other: &Template| other.name.to_lowercase() == name.to_lowercase() && Some(other.id) != id;
-            if list.iter().any(same) {
-                return Err(Refusal::NameTaken);
+        // Compared here, because SQLite only knows upper and lower case in English
+        let same = |other: &Template| other.name.to_lowercase() == name.to_lowercase() && Some(other.id) != id;
+        if list.iter().any(same) {
+            return Err(Refusal::NameTaken);
+        }
+        let id = match id {
+            Some(id) => {
+                db.execute("UPDATE template SET name = ?2, target = ?3, fields = ?4 WHERE id = ?1", params![id, name, target, fields_text])?;
+                id
             }
-            let id = id.unwrap_or_else(|| list.iter().map(|template| template.id).max().unwrap_or(0) + 1);
-            let template = Template { id, name: name.into(), target, fields, owner: owner.clone() };
-            match place {
-                Some(place) => list[place] = template.clone(),
-                None => list.push(template.clone()),
+            None => {
+                db.execute(
+                    "INSERT INTO template (name, target, fields, owner) VALUES (?1, ?2, ?3, ?4)",
+                    params![name, target, fields_text, owner],
+                )?;
+                db.last_insert_rowid()
             }
-            Ok(template)
-        })
-    }
-
-    /// Returns the one it deleted.
-    pub fn delete(&self, id: u64, owner: &Option<String>) -> Result<Template, Refusal> {
-        self.change(|list| {
-            let place = find_own(list, id, owner)?;
-            Ok(list.remove(place))
-        })
-    }
-
-    /// Change a copy, and keep it only once it is on disk.
-    fn change<T>(&self, change: impl FnOnce(&mut Vec<Template>) -> Result<T, Refusal>) -> Result<T, Refusal> {
-        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut new = list.clone();
-        let done = change(&mut new)?;
-        // Renaming replaces the file in one step, so it is never half written
-        let draft = self.path.with_extension("tmp");
-        serde_json::to_vec_pretty(&new)
-            .map_err(std::io::Error::from)
-            .and_then(|text| std::fs::write(&draft, text))
-            .and_then(|()| std::fs::rename(&draft, &self.path))
-            .map_err(|error| Refusal::NotSaved(error.to_string()))?;
-        *list = new;
-        Ok(done)
-    }
+        };
+        Ok(Template { id, name: name.into(), target, fields, owner: owner.clone() })
+    })
 }
 
-fn find_own(list: &[Template], id: u64, owner: &Option<String>) -> Result<usize, Refusal> {
-    let place = list.iter().position(|template| template.id == id).ok_or(Refusal::NotFound)?;
-    if list[place].owner == *owner { Ok(place) } else { Err(Refusal::NotYours) }
+/// Returns the one it deleted.
+pub fn delete(store: &Store, id: i64, owner: &Option<String>) -> Result<Template, Refusal> {
+    store.write(|db| {
+        let template = check_own(&list(db)?, id, owner)?.clone();
+        db.execute("DELETE FROM template WHERE id = ?1", [id])?;
+        Ok(template)
+    })
+}
+
+fn check_own<'a>(list: &'a [Template], id: i64, owner: &Option<String>) -> Result<&'a Template, Refusal> {
+    let template = list.iter().find(|template| template.id == id).ok_or(Refusal::NotFound)?;
+    if template.owner == *owner { Ok(template) } else { Err(Refusal::NotYours) }
 }

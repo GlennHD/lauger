@@ -74,6 +74,25 @@ lauger works out each type. A type and a comment can follow the IOC, after comma
 refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
+### Import from MISP, STIX or CSV
+
+```
+lauger import report.json --out iocs.txt
+```
+
+This reads a MISP export (JSON or CSV), a STIX 2 bundle or a CSV file, and writes an
+IOC list to check and then search. On the web page, select **Import file** or drop
+the file on the table. Files are read, never fetched.
+
+- Indicators that are revoked, expired, deleted or not marked for detection
+  (`to_ids`) are shown but not selected. So are observables that are not indicators,
+  and URLs, because only their host can be searched. In the list they are commented out.
+- Whatever can't be searched is listed with the reason, such as email addresses, and
+  STIX patterns that join conditions with AND.
+- For CSV, lauger guesses what each column is. Change that on the page, or with
+  `--columns ioc,type,comment,ignore`.
+- A file can be up to 10 MB and hold 10,000 IOCs.
+
 ## Use it from the command line
 
 See what a search would cover, without searching for any IOCs:
@@ -159,7 +178,7 @@ Change it to add fields or patterns, or to leave some out. A template keeps this
 
 Searches run on the server, so you can close the tab and come back. If the server
 stops, unfinished searches can be carried on after it restarts. Results are saved in
-the `searches` folder.
+the `searches` folder, or the one given with `--dir`. See [Stored data](#stored-data).
 
 In the results you can sort, filter, see matches over time, and open events to
 filter for or filter out their values. **Show query** gives you the search as one
@@ -200,6 +219,9 @@ name that analysts type in the browser, and any chain certificates.
   without that can run the same search as themselves. Only the owner can start or
   stop a search. An API key that was given fewer privileges than its user counts as an
   analyst of its own.
+- **An audit log says who did what:** signed in, searched, opened or exported results.
+  [AUDIT.md](AUDIT.md) says what is in it, who can read it, and how to send it to
+  another system.
 - **Running searches carry on** after the tab closes or the analyst signs out.
   Credentials are only kept in the server's memory. After a restart, analysts sign
   in again and carry on with their searches themselves.
@@ -270,6 +292,24 @@ lauger serve --sign-in --sso saml:lauger-saml="Company account" ...
 To try sign-in on one computer, use `lauger serve --sign-in`. Use a separate
 `--dir` for each cluster, because user names can mean different people there. A new
 certificate is picked up when the server restarts.
+
+## Stored data
+
+The results folder holds one file for each search, and `lauger.db` with what the team
+saves, such as templates and settings.
+
+- **One server for each folder.** A second one refuses to start.
+- **Use a local or block disk,** such as AWS EBS. The database is not safe on a network
+  file system such as EFS or NFS.
+- **Only the account that runs lauger can read the files,** on Linux and macOS. On
+  Windows they get the access rights of the folder. They are not encrypted.
+- **Upgrades keep everything.** A new version of lauger updates the database when it
+  starts, all or nothing, and keeps a copy such as `lauger.db.version-2`. An older
+  version refuses to open a newer database. To go back, stop lauger, delete `lauger.db`,
+  `lauger.db-wal` and `lauger.db-shm`, and rename the copy to `lauger.db`. What was saved
+  after the upgrade is lost, but not searches.
+- **From versions before the database,** `templates.json` and `metrics.json` are taken
+  over once and then no longer used.
 
 ## What the results mean
 

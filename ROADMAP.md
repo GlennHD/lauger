@@ -11,34 +11,25 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 1 | [Safe storage](#1-safe-storage) | M | | now |
+| 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
-| 3 | [Audit log](#3-audit-log) | M | | now |
-| 4 | [IOC import](#4-ioc-import) | M | | now |
 | 5 | [Searched before](#5-searched-before) | L | 1 | after 1 |
-| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | 3 | after 3 |
+| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | | now |
 | 7 | [Investigations](#7-investigations) | L | 1 | after 1 |
 | 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
-| 10 | [Backup and expiry](#10-backup-and-expiry) | M | 1, 3, 6 | after 6 |
+| 10 | [Backup and expiry](#10-backup-and-expiry) | M | 1, 6 | after 6 |
 | 11 | [Notifications](#11-notifications) | M | 1 | after 1 |
-| 12 | [API for automation](#12-api-for-automation) | S | 3 | after 3 |
+| 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 1, 2, 3, 4 and 9 barely touch each other. After that,
+**Building at the same time.** 1, 2 and 9 barely touch each other. After that,
 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
-## Bugs to fix first
-
-Found by using the server against the simulated cluster of 18,000 indices.
-
-| | Bug | Effect | Fix in |
-|---|---|---|---|
-| B1 | Two servers can use one results folder if their ports differ. | Each overwrites the other's `templates.json`. In a test, a saved template was lost without an error. | 1 |
-| B2 | Results files are created readable by every account on the server (mode 644, folder 755). | They hold real log data. | 1 |
+## Known limits
 
 With 10,000 small saved searches the server started in 1.8 seconds and used 590 MB of
 memory. The list was one 2.5 MB reply without pages. It works, but memory grows with
@@ -48,32 +39,12 @@ every search ever made.
 
 ### 1. Safe storage
 
-**Problem.** Results files are good storage for searches. Notes, tags, lists and
-history need something that can be changed safely, looked up quickly, and moved to a
-new version of lauger.
+The database (`src/store.rs`) is done. Left to do: `lauger backup <folder>`, which makes
+a consistent copy while the server runs, and `lauger restore`, which checks one before
+using it.
 
-**What the analyst sees.** Nothing new.
-
-**Design.** Add one SQLite file, `lauger.db`, in the results folder.
-
-- Results files stay the only truth about what was searched and found. The database
-  has an index of them, which can be rebuilt, and what people write, which can't.
-- SQLite is built into the program, so there is no second service to run.
-  PostgreSQL would allow several servers, but one is enough for this load.
-- Keep it on a local or block disk (AWS EBS). SQLite
-  [advises against network file systems](https://sqlite.org/useovernet.html), so not EFS.
-- The database has a version number. A new version of lauger makes a copy, then
-  changes the database in one transaction. An older one refuses to open a newer file.
-  Kibana works [much the same way](https://www.elastic.co/docs/deploy-manage/upgrade/deployment-or-cluster/saved-object-migrations).
-- A lock on the folder makes a second server refuse to start.
-- Folders are made with mode 700 and files with 600.
-- Move `templates.json` into the database, and keep the old file.
-
-**Files.** New `src/store.rs`. `src/api.rs` (opening), `src/templates.rs`,
-`src/journal.rs` and `src/search.rs` (creating files), `Cargo.toml`.
-
-**Test.** Open a database from each older version. Stop the server during a change.
-Start a second server. Delete the index and check that it is rebuilt the same.
+An index of the results files belongs to piece 5, which knows what it has to hold. It
+must be possible to delete it and build it again from the files.
 
 ### 2. Tests on every change
 
@@ -90,55 +61,6 @@ failures (`LAUGER_SEEDS`) and `lab/check.py` on a real Elasticsearch.
 **Files.** New `.github/workflows/` and `tests/browser/`.
 
 **Test.** A branch that breaks a test, and one that breaks a label, must both fail.
-
-### 3. Audit log
-
-**Problem.** Results hold sensitive log data, and everyone sees every search. After an
-incident, someone will ask who read or exported what. Today only sign-ins are printed.
-
-**What the analyst sees.** Nothing. Admins get a file, and later a page.
-
-**Design.** One JSON line per action in `audit/<month>.ndjson`, with
-[ECS](https://www.elastic.co/docs/reference/ecs) field names, like
-[Kibana's audit events](https://www.elastic.co/docs/reference/kibana/kibana-audit-events).
-
-- Covers sign-in and sign-out, refusals, making, starting and stopping searches,
-  opening results, exports, and later admin changes.
-- Has the user, address, action, search and outcome. Never credentials or events.
-- The line is written before results are sent. If it can't be written, results are
-  not sent.
-- Polling a page counts as opening it once.
-- Elastic Agent can collect the file. lauger never writes to Elasticsearch.
-
-**Files.** New `src/audit.rs`. Short calls in `src/api.rs` and `src/auth.rs`.
-
-**Test.** A list of every route and the line it must write, so a new route without one
-fails. A full disk must block exports.
-
-### 4. IOC import
-
-**Problem.** IOCs arrive as MISP, STIX or CSV files. Copying values out by hand loses
-the source and the expiry date, and invites mistakes.
-
-**What the analyst sees.** Drop a file on the IOC table. A preview shows what was
-understood, what was not and why, and which rows are expired. Nothing is left out
-without saying so.
-
-**Design.** Files only. lauger does not fetch feeds.
-
-- **CSV:** choose which column is what. lauger guesses first.
-- **MISP JSON and CSV:** [`to_ids`](https://circl.lu/doc/misp/automation) marks attributes meant for detection. Others are
-  shown, but not selected. The event becomes the comment.
-- **STIX 2.1:** read patterns that compare one value, or several with OR. Refuse the
-  rest by name, because half of an AND is a different IOC. Show revoked and expired
-  indicators, not selected.
-- Limit the size of a file, and how deep it nests.
-
-**Files.** New `src/import.rs` and `web/import.js`. One route, and the types
-in `src/ioc.rs`.
-
-**Test.** Sample files for each format, made by hand. Every IOC in a file must end up
-in the table or in the list of problems.
 
 ### 5. Searched before
 
@@ -186,6 +108,7 @@ a page with running searches, their load, and settings.
   list their roles.
 - Admins can stop any search, pause new ones, set limits and link an old user name to a
   new one. **They can't see results they have no access to.**
+- What admins do goes in the audit log ([AUDIT.md](AUDIT.md)), which needs a page for them.
 - Share the queue by analyst first, then by search. Limit searches running for each
   analyst, and allow frozen data only at set hours if wanted.
 - **Carry on for someone else** makes a new search for what is missing, with the new

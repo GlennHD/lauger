@@ -1,0 +1,138 @@
+# Audit log
+
+`lauger serve` writes down who signed in, searched, opened results, exported or
+changed something, and when. After an incident, it answers who saw or took what.
+
+It is in the `audit` folder inside the results folder, with one file per month, such
+as `2026-12.ndjson`. It can't be turned off. If lauger can't write to it, for example
+because the disk is full, results, exports, new searches and sign-ins are refused.
+Signing out and stopping a search always work.
+
+## Who can read it
+
+- **On the server:** only the account that runs lauger, and administrators of that
+  computer. On Linux the folder has mode 700 and the files 600. On Windows they get
+  the access rights of the results folder.
+- **In lauger:** nobody. No page or API request shows it.
+- **Where you send it:** whoever can read the place you choose. Analysts often have
+  access to `logs-*`, so give it a data stream that this doesn't cover, or they can
+  read what their colleagues did.
+
+It says which people did what and from which address. Tell the team that it exists, and
+check whether local rules limit who may read it or how long it may be kept. lauger
+never deletes it.
+
+## What is in it
+
+| `event.action` | Written when |
+|---|---|
+| `sign-in` | Someone signed in, or was refused |
+| `sign-out` | Someone signed out |
+| `create-search` | A search was made, with its data, range, and number of IOCs and filters |
+| `start-search` | A search was started or carried on, with the tiers left out |
+| `stop-search` | A search was stopped by its owner |
+| `open-results` | Someone opened a search with results that they may see |
+| `open-events` | Someone looked at saved events, or at the chart of them |
+| `export-events` | Someone downloaded events as CSV |
+| `export-file` | Someone downloaded the results file |
+| `create-template`, `change-template`, `delete-template` | A template was changed |
+| `change-setting` | A setting for the whole team was changed |
+| `start-server` | lauger started |
+
+`event.outcome` is `failure` if lauger refused it, for example because the person has no
+access to the data.
+
+A page that stays open asks again every few seconds. So `open-results` and
+`open-events` are written once an hour for each person, address and search. Every
+export is written.
+
+One entry, on several lines here:
+
+```json
+{
+  "@timestamp": "2026-12-22T07:05:12.345Z",
+  "ecs": { "version": "9.0.0" },
+  "event": {
+    "kind": "event", "module": "lauger", "dataset": "lauger.audit", "sequence": 42,
+    "action": "export-events", "category": ["database"], "type": ["access"], "outcome": "success"
+  },
+  "user": { "id": "native1/bob", "name": "bob", "domain": "native1" },
+  "source": { "ip": "203.0.113.5" },
+  "lauger": {
+    "search": { "id": "20261222T031500123Z", "owner": "native1/ann" },
+    "previous_hash": "5f0c..."
+  }
+}
+```
+
+Names are from the [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs)
+where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearch realm.
+
+### What is not in it
+
+- **Passwords, API keys, tokens and cookies.**
+- **Anything from an event.** An entry names the search. Filters on events can hold
+  values from them, so they are left out.
+- **The IOCs.** They are in the results file with the search's id.
+- **The user name of a refused sign-in,** because people type passwords into the wrong
+  box. Elasticsearch's own audit log can have it.
+- **Sign-ins that never reached Elasticsearch,** because there were too many failures
+  or Elasticsearch did not answer. The failures before them are there.
+- **Sessions that ran out.** Only signing out is written.
+- **The list of searches, metrics, templates and queries.** They show no events, though
+  the list says how many IOCs matched, to those with access.
+- **Searches from the command line.**
+- **Who it was, without `--sign-in`.** Everyone is the same then, so there is no `user`.
+
+## Changes don't go unnoticed
+
+Each entry has a number (`event.sequence`) and the SHA-256 hash of the line before it
+(`lauger.previous_hash`). Changing, removing, adding or moving a line breaks this chain.
+To check it:
+
+```
+lauger audit --dir searches
+```
+
+It says where the chain breaks, and then ends with an error.
+
+**The chain alone does not stop someone who controls the server.** They could write a
+whole new log with correct hashes, or cut off its end. Only a copy somewhere else shows
+that, so send the log to another system as it is written. The command prints the number and hash of the last
+line. For an older log, compare those with the copy.
+
+## Send it to another system
+
+The files are plain NDJSON that only grow, so any log shipper can read them. lauger never
+sends them itself, because it only reads from Elasticsearch.
+
+With Elastic Agent, add the
+[Custom Logs (Filestream)](https://www.elastic.co/docs/reference/integrations/filestream)
+integration on the server:
+
+- **Paths:** `<results folder>/audit/*.ndjson`. The agent's account needs to read it.
+- **Dataset name:** one that analysts can't read, as above.
+- **Parsers:**
+
+  ```yaml
+  - ndjson:
+      target: ""
+      overwrite_keys: true
+      add_error_key: true
+  ```
+
+By default the integration waits until a file has 1,024 bytes. That is only a few lines,
+but it can delay the first entries of a month. This setup has not been tried yet.
+
+Use a role for the agent that can add documents but not change or delete them, and
+keep the server's administrators out of that data. Then nobody can change both copies.
+
+## Good to know
+
+- Entries are handed to the operating system right away, but a power failure can still
+  lose the last few seconds.
+- An entry says that lauger was about to send something. It can't know whether the
+  download arrived.
+- Old months can be moved away. The check then says which number the log starts with.
+- If the server stops in the middle of a line, the next start removes that part and says so in
+  `start-server`, under `lauger.unfinished_bytes_removed`.

@@ -129,10 +129,11 @@ impl Class {
 
     /// Fields that would mislead. Threat intelligence fields hold every known IOC,
     /// not what happened. A machine's own address is in all of its events, so an
-    /// index with nothing else would seem to be searched for IPs.
+    /// index with nothing else would seem to be searched for IPs. Metricbeat's
+    /// istio.pilot.no.ip counts pods, and is not an address.
     fn left_out(self) -> &'static [&'static str] {
         match self {
-            Class::Ip => &["threat.*", "host.ip", "observer.ip"],
+            Class::Ip => &["threat.*", "host.ip", "observer.ip", "istio.pilot.no.ip"],
             _ => &["threat.*"],
         }
     }
@@ -950,7 +951,7 @@ mod tests {
 
     #[test]
     fn ips_are_found_by_type_and_by_name() {
-        let fields = ["peer:ip", "dst_ip:keyword", "source.ip:ip", "host.ip:ip", "threat.indicator.ip:ip", "zip:keyword", "is_vpn_ip:boolean"];
+        let fields = ["peer:ip", "dst_ip:keyword", "source.ip:ip", "host.ip:ip", "threat.indicator.ip:ip", "zip:keyword", "is_vpn_ip:boolean", "istio.pilot.no.ip:long"];
         assert_eq!(find(IP, Rules::default(), &fields), (vec!["dst_ip".into(), "peer".into(), "source.ip".into()], None));
     }
 

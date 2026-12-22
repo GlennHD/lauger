@@ -1,0 +1,130 @@
+{
+  "type": "bundle",
+  "id": "bundle--00000000-0000-4000-8000-000000000000",
+  "objects": [
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000001",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value = '203.0.113.7']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z",
+      "name": "C2 address",
+      "description": "Seen in March"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000002",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value ISSUBSET '198.51.100.0/24']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000003",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[domain-name:value = 'bad.example' OR file:name = 'a.exe']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000004",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[file:hashes.MD5 = '44d88612fea8a8f36de82e1278abb02f']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000005",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value = '203.0.113.50']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z",
+      "valid_until": "2026-01-01T00:00:00Z"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000006",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value = '203.0.113.51']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z",
+      "revoked": true
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000007",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value = '203.0.113.52']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z",
+      "valid_until": "2027-01-01T00:00:00Z"
+    },
+    {
+      "type": "ipv4-addr",
+      "spec_version": "2.1",
+      "id": "ipv4-addr--00000000-0000-4000-8000-000000000008",
+      "value": "203.0.113.53"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000009",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value = '203.0.113.60' AND network-traffic:dst_port = 443]",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000010",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "[ipv4-addr:value = '203.0.113.61'] REPEATS 5 TIMES",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z"
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--00000000-0000-4000-8000-000000000011",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "pattern": "alert tcp any any -> 203.0.113.62 any",
+      "pattern_type": "snort",
+      "valid_from": "2026-03-01T00:00:00Z"
+    },
+    {
+      "type": "malware",
+      "spec_version": "2.1",
+      "id": "malware--00000000-0000-4000-8000-000000000012",
+      "name": "x",
+      "is_family": false
+    },
+    {
+      "type": "relationship",
+      "spec_version": "2.1",
+      "id": "relationship--00000000-0000-4000-8000-000000000013",
+      "relationship_type": "indicates"
+    }
+  ]
+}

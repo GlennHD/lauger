@@ -58,6 +58,12 @@ There are no queue positions. All running searches share one limit on requests
 next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
 
+## Audit log
+
+Requests that show results or change something are written to the [audit
+log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
+No request reads the log.
+
 ## Health checks
 
 These need no sign-in. `GET /health` replies `ok` while the program runs. `GET /ready`
@@ -79,7 +85,7 @@ Elastic itself and are left out, but can still be typed as a target.
 
 ## Templates
 
-A template is a named selection of data, kept in `templates.json` in the results
+A template is a named selection of data, kept in the database in the results
 folder. Everyone sees all of them, but only the owner can change or delete one. It
 holds names only: searches still run with the analyst's own access.
 
@@ -130,7 +136,7 @@ come from saved searches, and Elasticsearch is not asked anything.
 - `unit` is `day`, `week` or `month`, depending on the period.
 
 `POST /api/metrics` takes `{"minutes_per_query": 5}`, from 1 to 60. Any analyst can
-change it, for everyone. It is kept in `metrics.json` in the results folder.
+change it, for everyone. It is kept in the database in the results folder.
 
 ## Fields
 
@@ -158,6 +164,32 @@ optional. It looks up mappings only, and replies with:
 - `fields`: every field that can be searched. The type is `mixed` if indices differ.
 - `used`: the ones a search looks in, in any index that has them.
 - `suggested`: not searched, but their names or types suggest that they hold IOCs.
+
+## POST /api/import
+
+Read IOCs from a CSV, MISP or STIX 2 file, without searching. `text` is the content
+of the file, up to 10 MB. `columns` is optional, for CSV: what each column is
+(`ioc`, `type`, `comment` or `ignore`), if the guess was wrong.
+
+```json
+{ "text": "ioc,note\n203.0.113.7,C2\nnonsense,x\n", "columns": ["ioc", "comment"] }
+```
+
+The reply:
+
+```json
+{
+  "format": "CSV",
+  "iocs": [{ "ioc": "203.0.113.7", "ioc_type": "ip", "comment": "note: C2", "mark": "", "selected": true }],
+  "problems": [{ "at": "line 3", "text": "nonsense", "reason": "..." }],
+  "notes": ["The first line was read as headings: ioc, note."],
+  "columns": [{ "name": "ioc", "used_as": "ioc", "example": "203.0.113.7" }]
+}
+```
+
+`mark` says why to think twice, such as `revoked`. `selected` is false if it should
+only be searched if the analyst asks. `columns` is empty except for plain CSV.
+Everything in the file that could be an IOC is in `iocs` or in `problems`.
 
 ## POST /api/iocs
 

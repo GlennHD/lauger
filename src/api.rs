@@ -14,11 +14,12 @@ use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
-use crate::metrics::{self, Past, Setting, SettingFile, Totals};
+use crate::metrics::{self, Past, Setting, Totals};
 use crate::page;
 use crate::sso::Realm;
 use crate::plan::{self, Limits};
-use crate::templates::{Refusal, Template, Templates};
+use crate::store::Store;
+use crate::templates::{self, Refusal, Template};
 use crate::{Elastic, parse_days, parse_target};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
@@ -48,6 +49,8 @@ use tokio::sync::{mpsc, oneshot};
 const PLAN_LIFETIME: Duration = Duration::from_secs(600);
 /// Where to look for the report at the end of a results file
 const MAX_REPORT: u64 = 16 * 1024 * 1024;
+/// Room for a table of every IOC in an imported file, with comments
+const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
 
@@ -94,9 +97,8 @@ struct Server {
     confirm: Vec<String>,
     dir: PathBuf,
     searches: Mutex<BTreeMap<String, Entry>>,
-    templates: Templates,
-    /// How the metrics estimate time saved
-    setting: SettingFile,
+    /// Templates and settings
+    store: Store,
     audit: Arc<Audit>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
@@ -131,6 +133,11 @@ fn bad(error: impl std::fmt::Display) -> Failure {
     failure(StatusCode::BAD_REQUEST, error)
 }
 
+/// Something is wrong on the server, such as a full disk
+fn broken(error: impl Into<anyhow::Error>) -> Failure {
+    failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", error.into()))
+}
+
 type Reply<T> = Result<T, Failure>;
 
 /// Owners are "<realm>/<user name>".
@@ -155,7 +162,6 @@ pub async fn serve(
         }
         None => None,
     };
-    // Taking the port first keeps two servers from sharing a folder by accident
     let listener = tokio::net::TcpListener::bind(web.listen)
         .await
         .with_context(|| format!("could not listen on {}", web.listen))?;
@@ -189,13 +195,13 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
-        .route("/api/templates", get(templates).post(add_template))
+        .route("/api/templates", get(list_templates).post(add_template))
         .route("/api/templates/{id}", post(change_template))
         .route("/api/templates/{id}/delete", post(delete_template))
         .route("/api/fields", post(fields))
         .route("/api/metrics", get(show_metrics).post(change_metrics))
-        .route("/api/iocs", post(check_iocs))
-        .route("/api/searches", get(list).post(create))
+        .route("/api/iocs", post(check_iocs).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
+        .route("/api/searches", get(list).post(create).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
         .route("/api/searches/{id}", get(show))
         .route("/api/searches/{id}/start", post(start))
         .route("/api/searches/{id}/stop", post(stop))
@@ -205,6 +211,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}/events.csv", get(events_csv))
         .route("/api/searches/{id}/file", get(results_file))
         .with_state(server)
+        .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
         .merge(sign_in)
@@ -233,7 +240,8 @@ async fn ready(Shared(server): Shared<Arc<Server>>) -> (StatusCode, &'static str
 
 impl Server {
     fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
-        std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        // This also makes sure that no other server uses the folder
+        let store = Store::open(&dir)?;
         let mut searches = BTreeMap::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
@@ -251,10 +259,8 @@ impl Server {
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
-        let templates = Templates::open(dir.join("templates.json"))?;
-        let setting = SettingFile::open(dir.join("metrics.json"))?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
-        Ok(Self { audit, limits, confirm, dir, searches: Mutex::new(searches), templates, setting, checking: Default::default() })
+        Ok(Self { audit, limits, confirm, dir, searches: Mutex::new(searches), store, checking: Default::default() })
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -599,7 +605,7 @@ impl Server {
         &self,
         caller: &Caller,
         action: Action,
-        id: Option<u64>,
+        id: Option<i64>,
         done: Result<Template, Refusal>,
     ) -> Reply<Template> {
         match &done {
@@ -622,11 +628,14 @@ fn template_record(template: &Template, analyst: &Analyst) -> Value {
     })
 }
 
-async fn templates(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension<Arc<Analyst>>) -> Json<Value> {
-    let mut all = server.templates.all();
+async fn list_templates(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+) -> Reply<Json<Value>> {
+    let mut all = templates::all(&server.store).map_err(broken)?;
     all.sort_by_key(|template| template.name.to_lowercase());
     let all: Vec<Value> = all.iter().map(|template| template_record(template, &analyst)).collect();
-    Json(json!({ "templates": all }))
+    Ok(Json(json!({ "templates": all })))
 }
 
 async fn add_template(
@@ -637,7 +646,7 @@ async fn add_template(
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let saved = server.templates.save(None, &new.name, target, new.fields, &caller.owner);
+    let saved = templates::save(&server.store, None, &new.name, target, new.fields, &caller.owner);
     let template = server.record_template(&caller, Action::CreateTemplate, None, saved)?;
     Ok((StatusCode::CREATED, Json(template_record(&template, &caller))))
 }
@@ -645,13 +654,13 @@ async fn add_template(
 async fn change_template(
     Shared(server): Shared<Arc<Server>>,
     Extension(caller): Extension<Caller>,
-    UrlPath(id): UrlPath<u64>,
+    UrlPath(id): UrlPath<i64>,
     body: Result<Json<NewTemplate>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let saved = server.templates.save(Some(id), &new.name, target, new.fields, &caller.owner);
+    let saved = templates::save(&server.store, Some(id), &new.name, target, new.fields, &caller.owner);
     let template = server.record_template(&caller, Action::ChangeTemplate, Some(id), saved)?;
     Ok(Json(template_record(&template, &caller)))
 }
@@ -659,9 +668,9 @@ async fn change_template(
 async fn delete_template(
     Shared(server): Shared<Arc<Server>>,
     Extension(caller): Extension<Caller>,
-    UrlPath(id): UrlPath<u64>,
+    UrlPath(id): UrlPath<i64>,
 ) -> Reply<Json<Value>> {
-    let deleted = server.templates.delete(id, &caller.owner);
+    let deleted = templates::delete(&server.store, id, &caller.owner);
     server.record_template(&caller, Action::DeleteTemplate, Some(id), deleted)?;
     Ok(Json(json!({})))
 }
@@ -684,6 +693,7 @@ async fn show_metrics(
     if days.is_some_and(|days| !(1..=36_500).contains(&days)) {
         return Err(bad("days must be from 1 to 36500"));
     }
+    let setting: Setting = server.store.setting(metrics::SETTING).map_err(broken)?;
     let searches = server.searches();
     let mut totals = Totals::new(Utc::now().date_naive(), days);
     for (id, entry) in searches.iter() {
@@ -698,7 +708,7 @@ async fn show_metrics(
             can_read,
         });
     }
-    Ok(Json(totals.record(&server.setting.get())))
+    Ok(Json(totals.record(&setting)))
 }
 
 #[derive(Deserialize)]
@@ -718,9 +728,9 @@ async fn change_metrics(
     }
     let setting = Setting { minutes_per_query, set_by: caller.name.clone() };
     server
-        .setting
-        .set(setting.clone())
-        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save it: {error:#}")))?;
+        .store
+        .change_setting(metrics::SETTING, &setting)
+        .map_err(|error| broken(error.context("could not save it")))?;
     let details = json!({ "setting": { "minutes_per_query": minutes_per_query } });
     server.record(&caller, Action::ChangeSetting, details)?;
     Ok(Json(json!(setting)))
@@ -1421,6 +1431,23 @@ mod tests {
             Self { url: listen(elastic, &dir).await, dir, client: reqwest::Client::new() }
         }
 
+        /// Another server that carries on from the same files, as after a crash. It
+        /// gets a copy, because only one server can use a folder.
+        async fn restarted(&self, access: Access) -> Self {
+            static COPIES: AtomicUsize = AtomicUsize::new(0);
+            let name = format!("{}-{}", self.dir.display(), COPIES.fetch_add(1, Ordering::Relaxed));
+            let dir = PathBuf::from(name);
+            std::fs::create_dir(&dir).unwrap();
+            for file in std::fs::read_dir(&self.dir).unwrap() {
+                let file = file.unwrap();
+                if file.path().is_dir() {
+                    continue; // the audit log, which starts again
+                }
+                std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+            }
+            Self { url: listen_with(access, &dir).await, dir, client: self.client.clone() }
+        }
+
         async fn get(&self, path: &str) -> Value {
             self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().json().await.unwrap()
         }
@@ -1487,9 +1514,7 @@ mod tests {
         assert_eq!(test.post(&format!("{search}/start"), json!({})).await.0, 409);
 
         // Another server reads the same report back from the folder
-        let url = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
-        let again: Value =
-            test.client.get(format!("{url}/{search}")).send().await.unwrap().json().await.unwrap();
+        let again = test.restarted(Access::local(fake(|_, _| (500, Value::Null)).await)).await.get(&search).await;
         assert_eq!((&again["state"], &again["report"]), (&done["state"], &done["report"]));
     }
 
@@ -1560,7 +1585,7 @@ mod tests {
             (200, answer(path, body))
         })
         .await;
-        let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
+        let again = test.restarted(Access::local(elastic)).await;
         let stopped = again.get(&search).await;
         assert_eq!((&stopped["state"], &stopped["matches"]), (&json!("stopped"), &json!(1)));
         assert_eq!(stopped["report"]["progress"], json!({ "done": 1, "total": 2 }));
@@ -1590,7 +1615,7 @@ mod tests {
         test.wait(&planned, "ready").await;
 
         // After a restart they are still there
-        let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
+        let again = test.restarted(Access::local(elastic)).await;
         for server in [&test, &again] {
             let list = server.get("searches").await;
             assert_eq!(list["searches"].as_array().unwrap().len(), 2);
@@ -1788,12 +1813,13 @@ mod tests {
         assert_eq!(bob.post("templates/1", new("web", "logs-*")).await.1["target"], "logs-*");
 
         // They are still there after a restart
-        let path = test.dir.join("templates.json");
-        assert_eq!(Templates::open(path.clone()).unwrap().all()[0].target, "logs-*");
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await.browser("eve").await;
+        assert_eq!(again.get("templates").await["templates"][0]["target"], "logs-*");
         assert_eq!(bob.post("templates/1/delete", json!({})).await.0, 200);
         assert_eq!(eve.get("templates").await, json!({ "templates": [] }));
-        std::fs::write(&path, "[{").unwrap();
-        assert!(Templates::open(path).is_err());
+        // Its number is not used again
+        assert_eq!(bob.post("templates", new("New", "logs")).await.1["id"], 2);
     }
 
     #[tokio::test]
@@ -1836,16 +1862,15 @@ mod tests {
         // Nothing secret reaches the disk, and a new server knows the owner
         let file = bob.text(&format!("{search}/file")).await;
         assert!(file.contains("native1/bob") && !file.contains("Basic") && !file.contains("Ym9iOnB3"));
-        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
-        let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await;
         let old_session = Test { url: again.url.clone(), dir: PathBuf::new(), client: bob.client.clone() };
         assert_eq!(old_session.status(&search).await, 401);
         assert_eq!(again.browser("bob").await.status(&search).await, 200);
         assert_eq!(again.browser("ann").await.get(&search).await["report"], seen["report"]);
         assert_eq!(again.browser("eve").await.get(&search).await["can_read"], false);
         // Without sign-in, the key in .env must not add to someone's search
-        let local = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
-        let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
+        let local = test.restarted(Access::local(fake(|_, _| (500, Value::Null)).await)).await;
         assert_eq!(local.post(&format!("{search}/start"), json!({})).await.0, 403);
         assert_eq!(local.status(&format!("{search}/file")).await, 403);
     }
@@ -1884,14 +1909,14 @@ mod tests {
         assert_eq!(bob.status("metrics?days=0").await, 400);
 
         // Another server reads the same back from the folder
-        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
-        let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await;
         let read = again.browser("bob").await.get("metrics?days=30").await;
         assert_eq!((&read["searched"], &read["saved"]["setting"]["minutes_per_query"]), (&searched, &json!(7)));
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 25] = [
+    const AUDITED: [(&str, &str); 26] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -1902,7 +1927,9 @@ mod tests {
         // Names of data that the analyst can see in Elasticsearch
         ("GET /api/targets", ""),
         ("POST /api/fields", ""),
+        // Only reads what the analyst sent
         ("POST /api/iocs", ""),
+        ("POST /api/import", ""),
         ("GET /api/templates", ""),
         ("POST /api/templates", "create-template"),
         ("POST /api/templates/{id}", "change-template"),
@@ -2042,6 +2069,7 @@ mod tests {
             ("GET /api/targets", Value::Null),
             ("POST /api/fields", json!({ "target": "logs" })),
             ("POST /api/iocs", json!({ "iocs": "198.51.100.1" })),
+            ("POST /api/import", json!({ "text": "ioc\n198.51.100.1\n" })),
             ("GET /api/metrics", Value::Null),
             ("POST /api/metrics", json!({ "minutes_per_query": 3 })),
             ("POST /api/templates", template.clone()),
