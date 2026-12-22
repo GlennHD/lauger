@@ -45,6 +45,7 @@ const STEPS: &[(&str, Change)] = &[
     ("investigations", investigations::make_tables),
     ("unconfirmed data", history::add_unconfirmed),
     ("notifications", notify::make_table),
+    ("domains with a dot", history::read_again),
 ];
 
 pub struct Store {

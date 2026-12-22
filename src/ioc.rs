@@ -442,7 +442,7 @@ impl Ioc {
 
     fn clauses(&self, field: &Field) -> Vec<Value> {
         let name = &field.name;
-        // Some tools log hashes and domains in upper or mixed case
+        // Some tools log hashes in upper case
         let term = |value: &str| match field.how {
             How::Runtime => json!({ "regexp": { name: { "value": any_case(value) } } }),
             _ => json!({ "term": { name: { "value": value, "case_insensitive": true } } }),
@@ -457,15 +457,20 @@ impl Ioc {
                 .map(|pattern| json!({ "regexp": { name: { "value": pattern } } }))
                 .into_iter()
                 .collect(),
-            (Kind::Subdomains, How::Runtime) => {
-                let pattern = format!("(.*\\.)?{}", any_case(&self.value[2..]));
-                vec![json!({ "regexp": { name: { "value": pattern } } })]
-            }
-            (Kind::Subdomains, _) => {
-                vec![
-                    term(&self.value[2..]),
-                    json!({ "wildcard": { name: { "value": self.value, "case_insensitive": true } } }),
-                ]
+            (Kind::Domain | Kind::Subdomains, how) => {
+                let (start, domain) = match self.value.strip_prefix("*.") {
+                    Some(domain) => (BELOW, domain),
+                    None => ("", self.value.as_str()),
+                };
+                vec![match how {
+                    How::Runtime => {
+                        json!({ "regexp": { name: { "value": format!("{start}{}{DOT}", any_case(domain)) } } })
+                    }
+                    _ => {
+                        let pattern = format!("{start}{}{DOT}", domain.replace('.', "\\."));
+                        json!({ "regexp": { name: { "value": pattern, "case_insensitive": true } } })
+                    }
+                }]
             }
             _ => self.spellings().iter().map(|value| term(value)).collect(),
         }
@@ -482,6 +487,11 @@ impl Ioc {
         all
     }
 }
+
+/// In a pattern for a domain: anything below it, or nothing
+pub const BELOW: &str = "(.*\\.)?";
+/// Many DNS servers and resolvers log a domain with a dot at the end
+pub const DOT: &str = "\\.?";
 
 /// A pattern that matches this value in upper, lower or mixed case. Elasticsearch
 /// has an option for that, but refuses it on runtime fields.
@@ -635,11 +645,11 @@ mod tests {
     fn subdomains_are_searched_unless_exact_is_asked_for() {
         assert_eq!(one("*.bad.example").value, one("bad.example").value);
         let fields = [field("url.domain", How::Keyword)];
-        assert!(!one("bad.example,domain+exact").query(&fields).unwrap().to_string().contains("wildcard"));
+        assert!(!one("bad.example,domain+exact").query(&fields).unwrap().to_string().contains(".*"));
         let query = one("*[.]Bad.example").query(&fields).unwrap();
-        let any = &query["bool"]["should"];
-        assert_eq!(any[0]["term"]["url.domain"]["value"], json!("bad.example"));
-        assert_eq!(any[1]["wildcard"]["url.domain"]["value"], json!("*.bad.example"));
+        // With or without a dot at the end
+        let pattern = json!({ "value": "(.*\\.)?bad\\.example\\.?", "case_insensitive": true });
+        assert_eq!(query["bool"]["should"], json!([{ "regexp": { "url.domain": pattern } }]));
     }
 
     #[test]
@@ -692,7 +702,7 @@ mod tests {
         let fields = [field("url.domain", How::Keyword), field("message", How::Text)];
         let query = one("bad.example,domain+exact").query(&fields).unwrap();
         let any = &query["bool"]["should"];
-        assert_eq!(any[0]["term"]["url.domain"]["case_insensitive"], json!(true));
+        assert_eq!(any[0]["regexp"]["url.domain"]["case_insensitive"], json!(true));
         assert_eq!(any[1]["match_phrase"]["message"], json!("bad.example"));
         let query = one("203.0.113.0/24").query(&[field("source.ip", How::Ip)]).unwrap();
         assert_eq!(query["bool"]["should"][0]["term"]["source.ip"], json!("203.0.113.0/24"));
@@ -702,7 +712,7 @@ mod tests {
     fn runtime_fields_get_patterns_without_the_any_case_option() {
         let query = one("bad-1.example").query(&[field("query_name", How::Runtime)]).unwrap();
         let options = &query["bool"]["should"][0]["regexp"]["query_name"];
-        assert_eq!(options, &json!({ "value": "(.*\\.)?[bB][aA][dD]-1\\.[eE][xX][aA][mM][pP][lL][eE]" }));
+        assert_eq!(options, &json!({ "value": "(.*\\.)?[bB][aA][dD]-1\\.[eE][xX][aA][mM][pP][lL][eE]\\.?" }));
         // The whole of a flattened field is searched like a keyword
         let flattened = one("bad.example").query(&[field("event", How::Flattened)]);
         assert_eq!(flattened, one("bad.example").query(&[field("event", How::Keyword)]));

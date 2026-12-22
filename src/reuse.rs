@@ -25,6 +25,7 @@
 //! All of this is in the "plan" record of a results file, as a "mark" on each index.
 
 use crate::api::owner_name;
+use crate::ioc::Kind;
 use crate::journal::{Journal, Scope, iso};
 use crate::plan::{Plan, Row};
 use crate::search::original_name;
@@ -40,8 +41,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Raise this whenever a new version of lauger would find something in an index that
-/// this one doesn't. Results from before are then not used again.
-const SEARCHES_LIKE: u32 = 1;
+/// this one doesn't. Results from before are then not used again. Also add to
+/// `missed_by`, and a step to `store::STEPS` with `history::read_again`.
+/// 2: finds domains that are logged with a dot at the end
+pub const SEARCHES_LIKE: u32 = 2;
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The state of an index, from what Elasticsearch knows without reading events
@@ -121,6 +124,12 @@ impl Mark {
         // left. Data streams never use the name of an index again.
         self.id == earlier.id || (self.mounted && (self.created == earlier.created || name.starts_with(".ds-")))
     }
+}
+
+/// Kinds of IOC that this lauger would find more of than one from before. `like` is the
+/// `SEARCHES_LIKE` of that one. So "no match" from back then can't be trusted.
+pub fn missed_by(like: u32) -> &'static [Kind] {
+    if like < 2 { &[Kind::Domain, Kind::Subdomains] } else { &[] }
 }
 
 /// Something short that is only the same for the same value

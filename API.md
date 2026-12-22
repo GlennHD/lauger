@@ -511,7 +511,10 @@ Poll this while the search is `planning` or `searching`.
 - `reasons`: only on results that were not searched for everywhere, once the search is
   finished. `timed out`, `failed`, `not searchable`, `excluded`, `unmapped` (no
   index has the fields), `no @timestamp` (a match has no time) or `not checked`
-  (events without a time were not looked for).
+  (events without a time were not looked for), or `older version`: see `report.outdated`.
+- `report.outdated`: true if an older version of lauger ran the search and missed ways in
+  which some of these IOCs can be logged. Their results are then never "no match". It
+  can't be started again, but `again` searches everything.
 - `plan.no_data_before`: set if the data starts more than a day after `from`. The
   search says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.

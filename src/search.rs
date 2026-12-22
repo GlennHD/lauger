@@ -11,12 +11,12 @@
 use crate::auth::{self, Data};
 use crate::fields::{self, AUTOMATIC, Blocked, Field, How, Lookup, Rules, Survey, Usable};
 use crate::filter::Filter;
-use crate::ioc::{self, Group, Ioc, Kind};
+use crate::ioc::{self, BELOW, DOT, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
-use crate::reuse::{self, Mark, Reuse};
+use crate::reuse::{self, Mark, Reuse, SEARCHES_LIKE, missed_by};
 use crate::unseen;
 use crate::{Elastic, HttpError, is_too_heavy, store};
 use anyhow::{Context, Result, bail, ensure};
@@ -200,6 +200,8 @@ pub struct Results<W> {
     filtered: bool,
     /// Indices where the fields for some groups of IOCs, or for a filter, are unmapped
     unmapped: Vec<(String, Vec<Group>)>,
+    /// See `Journal`
+    like: u32,
     /// For the metrics
     work: Work,
     /// Work that failed, to try again at the end
@@ -305,6 +307,7 @@ pub async fn prepare(
     limits: &Limits,
     earlier: Option<Result<PathBuf>>,
 ) -> Result<Ready> {
+    ensure!(!journal.is_outdated(&scope), OUTDATED);
     // Later on, the results file knows what was there
     if journal.planned.is_empty() {
         plan::check_patterns(elastic, &scope.target, limits).await?;
@@ -478,7 +481,11 @@ fn save_plan(
             record
         })
         .collect();
-    writeln!(file, "{}", json!({ "type": "plan", "unconfirmed": unconfirmed, "indices": indices }))?;
+    writeln!(
+        file,
+        "{}",
+        json!({ "type": "plan", "searches_like": SEARCHES_LIKE, "unconfirmed": unconfirmed, "indices": indices })
+    )?;
 
     let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
     let mut gone = journal.planned.clone();
@@ -529,6 +536,39 @@ pub fn cut_off_report(scope: &Scope, journal: Journal) -> Value {
     let mut report = report(&scope.iocs, &results, 0, &BTreeMap::new(), &data, &Value::Null, None);
     report["progress"]["total"] = json!(total);
     report
+}
+
+/// Why a search from an older lauger can't be carried on with
+pub const OUTDATED: &str = "an older version of lauger ran this search, and it missed domains that are logged with a \
+                            dot at the end. So search for them again, instead of carrying on with this";
+
+/// In the report of an older lauger, take back what it can't know: that there is no match
+/// for IOCs that this one finds in more ways.
+pub fn mark_outdated(report: &mut Value) {
+    let missed = missed_by(report["searches_like"].as_u64().map_or(1, |like| like as u32));
+    let mut outdated = false;
+    for result in report.get_mut("results").and_then(Value::as_array_mut).into_iter().flatten() {
+        if !missed.iter().any(|kind| result["ioc_type"] == kind.name()) {
+            continue;
+        }
+        outdated = true;
+        if result["result"] == "match" {
+            result["events_minimum"] = json!(true);
+        } else {
+            result["result"] = json!("partial");
+        }
+        result["coverage"] = json!("partial");
+        let mut reasons = result["reasons"].as_array().cloned().unwrap_or_default();
+        reasons.push(json!("older version"));
+        result["reasons"] = json!(reasons);
+    }
+    if outdated {
+        report["outdated"] = json!(true);
+        report["coverage"] = json!("partial");
+        if report["problem"].is_null() {
+            report["problem"] = json!(OUTDATED);
+        }
+    }
 }
 
 fn journal_sources(journal: &Journal) -> BTreeSet<String> {
@@ -726,6 +766,7 @@ fn report<W>(
         "fields": survey,
         "earlier": earlier,
         "work": results.work.record(&searched, &nothing_to_search),
+        "searches_like": results.like,
         // Who may see the results depends on these
         "sources": data.names,
         "unconfirmed_sources": data.unconfirmed,
@@ -888,7 +929,7 @@ type Earlier = HashMap<(String, usize), Searched>;
 impl<W> Results<W> {
     /// Start from what an earlier run found.
     fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
-        let Journal { done: finished, searched: earlier, found, work, matches, reused, .. } = journal;
+        let Journal { done: finished, searched: earlier, found, work, matches, reused, like, .. } = journal;
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
@@ -905,6 +946,7 @@ impl<W> Results<W> {
             searched,
             filtered: !scope.filters.is_empty(),
             unmapped,
+            like: like.unwrap_or(SEARCHES_LIKE).min(SEARCHES_LIKE),
             work,
             failed_rows: Vec::new(),
             failed_pieces: Vec::new(),
@@ -1823,26 +1865,26 @@ impl<'a, W: Write> Search<'a, W> {
 
 /// Events with any of these IOCs. With many IOCs and many fields, one clause for
 /// each pair could be more than Elasticsearch accepts, so those on the same field
-/// are put together. It also saves time: for a wildcard such as "*.bad.example",
+/// are put together. It also saves time: for a domain and what is below it,
 /// Elasticsearch goes through every distinct value in the index, however short
 /// the slice of time is. One pattern does that once instead of once per domain.
 fn any_of(batch: &[(usize, Value)]) -> Value {
     let mut any = Vec::new();
     let mut exact: BTreeMap<(Option<&str>, &str), BTreeSet<&str>> = BTreeMap::new();
-    // How the pattern starts, and whether Elasticsearch must ignore case
-    let mut patterns: BTreeMap<(Option<&str>, &str, &str, bool), Vec<String>> = BTreeMap::new();
+    // How the pattern starts and ends, and whether Elasticsearch must ignore case
+    let mut patterns: BTreeMap<(Option<&str>, &str, &str, &str, bool), Vec<String>> = BTreeMap::new();
     for clause in batch.iter().filter_map(|(_, query)| query["bool"]["should"].as_array()).flatten() {
         let (path, inner) = unwrap_nested(clause);
         // The values only hold letters, digits, "-", "_", ":" and dots
-        if let Some((field, name)) = wildcard(clause) {
-            patterns.entry((path, field, ".*\\.", true)).or_default().push(name.replace('.', "\\."));
-        } else if let Some((field, pattern)) = regexp(clause) {
-            patterns.entry((path, field, "", false)).or_default().push(pattern.into());
+        if let Some((field, pattern, any_case)) = regexp(clause) {
+            let (start, pattern) = pattern.strip_prefix(BELOW).map_or(("", pattern), |rest| (BELOW, rest));
+            let (end, pattern) = pattern.strip_suffix(DOT).map_or(("", pattern), |rest| (DOT, rest));
+            patterns.entry((path, field, start, end, any_case)).or_default().push(pattern.into());
         } else if let Some((field, term)) = inner["term"].as_object().and_then(|term| term.iter().next()) {
             match (term.as_str(), term["value"].as_str()) {
                 (Some(value), _) => drop(exact.entry((path, field)).or_default().insert(value)),
                 (_, Some(value)) => {
-                    patterns.entry((path, field, "", true)).or_default().push(value.replace('.', "\\."))
+                    patterns.entry((path, field, "", "", true)).or_default().push(value.replace('.', "\\."))
                 }
                 _ => any.push(clause.clone()),
             }
@@ -1859,7 +1901,7 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
     for ((path, field), values) in exact {
         add(path, json!({ "terms": { field: values } }));
     }
-    for ((path, field, start, any_case), names) in patterns {
+    for ((path, field, start, end, any_case), names) in patterns {
         let mut joined: Vec<String> = Vec::new();
         for name in names {
             match joined.last_mut() {
@@ -1868,7 +1910,7 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
             }
         }
         for pattern in joined {
-            let mut options = json!({ "value": format!("{start}({pattern})") });
+            let mut options = json!({ "value": format!("{start}({pattern}){end}") });
             if any_case {
                 options["case_insensitive"] = json!(true);
             }
@@ -1886,16 +1928,10 @@ fn unwrap_nested(clause: &Value) -> (Option<&str>, &Value) {
     }
 }
 
-/// The field and domain of a clause that looks for subdomains
-fn wildcard(clause: &Value) -> Option<(&str, &str)> {
-    let (field, options) = unwrap_nested(clause).1["wildcard"].as_object()?.iter().next()?;
-    Some((field, options["value"].as_str()?.strip_prefix("*.")?))
-}
-
-/// The field and pattern of a clause that has one
-fn regexp(clause: &Value) -> Option<(&str, &str)> {
+/// The field and pattern of a clause that has one, and whether it ignores case
+fn regexp(clause: &Value) -> Option<(&str, &str, bool)> {
     let (field, options) = unwrap_nested(clause).1["regexp"].as_object()?.iter().next()?;
-    Some((field, options["value"].as_str()?))
+    Some((field, options["value"].as_str()?, options["case_insensitive"] == json!(true)))
 }
 
 /// The same query, but Elasticsearch says for each event which fields matched. Each
@@ -1912,8 +1948,10 @@ fn with_names(query: &Value) -> Value {
     json!({ "bool": { "should": named, "minimum_should_match": 1 } })
 }
 
+/// Does Elasticsearch have to go through many values for this? For a single domain without
+/// what is below it, it can go straight to the few values that match.
 fn is_heavy(query: &Value) -> bool {
-    clauses(query).any(|clause| wildcard(clause).or(regexp(clause)).is_some())
+    clauses(query).filter_map(regexp).any(|(_, pattern, any_case)| pattern.starts_with(BELOW) || !any_case)
 }
 
 /// How many clauses `any_of` turns into patterns
@@ -1921,7 +1959,7 @@ fn patterns(batch: &[(usize, Value)]) -> usize {
     let any_case = |clause: &Value| {
         unwrap_nested(clause).1["term"].as_object().is_some_and(|term| term.values().any(Value::is_object))
     };
-    let is_pattern = |clause: &&Value| wildcard(clause).or(regexp(clause)).is_some() || any_case(clause);
+    let is_pattern = |clause: &&Value| regexp(clause).is_some() || any_case(clause);
     batch.iter().flat_map(|(_, query)| clauses(query)).filter(is_pattern).count()
 }
 
@@ -2653,19 +2691,16 @@ mod tests {
         for field in names {
             let patterns: Vec<&str> =
                 any.iter().filter_map(|clause| clause["regexp"][field]["value"].as_str()).collect();
-            // Two for the domains, and two for what is below them
-            assert_eq!(patterns.len(), 4);
+            assert_eq!(patterns.len(), 2);
             assert!(patterns.iter().all(|pattern| pattern.len() <= 1_000));
-            for start in ["(", ".*\\.("] {
-                let names: Vec<&str> = patterns
-                    .iter()
-                    .filter_map(|pattern| pattern.strip_prefix(start))
-                    .flat_map(|names| names.strip_suffix(')').unwrap().split('|'))
-                    .collect();
-                assert_eq!(names, (0..100).map(|n| format!("bad{n}\\.example")).collect::<Vec<_>>());
-            }
+            let names: Vec<&str> = patterns
+                .iter()
+                .map(|pattern| pattern.strip_prefix("(.*\\.)?(").unwrap().strip_suffix(")\\.?").unwrap())
+                .flat_map(|names| names.split('|'))
+                .collect();
+            assert_eq!(names, (0..100).map(|n| format!("bad{n}\\.example")).collect::<Vec<_>>());
         }
-        assert_eq!(any.len(), 8);
+        assert_eq!(any.len(), 4);
 
         // Nested fields keep their path, or they would never match
         let peer = Field { name: "net.ip".into(), how: How::Ip, nested: Some("net".into()) };
@@ -2679,19 +2714,19 @@ mod tests {
 
     #[test]
     fn each_field_is_named_once() {
-        // A domain is looked up twice in a field: as it is, and below it. With the same
-        // name on both, Elasticsearch would only report the second.
-        let fields = ["url.domain", "dns.question.name"].map(|name| Field {
+        // An IPv6 address is looked up in three spellings. With the same name on all of
+        // them, Elasticsearch would only report the last.
+        let fields = ["source.address", "client.address"].map(|name| Field {
             name: name.into(),
             how: How::Keyword,
             nested: None,
         });
-        let query = ioc::parse_list("bad.example").unwrap()[0].query(&fields).unwrap();
-        assert_eq!(clauses(&query).count(), 4);
+        let query = ioc::parse_list("2001:db8::1").unwrap()[0].query(&fields).unwrap();
+        assert_eq!(clauses(&query).count(), 6);
         let named = with_names(&query);
         let names: Vec<_> = clauses(&named).map(|clause| clause["bool"]["_name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["dns.question.name", "url.domain"]);
-        assert!(clauses(&named).all(|clause| clause["bool"]["should"].as_array().unwrap().len() == 2));
+        assert_eq!(names, ["client.address", "source.address"]);
+        assert!(clauses(&named).all(|clause| clause["bool"]["should"].as_array().unwrap().len() == 3));
     }
 
     #[tokio::test]
@@ -2705,7 +2740,7 @@ mod tests {
                 );
             }
             let text = body["query"].to_string();
-            let hit = u32::from(text.contains("bad33\\\\.example") || text.contains("*.bad33.example"));
+            let hit = u32::from(text.contains("bad33\\\\.example"));
             let mut reply = json!({
                 "timed_out": false, "took": 1, "_shards": { "total": 1, "successful": 1, "failed": 0 },
                 "hits": { "total": { "value": hit }, "hits": [{ "_index": "day", "_id": "1", "_source": {} }] }
@@ -2875,7 +2910,10 @@ mod tests {
         let any = query["bool"]["should"].as_array().unwrap();
         assert_eq!(any.len(), 1);
         let options = &any[0]["regexp"]["query_name"];
-        assert!(options["case_insensitive"].is_null() && options["value"].as_str().unwrap().contains("|(.*\\.)?[bB]"));
+        assert!(
+            options["case_insensitive"].is_null()
+                && options["value"].as_str().unwrap().ends_with("|[bB]\\.[eE][xX][aA][mM][pP][lL][eE])\\.?")
+        );
         assert!(is_heavy(&batch[0].1) && patterns(&batch) == 2);
     }
 

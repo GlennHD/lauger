@@ -71,6 +71,7 @@ fn reason(name: &str) -> &str {
         "hidden" => "some searches are hidden from whoever made this report",
         "running" => "a search is still running",
         "nothing searched" => "a search did not search anything",
+        "older version" => "an older version of lauger missed some ways to log this",
         "lost" => "the results of a search are gone",
         other => other,
     }
@@ -79,7 +80,7 @@ fn reason(name: &str) -> &str {
 fn reasons(row: &Value) -> String {
     let mut names: Vec<&str> = list(&row["reasons"]).filter_map(Value::as_str).collect();
     // The others say more exactly why
-    if names.iter().any(|name| ["timed out", "failed", "excluded", "not searchable"].contains(name)) {
+    if names.iter().any(|name| ["timed out", "failed", "excluded", "not searchable", "older version"].contains(name)) {
         names.retain(|name| *name != "not searched");
     }
     names.into_iter().map(reason).collect::<Vec<_>>().join("; ")

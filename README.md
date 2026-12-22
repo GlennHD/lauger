@@ -470,12 +470,9 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   does not apply to IP ranges or domains with subdomains, which can't be looked up in
   text. Domains with the type `domain+exact` are looked up there.
 - **IPs stored as text.** They only match if the field holds nothing but the address,
-  so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
+  so `198.51.100.7:443` and `::ffff:198.51.100.7` are not found. IPv6 addresses are found in their usual
   spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
   there is none.
-- **Other ways to write a value.** A domain that a log stores with a dot at the end
-  (`bad.example.`, as some DNS servers do), and an IPv4 address stored as
-  `::ffff:198.51.100.7` in a text field, are not found.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass

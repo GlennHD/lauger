@@ -1181,7 +1181,7 @@ function drawHead() {
       await refresh();
     }),
   }, icon("square"), "Stop");
-  const others = search.can_start === false;
+  const others = search.can_start === false && !search.report?.outdated;
   const again = el("button", {
     data: { tip: others ? "Make a search of your own that goes on where this one ended, up to now. It keeps the results of data that has not changed, and uses your access for the rest."
       : "The same IOCs and data, up to now. Only what is new or has changed is searched." },
@@ -1399,6 +1399,7 @@ const REASONS = {
   "timed out": "some requests timed out", failed: "some requests failed",
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
   excluded: "excluded by choice", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
+  "older version": "an older version of lauger missed domains logged with a dot at the end",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
@@ -1455,7 +1456,9 @@ function drawReport() {
   }
 
   const { stopped_by, low_priority, yours, can_start } = search;
-  if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
+  if (report?.outdated) {
+    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "An older version of lauger ran this search. "), `It missed domains that are logged with a dot at the end. ${search.can_read ? "Use Search new data to look for them." : ""}`)));
+  } else if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
     add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use ${search.can_read ? "Carry on yourself" : "Change and search again"}.`)));
   }
   if (stopped_by) {

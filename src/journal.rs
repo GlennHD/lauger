@@ -18,6 +18,7 @@ use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
 use crate::metrics::{Size, Work};
 use crate::request::Slice;
+use crate::reuse::{SEARCHES_LIKE, missed_by};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -95,6 +96,9 @@ pub struct Journal {
     pub found: Vec<Found>,
     /// Every index in scope so far, by original name, and the time it covers
     pub planned: BTreeMap<String, Slice>,
+    /// The lowest `SEARCHES_LIKE` of the versions of lauger that searched. None if nothing
+    /// was searched.
+    pub like: Option<u32>,
     /// See `auth::Data`
     pub unconfirmed: BTreeSet<String>,
     /// Matching events in each index, by original name and the place of the IOC
@@ -207,6 +211,12 @@ impl Journal {
         Self { found: vec![Found::default(); scope.iocs.len()], ..Default::default() }
     }
 
+    /// Did an older lauger search for some of these IOCs in fewer ways than this one?
+    pub fn is_outdated(&self, scope: &Scope) -> bool {
+        let missed = missed_by(self.like.unwrap_or(SEARCHES_LIKE));
+        scope.iocs.iter().any(|ioc| missed.contains(&ioc.group.kind))
+    }
+
     /// Returns true if everything up to this record can be trusted.
     pub fn add(&mut self, record: &Value) -> Result<bool> {
         let index = || Ok::<_, anyhow::Error>(record["index"].as_str().context("no index")?.to_string());
@@ -217,6 +227,7 @@ impl Journal {
         if record["partly_reused"].is_string() {
             self.work.reuse(&index()?);
         }
+        note_like(&mut self.like, record);
         match record["type"].as_str() {
             Some("searched") => {
                 let batch = record["batch"].as_u64().context("no batch")? as usize;
@@ -301,6 +312,19 @@ impl Searched {
             }
         }
         left
+    }
+}
+
+/// Keep the lowest `SEARCHES_LIKE` of the records of searching. Older versions of lauger
+/// didn't save it, and the oldest didn't even save plans.
+pub fn note_like(like: &mut Option<u32>, record: &Value) {
+    match record["type"].as_str() {
+        Some("plan") => {
+            let now = record["searches_like"].as_u64().map_or(1, |like| like as u32);
+            *like = Some(like.map_or(now, |before| before.min(now)));
+        }
+        Some("searched" | "index_done") => drop(like.get_or_insert(1)),
+        _ => {}
     }
 }
 
