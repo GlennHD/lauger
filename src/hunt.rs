@@ -1597,7 +1597,7 @@ mod tests {
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
-        assert_eq!(results.unmapped, [("day".to_string(), vec![Group::standard(Kind::Domain)])]);
+        assert_eq!(results.unmapped, [("day".to_string(), vec![Group::standard(Kind::Subdomains)])]);
     }
 
     #[tokio::test]

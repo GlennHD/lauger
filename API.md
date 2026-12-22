@@ -84,7 +84,7 @@ The reply to the first example:
 {
   "iocs": [
     { "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["source.ip", "..."], "standard_fields": true, "comment": "" },
-    { "ioc": "bad.example", "ioc_type": "domain", "fields": ["..."], "standard_fields": true, "comment": "from a report" }
+    { "ioc": "*.bad.example", "ioc_type": "domain+subdomains", "fields": ["..."], "standard_fields": true, "comment": "from a report" }
   ],
   "lines": [{ "line": 1, "ioc": "198.51.100.7", "...": "..." }],
   "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }],
@@ -94,9 +94,10 @@ The reply to the first example:
 
 - `iocs` has no duplicates. A duplicate adds its fields and comment to the first.
 - `lines` has every line that was understood, with its number.
-- Types are `ip`, `cidr`, `domain`, `domain+subdomains`, `md5`, `sha1` and
-  `sha256`. `domain` matches that exact name. `domain+subdomains` is written
-  `*.bad.example`, and matches `bad.example` and every name below it.
+- Types are `ip`, `cidr`, `domain+subdomains`, `domain+exact`, `md5`, `sha1` and
+  `sha256`. `domain+subdomains` is written `*.bad.example`, and matches
+  `bad.example` and every name below it. `domain+exact` matches only that name.
+  You can also send `domain`, which means `domain+subdomains`, as does no type.
 - For a URL, only the host is used, and the URL goes into the comment. Other text
   after an IOC also becomes a comment, unless it holds another IOC.
 
