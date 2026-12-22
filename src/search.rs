@@ -17,10 +17,10 @@ use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
 use crate::reuse::{self, Mark, Reuse, SEARCHES_LIKE, missed_by};
+use crate::time::{Time, last_days};
 use crate::unseen;
 use crate::{Elastic, HttpError, is_too_heavy, store};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -57,8 +57,9 @@ const GAPS_SHOWN: usize = 20;
 const GAPS_REPORTED: usize = 200;
 /// Sharing a report may take one part in this many of the time
 const PUBLISH_SHARE: u32 = 20;
-/// A report made this quickly is always shared
-const QUICK: Duration = Duration::from_millis(3);
+/// The least time between two reports. The page asks every 1.5 seconds. With 40 searches
+/// running, a report for each reply from Elasticsearch took all of the server's time.
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How often to look for results that were not shared yet
 const LATE: Duration = Duration::from_millis(250);
 
@@ -268,7 +269,7 @@ pub struct Results<W> {
     /// Matching events without an @timestamp, by IOC. None if not checked.
     undated: Option<Undated>,
     /// When the data starts, if that is well after the start of the range
-    no_data_before: Option<DateTime<Utc>>,
+    no_data_before: Option<Time>,
     out: W,
     /// Original names of the indices gone through so far
     done: BTreeSet<String>,
@@ -498,7 +499,7 @@ pub async fn search(
     search.results.get_mut().expect("a search panicked").reuse = reuse;
     search.exclude(&excluded);
     let groups = groups_of(&scope.iocs);
-    let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
+    let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
     for index in &plan.failed {
         let why = if index.timed_out { Why::TimedOut } else { Why::Failed };
         search.add_gap(&index.name, groups.clone(), scope_slice, why, index.reason.clone());
@@ -548,7 +549,7 @@ fn save_plan(
     unconfirmed: &BTreeSet<String>,
     limited: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Slice>> {
-    let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
+    let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
     let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
     now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
     let sizes: BTreeMap<&str, Size> = plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
@@ -571,7 +572,7 @@ fn save_plan(
         file,
         "{}",
         json!({
-            "type": "plan", "time": iso(Utc::now().timestamp_millis()), "searches_like": SEARCHES_LIKE,
+            "type": "plan", "time": iso(Time::now().millis()), "searches_like": SEARCHES_LIKE,
             "unconfirmed": unconfirmed, "limited": limited, "indices": indices
         })
     )?;
@@ -848,7 +849,7 @@ fn report<W>(
         "progress": { "done": results.done.len(), "total": total },
         "results": found,
         "tiers": tiers,
-        "no_data_before": results.no_data_before.map(|time| iso(time.timestamp_millis())),
+        "no_data_before": results.no_data_before.map(|time| iso(time.millis())),
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
@@ -922,7 +923,7 @@ fn without_fields<W>(results: &Results<W>) -> BTreeMap<Group, usize> {
 fn new_search(options: &Options) -> Result<(Scope, Journal)> {
     let path = options.iocs.as_ref().context("no IOC list given")?;
     let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
-    let (start, end) = plan::last_days(options.days.context("no time range given")?, Utc::now());
+    let (start, end) = last_days(options.days.context("no time range given")?, Time::now());
     let scope = Scope {
         target: options.target.clone().context("no target given")?,
         start,
@@ -943,7 +944,7 @@ fn search_again(path: &Path) -> Result<(Scope, Journal)> {
     let (earlier, _) = read_results(path)?;
     let path = path.canonicalize()?;
     let name = path.to_str().context("the path of the results file has characters that can't be saved")?;
-    let scope = earlier.follow(name, Utc::now());
+    let scope = earlier.follow(name, Time::now());
     let journal = Journal::new(&scope);
     Ok((scope, journal))
 }
@@ -971,7 +972,7 @@ fn not_in_text(iocs: &[Ioc]) -> Option<String> {
 
 /// Retention may have deleted the start of the range. Say so, because a search
 /// can't find anything there.
-fn print_data_start(rows: &[Row], start: DateTime<Utc>) {
+fn print_data_start(rows: &[Row], start: Time) {
     if rows.is_empty() {
         println!("\nNO DATA in this range: the search cannot say anything about it.");
     } else if let Some(first) = no_data_before(rows, start) {
@@ -984,8 +985,8 @@ fn print_data_start(rows: &[Row], start: DateTime<Utc>) {
 }
 
 /// When the data starts, if that is well after the start of the range
-pub fn no_data_before(rows: &[Row], start: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    rows.iter().map(|row| row.first).min().filter(|first| *first - start > TimeDelta::days(1))
+pub fn no_data_before(rows: &[Row], start: Time) -> Option<Time> {
+    rows.iter().map(|row| row.first).min().filter(|first| *first > start.plus_days(1))
 }
 
 /// Some tiers are slow and heavy to search, so the analyst chooses. False means
@@ -1124,7 +1125,7 @@ impl<'a, W: Write> Search<'a, W> {
             return;
         };
         let mut published = self.published.lock().expect("a report panicked");
-        if !must && published.is_some_and(|(when, took)| took > QUICK && when.elapsed() < took * PUBLISH_SHARE) {
+        if !must && published.is_some_and(|(when, took)| when.elapsed() < PUBLISH_EVERY.max(took * PUBLISH_SHARE)) {
             self.unshared.store(true, Ordering::Relaxed);
             return;
         }
@@ -1396,7 +1397,10 @@ impl<'a, W: Write> Search<'a, W> {
     fn finish_index(&self, index: &str) {
         let mut results = self.results.lock().expect("a search panicked");
         results.done.insert(original_name(index).to_string());
-        eprintln!("[{}/{}] {index}", results.done.len(), self.total);
+        if self.progress.is_none() {
+            // On a server, millions of these would fill its log
+            eprintln!("[{}/{}] {index}", results.done.len(), self.total);
+        }
         self.publish(&results, false);
     }
 
@@ -1795,7 +1799,7 @@ impl<'a, W: Write> Search<'a, W> {
             results.late_events.push_str(&events);
             return Ok(());
         }
-        let summary_is_empty = summary.is_empty();
+        let found_some = !summary.is_empty();
         let groups = groups_of(piece.batch.iter().map(|(i, _)| &self.iocs[*i]));
         let record = json!({
             "type": "searched", "index": original_name(&piece.index), "batch": piece.batch_number,
@@ -1804,8 +1808,8 @@ impl<'a, W: Write> Search<'a, W> {
         });
         events.push_str(&format!("{record}\n"));
         results.out.write_all(events.as_bytes()).context("could not save results")?;
-        if !summary_is_empty {
-            self.publish(&results, true);
+        if found_some {
+            self.publish(&results, false);
         }
         Ok(())
     }
@@ -2120,7 +2124,7 @@ pub fn whole_query(scope: &Scope, survey: &Value) -> Value {
             Some((i, ioc.query(fields)?))
         })
         .collect();
-    let slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() };
+    let slice = Slice { from: scope.start.millis(), to: scope.end.millis() };
     json!({
         "size": 100, "track_total_hits": true, "sort": [{ "@timestamp": "desc" }],
         "query": any_ioc(&in_scope(slice, &scope.filters), &batch)
@@ -2152,7 +2156,7 @@ fn events_of(range: &[Value], query: &Value, size: u64) -> Value {
 /// The time this index covers. The plan's times are whole milliseconds, so
 /// adding one keeps the last event.
 fn whole(row: &Row) -> Slice {
-    Slice { from: row.first.timestamp_millis(), to: row.last.timestamp_millis() + 1 }
+    Slice { from: row.first.millis(), to: row.last.millis() + 1 }
 }
 
 /// What an index was called before ILM moved it. ILM adds a prefix when it
@@ -2178,7 +2182,7 @@ fn may_have_moved(error: &anyhow::Error) -> bool {
 }
 
 fn show(millis: i64) -> String {
-    DateTime::from_timestamp_millis(millis).map_or("?".into(), plan::show)
+    Time::from_millis(millis).map_or("?".into(), plan::show)
 }
 
 fn groups_of<'a>(iocs: impl IntoIterator<Item = &'a Ioc>) -> Vec<Group> {
@@ -2359,7 +2363,7 @@ mod tests {
     }
 
     fn row(name: &str) -> Row {
-        let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let time = |ms| Time::from_millis(ms).unwrap();
         Row {
             name: name.into(),
             requested: "hot".into(),
@@ -2424,8 +2428,8 @@ mod tests {
     fn scope(iocs: &[Ioc]) -> Scope {
         Scope {
             target: "logs".into(),
-            start: DateTime::from_timestamp_millis(0).unwrap(),
-            end: DateTime::from_timestamp_millis(4 * HOUR).unwrap(),
+            start: Time::from_millis(0).unwrap(),
+            end: Time::from_millis(4 * HOUR).unwrap(),
             iocs: iocs.to_vec(),
             rules: Rules::default(),
             filters: Vec::new(),
@@ -3019,8 +3023,8 @@ mod tests {
         let mut search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
         let progress = Progress::default();
         search.progress = Some(progress.clone());
-        // The last report was slow to make and only just shared
-        *search.published.lock().unwrap() = Some((Instant::now(), Duration::from_millis(10)));
+        // The last report was quick to make, but only just shared
+        *search.published.lock().unwrap() = Some((Instant::now(), Duration::ZERO));
         search.publish(&search.results.lock().unwrap(), false);
         assert!(progress.lock().unwrap().is_null());
 

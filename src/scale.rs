@@ -11,7 +11,7 @@ use crate::journal::{Journal, Scope};
 use crate::plan::{self, Limits};
 use crate::search::{self, Ready, Tiers};
 use crate::sim::{self, DAY, HOUR, Hit, Index, Move, Trouble, World};
-use chrono::{DateTime, Utc};
+use crate::time::Time;
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ fn hundred() -> Vec<Ioc> {
 
 impl Case {
     fn new(name: &str, iocs: Vec<Ioc>, days: i64) -> Self {
-        let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let time = |ms| Time::from_millis(ms).unwrap();
         let path = std::env::temp_dir().join(format!("lauger-scale-{}-{name}.ndjson", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let scope = Scope {
@@ -78,7 +78,7 @@ impl Case {
 
     /// The same search again, up to a later time
     fn follow(&self, name: &str, end: i64) -> Self {
-        let end = DateTime::from_timestamp_millis(end).unwrap();
+        let end = Time::from_millis(end).unwrap();
         let scope = self.scope.follow("20260101T000000000Z", end);
         let mut case = Self::new(name, Vec::new(), 1);
         (case.scope, case.earlier) = (scope, Some(self.path.clone()));
@@ -102,7 +102,7 @@ impl Case {
     }
 
     fn check(&self, world: &World, report: &Value, all: &[Index]) {
-        let (start, end) = (self.scope.start.timestamp_millis(), self.scope.end.timestamp_millis());
+        let (start, end) = (self.scope.start.millis(), self.scope.end.millis());
         let wrong = world.false_claims(report, all, &self.scope.iocs, start, end);
         assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
         // The metrics must not claim more either, however often it was resumed
@@ -117,7 +117,7 @@ impl Case {
     /// What `history` reads from the results file must not claim more either, even if
     /// the file had been cut off anywhere.
     fn check_history(&self, world: &World, report: &Value, all: &[Index]) {
-        let (start, end) = (self.scope.start.timestamp_millis(), self.scope.end.timestamp_millis());
+        let (start, end) = (self.scope.start.millis(), self.scope.end.millis());
         let groups = history::groups(&self.scope);
         let file = std::fs::read(&self.path).unwrap();
         let by_name: HashMap<&str, &Index> = all.iter().map(|index| (index.original.as_str(), index)).collect();
@@ -620,9 +620,7 @@ async fn searching_again_fills_the_gaps() {
     let records: Vec<Value> = records.filter(|r| r["type"] == "searched" && r["index"] == *name).collect();
     let (old, new): (Vec<_>, Vec<_>) = records.iter().partition(|record| record["partly_reused"].is_string());
     assert!(!old.is_empty() && !new.is_empty());
-    let time = |record: &Value, end: &str| {
-        DateTime::parse_from_rfc3339(record[end].as_str().unwrap()).unwrap().timestamp_millis()
-    };
+    let time = |record: &Value, end: &str| Time::parse(record[end].as_str().unwrap()).unwrap().millis();
     assert!(new.iter().all(|record| time(record, "to") < start + HOUR), "{new:?}");
     assert!(world.frozen_searches <= 4, "one slice, and what it takes to get its event");
 }
@@ -716,7 +714,7 @@ async fn several(seed: u64) -> [usize; 3] {
         let own = iocs.iter().enumerate().filter(|(i, _)| n == 0 && i % 5 != 0 || n > 0 && i % 7 < some);
         let mut case = Case::new(&format!("several{seed}-{n}"), own.map(|(_, ioc)| ioc.clone()).collect(), from);
         let hour = (random.below(3) * random.below(24)) as i64 * HOUR / 2;
-        case.scope.end = DateTime::from_timestamp_millis(END - 1 - to * DAY - if to > 0 { hour } else { 0 }).unwrap();
+        case.scope.end = Time::from_millis(END - 1 - to * DAY - if to > 0 { hour } else { 0 }).unwrap();
         case.scope.target = [".ds-logs-*", ".ds-logs-source000*"][if n < 3 { 0 } else { random.below(2) }].into();
         let exclude: &[&str] = if random.below(5) == 0 { &["frozen"] } else { &[] };
         sim.lock().unwrap().search = n;
@@ -791,7 +789,7 @@ async fn quick_searches_do_not_wait_for_frozen_ones() {
         let elastic = elastic.share();
         others.push(tokio::spawn(async move {
             let mut case = Case::new(&format!("frozen{n}"), hundred(), 90);
-            case.scope.end = DateTime::from_timestamp_millis(END - 31 * DAY).unwrap();
+            case.scope.end = Time::from_millis(END - 31 * DAY).unwrap();
             case.search(&elastic, &[]).await
         }));
     }
@@ -839,7 +837,7 @@ async fn noisy_iocs_are_cut_to_fit_in_memory() {
 async fn big_cluster_server() {
     // LAUGER_STREAMS=3 makes a small one, as the browser test does
     let streams = std::env::var("LAUGER_STREAMS").map_or(200, |text| text.parse().unwrap());
-    let mut indices = sim::big_cluster(streams, 90, Utc::now().timestamp_millis());
+    let mut indices = sim::big_cluster(streams, 90, Time::now().millis());
     for (n, index) in indices.iter_mut().enumerate() {
         // Products that name their fields in their own way
         let (field, fields) = match n / 90 % 5 {
@@ -866,4 +864,100 @@ async fn big_cluster_server() {
     let (_sim, elastic) = sim::start(World { indices, frozen_delay, forget: true, ..Default::default() }).await;
     println!("{}", elastic.url);
     std::future::pending::<()>().await;
+}
+
+/// Not a test: the cluster for `lab/load.py`, which runs a real server against it. It
+/// counts requests, breaks when told, and checks results files against what it knows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn load_server() {
+    let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |text| text.parse().unwrap());
+    let end = Time::now().millis();
+    let mut indices = sim::big_cluster(number("LAUGER_STREAMS", 200), 90, end);
+    let mut random = Random(7);
+    for (n, index) in indices.iter_mut().enumerate() {
+        match n / 90 % 4 {
+            1 => index.fields = vec!["dst_ip:keyword", "url.domain", "file.hash.sha256"],
+            2 => index.fields = vec!["peer.ip:ip", "file.hash.sha256"],
+            _ => {}
+        }
+        // One IOC in each index, of a random analyst. load.py makes the same lists.
+        for _ in 0..number("LAUGER_HITS", 1) {
+            let (user, ioc) = (random.below(50), random.below(100));
+            let ioc = match ioc {
+                0..40 => format!("198.18.{user}.{ioc}"),
+                40..80 => format!("*.bad{ioc}.user{user}.example"),
+                _ => format!("{:064x}", user * 1_000 + ioc),
+            };
+            let time = index.first + random.below(DAY as usize) as i64;
+            index.hits.push(Hit { time, ioc, shard: 0, field: None });
+        }
+    }
+    let world = World {
+        indices: indices.clone(),
+        frozen_delay: Duration::from_millis(number("LAUGER_FROZEN_MS", 0) as u64),
+        event_size: 2_000,
+        ..Default::default()
+    };
+    let (sim, elastic) = sim::start(world).await;
+    let control = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let (sim, indices) = (sim.clone(), indices.clone());
+        async move { control(&sim, &indices, uri.path(), &body).to_string() }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("{} http://{}", elastic.url, listener.local_addr().unwrap());
+    axum::serve(listener, control).await.unwrap();
+}
+
+fn control(sim: &sim::Sim, original: &[Index], path: &str, body: &str) -> Value {
+    let mut world = sim.lock().unwrap();
+    let mut random = Random(world.total_requests() as u64);
+    match path {
+        "/stats" => {}
+        "/down" => world.down = true,
+        "/up" => world.down = false,
+        // Some of everything that can go wrong, and ILM moving data
+        "/trouble" => {
+            world.busy_every = 53;
+            for index in &mut world.indices {
+                match random.below(600) {
+                    0 => index.trouble.push(Trouble::Slow(HOUR * 5)),
+                    1 => index.trouble.push(Trouble::Stuck(index.first, index.first + HOUR)),
+                    2 => index.trouble.push(Trouble::BadShard(0, 12)),
+                    3 => index.trouble.push(Trouble::Red),
+                    4 => index.trouble.push(Trouble::Closed),
+                    _ => {}
+                }
+            }
+            let now = world.total_requests();
+            for _ in 0..150 {
+                let index = &world.indices[random.below(original.len())];
+                let next = match index.tier {
+                    "hot" => "warm",
+                    "warm" => "cold",
+                    _ => "frozen",
+                };
+                let step = (now + random.below(100_000), index.original.clone(), Move::Tier(next));
+                world.moves.push(step);
+            }
+        }
+        "/recover" => {
+            world.busy_every = 0;
+            world.indices.iter_mut().for_each(|index| index.trouble.clear());
+        }
+        // The lines of a results file that say what was asked for and found, and by whom
+        "/check" => {
+            let [scope, report, users] = serde_json::from_str::<[Value; 3]>(body).unwrap();
+            let scope = Scope::read(&scope).unwrap();
+            let users = users.as_array().unwrap().iter();
+            let places = users.map(|user| world.users.iter().position(|known| user == known).unwrap());
+            world.only = places.fold(0, |all, place| all | 1 << place);
+            let (start, end) = (scope.start.millis(), scope.end.millis());
+            // Hits as they are now, because some arrived since the server began
+            return json!(world.false_claims(&report, &world.indices, &scope.iocs, start, end));
+        }
+        "/end" => std::process::exit(0),
+        _ => panic!("unknown: {path}"),
+    }
+    json!({ "requests": world.requests, "total": world.total_requests(), "timeouts": world.timeouts, "users": world.users })
 }

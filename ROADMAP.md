@@ -31,9 +31,14 @@ page has. The shared files should only gain a line or two.
 
 ## Known limits
 
-With 30,000 made-up saved searches (964 MB) the server starts in 0.1 seconds and uses 60 MB
-of memory. The first start after an upgrade reads every file, which took a minute. The
-metrics took up to 0.4 seconds, and grow with the number of searches.
+`lab/load.py` has shown this with 18,000 simulated indices, 40 searches at once and 20,000
+saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
+
+- The server starts in 0.1 seconds. The first start after an upgrade reads every file, which
+  took almost 2 minutes.
+- Pages took up to 0.1 seconds while all of them searched.
+- A results file is about 13 MB, because it lists every index. Carrying on adds the list again.
+- Carrying on after a restart plans each search again first: about 2,700 requests for each.
 
 ## The pieces
 

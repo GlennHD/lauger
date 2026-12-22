@@ -11,9 +11,11 @@ use crate::queue::Queue;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -168,7 +170,8 @@ pub struct Covered {
     shard: Option<usize>,
     from: i64,
     to: i64,
-    terms: BTreeSet<Term>,
+    /// Shared, because many searches look for the same
+    terms: Arc<BTreeSet<Term>>,
 }
 
 #[derive(Default)]
@@ -201,6 +204,11 @@ pub struct World {
     pub search: usize,
     /// Ask `was_covered` about these searches only, as bits. 0 means all.
     pub only: usize,
+    /// Everyone who has signed in, if they do. Their place here is the number of their searches.
+    pub users: Vec<String>,
+    pub terms: HashSet<Arc<BTreeSet<Term>>>,
+    /// Refuse everything, as if the cluster were down
+    pub down: bool,
     /// By original index name
     pub covered: HashMap<String, Vec<Covered>>,
     /// Where each index is, by every name that finds it
@@ -221,11 +229,17 @@ pub async fn start(world: World) -> (Sim, Elastic) {
 
 type Answer = (u16, Value);
 
-async fn handle(State(sim): State<Sim>, uri: Uri, body: Bytes) -> (StatusCode, String) {
+async fn handle(State(sim): State<Sim>, uri: Uri, headers: HeaderMap, body: Bytes) -> (StatusCode, String) {
     let (delay, (status, reply)) = {
         let mut world = sim.lock().unwrap();
+        let auth = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()).unwrap_or_default();
+        let user = world.user(auth);
         let frozen_before = world.frozen_searches;
-        let answer = world.answer(uri.path(), uri.query().unwrap_or_default(), &body);
+        let answer = match &user {
+            Some(user) if uri.path().starts_with("/_security/") => security(user, uri.path(), &body),
+            _ if world.down => (503, Value::Null),
+            _ => world.answer(uri.path(), uri.query().unwrap_or_default(), &body),
+        };
         let delay = if world.frozen_searches > frozen_before { world.frozen_delay } else { Duration::ZERO };
         (delay, answer)
     };
@@ -238,6 +252,35 @@ async fn handle(State(sim): State<Sim>, uri: Uri, body: Bytes) -> (StatusCode, S
     (StatusCode::from_u16(status).unwrap(), reply)
 }
 
+/// Someone who signed in, or a script with an API key
+struct User {
+    name: String,
+    is_key: bool,
+}
+
+/// What Elasticsearch says about a user. All of them can read everything, and "admin" is one.
+fn security(User { name, is_key }: &User, path: &str, body: &[u8]) -> Answer {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let reply = match path {
+        "/_security/_authenticate" if *is_key => json!({
+            "username": name, "roles": [], "authentication_type": "api_key", "api_key": { "id": name, "name": name },
+            "authentication_realm": { "name": "_es_api_key" }
+        }),
+        "/_security/_authenticate" => json!({
+            "username": name, "roles": if name == "admin" { vec!["lauger_admin"] } else { vec!["analyst"] },
+            "authentication_type": "realm", "authentication_realm": { "name": "native1" }
+        }),
+        "/_security/user/_has_privileges" => {
+            let names = body["index"][0]["names"].as_array().unwrap().iter();
+            let can: Map<String, Value> =
+                names.map(|name| (name.as_str().unwrap().into(), json!({ "read": true }))).collect();
+            json!({ "index": can })
+        }
+        _ => json!({ "indices": [] }),
+    };
+    (200, reply)
+}
+
 fn error(status: u16, kind: &str, reason: String) -> Answer {
     (status, json!({ "error": { "type": kind, "reason": reason }, "status": status }))
 }
@@ -245,6 +288,18 @@ fn error(status: u16, kind: &str, reason: String) -> Answer {
 impl World {
     pub fn total_requests(&self) -> usize {
         self.requests.values().sum()
+    }
+
+    /// Note whose request this is. None for tests without sign-in.
+    fn user(&mut self, auth: &str) -> Option<User> {
+        let (scheme, secret) = auth.split_once(' ')?;
+        let text = String::from_utf8(BASE64_STANDARD.decode(secret).ok()?).ok()?;
+        let name = text.split_once(':')?.0.to_string();
+        self.search = self.users.iter().position(|user| *user == name).unwrap_or_else(|| {
+            self.users.push(name.clone());
+            self.users.len() - 1
+        });
+        Some(User { name, is_key: scheme == "ApiKey" })
     }
 
     pub fn delete(&mut self, original: &str) {
@@ -533,12 +588,16 @@ impl World {
                         .map(|hit| (name.clone(), hit.clone())),
                 );
                 if !broken && !timed_out && !self.forget {
+                    if !self.terms.contains(&iocs) {
+                        self.terms.insert(Arc::new(iocs.clone()));
+                    }
+                    let terms = self.terms.get(&iocs).unwrap().clone();
                     self.covered.entry(index.original.clone()).or_default().push(Covered {
                         search: self.search,
                         shard,
                         from,
                         to,
-                        terms: iocs.clone(),
+                        terms,
                     });
                 }
             }
@@ -611,8 +670,8 @@ impl World {
                 .into_iter()
                 .flatten()
                 .filter(|part| part.shard.is_none_or(|n| n == shard))
-                .filter(|part| part.terms.contains(&term))
                 .filter(|part| self.only == 0 || self.only >> part.search & 1 == 1)
+                .filter(|part| part.terms.contains(&term)) // the slowest, so it goes last
                 .map(|part| (part.from, part.to))
                 .collect();
             parts.sort();

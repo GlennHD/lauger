@@ -2,9 +2,9 @@
 
 use crate::request::{self, Slice, is_timeout};
 use crate::reuse::Version;
+use crate::time::{Time, last_days};
 use crate::{Elastic, is_busy, is_one_index};
 use anyhow::{Context, Error, Result, bail, ensure};
-use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,8 +21,8 @@ pub struct Row {
     pub name: String,
     pub requested: String,
     pub actual: String,
-    pub first: DateTime<Utc>,
-    pub last: DateTime<Utc>,
+    pub first: Time,
+    pub last: Time,
     pub events: u64,
     pub shards: usize,
     /// Size of the primary shards, including data kept only in a snapshot
@@ -109,16 +109,9 @@ pub struct Failed {
     pub timed_out: bool,
 }
 
-/// The range of "last N days". It starts at midnight UTC, so that searches made on the
-/// same day start at the same moment and add up in an investigation.
-pub fn last_days(days: i64, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    let start = (now - TimeDelta::days(days)).date_naive().and_time(NaiveTime::MIN).and_utc();
-    (start, now)
-}
-
 pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) -> Result<()> {
     // Fixed once, so a retry covers exactly the same range
-    let (start, end) = last_days(days, Utc::now());
+    let (start, end) = last_days(days, Time::now());
 
     check_patterns(elastic, target, limits).await?;
     let plan = fetch(elastic, target, start, end, limits).await?;
@@ -194,14 +187,8 @@ pub async fn check_patterns(elastic: &Elastic, target: &str, limits: &Limits) ->
 /// index at any moment, so list them again after each round and look up
 /// whatever is new, until the list and the answers match. A large cluster
 /// always has a few broken indices, so those are set apart, not a reason to stop.
-pub async fn fetch(
-    elastic: &Elastic,
-    target: &str,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    limits: &Limits,
-) -> Result<Plan> {
-    let whole = Slice { from: start.timestamp_millis(), to: end.timestamp_millis() + 1 };
+pub async fn fetch(elastic: &Elastic, target: &str, start: Time, end: Time, limits: &Limits) -> Result<Plan> {
+    let whole = Slice { from: start.millis(), to: end.millis() + 1 };
     let mut plan = Plan::default();
     let mut failures: HashMap<String, (u32, Error)> = HashMap::new();
 
@@ -481,12 +468,12 @@ fn node_tier(roles: &[&str]) -> String {
     }
 }
 
-fn date(millis: i64) -> Result<DateTime<Utc>> {
-    DateTime::from_timestamp_millis(millis).context("an @timestamp is out of range")
+fn date(millis: i64) -> Result<Time> {
+    Time::from_millis(millis).context("an @timestamp is out of range")
 }
 
-pub fn show(time: DateTime<Utc>) -> String {
-    time.format("%Y-%m-%d %H:%MZ").to_string()
+pub fn show(time: Time) -> String {
+    time.format("%Y-%m-%d %H:%MZ")
 }
 
 /// Sums for one tier, or for all of them.
@@ -602,19 +589,6 @@ mod tests {
 
     const DAY: &str = "lauger-fakedata-2026.07.01";
 
-    #[test]
-    fn last_days_start_at_midnight() {
-        let range = |now: &str| last_days(180, now.parse().unwrap());
-        let (start, end) = range("2026-12-22T10:44:54.123Z");
-        assert_eq!(
-            (start.to_rfc3339(), end.to_rfc3339()),
-            ("2026-06-25T00:00:00+00:00".into(), "2026-12-22T10:44:54.123+00:00".into())
-        );
-        assert_eq!(range("2026-12-22T00:00:00Z").0, start);
-        assert_eq!(range("2026-12-22T23:59:59.999Z").0, start);
-        assert_ne!(range("2026-12-23T00:00:00Z").0, start);
-    }
-
     fn settings(names: &[&str], tier: &str) -> Value {
         let index = json!({ "settings": {
             "index.number_of_shards": "1",
@@ -716,9 +690,9 @@ mod tests {
     }
 
     async fn plan(elastic: &Elastic) -> Result<Plan> {
-        let end = DateTime::from_timestamp_millis(4 * 3_600_000).unwrap();
+        let end = Time::from_millis(4 * 3_600_000).unwrap();
         let limits = Limits { parallel: 2, frozen: 1, timeout: 60 };
-        fetch(elastic, "logs", end - TimeDelta::hours(4), end, &limits).await
+        fetch(elastic, "logs", Time::from_millis(0).unwrap(), end, &limits).await
     }
 
     #[tokio::test]
@@ -734,7 +708,7 @@ mod tests {
                 (row.name.as_str(), row.actual.as_str(), row.requested.as_str()),
                 (name.as_str(), tier, "warm,hot")
             );
-            assert_eq!((row.events, row.bytes, row.first.timestamp_millis()), (200, 2048, FIRST));
+            assert_eq!((row.events, row.bytes, row.first.millis()), (200, 2048, FIRST));
         }
     }
 

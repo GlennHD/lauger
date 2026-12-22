@@ -6,7 +6,9 @@
 //! Whatever an older file doesn't say is left out, never guessed.
 
 use crate::plan::Row;
-use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime};
+use crate::time::Time;
+use jiff::ToSpan;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -137,7 +139,7 @@ pub fn checked(report: &Value) -> Vec<bool> {
 
 /// A search that has ended, or an earlier run of one that is running again
 pub struct Past<'a> {
-    pub created: Option<NaiveDate>,
+    pub created: Option<Date>,
     pub owner: Option<&'a str>,
     pub filtered: bool,
     /// The "work" part of its report. Null in older files.
@@ -152,12 +154,15 @@ pub struct Past<'a> {
 
 /// Names of results files hold the time the search was made, such as
 /// "20261222T031500123Z".
-pub fn created(id: &str) -> Option<NaiveDateTime> {
+pub fn created(id: &str) -> Option<Time> {
     let is_time = |text: &&[u8]| {
         text.iter().enumerate().all(|(i, byte)| if i == 8 { *byte == b'T' } else { byte.is_ascii_digit() })
     };
     let time = id.as_bytes().windows(15).find(is_time)?;
-    NaiveDateTime::parse_from_str(std::str::from_utf8(time).ok()?, "%Y%m%dT%H%M%S").ok()
+    let part = |range: std::ops::Range<usize>| std::str::from_utf8(&time[range]).unwrap_or_default();
+    let [year, month, day] = [part(0..4), part(4..6), part(6..8)];
+    let [hour, minute, second] = [part(9..11), part(11..13), part(13..15)];
+    Time::parse(&format!("{year}-{month}-{day}T{hour}:{minute}:{second}Z")).ok()
 }
 
 /// One bar in the charts
@@ -170,8 +175,8 @@ struct Step {
 }
 
 pub struct Totals {
-    today: NaiveDate,
-    first: Option<NaiveDate>,
+    today: Date,
+    first: Option<Date>,
     searches: u64,
     analysts: HashSet<String>,
     iocs: u64,
@@ -185,7 +190,7 @@ pub struct Totals {
     matching_events: u64,
     matching_searches: u64,
     hidden: u64,
-    days: BTreeMap<NaiveDate, Step>,
+    days: BTreeMap<Date, Step>,
 }
 
 /// IOCs that several searches had in common count once here
@@ -197,10 +202,10 @@ pub struct Different {
 
 impl Totals {
     /// For the last so many days, or for all time
-    pub fn new(today: NaiveDate, days: Option<u32>) -> Self {
+    pub fn new(today: Date, days: Option<u32>) -> Self {
         Self {
             today,
-            first: days.map(|days| today - Days::new(u64::from(days.max(1)) - 1)),
+            first: days.map(|days| today.saturating_sub((i64::from(days.max(1)) - 1).days())),
             searches: 0,
             analysts: HashSet::new(),
             iocs: 0,
@@ -218,7 +223,7 @@ impl Totals {
     }
 
     /// The first day that counts, if not all do
-    pub fn first(&self) -> Option<NaiveDate> {
+    pub fn first(&self) -> Option<Date> {
         self.first
     }
 
@@ -301,24 +306,24 @@ impl Totals {
         let Some(first) = self.first.or(self.days.keys().next().copied()) else {
             return ("day", Vec::new());
         };
-        let unit = match (self.today - first).num_days() {
+        let unit = match (self.today - first).get_days() {
             ..=31 => "day",
             32..=370 => "week",
             _ => "month",
         };
-        let start = |day: NaiveDate| match unit {
+        let start = |day: Date| match unit {
             "day" => day,
-            "week" => day - Days::new(day.weekday().num_days_from_monday().into()),
-            _ => day.with_day(1).unwrap_or(day),
+            "week" => day.saturating_sub(i64::from(day.weekday().to_monday_zero_offset()).days()),
+            _ => day.first_of_month(),
         };
-        let mut steps: BTreeMap<NaiveDate, Step> = BTreeMap::new();
+        let mut steps: BTreeMap<Date, Step> = BTreeMap::new();
         let mut next = start(first);
         while next <= self.today {
             steps.insert(next, Step::default());
             next = match unit {
-                "day" => next + Days::new(1),
-                "week" => next + Days::new(7),
-                _ => next + Months::new(1),
+                "day" => next.saturating_add(1.day()),
+                "week" => next.saturating_add(7.days()),
+                _ => next.saturating_add(1.month()),
             };
         }
         for (day, from) in std::mem::take(&mut self.days) {
@@ -328,7 +333,7 @@ impl Totals {
             step.iocs += from.iocs;
             step.queries_avoided += from.queries_avoided;
         }
-        let record = |(from, step): (NaiveDate, Step)| {
+        let record = |(from, step): (Date, Step)| {
             let mut record = json!(step);
             record["from"] = json!(from.to_string());
             record
@@ -362,7 +367,7 @@ mod tests {
         Size { tier: "hot".into(), events, bytes: Some(events * 10) }
     }
 
-    fn date(text: &str) -> NaiveDate {
+    fn date(text: &str) -> Date {
         text.parse().unwrap()
     }
 
@@ -409,8 +414,8 @@ mod tests {
 
     #[test]
     fn dates_come_from_file_names() {
-        assert_eq!(created("20261222T031500123Z"), date("2026-12-22").and_hms_opt(3, 15, 0));
-        assert_eq!(created("lauger-search-20261222T031500Z"), date("2026-12-22").and_hms_opt(3, 15, 0));
+        assert_eq!(created("20261222T031500123Z"), Time::parse("2026-12-22T03:15:00Z").ok());
+        assert_eq!(created("lauger-search-20261222T031500Z"), Time::parse("2026-12-22T03:15:00Z").ok());
         for other in ["", "results", "20261399T031500Z", "2026-12-22T03:15"] {
             assert_eq!(created(other), None, "{other}");
         }

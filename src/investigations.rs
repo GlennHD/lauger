@@ -17,6 +17,7 @@ use crate::history::{self, Live};
 use crate::ioc::{self, Kind};
 use crate::journal::iso;
 use crate::report;
+use crate::time::Time;
 use anyhow::Result;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, State as Shared};
@@ -24,7 +25,6 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
 use serde::Deserialize;
@@ -149,7 +149,7 @@ fn tags(tags: &[String]) -> Reply<BTreeSet<String>> {
 // Reading
 
 fn now() -> i64 {
-    Utc::now().timestamp_millis()
+    Time::now().millis()
 }
 
 fn person(id: &str) -> Value {

@@ -54,6 +54,12 @@ so encrypt the disk.
 
 Only one server can use a data folder. Never run two copies, or let something start a second one.
 
+Plan for how many indices people search at once. In a test with 18,000 indices:
+
+- Each running search took up to 90 MB of memory, so 40 at once needed 3.7 GB.
+- Each search left a file of about 13 MB, because it lists every index and how it was searched. 10,000 such searches
+  take 130 GB. [Expiry](#expiry) only removes the events in them. A search over 100 indices takes about 0.1 MB.
+
 ### As a Linux service
 
 Build the program as in the [README](../README.md#1-build-it), on this server or on a machine with the same Linux

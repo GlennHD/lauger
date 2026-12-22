@@ -14,12 +14,12 @@ use crate::audit::{Action, Outcome};
 use crate::auth::{Caller, is_this_computer};
 use crate::journal::iso;
 use crate::store;
+use crate::time::Time;
 use anyhow::{Result, anyhow};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State as Shared};
 use axum::http::{HeaderMap, StatusCode, header};
-use chrono::Utc;
 use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -101,7 +101,7 @@ impl Webhook {
             Err(_) => Err((true, "the connection to the site broke off".into())),
         };
         let problem = result.as_ref().err().map(|(_, problem)| problem.clone());
-        let now = iso(Utc::now().timestamp_millis());
+        let now = iso(Time::now().millis());
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, problem));
         result
     }
@@ -236,7 +236,7 @@ pub async fn change(
                 let error = format!("not saved, because a test message did not get there: {problem}");
                 return Err(failure(StatusCode::BAD_GATEWAY, error));
             }
-            let time = iso(Utc::now().timestamp_millis());
+            let time = iso(Time::now().millis());
             Some(Setting { address, lauger: lauger.into(), by: caller.name.clone(), time })
         }
     };

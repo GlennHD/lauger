@@ -5,8 +5,8 @@
 //! cut off has none, and can't be mistaken for a complete one.
 
 use crate::store::{self, DATABASE, LOCK, RESTORING};
+use crate::time::Time;
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -60,7 +60,7 @@ fn copy_all(dir: &Path, to: &Path) -> Result<Backup> {
     }
     check_empty(to)?;
 
-    let made = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let made = Time::now().format("%Y-%m-%dT%H:%M:%SZ");
     let mut files = Vec::new();
     // The database goes first. It can then only be older than the results files, as
     // if the server had stopped between the two.

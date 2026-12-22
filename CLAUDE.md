@@ -200,6 +200,14 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   no_false_claims` tries more random failures. `cargo test big_cluster_server -- --ignored
   --nocapture` serves a simulated cluster of 18,000 indices to try lauger on.
 
+- `lab/load.py` runs a real server for 40 analysts and 4 scripts on 18,000 simulated indices,
+  with old searches, expiry, restarts and outages, and shows how long each page took. It
+  takes a while, so run it after changing what the server does for many searches at once.
+- While `Server::searches` or the database is held, everyone waits. Read files and do
+  other slow work before taking them, and look up one search by its index.
+- Times are a `Time` (`src/time.rs`), in whole milliseconds. jiff's own `Timestamp` ends a day
+  before the year 9999 does, which is often used for "never".
+
 - `lab/` is a throwaway Elasticsearch with real hot, warm, cold and frozen nodes, and
   Keycloak. Anything in it may be changed. `lab/check.py` compares lauger with what
   was planted, and `lab/schemas.py` does the same for many ways to map the same fields,

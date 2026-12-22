@@ -11,12 +11,12 @@ use crate::auth::Caller;
 use crate::ioc::{self, Ioc, Kind, Row};
 use crate::journal::iso;
 use crate::store::Store;
+use crate::time::Time;
 use anyhow::Result;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State as Shared};
 use axum::http::StatusCode;
-use chrono::Utc;
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -221,7 +221,7 @@ pub async fn add(
     let Json(New { value, what }) = body?;
     let (value, _) = Meaning::read(&value).map_err(bad)?;
     let what = check_reason(&what)?;
-    let entry = CommonValue { value, what, by: caller.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
+    let entry = CommonValue { value, what, by: caller.name.clone(), time: Some(iso(Time::now().millis())) };
     let list = all(&server.store).map_err(broken)?;
     if list.len() >= MOST && list.iter().all(|old| old.value != entry.value) {
         return Err(bad(format!("the list can hold {MOST} values: remove one first")));

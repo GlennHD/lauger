@@ -20,8 +20,8 @@ use crate::request::Slice;
 use crate::reuse::{SEARCHES_LIKE, missed_by};
 use crate::search::{Why, original_name};
 use crate::store::Store;
+use crate::time::Time;
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveTime};
 use ipnet::IpNet;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Deserialize;
@@ -167,9 +167,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
                 let names = record["limited"].as_array().into_iter().flatten();
                 limited.extend(names.filter_map(|name| name.as_str().map(String::from)));
                 for index in record["indices"].as_array().context("no indices")? {
-                    let time = |field: &str| {
-                        Some(DateTime::parse_from_rfc3339(index[field].as_str()?).ok()?.timestamp_millis())
-                    };
+                    let time = |field: &str| Some(Time::parse(index[field].as_str()?).ok()?.millis());
                     let slice = Slice { from: time("from").context("no start")?, to: time("to").context("no end")? };
                     let name = index["index"].as_str().context("no index")?;
                     // A later plan can know of events that came after it was searched
@@ -323,7 +321,7 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
     let Past { scope, report, .. } = past;
     let data = Data::of(report);
     let sources = if data.names.is_empty() { None } else { Some(sources_number(db, &serde_json::to_string(&data)?)?) };
-    let created = metrics::created(id).map_or(0, |time| time.and_utc().timestamp_millis());
+    let created = metrics::created(id).map_or(0, Time::millis);
     let before: Option<(i64, Vec<u8>)> = db
         .prepare_cached("SELECT number, asked FROM past_search WHERE id = ?1")?
         .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -379,8 +377,8 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
                 created,
                 scope.owner,
                 scope.target,
-                scope.start.timestamp_millis(),
-                scope.end.timestamp_millis(),
+                scope.start.millis(),
+                scope.end.millis(),
                 serde_json::to_string(&scope.filters)?,
                 serde_json::to_string(&scope.rules)?,
                 scope.search_message,
@@ -1109,7 +1107,7 @@ pub fn owners(store: &Store) -> Result<BTreeSet<String>> {
 // Totals for the metrics
 
 fn first_moment(totals: &metrics::Totals) -> i64 {
-    totals.first().map_or(i64::MIN, |day| day.and_time(NaiveTime::MIN).and_utc().timestamp_millis())
+    totals.first().map_or(i64::MIN, crate::time::start_of)
 }
 
 /// The data of the searches that `add_up` will add, except where the analyst needs no check
@@ -1152,7 +1150,7 @@ pub fn add_up(
             let work: Value = serde_json::from_str(&row.get::<_, String>("work")?)?;
             let count = |name: &str| row.get::<_, Option<i64>>(name).map(|count| count.unwrap_or(0) as u64);
             totals.add(metrics::Past {
-                created: DateTime::from_timestamp_millis(created).filter(|_| created > 0).map(|time| time.date_naive()),
+                created: Time::from_millis(created).filter(|_| created > 0).map(|time| time.date()),
                 owner: owner.as_deref(),
                 filtered: row.get("filtered")?,
                 work: &work,
@@ -1192,7 +1190,7 @@ mod tests {
     /// The results file of a finished search. Each index is searched, unmapped or
     /// missed for everything.
     fn file(iocs: &str, owner: Option<&str>, indices: &[(&str, Status)], matched: &[&str]) -> String {
-        let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let time = |ms| Time::from_millis(ms).unwrap();
         let scope = Scope {
             target: "logs-*".into(),
             start: time(0),
@@ -1472,7 +1470,7 @@ mod tests {
         }
 
         // Without sign-in only searches without an owner can be read here
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        let today = jiff::civil::date(2026, 1, 7);
         for days in [None, Some(3)] {
             let (mut expected, mut iocs, mut matched) =
                 (metrics::Totals::new(today, days), HashSet::new(), HashSet::new());

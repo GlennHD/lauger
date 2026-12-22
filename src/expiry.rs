@@ -25,6 +25,7 @@ use crate::auth::{Analyst, Caller};
 use crate::history::Sources;
 use crate::journal::{Scope, iso, millis};
 use crate::reuse::is_event;
+use crate::time::Time;
 use crate::{metrics, store};
 use anyhow::{Context, Result};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -32,7 +33,6 @@ use axum::extract::{Extension, Path as UrlPath, Query, State as Shared};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,7 +41,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// From setting a limit to the first removal, so that analysts can keep what they need
@@ -87,10 +87,10 @@ impl Runs {
     /// `name` is the id of the search, or the path of its file.
     pub fn new(name: &str, path: &Path) -> Result<Self> {
         // Files from before runs were dated only have the time in their name
-        let created = metrics::created(name).map(|time| time.and_utc().timestamp_millis());
+        let created = metrics::created(name).map(Time::millis);
         Ok(Self(match created {
             Some(created) => created,
-            None => DateTime::<Utc>::from(path.metadata()?.modified()?).timestamp_millis(),
+            None => Time::from(path.metadata()?.modified()?).millis(),
         }))
     }
 
@@ -108,7 +108,7 @@ impl Runs {
         // Set if they were copied from another search
         let copied = || {
             let search = record["reused"].as_str().or(record["partly_reused"].as_str())?;
-            Some(metrics::created(search)?.and_utc().timestamp_millis())
+            Some(metrics::created(search)?.millis())
         };
         millis(&record["read"]).ok().or_else(copied).unwrap_or(self.0)
     }
@@ -126,7 +126,12 @@ struct Block {
 }
 
 /// Go through a results file, block by block.
-fn blocks(name: &str, path: &Path, mut each: impl FnMut(Block) -> Result<()>) -> Result<()> {
+fn blocks(
+    name: &str,
+    path: &Path,
+    parse: impl Fn(&[u8]) -> serde_json::Result<Value>,
+    mut each: impl FnMut(Block) -> Result<()>,
+) -> Result<()> {
     let mut runs = Runs::new(name, path)?;
     let mut file = BufReader::new(File::open(path)?);
     let (mut events, mut count) = (Vec::new(), 0);
@@ -141,7 +146,7 @@ fn blocks(name: &str, path: &Path, mut each: impl FnMut(Block) -> Result<()>) ->
             }
             return Ok(());
         };
-        let record = if is_event(text) { None } else { Some(serde_json::from_slice::<Value>(text)?) };
+        let record = if is_event(text) { None } else { Some(parse(text)?) };
         let Some(record) = record.filter(|record| record["type"] != "event") else {
             events.extend(line);
             count += 1;
@@ -152,6 +157,21 @@ fn blocks(name: &str, path: &Path, mut each: impl FnMut(Block) -> Result<()>) ->
         let events = std::mem::take(&mut events);
         each(Block { read, events, count: std::mem::take(&mut count), record: Some((line, record)) })?;
     }
+}
+
+/// What `Runs` and `blocks` need of a record
+#[derive(Serialize, Deserialize)]
+struct Dated {
+    #[serde(default)]
+    r#type: Value,
+    #[serde(default)]
+    time: Value,
+    #[serde(default)]
+    read: Value,
+    #[serde(default)]
+    reused: Value,
+    #[serde(default)]
+    partly_reused: Value,
 }
 
 /// The saved events that were read at the same time. There can be none.
@@ -165,7 +185,9 @@ pub struct Run {
 /// What a results file holds, oldest first. Empty if nothing was searched.
 pub fn runs(name: &str, path: &Path) -> Result<Vec<Run>> {
     let mut all: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
-    blocks(name, path, |block| {
+    // With all of its indices, a "plan" record can take megabytes. This leaves them out.
+    let parse = |text: &[u8]| Ok(json!(serde_json::from_slice::<Dated>(text)?));
+    blocks(name, path, parse, |block| {
         let searched = block.record.as_ref().is_some_and(|(_, record)| record["type"] == "searched");
         if searched || !block.events.is_empty() {
             let run = all.entry(block.read).or_default();
@@ -194,60 +216,65 @@ fn copy_without(name: &str, path: &Path, upto: i64, now: i64, out: &mut impl Wri
     let mut removed = vec![0; scope.iocs.len()];
     let mut results = 0;
     let mut any = false;
-    blocks(name, path, |Block { read, events, record, .. }| {
-        let expired = read <= upto && !events.is_empty();
-        any |= expired;
-        if !expired {
-            out.write_all(&events)?;
-        }
-        let Some((mut line, mut record)) = record else {
-            return Ok(());
-        };
-        let mut changed = false;
-        match record["type"].as_str() {
-            Some("searched") if expired => {
-                for found in record["matches"].as_array_mut().context("no matches")? {
-                    let saved = found["events_saved"].as_u64().context("a number is missing")?;
-                    let ioc = found["ioc"].as_u64().context("no IOC")? as usize;
-                    *removed.get_mut(ioc).context("unknown IOC")? += saved;
-                    count_removed(found, saved);
+    blocks(
+        name,
+        path,
+        |text| serde_json::from_slice(text),
+        |Block { read, events, record, .. }| {
+            let expired = read <= upto && !events.is_empty();
+            any |= expired;
+            if !expired {
+                out.write_all(&events)?;
+            }
+            let Some((mut line, mut record)) = record else {
+                return Ok(());
+            };
+            let mut changed = false;
+            match record["type"].as_str() {
+                Some("searched") if expired => {
+                    for found in record["matches"].as_array_mut().context("no matches")? {
+                        let saved = found["events_saved"].as_u64().context("a number is missing")?;
+                        let ioc = found["ioc"].as_u64().context("no IOC")? as usize;
+                        *removed.get_mut(ioc).context("unknown IOC")? += saved;
+                        count_removed(found, saved);
+                    }
+                    record["events_removed_at"] = json!(iso(now));
+                    changed = true;
                 }
-                record["events_removed_at"] = json!(iso(now));
-                changed = true;
-            }
-            // Events from requests that timed out are at the end, without a record that
-            // counts them
-            _ if expired => {
-                for line in events.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
-                    let event: Value = serde_json::from_slice(line)?;
-                    let ioc =
-                        (event["ioc"].as_str().unwrap_or_default(), event["ioc_type"].as_str().unwrap_or_default());
-                    removed[*place.get(&ioc).context("an event of an unknown IOC")?] += 1;
+                // Events from requests that timed out are at the end, without a record that
+                // counts them
+                _ if expired => {
+                    for line in events.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+                        let event: Value = serde_json::from_slice(line)?;
+                        let ioc =
+                            (event["ioc"].as_str().unwrap_or_default(), event["ioc_type"].as_str().unwrap_or_default());
+                        removed[*place.get(&ioc).context("an event of an unknown IOC")?] += 1;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        // These have the totals, in the order of the IOCs
-        match record["type"].as_str() {
-            Some("result") if any => {
-                count_removed(&mut record, *removed.get(results).context("too many results")?);
-                results += 1;
-                changed = true;
+            // These have the totals, in the order of the IOCs
+            match record["type"].as_str() {
+                Some("result") if any => {
+                    count_removed(&mut record, *removed.get(results).context("too many results")?);
+                    results += 1;
+                    changed = true;
+                }
+                Some("report") if any => {
+                    let report = &mut record["report"];
+                    let all = report["results"].as_array_mut().filter(|all| all.len() == removed.len());
+                    all.context("no results")?.iter_mut().zip(&removed).for_each(|(one, n)| count_removed(one, *n));
+                    report["events_removed_at"] = json!(iso(now));
+                    changed = true;
+                }
+                _ => {}
             }
-            Some("report") if any => {
-                let report = &mut record["report"];
-                let all = report["results"].as_array_mut().filter(|all| all.len() == removed.len());
-                all.context("no results")?.iter_mut().zip(&removed).for_each(|(one, n)| count_removed(one, *n));
-                report["events_removed_at"] = json!(iso(now));
-                changed = true;
+            if changed {
+                line = format!("{record}\n").into_bytes();
             }
-            _ => {}
-        }
-        if changed {
-            line = format!("{record}\n").into_bytes();
-        }
-        Ok(out.write_all(&line)?)
-    })
+            Ok(out.write_all(&line)?)
+        },
+    )
 }
 
 // What expires when
@@ -308,8 +335,11 @@ struct Stored {
     until: Option<i64>,
 }
 
-fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
-    let mut find = db.prepare_cached(
+/// Finds all searches, or one of them. That one is a query of its own, which can use the
+/// index, because `expire` makes everyone wait for it.
+fn find_stored(one: bool) -> String {
+    let which = if one { "s.id = ?1" } else { "?1 IS NULL" };
+    format!(
         "WITH held (search, until) AS (
           SELECT x.search, CASE i.status WHEN 'open' THEN 9223372036854775807 ELSE i.updated + ?2 END
            FROM investigation_search x JOIN investigation i ON i.id = x.investigation
@@ -319,8 +349,12 @@ fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
          SELECT s.id, s.owner, s.created, s.target, s.sources, s.runs, e.upto, h.until
          FROM past_search s LEFT JOIN expired e ON e.search = s.id
           LEFT JOIN (SELECT search, max(until) AS until FROM held GROUP BY search) h ON h.search = s.id
-         WHERE ?1 IS NULL OR s.id = ?1 ORDER BY s.created, s.id",
-    )?;
+         WHERE {which} ORDER BY s.created, s.id"
+    )
+}
+
+fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
+    let mut find = db.prepare_cached(&find_stored(id.is_some()))?;
     let read = |row: &Row| {
         let runs: Option<String> = row.get(5)?;
         Ok(Stored {
@@ -377,7 +411,7 @@ pub fn of_investigation(db: &Connection, id: i64) -> Result<Value> {
     let Some(days) = setting(db)?.days else {
         return Ok(Value::Null);
     };
-    let kept = kept(db, "investigation", &id.to_string(), Utc::now().timestamp_millis())?;
+    let kept = kept(db, "investigation", &id.to_string(), Time::now().millis())?;
     Ok(json!({ "days": days, "days_after_closing": AFTER_CLOSING / DAY, "kept": kept }))
 }
 
@@ -389,7 +423,7 @@ pub fn of_search(server: &Server, id: &str) -> Result<Value> {
     let Some(days) = setting.days.filter(|_| server.has_admins()) else {
         return Ok(Value::Null);
     };
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     server.store.read(|db| {
         let Some(search) = stored(db, Some(id))?.pop() else {
             return Ok(Value::Null);
@@ -416,7 +450,7 @@ pub async fn keep_removing(server: Arc<Server>) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let this = server.clone();
-        let work = move || remove_expired(&this, Utc::now().timestamp_millis());
+        let work = move || remove_expired(&this, Time::now().millis());
         match tokio::task::spawn_blocking(work).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("Could not remove expired events: {error:#}"),
@@ -449,6 +483,7 @@ fn remove_expired(server: &Server, now: i64) -> Result<()> {
         if server.is_stopping() {
             return Ok(());
         }
+        let start = Instant::now();
         if search.runs.is_none() {
             problems.push(format!("{}: its results file is damaged, so its events stay", search.id));
         } else if search.is_past(upto)
@@ -457,6 +492,8 @@ fn remove_expired(server: &Server, now: i64) -> Result<()> {
         {
             problems.push(format!("{}: {error:#}", search.id));
         }
+        // Years of searches can expire at once, so leave half of the time to the analysts
+        std::thread::sleep(start.elapsed());
     }
     clean_up(server.dir())?;
     problems.iter().for_each(|problem| eprintln!("Could not remove expired events of {problem}"));
@@ -597,7 +634,7 @@ pub async fn show(
 ) -> Reply<Json<Value>> {
     let Query(Wanted { days }) = query?;
     days.map(check_days).transpose()?;
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     let (this, who) = (server.clone(), caller.clone());
     let (mut reply, preview) = blocking(move || {
         let setting: Setting = this.store.setting(SETTING)?;
@@ -645,7 +682,7 @@ pub async fn change(
 ) -> Reply<Json<Value>> {
     let Json(NewLimit { days, seen }) = body?;
     days.map(check_days).transpose()?;
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     if let Some(days) = days {
         let (this, who) = (server.clone(), caller.clone());
         let due = blocking(move || preview(&this, &who, days, now)).await?.due.len();
@@ -682,9 +719,9 @@ impl Keep {
         let Some(until) = self.until else {
             return Ok(None);
         };
-        let until = DateTime::parse_from_rfc3339(&until)
+        let until = Time::parse(&until)
             .map_err(|_| bad(format!("{until:?} is not a time such as 2027-07-01T00:00:00Z")))?
-            .timestamp_millis();
+            .millis();
         if until <= now || until > now + MAX_KEPT {
             return Err(bad("choose a date in the next 12 months. You can do this again later"));
         }
@@ -704,7 +741,7 @@ async fn save_kept(
     keep: Option<(i64, String)>,
     mut details: Value,
 ) -> Reply<Json<Value>> {
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     details["keep_until"] = json!(keep.as_ref().map(|(until, _)| iso(*until)));
     let saved = blocking(move || {
         Ok(server.store.write(|db| {
@@ -730,7 +767,7 @@ async fn keep_search(
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Keep>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let keep = body?.0.check(Utc::now().timestamp_millis())?;
+    let keep = body?.0.check(Time::now().millis())?;
     let (can_read, details) = server.can_read(&id, &caller).await?;
     if !can_read && !(keep.is_none() && caller.is_admin()) {
         server.audit.try_write(&caller.who, Action::KeepEvents, Outcome::Failure, details);
@@ -746,7 +783,7 @@ async fn keep_investigation(
     UrlPath(id): UrlPath<i64>,
     body: Result<Json<Keep>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let keep = body?.0.check(Utc::now().timestamp_millis())?;
+    let keep = body?.0.check(Time::now().millis())?;
     server.store.read(|db| crate::investigations::is_there(db, id))?;
     let details = json!({ "investigation": { "id": id } });
     save_kept(server, caller, ("investigation", id.to_string()), keep, details).await
@@ -792,7 +829,7 @@ mod tests {
     use crate::store::TestDir;
 
     fn now() -> i64 {
-        Utc::now().timestamp_millis()
+        Time::now().millis()
     }
 
     /// Set a limit, and return the reply. eve is the admin.
@@ -810,6 +847,19 @@ mod tests {
 
     fn removals(test: &Test) -> usize {
         test.audited().iter().filter(|line| line["event"]["action"] == "remove-events").count()
+    }
+
+    #[test]
+    fn one_search_is_found_without_reading_all() {
+        let dir = TestDir::new("expiry-query");
+        let store = crate::store::Store::open(&dir.0).unwrap();
+        let steps: Vec<String> = store
+            .read(|db| {
+                let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {}", find_stored(true)))?;
+                explain.query_map(params!["x", 0], |row| row.get(3))?.collect::<rusqlite::Result<_>>()
+            })
+            .unwrap();
+        assert!(steps.iter().any(|step| step.starts_with("SEARCH s USING INDEX")), "{steps:?}");
     }
 
     #[tokio::test]

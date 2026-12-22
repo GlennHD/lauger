@@ -30,6 +30,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
+use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
@@ -43,7 +44,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
-use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use futures::{FutureExt, stream};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,9 @@ pub struct Server {
     pub store: Store,
     /// Searches whose file has changed since `history` read it, because that failed
     unread: Mutex<BTreeSet<String>>,
+    /// Held while `history` reads a file, so that an older state can't replace a newer one.
+    /// Files can be large, so pages must not wait for this.
+    reading: Mutex<()>,
     pub audit: Arc<Audit>,
     /// Results files that a report was made from
     pub evidence: combined::Cache,
@@ -363,7 +366,7 @@ impl Server {
         history::catch_up(&store, &dir, &files).context("could not read the saved searches")?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::default();
-        let (unread, queue, team_limits, links, checking, evidence) = Default::default();
+        let (unread, reading, queue, team_limits, links, checking, evidence) = Default::default();
         Ok(Self {
             limits,
             confirm,
@@ -371,6 +374,7 @@ impl Server {
             searches,
             store,
             unread,
+            reading,
             audit,
             queue,
             team_limits,
@@ -383,22 +387,37 @@ impl Server {
         })
     }
 
+    fn unread(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.unread.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Bring what `history` knows about a search up to date with its file. If that
-    /// fails, `history` can't be asked until it has worked.
+    /// fails, `history` can't be asked until it has worked. A search that has just ended
+    /// stays in `live` until this is done, so nobody needs to wait for it.
     pub fn remember(&self, id: &str) {
-        self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert(id.into());
-        if let Err(error) = self.read_unread() {
-            eprintln!("Could not add {id} to the earlier searches yet: {error:#}");
+        let _one_at_a_time = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        match history::save(&self.store, id, &self.path(id)) {
+            Ok(()) => drop(self.unread().remove(id)),
+            Err(error) => {
+                self.unread().insert(id.into());
+                eprintln!("Could not add {id} to the earlier searches yet: {error:#}");
+            }
         }
     }
 
+    /// Try again with the files that `remember` failed for. Nearly always there are none.
     pub fn read_unread(&self) -> Result<()> {
-        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(id) = unread.first().cloned() {
-            history::save(&self.store, &id, &self.path(&id))?;
-            unread.remove(&id);
+        if self.unread().is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let _one_at_a_time = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let Some(id) = self.unread().first().cloned() else {
+                return Ok(());
+            };
+            history::save(&self.store, &id, &self.path(&id))?;
+            self.unread().remove(&id);
+        }
     }
 
     /// The states that are newer than what the files say
@@ -453,7 +472,7 @@ impl Server {
 
     fn use_limits(&self, limits: admin::Limits) {
         if let Some(queue) = &self.queue {
-            queue.set_slots(admin::slots(&limits, &self.limits, Utc::now().hour()));
+            queue.set_slots(admin::slots(&limits, &self.limits, Time::now().hour()));
             *self.team_limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
         }
     }
@@ -589,7 +608,7 @@ impl Server {
             // A full disk can still have room for a few bytes
             std::fs::write(&path, [0; CHUNK])?;
             std::fs::remove_file(&path)?;
-            server.store.change_setting("ready", &Utc::now().timestamp())
+            server.store.change_setting("ready", &(Time::now().millis() / 1000))
         };
         let _one_at_a_time = self.checking.lock().await;
         matches!(tokio::task::spawn_blocking(check).await, Ok(Ok(())))
@@ -674,7 +693,7 @@ impl Server {
     fn plan_record(&self, ready: &Ready) -> Value {
         let rows = &ready.plan.rows;
         let mut plan = plan::summary(&ready.plan);
-        let time = |time: Option<DateTime<Utc>>| time.map(|time| iso(time.timestamp_millis()));
+        let time = |time: Option<Time>| time.map(|time| iso(time.millis()));
         plan["first_event"] = json!(time(rows.iter().map(|row| row.first).min()));
         plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
         plan["needs_choice"] = json!(self.needs_choice(ready));
@@ -869,11 +888,18 @@ pub fn read_end(path: &Path) -> Result<(Scope, State, Option<String>, Value)> {
     BufReader::new(&file).read_until(b'\n', &mut line)?;
     let scope = Scope::read(&serde_json::from_slice(&line).context("no search in its first line")?)?;
 
-    // A finished search has its report on the last line
+    // A finished search has its report on the last line. Most are short, and files are not.
     let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(MAX_REPORT)))?;
-    let mut end = Vec::new();
-    file.read_to_end(&mut end)?;
+    let (mut size, mut end) = (CHUNK as u64, Vec::new());
+    loop {
+        file.seek(SeekFrom::Start(length.saturating_sub(size)))?;
+        end.clear();
+        (&file).take(size).read_to_end(&mut end)?;
+        if end.iter().rev().skip(1).any(|&byte| byte == b'\n') || size >= length.min(MAX_REPORT) {
+            break;
+        }
+        size *= 4;
+    }
     let last = end.strip_suffix(b"\n").and_then(|end| end.rsplit(|&byte| byte == b'\n').next());
     let last: Value = last.and_then(|line| serde_json::from_slice(line).ok()).unwrap_or_default();
     let finished = last["type"] == "report";
@@ -1025,7 +1051,7 @@ impl Entry {
         // None if nothing was searched, because 0 would look like nothing was found
         let matches = report["results"].as_array().filter(|_| can_read).map(count);
         json!({
-            "id": id, "created": metrics::created(id).map(|time| iso(time.and_utc().timestamp_millis())),
+            "id": id, "created": metrics::created(id).map(|time| iso(time.millis())),
             "state": self.state.name(), "coverage": report["coverage"],
             "owner": self.owner_name(), "yours": analyst.owns(&self.scope.owner), "can_read": can_read,
             "can_start": can_start,
@@ -1034,7 +1060,7 @@ impl Entry {
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
             "low_priority": self.low_priority, "rests_until": self.rests_until(),
             "target": self.scope.target,
-            "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
+            "from": iso(self.scope.start.millis()), "to": iso(self.scope.end.millis()),
             "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
@@ -1219,7 +1245,7 @@ async fn show_metrics(
     let (this, caller) = (server.clone(), analyst.clone());
     let (totals, sources) = blocking(move || {
         this.read_unread()?;
-        let totals = Totals::new(Utc::now().date_naive(), days);
+        let totals = Totals::new(Time::now().date(), days);
         let sources = history::sources_to_check(&this.store, &totals, &caller)?;
         Ok((totals, sources))
     })
@@ -1459,18 +1485,17 @@ struct NewSearch {
 }
 
 impl NewSearch {
-    fn range(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
-        let time = |text: &str| -> Result<DateTime<Utc>> {
-            let time = DateTime::parse_from_rfc3339(text);
-            Ok(time.with_context(|| format!("{text:?} is not a time such as 2026-07-01T00:00:00Z"))?.into())
+    fn range(&self) -> Result<(Time, Time)> {
+        let time = |text: &str| -> Result<Time> {
+            Time::parse(text).with_context(|| format!("{text:?} is not a time such as 2026-07-01T00:00:00Z"))
         };
         match (&self.last, &self.from) {
             (Some(last), None) => {
                 ensure!(self.to.is_none(), "use either \"last\", or \"from\" and \"to\"");
-                Ok(plan::last_days(parse_days(last).map_err(anyhow::Error::msg)?, Utc::now()))
+                Ok(last_days(parse_days(last).map_err(anyhow::Error::msg)?, Time::now()))
             }
             (None, Some(from)) => {
-                let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Utc::now()), time)?);
+                let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Time::now()), time)?);
                 ensure!(from < to, "\"from\" must be before \"to\"");
                 Ok((from, to))
             }
@@ -1551,13 +1576,13 @@ impl Server {
         for entry in searches.values_mut() {
             entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
         }
-        let mut time = Utc::now();
+        let mut time = Time::now();
         let id = loop {
-            let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
+            let id = time.format("%Y%m%dT%H%M%S%3fZ");
             if !searches.contains_key(&id) && !self.path(&id).exists() {
                 break id;
             }
-            time += TimeDelta::milliseconds(1);
+            time = time.plus(1);
         };
         if let Some(repeat) = &repeat {
             repeat.save(&self.store, &id)?;
@@ -1572,8 +1597,8 @@ impl Server {
         let Scope { target, start, end, iocs, filters, search_message, earlier, .. } = &entry.scope;
         // The results file has the IOCs and filters
         details["search"]["target"] = json!(target);
-        details["search"]["from"] = json!(iso(start.timestamp_millis()));
-        details["search"]["to"] = json!(iso(end.timestamp_millis()));
+        details["search"]["from"] = json!(iso(start.millis()));
+        details["search"]["to"] = json!(iso(end.millis()));
         details["search"]["iocs"] = json!(iocs.len());
         details["search"]["filters"] = json!(filters.len());
         details["search"]["search_message"] = json!(search_message);
@@ -1642,7 +1667,7 @@ async fn again(
             return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
         }
         // It runs with the access of whoever asks, so it can't stay under an old name
-        let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Utc::now()) };
+        let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Time::now()) };
         Ok((scope, caller.trusts(&entry.scope.owner)))
     };
     server.open_search(&id).await?;
@@ -1914,7 +1939,7 @@ async fn timeline(
         let mut searches = server.searches();
         let entry = server.find(&mut searches, &id)?;
         let removed = entry.events_removed(wanted.ioc.as_deref());
-        (entry.scope.start.timestamp_millis(), entry.scope.end.timestamp_millis(), removed)
+        (entry.scope.start.millis(), entry.scope.end.millis(), removed)
     };
     let step = step(to - from);
     let first = from.div_euclid(step);
@@ -1956,7 +1981,7 @@ fn step(length: i64) -> i64 {
 /// Some sources log a date, others milliseconds since 1970
 fn event_time(value: &Value) -> Option<i64> {
     let millis = value.as_i64().or_else(|| value.as_str()?.parse().ok());
-    millis.or_else(|| Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.timestamp_millis()))
+    millis.or_else(|| Some(Time::parse(value.as_str()?).ok()?.millis()))
 }
 
 /// The search as one Elasticsearch request
@@ -2456,6 +2481,21 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn after_a_crash_only_your_own_files_are_read() {
+        let access = with_admins(elastic_with_users(Arc::default()).await);
+        let (test, server) = Test::and_server("cut-off", access, |_| {}).await;
+        let (ann, bob) = (test.browser("ann").await, test.browser("bob").await);
+        let search = bob.create().await;
+        bob.wait(&search, "ready").await;
+        let id = search.trim_start_matches("searches/");
+        restart::note(&server, id, Some(&None));
+        server.searches().clear();
+        assert_eq!(ann.get("interrupted").await["searches"], json!([]));
+        assert!(server.searches().is_empty(), "a colleague's file was read");
+        assert_eq!(bob.get("interrupted").await["searches"][0]["id"], id);
+    }
+
+    #[tokio::test]
     async fn a_server_told_to_stop_takes_no_new_work_and_keeps_the_list() {
         let stuck = Arc::new(AtomicBool::new(true));
         let dir = std::env::temp_dir().join(format!("lauger-test-{}-shutdown", std::process::id()));
@@ -2618,6 +2658,27 @@ pub mod tests {
         let found =
             async |text: &str| again.get(&format!("searches?ioc={text}")).await["searches"].as_array().unwrap().len();
         assert_eq!((found("198.51.100%5B.%5D2").await, found("192.0.2.1").await), (2, 0));
+    }
+
+    /// A results file can be gigabytes, and many searches can end at once.
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock, reason = "that pages don't wait for it is what this tests")]
+    async fn pages_do_not_wait_while_a_results_file_is_read() {
+        let access = Access::local(fake(|path, body| (200, answer(path, body))).await);
+        let (test, server) = Test::and_server("reading", access, |_| {}).await;
+        let search = test.create().await;
+        test.wait(&search, "ready").await;
+        let file_is_read = server.reading.lock().unwrap();
+        for page in ["searches", "notifications", "metrics", "investigations", "history?ioc=198.51.100.1&ioc_type=ip"] {
+            let reply = tokio::time::timeout(Duration::from_secs(20), test.status(page)).await;
+            assert_eq!(reply.unwrap_or_else(|_| panic!("{page} waited")), 200, "{page}");
+        }
+        drop(file_is_read);
+
+        // One that could not be read is tried again before anything is said about it
+        server.unread().insert(search.trim_start_matches("searches/").into());
+        assert_eq!(test.status("searches").await, 200);
+        assert!(server.unread().is_empty());
     }
 
     #[tokio::test]
@@ -3552,19 +3613,23 @@ pub mod tests {
     async fn frozen_data_waits_for_its_hours() {
         let test = Test::with_sign_in("hours", elastic_with_users(Arc::default()).await).await;
         let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
-        let from = (Utc::now().hour() + 2) % 24;
+        let from = (Time::now().hour() + 2) % 24;
         let hours = json!({ "from": from, "to": (from + 1) % 24 });
         let limits = json!({ "frozen_hours": hours, "searches_each": 1 });
         assert_eq!(eve.post("admin/limits", limits).await.0, 200);
 
         // Everything but frozen data is searched
         let first = bob.begin().await;
-        while bob.get(&first).await["rests_until"] != from {
+        let rests = loop {
+            let seen = bob.get(&first).await;
+            // What it has done can be shared a moment later
+            if seen["rests_until"] == from && seen["report"]["progress"]["done"] == 1 {
+                break seen;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let rests = bob.get(&first).await;
+        };
         assert_eq!((&rests["state"], &rests["matches"]), (&json!("searching"), &json!(1)));
-        assert_eq!((&rests["report"]["progress"]["done"], &rests["frozen_hours"]), (&json!(1), &hours));
+        assert_eq!(rests["frozen_hours"], hours);
         assert_eq!(rests["report"]["results"][1]["result"], "partial", "never no match");
         // It does not keep others from running, and can be stopped
         let second = bob.begin().await;
@@ -3933,7 +3998,7 @@ pub mod tests {
         let template = json!({ "name": "Web", "target": "logs" });
         let id = search.strip_prefix("searches/").unwrap();
         let mark = json!({ "ioc": "198.51.100.1", "ioc_type": "ip", "mark": "expected", "reason": "say why" });
-        let soon = iso((Utc::now() + TimeDelta::days(9)).timestamp_millis());
+        let soon = iso(Time::now().plus_days(9).millis());
         let keep = json!({ "until": soon, "reason": "say why" });
         let calls = [
             ("GET /api/session", Value::Null),

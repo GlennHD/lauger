@@ -12,12 +12,12 @@ use crate::history::Listing;
 use crate::journal::iso;
 use crate::search::Progress;
 use crate::store::Store;
+use crate::time::Time;
 use anyhow::Result;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as UrlPath, State as Shared};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
 use rusqlite::{Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ pub fn router(server: Arc<Server>) -> Router {
 /// Replace what was said about this search.
 fn save(store: &Store, search: &str, kind: &str) -> rusqlite::Result<()> {
     store.write(|db| {
-        let now = Utc::now().timestamp_millis();
+        let now = Time::now().millis();
         let old = now - KEPT_DAYS * 86_400_000;
         db.execute("DELETE FROM notification WHERE search = ?1 OR time < ?2", params![search, old])?;
         db.execute(

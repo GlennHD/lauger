@@ -1,7 +1,7 @@
 use super::*;
 
-fn now() -> DateTime<Utc> {
-    "2026-06-01T00:00:00Z".parse().unwrap()
+fn now() -> Time {
+    Time::parse("2026-06-01T00:00:00Z").unwrap()
 }
 
 fn import(text: &str) -> Import {

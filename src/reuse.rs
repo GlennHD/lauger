@@ -424,7 +424,7 @@ impl Reuse {
         let from: Vec<Value> = from
             .iter()
             .map(|(search, indices)| {
-                let made = metrics::created(search).map(|time| iso(time.and_utc().timestamp_millis()));
+                let made = metrics::created(search).map(|time| iso(time.millis()));
                 json!({ "search": search, "created": made, "indices": indices })
             })
             .collect();
@@ -433,7 +433,7 @@ impl Reuse {
             "indices": reused.len() + planned, "from": from, "problem": self.problem,
             "owner": self.earlier.as_ref().filter(|earlier| earlier.someone_else)
                 .and_then(|earlier| owner_name(earlier.scope.owner.as_deref()?)),
-            "earlier_to": self.earlier.as_ref().map(|earlier| iso(earlier.scope.end.timestamp_millis())),
+            "earlier_to": self.earlier.as_ref().map(|earlier| iso(earlier.scope.end.millis())),
             "new": known.then_some(self.new), "changed": known.then_some(self.changed),
             "unfinished": known.then_some(self.unfinished), "gone": known.then_some(self.gone)
         })

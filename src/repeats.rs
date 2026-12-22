@@ -4,9 +4,9 @@
 
 use crate::api::{Failure, Reply, bad, failure};
 use crate::store::Store;
+use crate::time::Time;
 use anyhow::Result;
 use axum::http::{HeaderMap, StatusCode};
-use chrono::Utc;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -47,7 +47,7 @@ impl Repeat {
     /// The search that this request already made. It may be gone since, or was never
     /// finished making.
     pub fn earlier(&self, store: &Store) -> Reply<Option<String>> {
-        let oldest = Utc::now().timestamp() - DAYS * 24 * 60 * 60;
+        let oldest = Time::now().millis() / 1000 - DAYS * 24 * 60 * 60;
         let found: Option<(String, String)> = store.read(|db| {
             let sql = "SELECT request, search FROM repeat WHERE owner = ?1 AND key = ?2 AND made > ?3";
             db.query_row(sql, params![self.owner, self.key, oldest], |row| Ok((row.get(0)?, row.get(1)?))).optional()
@@ -63,7 +63,7 @@ impl Repeat {
     /// Call this before making the search. After a crash in between, the search isn't
     /// there, and the next try makes it.
     pub fn save(&self, store: &Store, search: &str) -> Reply<()> {
-        let now = Utc::now().timestamp();
+        let now = Time::now().millis() / 1000;
         store.write(|db| {
             db.execute("DELETE FROM repeat WHERE made <= ?1", [now - DAYS * 24 * 60 * 60])?;
             db.execute(

@@ -36,6 +36,7 @@ mod sim;
 mod sso;
 mod store;
 mod templates;
+mod time;
 mod unseen;
 mod webhook;
 
