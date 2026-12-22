@@ -16,6 +16,7 @@ use crate::links::{self, Link};
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
+use crate::time::Time;
 use crate::webhook;
 use anyhow::Result;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -25,7 +26,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -308,7 +308,7 @@ pub fn check_reason(text: &str) -> Reply<String> {
 
 fn notice(caller: &Caller, reason: &str) -> Reply<Notice> {
     let by = caller.name.clone().unwrap_or_default();
-    Ok(Notice { by, reason: check_reason(reason)?, time: iso(Utc::now().timestamp_millis()) })
+    Ok(Notice { by, reason: check_reason(reason)?, time: iso(Time::now().millis()) })
 }
 
 async fn change_limits(
@@ -333,7 +333,7 @@ async fn change_limits(
         return Err(bad("frozen_hours must be two different hours from 0 to 23, or null for any hour"));
     }
     limits.paused = limits.paused.as_deref().map(check_reason).transpose()?;
-    let setting = Setting { limits, by: caller.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
+    let setting = Setting { limits, by: caller.name.clone(), time: Some(iso(Time::now().millis())) };
     server.record(&caller, Action::ChangeLimits, json!({ "limits": setting.limits }))?;
     server.change_limits(&setting).map_err(|error| broken(error.context("could not save the limits")))?;
     Ok(Json(json!({ "limits": setting.limits, "set_by": setting.by, "set_at": setting.time })))

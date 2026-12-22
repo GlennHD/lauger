@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{Duration, NaiveDate};
+use jiff::{ToSpan, civil::date};
 use serde_json::{Value, json};
 
 const DAYS: i64 = 180;
@@ -19,11 +19,11 @@ async fn main() -> Result<()> {
     let client = reqwest::Client::new();
 
     // Fixed end date, so reruns produce the same data
-    let end = NaiveDate::from_ymd_opt(2026, 12, 21).context("bad date")?;
+    let end = date(2026, 12, 21);
 
     for days_ago in 0..DAYS {
-        let day = end - Duration::days(days_ago);
-        let index = format!("lauger-fakedata-{}", day.format("%Y.%m.%d"));
+        let day = end - days_ago.days();
+        let index = format!("lauger-fakedata-{}", day.strftime("%Y.%m.%d"));
 
         // Create the index with proper IP and keyword field types
         let mappings = json!({ "mappings": { "properties": {
@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
 
     println!("\nAnswer key:");
     for (days_ago, ip) in PLANTED {
-        println!("  {ip} on {}", end - Duration::days(days_ago));
+        println!("  {ip} on {}", end - days_ago.days());
     }
     println!("  198.51.100.200 should never be found");
     Ok(())

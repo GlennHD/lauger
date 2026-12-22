@@ -19,8 +19,8 @@ use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
 use crate::metrics::{Size, Work};
 use crate::request::Slice;
+use crate::time::Time;
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -33,8 +33,8 @@ const VERSION: u64 = 1;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scope {
     pub target: String,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: Time,
+    pub end: Time,
     pub iocs: Vec<Ioc>,
     /// Which fields count as an IP, a domain or a hash, besides lauger's own
     pub rules: Rules,
@@ -116,14 +116,14 @@ pub struct Journal {
 
 impl Scope {
     /// The same search again, up to a later time. It can use results of this one.
-    pub fn follow(&self, name: &str, end: DateTime<Utc>) -> Self {
+    pub fn follow(&self, name: &str, end: Time) -> Self {
         Self { end: end.max(self.end), earlier: Some(name.into()), ..self.clone() }
     }
 
     pub fn record(&self) -> Value {
         json!({
             "type": "search", "version": VERSION, "target": self.target,
-            "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
+            "start": iso(self.start.millis()), "end": iso(self.end.millis()),
             "search_message": self.search_message, "owner": self.owner, "earlier": self.earlier, "filters": self.filters, "fields": self.rules,
             "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
         })
@@ -142,7 +142,7 @@ impl Scope {
             let comment = ioc[2].as_str().unwrap_or_default().to_string();
             Ok(Ioc { group: group(&ioc[0])?, value, comment })
         });
-        let date = |field: &str| DateTime::from_timestamp_millis(millis(&record[field])?).context("date out of range");
+        let date = |field: &str| Time::from_millis(millis(&record[field])?).context("date out of range");
         Ok(Self {
             target: record["target"].as_str().context("no target in the file")?.to_string(),
             start: date("start")?,
@@ -316,12 +316,12 @@ impl Searched {
 }
 
 pub fn iso(millis: i64) -> String {
-    DateTime::from_timestamp_millis(millis).map_or("?".into(), |time| time.to_rfc3339())
+    Time::from_millis(millis).map_or("?".into(), Time::iso)
 }
 
 pub fn millis(value: &Value) -> Result<i64> {
     let text = value.as_str().context("a time is missing")?;
-    Ok(DateTime::parse_from_rfc3339(text)?.timestamp_millis())
+    Ok(Time::parse(text)?.millis())
 }
 
 fn groups(value: &Value) -> Result<Vec<Group>> {
@@ -340,8 +340,8 @@ mod tests {
     fn scope() -> Scope {
         Scope {
             target: "logs".into(),
-            start: DateTime::from_timestamp_millis(0).unwrap(),
-            end: DateTime::from_timestamp_millis(9_000).unwrap(),
+            start: Time::from_millis(0).unwrap(),
+            end: Time::from_millis(9_000).unwrap(),
             iocs: vec![Ioc {
                 group: Group::from_name("ip:source.ip,custom.ip").unwrap(),
                 value: "198.51.100.1".into(),

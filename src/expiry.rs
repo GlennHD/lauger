@@ -25,6 +25,7 @@ use crate::auth::{Analyst, Caller};
 use crate::history::Sources;
 use crate::journal::{Scope, iso, millis};
 use crate::reuse::is_event;
+use crate::time::Time;
 use crate::{metrics, store};
 use anyhow::{Context, Result};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -32,7 +33,6 @@ use axum::extract::{Extension, Path as UrlPath, Query, State as Shared};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -87,10 +87,10 @@ impl Runs {
     /// `name` is the id of the search, or the path of its file.
     pub fn new(name: &str, path: &Path) -> Result<Self> {
         // Files from before runs were dated only have the time in their name
-        let created = metrics::created(name).map(|time| time.and_utc().timestamp_millis());
+        let created = metrics::created(name).map(Time::millis);
         Ok(Self(match created {
             Some(created) => created,
-            None => DateTime::<Utc>::from(path.metadata()?.modified()?).timestamp_millis(),
+            None => Time::from(path.metadata()?.modified()?).millis(),
         }))
     }
 
@@ -108,7 +108,7 @@ impl Runs {
         // Set if they were copied from another search
         let copied = || {
             let search = record["reused"].as_str().or(record["partly_reused"].as_str())?;
-            Some(metrics::created(search)?.and_utc().timestamp_millis())
+            Some(metrics::created(search)?.millis())
         };
         millis(&record["read"]).ok().or_else(copied).unwrap_or(self.0)
     }
@@ -404,7 +404,7 @@ pub fn of_investigation(db: &Connection, id: i64) -> Result<Value> {
     let Some(days) = setting(db)?.days else {
         return Ok(Value::Null);
     };
-    let kept = kept(db, "investigation", &id.to_string(), Utc::now().timestamp_millis())?;
+    let kept = kept(db, "investigation", &id.to_string(), Time::now().millis())?;
     Ok(json!({ "days": days, "days_after_closing": AFTER_CLOSING / DAY, "kept": kept }))
 }
 
@@ -416,7 +416,7 @@ pub fn of_search(server: &Server, id: &str) -> Result<Value> {
     let Some(days) = setting.days.filter(|_| server.has_admins()) else {
         return Ok(Value::Null);
     };
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     server.store.read(|db| {
         let Some(search) = stored(db, Some(id))?.pop() else {
             return Ok(Value::Null);
@@ -443,7 +443,7 @@ pub async fn keep_removing(server: Arc<Server>) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let this = server.clone();
-        let work = move || remove_expired(&this, Utc::now().timestamp_millis());
+        let work = move || remove_expired(&this, Time::now().millis());
         match tokio::task::spawn_blocking(work).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!("Could not remove expired events: {error:#}"),
@@ -624,7 +624,7 @@ pub async fn show(
 ) -> Reply<Json<Value>> {
     let Query(Wanted { days }) = query?;
     days.map(check_days).transpose()?;
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     let (this, who) = (server.clone(), caller.clone());
     let (mut reply, preview) = blocking(move || {
         let setting: Setting = this.store.setting(SETTING)?;
@@ -672,7 +672,7 @@ pub async fn change(
 ) -> Reply<Json<Value>> {
     let Json(NewLimit { days, seen }) = body?;
     days.map(check_days).transpose()?;
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     if let Some(days) = days {
         let (this, who) = (server.clone(), caller.clone());
         let due = blocking(move || preview(&this, &who, days, now)).await?.due.len();
@@ -709,9 +709,9 @@ impl Keep {
         let Some(until) = self.until else {
             return Ok(None);
         };
-        let until = DateTime::parse_from_rfc3339(&until)
+        let until = Time::parse(&until)
             .map_err(|_| bad(format!("{until:?} is not a time such as 2027-07-01T00:00:00Z")))?
-            .timestamp_millis();
+            .millis();
         if until <= now || until > now + MAX_KEPT {
             return Err(bad("choose a date in the next 12 months. You can do this again later"));
         }
@@ -731,7 +731,7 @@ async fn save_kept(
     keep: Option<(i64, String)>,
     mut details: Value,
 ) -> Reply<Json<Value>> {
-    let now = Utc::now().timestamp_millis();
+    let now = Time::now().millis();
     details["keep_until"] = json!(keep.as_ref().map(|(until, _)| iso(*until)));
     let saved = blocking(move || {
         Ok(server.store.write(|db| {
@@ -757,7 +757,7 @@ async fn keep_search(
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Keep>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let keep = body?.0.check(Utc::now().timestamp_millis())?;
+    let keep = body?.0.check(Time::now().millis())?;
     let (can_read, details) = server.can_read(&id, &caller).await?;
     if !can_read && !(keep.is_none() && caller.is_admin()) {
         server.audit.try_write(&caller.who, Action::KeepEvents, Outcome::Failure, details);
@@ -773,7 +773,7 @@ async fn keep_investigation(
     UrlPath(id): UrlPath<i64>,
     body: Result<Json<Keep>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let keep = body?.0.check(Utc::now().timestamp_millis())?;
+    let keep = body?.0.check(Time::now().millis())?;
     server.store.read(|db| crate::investigations::is_there(db, id))?;
     let details = json!({ "investigation": { "id": id } });
     save_kept(server, caller, ("investigation", id.to_string()), keep, details).await
@@ -819,7 +819,7 @@ mod tests {
     use crate::store::TestDir;
 
     fn now() -> i64 {
-        Utc::now().timestamp_millis()
+        Time::now().millis()
     }
 
     /// Set a limit, and return the reply. eve is the admin.

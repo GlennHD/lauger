@@ -11,9 +11,9 @@
 //! store.write(|db| ...)   // a Transaction: an error undoes all of it
 //! ```
 
+use crate::time::Time;
 use crate::{admin, common_values, expiry, history, investigations, links, metrics, notify, repeats, templates};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -245,7 +245,7 @@ fn upgrade(db: &mut Connection, dir: &Path, steps: &[(&str, Change)]) -> Result<
     )?;
     for (number, (name, change)) in steps.iter().enumerate().skip(version) {
         change(&transaction, dir).with_context(|| format!("could not upgrade the database ({name})"))?;
-        let time = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let time = Time::now().format("%Y-%m-%dT%H:%M:%SZ");
         transaction.execute(
             "INSERT INTO step (number, name, time, lauger) VALUES (?1, ?2, ?3, ?4)",
             (number as i64 + 1, name, time, env!("CARGO_PKG_VERSION")),

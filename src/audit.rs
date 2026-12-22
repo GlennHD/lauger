@@ -12,8 +12,9 @@
 //! request and what it writes, and AUDIT.md has the same list for readers.
 
 use crate::store;
+use crate::time::Time;
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -210,12 +211,12 @@ impl Audit {
             }
         }
 
-        let now = Utc::now();
+        let now = Time::now();
         let number = state.last.as_ref().map_or(1, |(number, _)| number + 1);
         let previous = state.last.as_ref().map(|(_, hash)| hash);
         let line = line(now, number, previous, who, action, outcome, details).to_string();
         // Never go back to an earlier file, even if the clock is set back
-        let name = now.format("%Y-%m.ndjson").to_string().max(state.file.clone());
+        let name = now.format("%Y-%m.ndjson").max(state.file.clone());
         append(&self.dir.join(&name), &line)?;
         state.file = name;
         state.last = Some((number, hash(line.as_bytes())));
@@ -235,7 +236,7 @@ impl Audit {
 }
 
 fn line(
-    now: DateTime<Utc>,
+    now: Time,
     number: u64,
     previous: Option<&String>,
     who: &Who,
@@ -246,7 +247,7 @@ fn line(
     let (name, category, kind) = action.names();
     details["previous_hash"] = json!(previous);
     let mut line = json!({
-        "@timestamp": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "@timestamp": now.format("%Y-%m-%dT%H:%M:%S.%3fZ"),
         "ecs": { "version": "9.0.0" },
         "event": {
             "kind": "event", "module": "lauger", "dataset": "lauger.audit", "sequence": number,
@@ -322,7 +323,7 @@ pub struct Wanted {
     pub search: Option<String>,
     /// The last day, in UTC
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub to: Option<NaiveDate>,
+    pub to: Option<Date>,
 }
 
 impl Wanted {
@@ -540,8 +541,8 @@ mod tests {
             (Wanted { user: text("api key"), ..Default::default() }, vec![]),
             (Wanted { action: text("start-server"), ..Default::default() }, vec![1]),
             (Wanted { outcome: text("failure"), ..Default::default() }, vec![]),
-            (Wanted { to: NaiveDate::from_ymd_opt(2020, 1, 1), ..Default::default() }, vec![]),
-            (Wanted { to: Some(Utc::now().date_naive()), ..Default::default() }, vec![5, 4, 3, 2, 1]),
+            (Wanted { to: Some(jiff::civil::date(2020, 1, 1)), ..Default::default() }, vec![]),
+            (Wanted { to: Some(Time::now().date()), ..Default::default() }, vec![5, 4, 3, 2, 1]),
         ] {
             assert_eq!(numbers(&get(&wanted, None, 10)), expected, "{wanted:?}");
         }

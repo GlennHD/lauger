@@ -17,10 +17,10 @@ use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
 use crate::reuse::{self, Mark, Reuse};
+use crate::time::Time;
 use crate::unseen;
 use crate::{Elastic, HttpError, is_too_heavy, store};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -264,7 +264,7 @@ pub struct Results<W> {
     /// Matching events without an @timestamp, by IOC. None if not checked.
     undated: Option<Undated>,
     /// When the data starts, if that is well after the start of the range
-    no_data_before: Option<DateTime<Utc>>,
+    no_data_before: Option<Time>,
     out: W,
     /// Original names of the indices gone through so far
     done: BTreeSet<String>,
@@ -487,7 +487,7 @@ pub async fn search(
     search.results.get_mut().expect("a search panicked").reuse = reuse;
     search.exclude(&excluded);
     let groups = groups_of(&scope.iocs);
-    let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
+    let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
     for index in &plan.failed {
         let why = if index.timed_out { Why::TimedOut } else { Why::Failed };
         search.add_gap(&index.name, groups.clone(), scope_slice, why, index.reason.clone());
@@ -521,7 +521,7 @@ fn save_plan(
     marks: &BTreeMap<String, Mark>,
     unconfirmed: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Slice>> {
-    let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
+    let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
     let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
     now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
     let sizes: BTreeMap<&str, Size> = plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
@@ -543,7 +543,7 @@ fn save_plan(
     writeln!(
         file,
         "{}",
-        json!({ "type": "plan", "time": iso(Utc::now().timestamp_millis()), "unconfirmed": unconfirmed, "indices": indices })
+        json!({ "type": "plan", "time": iso(Time::now().millis()), "unconfirmed": unconfirmed, "indices": indices })
     )?;
 
     let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
@@ -785,7 +785,7 @@ fn report<W>(
         "progress": { "done": results.done.len(), "total": total },
         "results": found,
         "tiers": tiers,
-        "no_data_before": results.no_data_before.map(|time| iso(time.timestamp_millis())),
+        "no_data_before": results.no_data_before.map(|time| iso(time.millis())),
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
@@ -858,10 +858,10 @@ fn without_fields<W>(results: &Results<W>) -> BTreeMap<Group, usize> {
 fn new_search(options: &Options) -> Result<(Scope, Journal)> {
     let path = options.iocs.as_ref().context("no IOC list given")?;
     let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
-    let end = Utc::now();
+    let end = Time::now();
     let scope = Scope {
         target: options.target.clone().context("no target given")?,
-        start: end - TimeDelta::days(options.days.context("no time range given")?),
+        start: end.minus_days(options.days.context("no time range given")?),
         end,
         iocs: ioc::parse_list(&text)?,
         rules: options.rules.clone(),
@@ -879,7 +879,7 @@ fn search_again(path: &Path) -> Result<(Scope, Journal)> {
     let (earlier, _) = read_results(path)?;
     let path = path.canonicalize()?;
     let name = path.to_str().context("the path of the results file has characters that can't be saved")?;
-    let scope = earlier.follow(name, Utc::now());
+    let scope = earlier.follow(name, Time::now());
     let journal = Journal::new(&scope);
     Ok((scope, journal))
 }
@@ -907,7 +907,7 @@ fn not_in_text(iocs: &[Ioc]) -> Option<String> {
 
 /// Retention may have deleted the start of the range. Say so, because a search
 /// can't find anything there.
-fn print_data_start(rows: &[Row], start: DateTime<Utc>) {
+fn print_data_start(rows: &[Row], start: Time) {
     if rows.is_empty() {
         println!("\nNO DATA in this range: the search cannot say anything about it.");
     } else if let Some(first) = no_data_before(rows, start) {
@@ -920,8 +920,8 @@ fn print_data_start(rows: &[Row], start: DateTime<Utc>) {
 }
 
 /// When the data starts, if that is well after the start of the range
-pub fn no_data_before(rows: &[Row], start: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    rows.iter().map(|row| row.first).min().filter(|first| *first - start > TimeDelta::days(1))
+pub fn no_data_before(rows: &[Row], start: Time) -> Option<Time> {
+    rows.iter().map(|row| row.first).min().filter(|first| *first > start.plus_days(1))
 }
 
 /// Some tiers are slow and heavy to search, so the analyst chooses. False means
@@ -2059,7 +2059,7 @@ pub fn whole_query(scope: &Scope, survey: &Value) -> Value {
             Some((i, ioc.query(fields)?))
         })
         .collect();
-    let slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() };
+    let slice = Slice { from: scope.start.millis(), to: scope.end.millis() };
     json!({
         "size": 100, "track_total_hits": true, "sort": [{ "@timestamp": "desc" }],
         "query": any_ioc(&in_scope(slice, &scope.filters), &batch)
@@ -2091,7 +2091,7 @@ fn events_of(range: &[Value], query: &Value, size: u64) -> Value {
 /// The time this index covers. The plan's times are whole milliseconds, so
 /// adding one keeps the last event.
 fn whole(row: &Row) -> Slice {
-    Slice { from: row.first.timestamp_millis(), to: row.last.timestamp_millis() + 1 }
+    Slice { from: row.first.millis(), to: row.last.millis() + 1 }
 }
 
 /// What an index was called before ILM moved it. ILM adds a prefix when it
@@ -2117,7 +2117,7 @@ fn may_have_moved(error: &anyhow::Error) -> bool {
 }
 
 fn show(millis: i64) -> String {
-    DateTime::from_timestamp_millis(millis).map_or("?".into(), plan::show)
+    Time::from_millis(millis).map_or("?".into(), plan::show)
 }
 
 fn groups_of<'a>(iocs: impl IntoIterator<Item = &'a Ioc>) -> Vec<Group> {
@@ -2298,7 +2298,7 @@ mod tests {
     }
 
     fn row(name: &str) -> Row {
-        let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let time = |ms| Time::from_millis(ms).unwrap();
         Row {
             name: name.into(),
             requested: "hot".into(),
@@ -2363,8 +2363,8 @@ mod tests {
     fn scope(iocs: &[Ioc]) -> Scope {
         Scope {
             target: "logs".into(),
-            start: DateTime::from_timestamp_millis(0).unwrap(),
-            end: DateTime::from_timestamp_millis(4 * HOUR).unwrap(),
+            start: Time::from_millis(0).unwrap(),
+            end: Time::from_millis(4 * HOUR).unwrap(),
             iocs: iocs.to_vec(),
             rules: Rules::default(),
             filters: Vec::new(),

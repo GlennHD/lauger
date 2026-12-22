@@ -1006,13 +1006,13 @@ fn words(name: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::ioc;
-    use chrono::Utc;
+    use crate::time::Time;
 
     fn lookup(list: &str, rules: Rules, search_message: bool) -> Lookup {
         Lookup::new(&Scope {
             target: "logs".into(),
-            start: Utc::now(),
-            end: Utc::now(),
+            start: Time::now(),
+            end: Time::now(),
             iocs: ioc::parse_list(list).unwrap(),
             rules,
             filters: Vec::new(),

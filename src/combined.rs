@@ -17,6 +17,7 @@ use crate::ioc::{Group, Kind};
 use crate::journal::{Scope, iso};
 use crate::metrics;
 use crate::search::source_name;
+use crate::time::Time;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -66,7 +67,7 @@ impl Evidence {
         let removed = (removed, report["events_removed_at"].as_str().map(String::from));
         Ok(Self {
             state,
-            created: metrics::created(id).map(|time| time.and_utc().timestamp_millis()),
+            created: metrics::created(id).map(Time::millis),
             data: Data::of(&report),
             results,
             groups,
@@ -90,7 +91,7 @@ impl Evidence {
     }
 
     fn range(&self) -> (i64, i64) {
-        (self.scope.start.timestamp_millis(), self.scope.end.timestamp_millis() + 1)
+        (self.scope.start.millis(), self.scope.end.millis() + 1)
     }
 
     /// The fields this search looked in for a group, as far as the analyst chose them
@@ -614,7 +615,6 @@ mod tests {
     use crate::filter::Operator;
     use crate::ioc;
     use crate::request::Slice;
-    use chrono::DateTime;
 
     const DAY: i64 = 86_400_000;
     const ALL: &[&str] = &[];
@@ -629,7 +629,7 @@ mod tests {
     /// A finished search of some days, made long after them. Each index has the days in
     /// which it had events, and whether it was searched, for every IOC.
     fn search(iocs: &str, days: (i64, i64), indices: &[(&str, (i64, i64), Status)], matched: &[&str]) -> Evidence {
-        let time = |day: i64| DateTime::from_timestamp_millis(day * DAY).unwrap();
+        let time = |day: i64| Time::from_millis(day * DAY).unwrap();
         let scope = Scope {
             target: "logs-*".into(),
             start: time(days.0),

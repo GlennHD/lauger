@@ -30,6 +30,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
+use crate::time::Time;
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
@@ -43,7 +44,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
-use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use futures::{FutureExt, stream};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -472,7 +472,7 @@ impl Server {
 
     fn use_limits(&self, limits: admin::Limits) {
         if let Some(queue) = &self.queue {
-            queue.set_slots(admin::slots(&limits, &self.limits, Utc::now().hour()));
+            queue.set_slots(admin::slots(&limits, &self.limits, Time::now().hour()));
             *self.team_limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
         }
     }
@@ -608,7 +608,7 @@ impl Server {
             // A full disk can still have room for a few bytes
             std::fs::write(&path, [0; CHUNK])?;
             std::fs::remove_file(&path)?;
-            server.store.change_setting("ready", &Utc::now().timestamp())
+            server.store.change_setting("ready", &(Time::now().millis() / 1000))
         };
         let _one_at_a_time = self.checking.lock().await;
         matches!(tokio::task::spawn_blocking(check).await, Ok(Ok(())))
@@ -693,7 +693,7 @@ impl Server {
     fn plan_record(&self, ready: &Ready) -> Value {
         let rows = &ready.plan.rows;
         let mut plan = plan::summary(&ready.plan);
-        let time = |time: Option<DateTime<Utc>>| time.map(|time| iso(time.timestamp_millis()));
+        let time = |time: Option<Time>| time.map(|time| iso(time.millis()));
         plan["first_event"] = json!(time(rows.iter().map(|row| row.first).min()));
         plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
         plan["needs_choice"] = json!(self.needs_choice(ready));
@@ -1042,7 +1042,7 @@ impl Entry {
         // None if nothing was searched, because 0 would look like nothing was found
         let matches = report["results"].as_array().filter(|_| can_read).map(count);
         json!({
-            "id": id, "created": metrics::created(id).map(|time| iso(time.and_utc().timestamp_millis())),
+            "id": id, "created": metrics::created(id).map(|time| iso(time.millis())),
             "state": self.state.name(), "coverage": report["coverage"],
             "owner": self.owner_name(), "yours": analyst.owns(&self.scope.owner), "can_read": can_read,
             "can_start": analyst.trusts(&self.scope.owner),
@@ -1051,7 +1051,7 @@ impl Entry {
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
             "low_priority": self.low_priority, "rests_until": self.rests_until(),
             "target": self.scope.target,
-            "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
+            "from": iso(self.scope.start.millis()), "to": iso(self.scope.end.millis()),
             "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
@@ -1236,7 +1236,7 @@ async fn show_metrics(
     let (this, caller) = (server.clone(), analyst.clone());
     let (totals, sources) = blocking(move || {
         this.read_unread()?;
-        let totals = Totals::new(Utc::now().date_naive(), days);
+        let totals = Totals::new(Time::now().date(), days);
         let sources = history::sources_to_check(&this.store, &totals, &caller)?;
         Ok((totals, sources))
     })
@@ -1476,19 +1476,19 @@ struct NewSearch {
 }
 
 impl NewSearch {
-    fn range(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
-        let time = |text: &str| -> Result<DateTime<Utc>> {
-            let time = DateTime::parse_from_rfc3339(text);
+    fn range(&self) -> Result<(Time, Time)> {
+        let time = |text: &str| -> Result<Time> {
+            let time = Time::parse(text);
             Ok(time.with_context(|| format!("{text:?} is not a time such as 2026-07-01T00:00:00Z"))?.into())
         };
         match (&self.last, &self.from) {
             (Some(last), None) => {
                 ensure!(self.to.is_none(), "use either \"last\", or \"from\" and \"to\"");
-                let end = Utc::now();
-                Ok((end - TimeDelta::days(parse_days(last).map_err(anyhow::Error::msg)?), end))
+                let end = Time::now();
+                Ok((end.minus_days(parse_days(last).map_err(anyhow::Error::msg)?), end))
             }
             (None, Some(from)) => {
-                let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Utc::now()), time)?);
+                let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Time::now()), time)?);
                 ensure!(from < to, "\"from\" must be before \"to\"");
                 Ok((from, to))
             }
@@ -1569,13 +1569,13 @@ impl Server {
         for entry in searches.values_mut() {
             entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
         }
-        let mut time = Utc::now();
+        let mut time = Time::now();
         let id = loop {
-            let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
+            let id = time.format("%Y%m%dT%H%M%S%3fZ");
             if !searches.contains_key(&id) && !self.path(&id).exists() {
                 break id;
             }
-            time += TimeDelta::milliseconds(1);
+            time = time.plus(1);
         };
         if let Some(repeat) = &repeat {
             repeat.save(&self.store, &id)?;
@@ -1590,8 +1590,8 @@ impl Server {
         let Scope { target, start, end, iocs, filters, search_message, earlier, .. } = &entry.scope;
         // The results file has the IOCs and filters
         details["search"]["target"] = json!(target);
-        details["search"]["from"] = json!(iso(start.timestamp_millis()));
-        details["search"]["to"] = json!(iso(end.timestamp_millis()));
+        details["search"]["from"] = json!(iso(start.millis()));
+        details["search"]["to"] = json!(iso(end.millis()));
         details["search"]["iocs"] = json!(iocs.len());
         details["search"]["filters"] = json!(filters.len());
         details["search"]["search_message"] = json!(search_message);
@@ -1660,7 +1660,7 @@ async fn again(
             return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
         }
         // It runs with the access of whoever asks, so it can't stay under an old name
-        let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Utc::now()) };
+        let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Time::now()) };
         Ok((scope, caller.trusts(&entry.scope.owner)))
     };
     server.open_search(&id).await?;
@@ -1929,7 +1929,7 @@ async fn timeline(
         let mut searches = server.searches();
         let entry = server.find(&mut searches, &id)?;
         let removed = entry.events_removed(wanted.ioc.as_deref());
-        (entry.scope.start.timestamp_millis(), entry.scope.end.timestamp_millis(), removed)
+        (entry.scope.start.millis(), entry.scope.end.millis(), removed)
     };
     let step = step(to - from);
     let first = from.div_euclid(step);
@@ -1971,7 +1971,7 @@ fn step(length: i64) -> i64 {
 /// Some sources log a date, others milliseconds since 1970
 fn event_time(value: &Value) -> Option<i64> {
     let millis = value.as_i64().or_else(|| value.as_str()?.parse().ok());
-    millis.or_else(|| Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.timestamp_millis()))
+    millis.or_else(|| Some(Time::parse(value.as_str()?).ok()?.millis()))
 }
 
 /// The search as one Elasticsearch request
@@ -3526,7 +3526,7 @@ pub mod tests {
     async fn frozen_data_waits_for_its_hours() {
         let test = Test::with_sign_in("hours", elastic_with_users(Arc::default()).await).await;
         let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
-        let from = (Utc::now().hour() + 2) % 24;
+        let from = (Time::now().hour() + 2) % 24;
         let hours = json!({ "from": from, "to": (from + 1) % 24 });
         let limits = json!({ "frozen_hours": hours, "searches_each": 1 });
         assert_eq!(eve.post("admin/limits", limits).await.0, 200);
@@ -3907,7 +3907,7 @@ pub mod tests {
         let template = json!({ "name": "Web", "target": "logs" });
         let id = search.strip_prefix("searches/").unwrap();
         let mark = json!({ "ioc": "198.51.100.1", "ioc_type": "ip", "mark": "expected", "reason": "say why" });
-        let soon = iso((Utc::now() + TimeDelta::days(9)).timestamp_millis());
+        let soon = iso(Time::now().plus_days(9).millis());
         let keep = json!({ "until": soon, "reason": "say why" });
         let calls = [
             ("GET /api/session", Value::Null),

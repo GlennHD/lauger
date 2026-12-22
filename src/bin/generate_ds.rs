@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{Duration, NaiveDate};
+use jiff::{ToSpan, civil::date};
 use serde_json::{Value, json};
 
 const STREAM: &str = "logs-lauger.fake-default";
@@ -44,11 +44,11 @@ async fn main() -> Result<()> {
         println!("Note: key cannot check the template; make sure you created it.");
     }
 
-    let end = NaiveDate::from_ymd_opt(2026, 12, 21).context("bad date")?;
+    let end = date(2026, 12, 21);
 
     // Oldest first, so each backing index holds one slice of time
     for (written, days_ago) in (0..DAYS).rev().enumerate() {
-        let day = end - Duration::days(days_ago);
+        let day = end - days_ago.days();
 
         let mut body = String::new();
         for n in 0..EVENTS_PER_DAY {
@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
 
     println!("\nAnswer key:");
     for (days_ago, ip) in PLANTED {
-        println!("  {ip} on {}", end - Duration::days(days_ago));
+        println!("  {ip} on {}", end - days_ago.days());
     }
     println!("  198.51.100.200 should never be found");
     Ok(())

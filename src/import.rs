@@ -8,6 +8,7 @@
 //! and [STIX 2.1](https://docs.oasis-open.org/cti/stix/v2.1/os/stix-v2.1-os.html).
 
 use crate::ioc::{self, Kind, Row};
+use crate::time::Time;
 use anyhow::{Context, Result, bail, ensure};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::JsonRejection;
@@ -15,7 +16,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ pub struct Import {
 
 /// Work out what kind of file this is, and read it. `columns` says what each
 /// column of a CSV file holds; without it, lauger guesses.
-pub fn read(text: &str, columns: Option<&[Use]>, now: DateTime<Utc>) -> Result<Import> {
+pub fn read(text: &str, columns: Option<&[Use]>, now: Time) -> Result<Import> {
     ensure!(text.len() <= MAX_BYTES, "the file is larger than {} MB", MAX_BYTES / 1024 / 1024);
     let text = text.trim_start_matches('\u{feff}');
     let start = text.trim_start();
@@ -182,7 +182,7 @@ impl Import {
         }
     }
 
-    fn json(&mut self, value: &Value, now: DateTime<Utc>) -> Result<()> {
+    fn json(&mut self, value: &Value, now: Time) -> Result<()> {
         let items: &[Value] = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
         let stix = |item: &Value| {
             item["type"] == "bundle"
@@ -344,7 +344,7 @@ impl Import {
         }
     }
 
-    fn stix(&mut self, objects: &[&Value], now: DateTime<Utc>) {
+    fn stix(&mut self, objects: &[&Value], now: Time) {
         let text = |object: &Value, key: &str| object[key].as_str().unwrap_or_default().to_string();
         // A bundle can hold several versions of an object. The newest counts,
         // and revoking is final.
@@ -403,9 +403,9 @@ impl Import {
         }
     }
 
-    fn indicator(&mut self, at: &str, object: &Value, mut context: About, now: DateTime<Utc>) {
+    fn indicator(&mut self, at: &str, object: &Value, mut context: About, now: Time) {
         let text = |key: &str| object[key].as_str().unwrap_or_default();
-        let time = |key: &str| object[key].as_str().map(|time| DateTime::parse_from_rfc3339(time).map(|t| t.to_utc()));
+        let time = |key: &str| object[key].as_str().map(|time| Time::parse(time));
         context.comment.extend(["name", "description"].map(|key| text(key).to_string()));
         match time("valid_until") {
             Some(Ok(until)) if until <= now => context.marks.push(format!("expired {}", until.format("%Y-%m-%d"))),
@@ -969,7 +969,7 @@ pub fn run(args: &Args) -> Result<()> {
         .with_context(|| format!("could not read {}", args.file.display()))?;
     ensure!(bytes.len() <= MAX_BYTES, "the file is larger than {} MB", MAX_BYTES / 1024 / 1024);
     let Ok(text) = String::from_utf8(bytes) else { bail!("the file is not UTF-8 text") };
-    let import = read(&text, args.columns.as_deref(), Utc::now())?;
+    let import = read(&text, args.columns.as_deref(), Time::now())?;
     eprint!("{}", import.summary());
     match &args.out {
         Some(path) => {
@@ -1009,7 +1009,7 @@ async fn import_file(body: Result<Json<Upload>, JsonRejection>) -> Response {
         Err(error) => return bad(error.body_text()),
     };
     // Reading a large file takes a while, so other requests must not wait for it
-    let task = tokio::task::spawn_blocking(move || read(&upload.text, upload.columns.as_deref(), Utc::now()));
+    let task = tokio::task::spawn_blocking(move || read(&upload.text, upload.columns.as_deref(), Time::now()));
     match task.await {
         Ok(Ok(import)) => Json(import).into_response(),
         Ok(Err(error)) => bad(format!("{error:#}")),
