@@ -23,6 +23,8 @@ pub struct Slots {
     pub all: usize,
     /// How many of them searches of frozen data may use
     pub frozen: usize,
+    /// The hour at which frozen data may be searched again, if it may not be now
+    pub frozen_from: Option<u32>,
     /// How many of them one analyst may use
     pub each: usize,
 }
@@ -132,7 +134,7 @@ impl State {
         if self.running >= self.slots.all {
             return None;
         }
-        let frozen_too = self.running_frozen < self.slots.frozen;
+        let frozen_too = self.slots.frozen_from.is_none() && self.running_frozen < self.slots.frozen;
         let candidates = self.waiting.iter().enumerate().filter(|(_, waiting)| !waiting.frozen || frozen_too);
         let ranked = candidates.filter_map(|(place, waiting)| {
             let seat = self.members.get(&waiting.member)?;
@@ -155,7 +157,7 @@ impl Queue {
     /// frozen data may use.
     pub fn start(slots: usize, frozen: usize) -> Member {
         let state = State {
-            slots: Slots { all: slots, frozen, each: slots },
+            slots: Slots { all: slots, frozen, frozen_from: None, each: slots },
             running: 0,
             running_frozen: 0,
             waiting: Vec::new(),
@@ -253,6 +255,16 @@ impl Watch {
         }
     }
 
+    /// If this search can do nothing until frozen data may be searched again, the hour of that
+    pub fn rests_until(&self) -> Option<u32> {
+        let state = self.queue.state();
+        let running = state.members.get(&self.id)?.used.running;
+        let mut waiting =
+            state.waiting.iter().filter(|waiting| waiting.member == self.id && !waiting.turn.is_closed()).peekable();
+        let rests = running == 0 && waiting.peek().is_some() && waiting.all(|waiting| waiting.frozen);
+        state.slots.frozen_from.filter(|_| rests)
+    }
+
     pub fn load(&self) -> Load {
         let state = self.queue.state();
         let used = state.members.get(&self.id).map(|seat| seat.used).unwrap_or_default();
@@ -320,6 +332,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frozen_requests_wait_for_their_hours() {
+        let first = Queue::start(2, 2);
+        let slots = Slots { all: 2, frozen: 2, frozen_from: Some(20), each: 2 };
+        let running = first.slot(true).await;
+        first.set_slots(slots); // what runs goes on
+        let mut frozen = Box::pin(first.slot(true));
+        assert!((&mut frozen).now_or_never().is_none());
+        assert_eq!(first.watch().rests_until(), None, "one is still running");
+        drop(running);
+        assert!((&mut frozen).now_or_never().is_none());
+        assert_eq!(first.watch().rests_until(), Some(20));
+        assert!(first.join().slot(false).now_or_never().is_some());
+        first.set_slots(Slots { frozen_from: None, ..slots });
+        assert!(frozen.now_or_never().is_some());
+    }
+
+    #[tokio::test]
     async fn requests_that_give_up_do_not_hold_a_slot() {
         let member = Queue::start(1, 1);
         let slot = member.slot(false).await;
@@ -381,7 +410,7 @@ mod tests {
     async fn limits_can_change_while_requests_run() {
         let first = Queue::start(4, 4);
         let (ann, bob) = (first.join_as("ann"), first.join_as("bob"));
-        first.set_slots(Slots { all: 3, frozen: 1, each: 2 });
+        first.set_slots(Slots { all: 3, frozen: 1, frozen_from: None, each: 2 });
         let a = ann.slot(true).await;
         let _b = ann.slot(false).await;
         assert!(ann.join().slot(false).now_or_never().is_none(), "ann has two already");
@@ -393,11 +422,11 @@ mod tests {
         let mut more = Box::pin(ann.slot(false));
         assert!((&mut more).now_or_never().is_none());
         assert_eq!((ann.watch().load().running, ann.watch().load().waiting), (2, 1));
-        first.set_slots(Slots { all: 4, frozen: 1, each: 3 });
+        first.set_slots(Slots { all: 4, frozen: 1, frozen_from: None, each: 3 });
         let _more = (&mut more).now_or_never().expect("raising the limit lets it through");
 
         // Lowering it stops nothing, but nothing new starts until enough have finished
-        first.set_slots(Slots { all: 1, frozen: 1, each: 1 });
+        first.set_slots(Slots { all: 1, frozen: 1, frozen_from: None, each: 1 });
         drop(a);
         assert!(bob.slot(false).now_or_never().is_none());
         assert_eq!(first.total().0.running, 3);

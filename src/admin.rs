@@ -9,8 +9,10 @@ use crate::api::{Entry, Failure, Reply, Server, State, bad, broken, failure};
 use crate::audit::{Action, Outcome};
 use crate::auth::Caller;
 use crate::journal::iso;
+use crate::links::{self, Link};
 use crate::queue::{Load, Slots};
 use crate::store::Store;
+use crate::templates;
 use anyhow::Result;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as UrlPath, Request, State as Shared};
@@ -23,7 +25,7 @@ use chrono::Utc;
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -45,8 +47,29 @@ pub struct Limits {
     pub searches: Option<usize>,
     /// Searches at once for each analyst
     pub searches_each: Option<usize>,
+    /// When frozen data may be searched
+    pub frozen_hours: Option<Hours>,
     /// Why no waiting search may begin
     pub paused: Option<String>,
+}
+
+/// Whole hours in UTC. From 20 to 6 is overnight.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hours {
+    from: u32,
+    /// The hour at which it ends
+    to: u32,
+}
+
+impl Hours {
+    fn are_valid(self) -> bool {
+        self.from < 24 && self.to < 24 && self.from != self.to
+    }
+
+    fn include(self, hour: u32) -> bool {
+        if self.from < self.to { (self.from..self.to).contains(&hour) } else { hour >= self.from || hour < self.to }
+    }
 }
 
 /// The limits, and who set them
@@ -126,17 +149,21 @@ pub fn load(store: &Store, searches: &mut BTreeMap<String, Entry>) -> rusqlite::
 
 /// How many requests may run at once. Admins can't go above what the server was
 /// started with, which whoever runs the cluster agreed to.
-pub fn slots(limits: &Limits, most: &crate::plan::Limits) -> Slots {
+pub fn slots(limits: &Limits, most: &crate::plan::Limits, hour: u32) -> Slots {
     let all = limits.requests.unwrap_or(most.parallel).min(most.parallel);
     let frozen = limits.frozen_requests.unwrap_or(most.frozen).min(most.frozen).min(all);
-    Slots { all, frozen, each: limits.requests_each.unwrap_or(all) }
+    let frozen_from = limits.frozen_hours.filter(|hours| !hours.include(hour)).map(|hours| hours.from);
+    Slots { all, frozen, frozen_from, each: limits.requests_each.unwrap_or(all) }
 }
 
 /// Let waiting searches begin, as far as the limits allow. Analysts with the fewest
-/// running go first. Called whenever a search starts or ends, or the limits change.
+/// running go first. Called whenever a search starts or ends, or the limits change, and
+/// every minute. Searches that can do nothing but wait for the hours of frozen data
+/// don't count, or they would block all others. So when those hours begin, more
+/// searches than the limit can be running for a while.
 pub fn begin_waiting(limits: &Limits, searches: &mut BTreeMap<String, Entry>) {
     let mut running: HashMap<Option<String>, usize> = HashMap::new();
-    for entry in searches.values().filter(|entry| entry.has_turn) {
+    for entry in searches.values().filter(|entry| entry.has_turn && entry.rests_until().is_none()) {
         *running.entry(entry.scope.owner.clone()).or_default() += 1;
     }
     let each = limits.searches_each.unwrap_or(usize::MAX);
@@ -169,6 +196,8 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/names", post(link_name))
+        .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
@@ -181,6 +210,8 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
     let action = match request.uri().path().rsplit('/').next() {
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
+        Some("names") => Action::LinkName,
+        Some("remove") => Action::UnlinkName,
         _ => Action::ChangeLimits,
     };
     let Some(caller) = caller else {
@@ -196,8 +227,12 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
     server.learn(None, &caller).await;
     let setting: Setting = server.store.setting(SETTING).map_err(broken)?;
+    let names = links::all(&server.store).map_err(broken)?;
+    let templates = templates::all(&server.store).map_err(broken)?;
     let (load, frozen) = server.load();
     let searches = server.searches();
+    let owners = searches.values().map(|entry| &entry.scope.owner).chain(templates.iter().map(|saved| &saved.owner));
+    let owners: BTreeSet<&String> = owners.flatten().collect();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
     let active: Vec<Value> = active
         .map(|(id, entry)| {
@@ -211,7 +246,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "requests": { "running": load.running, "frozen": frozen, "waiting": load.waiting },
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
-        "searches": active
+        "searches": active, "names": names, "owners": owners
     })))
 }
 
@@ -247,11 +282,58 @@ async fn change_limits(
             return Err(bad(format!("{name} must be from 1 to {most}, or null for no other limit")));
         }
     }
+    if limits.frozen_hours.is_some_and(|hours| !hours.are_valid()) {
+        return Err(bad("frozen_hours must be two different hours from 0 to 23, or null for any hour"));
+    }
     limits.paused = limits.paused.as_deref().map(check_reason).transpose()?;
     let setting = Setting { limits, by: caller.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
     server.record(&caller, Action::ChangeLimits, json!({ "limits": setting.limits }))?;
     server.change_limits(&setting).map_err(|error| broken(error.context("could not save the limits")))?;
     Ok(Json(json!({ "limits": setting.limits, "set_by": setting.by, "set_at": setting.time })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLink {
+    old: String,
+    new: String,
+    reason: String,
+}
+
+/// An analyst's user name changed. `links` says what that changes and what it doesn't.
+async fn link_name(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<NewLink>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(NewLink { old, new, reason }) = body?;
+    let (old, new) = (old.trim().to_string(), new.trim().to_string());
+    server.links.check(&old, &new).map_err(bad)?;
+    let Notice { by, reason, time } = notice(&caller, &reason)?;
+    let link = Link { old, new, by, reason, time };
+    server.record(&caller, Action::LinkName, json!({ "old": link.old, "new": link.new, "reason": link.reason }))?;
+    server.links.add(&server.store, &link).map_err(broken)?;
+    Ok(Json(json!(link)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldName {
+    old: String,
+}
+
+async fn unlink_name(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<OldName>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(OldName { old }) = body?;
+    if !server.links.is_linked(&old) {
+        return Err(failure(StatusCode::NOT_FOUND, "this name is not linked"));
+    }
+    server.record(&caller, Action::UnlinkName, json!({ "old": old, "new": server.links.now(&old) }))?;
+    server.links.remove(&server.store, &old).map_err(broken)?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -318,4 +400,18 @@ async fn change_priority(
     }
     save(&server.store, &id, Kind::LowPriority, entry.low_priority.as_ref()).map_err(not_saved)?;
     Ok(Json(entry.summary(&id, &caller)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_can_go_past_midnight() {
+        let open = |from, to| (0..24).filter(|hour| Hours { from, to }.include(*hour)).collect::<Vec<_>>();
+        assert_eq!(open(9, 12), [9, 10, 11]);
+        assert_eq!(open(22, 2), [0, 1, 22, 23]);
+        assert_eq!(open(22, 0), [22, 23]);
+        assert!(!Hours { from: 5, to: 5 }.are_valid() && !Hours { from: 5, to: 24 }.are_valid());
+    }
 }

@@ -1137,7 +1137,7 @@ function drawSearch(latest) {
   drawReport();
 }
 
-const startable = () => search.yours !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
+const startable = () => search.can_start !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
 
 const downloadLink = (name, tip, href = "") =>
   el("a", { href, download: "", className: "button icon-only", ariaLabel: tip, data: { tip } }, icon(name));
@@ -1232,6 +1232,9 @@ function core(tiers, split) {
   }));
 }
 
+/// An hour in UTC
+const hour = (n) => `${String(n).padStart(2, "0")}:00`;
+
 /// A search can be partial with everything searched, for example when the data has
 /// no fields for an IOC. Searching again would not change that.
 function nothingLeft() {
@@ -1270,6 +1273,8 @@ function drawChoices() {
     warning.textContent = out.length
       ? `${sum(out)} on ${out.map(({ tier }) => tier).join(", ")} will be excluded. IOCs without matches will show as partial.`
       : "Everything in scope will be searched.";
+    const { frozen_hours: hours } = search;
+    if (hours && choices.frozen) warning.textContent += ` Frozen data is only searched from ${hour(hours.from)} to ${hour(hours.to)} UTC, so that part waits until then.`;
     start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length;
   };
   const box = (tier) => el("label", { className: "check" },
@@ -1367,14 +1372,20 @@ function drawReport() {
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
-  const { stopped_by, low_priority, yours } = search;
+  const { stopped_by, low_priority, yours, can_start } = search;
+  if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
+    add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use Change and search again.`)));
+  }
   if (stopped_by) {
     add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
-      yours && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
+      can_start && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
   }
   if (low_priority && state !== "complete") {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
       el("p", {}, "Other searches go first, so this one takes longer.")));
+  }
+  if (search.rests_until != null) {
+    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Waiting until ${hour(search.rests_until)} UTC. `), "Only frozen data is left, and an admin set hours for that. The search goes on by itself, and you can close this page.")));
   }
   if (message) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, el("p", {}, message)));
   if (plan?.failed_indices) {
