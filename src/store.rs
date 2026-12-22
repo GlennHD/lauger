@@ -315,7 +315,9 @@ impl Drop for TestDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::Rules;
     use crate::metrics::Setting;
+    use serde_json::json;
 
     fn error<T>(result: Result<T>) -> String {
         format!("{:#}", result.err().expect("this should have failed"))
@@ -335,12 +337,17 @@ mod tests {
     #[test]
     fn files_from_before_the_database_are_taken_over() {
         let dir = TestDir::new("old");
-        let templates = r#"[{"id":3,"name":"Web","target":"logs-web-*","owner":"native1/bob"},{"id":7,"name":"DNS","target":"logs-dns","owner":null}]"#;
+        // The first is from before templates had fields
+        let templates = r#"[{"id":3,"name":"Web","target":"logs-web-*","owner":"native1/bob"},
+            {"id":7,"name":"DNS","target":"logs-dns","fields":{"ip":{"add":["client"],"leave_out":[]}},"owner":null}]"#;
         std::fs::write(dir.0.join("templates.json"), templates).unwrap();
         std::fs::write(dir.0.join("metrics.json"), r#"{"minutes_per_query":9,"set_by":"bob"}"#).unwrap();
         for _ in 0..2 {
             let store = Store::open(&dir.0).unwrap();
-            assert_eq!(serde_json::to_string(&templates::all(&store).unwrap()).unwrap(), templates);
+            let now = serde_json::to_value(templates::all(&store).unwrap()).unwrap();
+            assert_eq!((&now[0]["id"], &now[0]["owner"], &now[1]["name"]), (&json!(3), &json!("native1/bob"), &json!("DNS")));
+            assert_eq!(now[1]["fields"]["ip"]["add"], json!(["client"]));
+            assert_eq!(now[0]["fields"], json!(Rules::default()));
             let setting: Setting = store.setting(metrics::SETTING).unwrap();
             assert_eq!((setting.minutes_per_query, setting.set_by.as_deref()), (9, Some("bob")));
         }
@@ -385,7 +392,7 @@ mod tests {
     #[test]
     fn a_failed_upgrade_changes_nothing() {
         let dir = TestDir::new("failed");
-        let save = |store: &Store| templates::save(store, None, "Web", "logs".into(), &None).unwrap();
+        let save = |store: &Store| templates::save(store, None, "Web", "logs".into(), Default::default(), &None).unwrap();
         save(&Store::open(&dir.0).unwrap());
         let broken = [STEPS, &[("notes", break_halfway as Change)]].concat();
         for _ in 0..2 {

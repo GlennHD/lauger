@@ -6,6 +6,7 @@ mod fake;
 mod scale;
 #[cfg(test)]
 mod sim;
+mod fields;
 mod filter;
 mod search;
 mod ioc;
@@ -19,6 +20,7 @@ mod sso;
 mod store;
 mod templates;
 
+use crate::fields::{CLASSES, Class, Rules};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use queue::{Member, Queue};
@@ -64,7 +66,7 @@ enum Command {
         last: Option<i64>,
         /// Carry on with a stopped or partial search, using its results file
         #[arg(long, value_name = "FILE",
-              conflicts_with_all = ["target", "iocs", "last", "out", "search_message"])]
+              conflicts_with_all = ["target", "iocs", "last", "out", "search_message", "fields", "leave_out"])]
         resume: Option<PathBuf>,
         /// Where to save matching events [default: lauger-search-<time>.ndjson]
         #[arg(long, value_name = "FILE")]
@@ -78,12 +80,22 @@ enum Command {
         /// Also search the raw message text (very heavy)
         #[arg(long)]
         search_message: bool,
+        #[command(flatten)]
+        rules: RuleArgs,
         /// Search those tiers without asking first
         #[arg(long, conflicts_with = "no")]
         yes: bool,
         /// Exclude those tiers without asking
         #[arg(long)]
         no: bool,
+    },
+    /// Show which fields hold IPs, domains and hashes, and others that may
+    Fields {
+        /// Data stream or index pattern, such as logs-firewall.default
+        #[arg(value_parser = parse_target)]
+        target: String,
+        #[command(flatten)]
+        rules: RuleArgs,
     },
     /// Run the web page and API, on this computer only unless told otherwise (see API.md)
     Serve {
@@ -123,6 +135,43 @@ enum Command {
               value_parser = ["hot", "warm", "cold", "frozen", "none"])]
         confirm: Vec<String>,
     },
+}
+
+/// Which fields to search, besides the ones lauger finds
+#[derive(clap::Args, Debug, PartialEq)]
+struct RuleArgs {
+    /// More fields to search for ip, domain or hash IOCs, such as ip=station,*_peer. Can be repeated.
+    #[arg(long, value_name = "TYPE=FIELDS", value_parser = parse_rule)]
+    fields: Vec<(Class, Vec<String>)>,
+    /// Fields not to search, such as ip=nat_ip. Can be repeated.
+    #[arg(long, value_name = "TYPE=FIELDS", value_parser = parse_rule)]
+    leave_out: Vec<(Class, Vec<String>)>,
+}
+
+impl RuleArgs {
+    fn rules(self) -> Result<Rules> {
+        let mut rules = Rules::default();
+        for (class, names) in self.fields {
+            rules.of_mut(class).add.extend(names);
+        }
+        for (class, names) in self.leave_out {
+            rules.of_mut(class).leave_out.extend(names);
+        }
+        rules.check()?;
+        Ok(rules)
+    }
+}
+
+/// Turn "ip=a,b" into a class and its fields.
+fn parse_rule(text: &str) -> Result<(Class, Vec<String>), String> {
+    let parts = text.split_once('=');
+    let class = parts.and_then(|(class, _)| CLASSES.into_iter().find(|known| known.name() == class));
+    let (Some(class), Some((_, names))) = (class, parts) else {
+        return Err("use ip=, domain= or hash= and then field names, such as ip=station,*_peer".into());
+    };
+    let names: Vec<String> = names.split(',').map(|name| name.trim().to_string()).collect();
+    names.iter().try_for_each(|name| fields::check_pattern(name)).map_err(|error| error.to_string())?;
+    Ok((class, names))
 }
 
 /// How hard to lean on the cluster
@@ -289,6 +338,13 @@ impl Elastic {
         self.send(self.client.post(url).json(query), target.contains("partial-")).await
     }
 
+    /// The fields of some indices, from their mappings. The names go in the body,
+    /// because there can be too many for an address.
+    async fn field_caps(&self, target: &str, options: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}/{target}/_field_caps?{options}", self.url);
+        self.send(self.client.post(url).json(body), false).await
+    }
+
     /// Many small searches in one request, each with its own index and reply.
     async fn search_many(&self, searches: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         let body: String =
@@ -445,7 +501,12 @@ async fn main() -> Result<()> {
                 .await
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
-        Command::Search { resume, target, iocs, last, out, limits, confirm, search_message, yes, no } => {
+        Command::Fields { target, rules } => {
+            let rules = rules.rules()?;
+            let elastic = Elastic::from_env(&plan::Limits { parallel: 1, frozen: 1, timeout: 60 })?;
+            fields::print_target(&elastic, &target, &rules).await
+        }
+        Command::Search { resume, target, iocs, last, out, limits, confirm, search_message, rules, yes, no } => {
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
             let options = search::Options {
@@ -457,6 +518,7 @@ async fn main() -> Result<()> {
                 limits,
                 confirm,
                 search_message,
+                rules: rules.rules()?,
                 yes,
                 no,
             };

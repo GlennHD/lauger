@@ -1,7 +1,9 @@
 //! Named selections of data streams, indices and patterns, to use again in later
-//! searches. Everyone can use every template, but only its owner can change it. It
-//! holds only names: searches still run with the analyst's own access.
+//! searches, and which of their fields hold IPs, domains and hashes. Everyone can
+//! use every template, but only its owner can change it. It holds only names:
+//! searches still run with the analyst's own access.
 
+use crate::fields::Rules;
 use crate::store::{Store, read_old};
 use anyhow::Result;
 use rusqlite::{Connection, Transaction, params};
@@ -15,6 +17,8 @@ pub struct Template {
     pub id: i64,
     pub name: String,
     pub target: String,
+    #[serde(default)]
+    pub fields: Rules,
     /// "<realm>/<user name>", or None without sign-in
     pub owner: Option<String>,
 }
@@ -40,11 +44,15 @@ pub fn make_table(db: &Transaction, dir: &Path) -> Result<()> {
     // AUTOINCREMENT never gives the number of a deleted template to another
     db.execute_batch(
         "CREATE TABLE template
-         (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, target TEXT NOT NULL, owner TEXT) STRICT",
+         (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, target TEXT NOT NULL,
+          fields TEXT NOT NULL, owner TEXT) STRICT",
     )?;
     let old: Vec<Template> = read_old(&dir.join("templates.json"))?.unwrap_or_default();
-    for Template { id, name, target, owner } in old {
-        db.execute("INSERT INTO template (id, name, target, owner) VALUES (?1, ?2, ?3, ?4)", params![id, name, target, owner])?;
+    for Template { id, name, target, fields, owner } in old {
+        db.execute(
+            "INSERT INTO template (id, name, target, fields, owner) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, target, serde_json::to_string(&fields)?, owner],
+        )?;
     }
     Ok(())
 }
@@ -54,17 +62,29 @@ pub fn all(store: &Store) -> rusqlite::Result<Vec<Template>> {
 }
 
 fn list(db: &Connection) -> rusqlite::Result<Vec<Template>> {
-    db.prepare("SELECT id, name, target, owner FROM template ORDER BY id")?
-        .query_map([], |row| Ok(Template { id: row.get(0)?, name: row.get(1)?, target: row.get(2)?, owner: row.get(3)? }))?
-        .collect()
+    let read = |row: &rusqlite::Row| {
+        let fields: String = row.get(3)?;
+        let fields = serde_json::from_str(&fields)
+            .map_err(|error| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, error.into()))?;
+        Ok(Template { id: row.get(0)?, name: row.get(1)?, target: row.get(2)?, fields, owner: row.get(4)? })
+    };
+    db.prepare("SELECT id, name, target, fields, owner FROM template ORDER BY id")?.query_map([], read)?.collect()
 }
 
 /// Add a template, or change the one with this id.
-pub fn save(store: &Store, id: Option<i64>, name: &str, target: String, owner: &Option<String>) -> Result<Template, Refusal> {
+pub fn save(
+    store: &Store,
+    id: Option<i64>,
+    name: &str,
+    target: String,
+    fields: Rules,
+    owner: &Option<String>,
+) -> Result<Template, Refusal> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(Refusal::BadName);
     }
+    let fields_text = serde_json::to_string(&fields).map_err(|error| Refusal::NotSaved(error.to_string()))?;
     store.write(|db| {
         let list = list(db)?;
         if let Some(id) = id {
@@ -77,15 +97,18 @@ pub fn save(store: &Store, id: Option<i64>, name: &str, target: String, owner: &
         }
         let id = match id {
             Some(id) => {
-                db.execute("UPDATE template SET name = ?2, target = ?3 WHERE id = ?1", params![id, name, target])?;
+                db.execute("UPDATE template SET name = ?2, target = ?3, fields = ?4 WHERE id = ?1", params![id, name, target, fields_text])?;
                 id
             }
             None => {
-                db.execute("INSERT INTO template (name, target, owner) VALUES (?1, ?2, ?3)", params![name, target, owner])?;
+                db.execute(
+                    "INSERT INTO template (name, target, fields, owner) VALUES (?1, ?2, ?3, ?4)",
+                    params![name, target, fields_text, owner],
+                )?;
                 db.last_insert_rowid()
             }
         };
-        Ok(Template { id, name: name.into(), target, owner: owner.clone() })
+        Ok(Template { id, name: name.into(), target, fields, owner: owner.clone() })
     })
 }
 

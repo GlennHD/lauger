@@ -5,7 +5,8 @@
 //! lauger claims.
 
 use crate::Elastic;
-use crate::ioc::Ioc;
+use crate::fields::fits;
+use crate::ioc::{Ioc, Kind};
 use crate::queue::Queue;
 use axum::Router;
 use axum::body::Bytes;
@@ -24,6 +25,17 @@ pub struct Hit {
     pub time: i64,
     pub ioc: String,
     pub shard: usize,
+    /// The field that holds the IOC, or None if they all do
+    pub field: Option<&'static str>,
+}
+
+/// A field and a value to look for in it
+type Term = (String, String);
+
+impl Hit {
+    fn matches(&self, terms: &BTreeSet<Term>) -> bool {
+        terms.iter().any(|(field, value)| *value == self.ioc && self.field.is_none_or(|own| own == field))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -47,6 +59,7 @@ pub struct Index {
     pub last: i64,
     pub events: u64,
     pub shards: usize,
+    /// Names, and types where they are not the usual ones: "dst_ip:keyword"
     pub fields: Vec<&'static str>,
     pub hits: Vec<Hit>,
     pub trouble: Vec<Trouble>,
@@ -76,6 +89,26 @@ impl Index {
         }
     }
 
+    fn mapping(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        self.fields.iter().map(|field| {
+            field.split_once(':').unwrap_or((field, if field.ends_with(".ip") { "ip" } else { "keyword" }))
+        })
+    }
+
+    /// The fields that a search for this IOC has to look in
+    fn fields_for(&self, ioc: &Ioc) -> Vec<&'static str> {
+        let part = match ioc.group.kind {
+            Kind::Ip | Kind::Cidr => "ip",
+            Kind::Domain | Kind::Subdomains => "domain",
+            _ => "hash",
+        };
+        let wanted = |name: &str| match ioc.group.is_automatic() {
+            true => name.contains(part),
+            false => ioc.group.fields.iter().any(|field| field == name),
+        };
+        self.mapping().map(|(name, _)| name).filter(|name| wanted(name)).collect()
+    }
+
     fn is(&self, trouble: Trouble) -> bool {
         self.trouble.contains(&trouble)
     }
@@ -92,7 +125,7 @@ pub struct Covered {
     shard: Option<usize>,
     from: i64,
     to: i64,
-    iocs: BTreeSet<String>,
+    terms: BTreeSet<Term>,
 }
 
 #[derive(Default)]
@@ -226,7 +259,7 @@ impl World {
                 )).collect();
                 (200, json!({ "_shards": { "failed": red }, "indices": indices }))
             }
-            "_field_caps" => self.field_caps(&found, query),
+            "_field_caps" => self.field_caps(&found, query, &body),
             "_search" => {
                 let shard = query.split_once("_shards:").map(|(_, n)| n.parse().unwrap());
                 self.search(&found, shard, &body)
@@ -277,8 +310,8 @@ impl World {
         (200, json!({ "nodes": nodes, "shards": groups }))
     }
 
-    fn field_caps(&self, found: &[usize], query: &str) -> Answer {
-        let wanted = query.split('&').find_map(|part| part.strip_prefix("fields=")).unwrap();
+    fn field_caps(&self, found: &[usize], query: &str, body: &Value) -> Answer {
+        let wanted: Vec<&str> = body["fields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
         let (dead, live): (Vec<&Index>, Vec<&Index>) = found
             .iter()
             .map(|&i| &self.indices[i])
@@ -287,20 +320,26 @@ impl World {
             return error(503, "no_shard_available_action_exception", "all shards failed".into());
         }
         let mut fields = Map::new();
-        for field in wanted.split(',') {
-            let (with, without): (Vec<&Index>, Vec<&Index>) =
-                live.iter().partition(|index| index.fields.contains(&field));
-            if with.is_empty() {
-                continue;
+        let mut with: BTreeMap<&str, BTreeMap<&str, Vec<String>>> = BTreeMap::new();
+        let only_ips = query.contains("types=ip");
+        let mut asked: HashMap<&str, bool> = HashMap::new();
+        for index in &live {
+            for (name, kind) in index.mapping() {
+                if (!only_ips || kind == "ip") && *asked.entry(name).or_insert_with(|| wanted.iter().any(|pattern| fits(pattern, name))) {
+                    with.entry(name).or_default().entry(kind).or_default().push(index.name());
+                }
             }
-            let kind = if field.ends_with(".ip") { "ip" } else { "keyword" };
-            let names = |list: &[&Index]| list.iter().map(|index| index.name()).collect::<Vec<_>>();
-            let mut types = json!({ kind: { "type": kind, "searchable": true } });
-            if !without.is_empty() && query.contains("include_unmapped=true") {
-                types[kind]["indices"] = json!(names(&with));
-                types["unmapped"] = json!({ "type": "unmapped", "searchable": false, "indices": names(&without) });
-            }
-            fields.insert(field.into(), types);
+        }
+        for (name, kinds) in with {
+            let everywhere = kinds.len() == 1 && kinds.values().all(|names| names.len() == live.len());
+            let types: Value = kinds.into_iter().map(|(kind, names)| {
+                let mut cap = json!({ "type": kind, "searchable": true });
+                if !everywhere && query.contains("include_unmapped=true") {
+                    cap["indices"] = json!(names);
+                }
+                (kind.to_string(), cap)
+            }).collect();
+            fields.insert(name.into(), types);
         }
         let names: Vec<String> = live.iter().map(|index| index.name()).collect();
         let mut reply = json!({ "indices": names, "fields": fields });
@@ -401,11 +440,11 @@ impl World {
                         .hits
                         .iter()
                         .filter(|hit| (from..to).contains(&hit.time) && asked.contains(&hit.shard))
-                        .filter(|hit| iocs.contains(&hit.ioc))
+                        .filter(|hit| hit.matches(&iocs))
                         .map(|hit| (name.clone(), hit.clone())),
                 );
                 if !broken && !timed_out && !self.forget {
-                    self.covered.entry(index.original.clone()).or_default().push(Covered { shard, from, to, iocs: iocs.clone() });
+                    self.covered.entry(index.original.clone()).or_default().push(Covered { shard, from, to, terms: iocs.clone() });
                 }
             }
         }
@@ -422,7 +461,7 @@ impl World {
                 let mut wanted = BTreeSet::new();
                 values(query, &mut wanted);
                 let times: Vec<i64> =
-                    hits.iter().filter(|(_, hit)| wanted.contains(&hit.ioc)).map(|(_, hit)| hit.time).collect();
+                    hits.iter().filter(|(_, hit)| hit.matches(&wanted)).map(|(_, hit)| hit.time).collect();
                 buckets.insert(key.clone(), json!({
                     "doc_count": times.len(), "first": { "value": times.first() }, "last": { "value": times.last() }
                 }));
@@ -432,7 +471,10 @@ impl World {
         let filler = "x".repeat(if size > 0 { self.event_size } else { 0 });
         let events: Vec<Value> = hits.iter().take(size).enumerate().map(|(n, (name, hit))| json!({
             "_index": name, "_id": format!("{}-{n}", hit.time),
-            "_source": { "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler }
+            "_source": { "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler },
+            "matched_queries": iocs.iter()
+                .filter(|term| hit.matches(&BTreeSet::from([(*term).clone()])))
+                .map(|(field, _)| field).collect::<BTreeSet<_>>()
         })).collect();
         let bound = |time: i64| if total > 0 { json!({ "value": time }) } else { json!({ "value": null }) };
         (200, json!({
@@ -446,8 +488,14 @@ impl World {
         }))
     }
 
-    /// Did complete searches for this IOC cover all of the index's time?
-    fn was_covered(&self, index: &Index, ioc: &str, start: i64, end: i64) -> bool {
+    /// Did complete searches for this IOC cover all of the index's time, in every
+    /// field that can hold it?
+    fn was_covered(&self, index: &Index, ioc: &Ioc, start: i64, end: i64) -> bool {
+        index.fields_for(ioc).into_iter().all(|field| self.field_was_covered(index, field, &ioc.value, start, end))
+    }
+
+    fn field_was_covered(&self, index: &Index, field: &str, ioc: &str, start: i64, end: i64) -> bool {
+        let term = (field.to_string(), ioc.to_string());
         (0..index.shards).all(|shard| {
             let mut parts: Vec<(i64, i64)> = self
                 .covered
@@ -455,7 +503,7 @@ impl World {
                 .into_iter()
                 .flatten()
                 .filter(|part| part.shard.is_none_or(|n| n == shard))
-                .filter(|part| part.iocs.contains(ioc))
+                .filter(|part| part.terms.contains(&term))
                 .map(|part| (part.from, part.to))
                 .collect();
             parts.sort();
@@ -474,14 +522,17 @@ impl World {
     pub fn false_claims(&self, report: &Value, all: &[Index], iocs: &[Ioc], start: i64, end: i64) -> Vec<String> {
         let mut wrong = Vec::new();
         for (ioc, result) in iocs.iter().zip(report["results"].as_array().unwrap()) {
-            let mapped = |index: &Index| ioc.group.fields.iter().any(|field| index.fields.contains(&field.as_str()));
+            let mapped = |index: &Index| !index.fields_for(ioc).is_empty();
             let in_scope: Vec<&Index> = all
                 .iter()
                 .filter(|index| index.first <= end && index.last >= start && mapped(index))
                 .collect();
             let planted = in_scope
                 .iter()
-                .flat_map(|index| &index.hits)
+                .flat_map(|index| {
+                    let fields = index.fields_for(ioc);
+                    index.hits.iter().filter(move |hit| hit.field.is_none_or(|field| fields.contains(&field)))
+                })
                 .filter(|hit| hit.ioc == ioc.value && (start..=end).contains(&hit.time))
                 .count() as u64;
             let events = result["events"].as_u64().unwrap();
@@ -490,7 +541,7 @@ impl World {
             }
             if result["result"] == "no match" || result["coverage"] == "complete" {
                 for index in &in_scope {
-                    if !self.was_covered(index, &ioc.value, start, end) {
+                    if !self.was_covered(index, ioc, start, end) {
                         wrong.push(format!("{}: {}, but {} was not searched", ioc.value, result["result"], index.original));
                     }
                 }
@@ -506,25 +557,39 @@ impl World {
     }
 }
 
-/// Every IOC a query looks for
-fn values(query: &Value, found: &mut BTreeSet<String>) {
+/// Everything a query looks for, and where
+fn values(query: &Value, found: &mut BTreeSet<Term>) {
     match query {
         Value::Object(map) => {
             for (key, value) in map {
                 match key.as_str() {
                     "term" | "wildcard" => {
-                        for value in value.as_object().unwrap().values() {
+                        for (field, value) in value.as_object().unwrap() {
                             let text = value.as_str().or(value["value"].as_str()).unwrap();
-                            found.insert(text.to_string());
+                            found.insert((field.clone(), text.to_string()));
                         }
                     }
-                    // Subdomains of many domains: .*\.(a\.example|b\.example)
+                    "terms" => {
+                        for (field, list) in value.as_object().unwrap() {
+                            found.extend(list.as_array().unwrap().iter().map(|text| (field.clone(), text.as_str().unwrap().into())));
+                        }
+                    }
+                    // Many values (a\.example|b\.example), or their subdomains .*\.(...)
                     "regexp" => {
-                        for value in value.as_object().unwrap().values() {
+                        for (field, value) in value.as_object().unwrap() {
                             let pattern = value["value"].as_str().unwrap();
                             assert!(pattern.len() <= 1_000, "Elasticsearch refuses this pattern");
-                            let names = pattern.strip_prefix(".*\\.(").unwrap().strip_suffix(')').unwrap();
-                            found.extend(names.split('|').map(|name| format!("*.{}", name.replace('\\', ""))));
+                            // An IP range in a text field: 198\.51\.100\.[0-9]{1,3}
+                            if let Some((fixed, _)) = pattern.split_once("[0-9]") {
+                                let any = pattern.matches("[0-9]").count();
+                                let ip = format!("{}{}", fixed.replace('\\', ""), vec!["0"; any].join("."));
+                                found.insert((field.clone(), format!("{ip}/{}", 32 - 8 * any)));
+                                continue;
+                            }
+                            let (start, names) = pattern.split_once('(').unwrap();
+                            let start = if start.is_empty() { "" } else { "*." };
+                            let names = names.strip_suffix(')').unwrap().split('|');
+                            found.extend(names.map(|name| (field.clone(), format!("{start}{}", name.replace('\\', "")))));
                         }
                     }
                     _ => values(value, found),

@@ -336,7 +336,7 @@ websites are still refused.
 ### 13. Later
 
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
-  by its own fields, which is being built.
+  by its own fields, which it now does.
 - **Shared IOC lists** with versions, so that a search says which one it used.
 - **Scheduled searches.** These need stored credentials. See the decisions below.
 - **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
