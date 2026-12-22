@@ -275,7 +275,7 @@ name that analysts type in the browser, and any chain certificates.
   another system.
 - **Running searches carry on** after the tab closes or the analyst signs out.
   Credentials are only kept in the server's memory. After a restart, analysts sign
-  in again and carry on with their searches themselves.
+  in again, and the **Searches** page offers to carry on with all that were cut off.
 - Sessions end after 12 hours, or 1 hour without use. Failed sign-ins are limited
   to 4 per user name and 20 per address in 15 minutes.
 
@@ -517,6 +517,12 @@ that the API key or signed-in analyst can see. Check these before relying on it:
 - **Results files hold real log data**, and are not encrypted. Protect them like
   the logs themselves.
 - **Email addresses, file names and URL paths** are not supported as IOCs.
+
+## Install on a server
+
+[deploy](deploy/README.md) has a container image, a guide for AWS, a Kubernetes example
+and what to monitor. `--monitor 127.0.0.1:9100` serves counters for a monitoring
+system, and `--min-free` sets how much disk space new searches need.
 
 ## Development
 

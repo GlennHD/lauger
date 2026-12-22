@@ -108,8 +108,21 @@ Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each nu
 ## Health checks
 
 These need no sign-in. `GET /health` replies `ok` while the program runs. `GET /ready`
-replies `ok` if searches can be saved, and 503 if the results folder can't be written,
-such as when the disk is full. Neither says whether Elasticsearch works.
+replies `ok` if searches can be saved, and 503 if the results folder or its database
+can't be written, such as when the disk is full. If Elasticsearch did not answer the
+last request it still replies 200, and says so. Counters for a monitoring system are
+on a port of their own: see [deploy](deploy/README.md#health-checks-and-monitoring).
+
+`POST /api/searches`, `.../start` and resuming reply 503 while the server is stopping,
+and 507 when its disk is nearly full.
+
+## Searches cut off by a restart
+
+`GET /api/interrupted` lists your own searches that a restart or a crash stopped, as
+`{"searches": [{"id": "...", "target": "..."}]}`. `POST /api/interrupted` with
+`{"action": "resume"}` carries on with all of them, with the tiers chosen before, and
+`{"action": "dismiss"}` takes them off the list. A search for which data has since
+moved to a tier that needs a choice stays `ready` until it is started.
 
 ## GET /api/targets
 
