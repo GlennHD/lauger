@@ -218,7 +218,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
       el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
     el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
-      el("option", { value: "exact" }, "This name only"), el("option", { value: "subdomains" }, "With subdomains")),
+      el("option", { value: "exact", title: "Also finds subdomains in data that has registered domain fields" }, "Exact"), el("option", { value: "subdomains" }, "With subdomains")),
       el("span", { className: "fixed" })),
     el("td", {}, el("button", { type: "button", name: "fields", hidden: true })),
     el("td", {}, text("comment", comment, "Comment")),
