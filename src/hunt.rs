@@ -8,7 +8,8 @@
 //! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
-use crate::ioc::{self, Ioc, Kind};
+use crate::filter::{Filter, Operator};
+use crate::ioc::{self, Group, Ioc};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::search::{self, ShardsFailed, Slice, halve, is_timeout, millis};
@@ -144,7 +145,7 @@ struct Hit {
 struct Gap {
     index: String,
     /// The kinds of IOC affected
-    kinds: Vec<Kind>,
+    groups: Vec<Group>,
     slice: Slice,
     why: Why,
     detail: String,
@@ -160,14 +161,19 @@ struct Match {
     events: Vec<String>,
 }
 
+/// Matching events without an @timestamp, by IOC
+type Undated = BTreeMap<(Group, String), u64>;
+
 /// Results so far, shared by the searches running side by side
 pub struct Results<W> {
     found: Vec<Found>,
     gaps: Vec<Gap>,
-    /// Kinds of IOC that at least one index had a field for
-    searched: BTreeSet<Kind>,
-    /// Indices where the fields for some kinds of IOC are unmapped
-    unmapped: Vec<(String, Vec<Kind>)>,
+    /// Groups of IOCs that at least one index had a field for
+    searched: BTreeSet<Group>,
+    /// Does the hunt have filters? Their fields can be unmapped too.
+    filtered: bool,
+    /// Indices where the fields for some groups of IOCs, or for a filter, are unmapped
+    unmapped: Vec<(String, Vec<Group>)>,
     /// Work that failed, to try again at the end
     failed_rows: Vec<Row>,
     failed_pieces: Vec<Piece>,
@@ -175,7 +181,7 @@ pub struct Results<W> {
     /// that a resumed hunt drops them and finds them again.
     late_events: String,
     /// Matching events without an @timestamp, by IOC. None if not checked.
-    undated: Option<BTreeMap<Ioc, u64>>,
+    undated: Option<Undated>,
     /// When the data starts, if that is well after the start of the range
     no_data_before: Option<DateTime<Utc>>,
     out: W,
@@ -187,6 +193,7 @@ struct Hunt<'a, W> {
     elastic: &'a Elastic,
     target: &'a str,
     iocs: &'a [Ioc],
+    filters: &'a [Filter],
     search_message: bool,
     earlier: Earlier,
     timeout: u64,
@@ -244,8 +251,32 @@ pub type Progress = Arc<Mutex<Value>>;
 
 /// Look up where the data in scope is now.
 pub async fn prepare(elastic: &Elastic, scope: Scope, journal: Journal, limits: &Limits) -> Result<Ready> {
+    check_added_fields(elastic, &scope).await?;
     let plan = plan::fetch(elastic, &scope.target, scope.start, scope.end, limits).await?;
     Ok(Ready { scope, journal, plan })
+}
+
+/// A mistyped field would match nothing, and look like "no match". So fields
+/// the hunter added, and those in filters, must exist somewhere in the target.
+async fn check_added_fields(elastic: &Elastic, scope: &Scope) -> Result<()> {
+    let added: BTreeSet<&str> = scope
+        .iocs
+        .iter()
+        .flat_map(|ioc| ioc.group.fields.iter().map(|field| (ioc.group.kind, field.as_str())))
+        .filter(|(kind, field)| !kind.fields().contains(field))
+        .map(|(_, field)| field)
+        .chain(scope.filters.iter().map(|filter| filter.field.as_str()))
+        .collect();
+    let targets = plan::split_target(&scope.target);
+    for field in added {
+        let mut exists = false;
+        for target in &targets {
+            let caps = elastic.get(&format!("{target}/_field_caps?fields={field}")).await?;
+            exists |= caps["fields"][field].is_object();
+        }
+        ensure!(exists, "no index in the target has the field {field}. Start a new hunt without it");
+    }
+    Ok(())
 }
 
 impl Ready {
@@ -309,14 +340,14 @@ pub async fn search(
     hunt.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
     hunt.results.get_mut().expect("a search panicked").no_data_before = no_data_before(&plan.rows, scope.start);
     hunt.exclude(&excluded);
-    let kinds = hunt.kinds();
+    let groups = groups_of(&scope.iocs);
     let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
     for index in &plan.failed {
         let why = if index.timed_out { Why::TimedOut } else { Why::Failed };
-        hunt.add_gap(&index.name, kinds.clone(), scope_slice, why, index.reason.clone());
+        hunt.add_gap(&index.name, groups.clone(), scope_slice, why, index.reason.clone());
     }
     for (index, slice) in gone {
-        hunt.add_gap(&index, kinds.clone(), slice, Why::Failed, "deleted before it was searched".into());
+        hunt.add_gap(&index, groups.clone(), slice, Why::Failed, "deleted before it was searched".into());
     }
     hunt.publish(&hunt.results.lock().expect("a search panicked"), true);
     hunt.search_all(first).await?;
@@ -399,6 +430,9 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
         plan::show(scope.start),
         plan::show(scope.end)
     );
+    for filter in &scope.filters {
+        println!("Only events where {filter}");
+    }
     plan::print_totals(plan);
     print_data_start(&plan.rows, scope.start);
     let left = ready.left();
@@ -441,8 +475,8 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
 fn problem<W>(iocs: &[Ioc], results: &Results<W>, undated: &Result<u64>) -> Option<String> {
     if !results.gaps.is_empty() {
         Some(format!("{} parts of the data in scope were not searched", results.gaps.len()))
-    } else if !iocs.iter().all(|ioc| results.searched.contains(&ioc.kind)) {
-        Some("the fields for some of the IOCs are unmapped in every index searched".into())
+    } else if !iocs.iter().all(|ioc| results.searched.contains(&ioc.group)) {
+        Some("the fields for some of the IOCs, or for a filter, are unmapped in every index searched".into())
     } else {
         match undated {
             Ok(0) => None,
@@ -522,7 +556,8 @@ fn result_record<W>(ioc: &Ioc, found: &Found, results: &Results<W>, finished: bo
     let verdict = verdict(ioc, found, results, finished);
     let covered = finished && covered(ioc, results);
     let mut record = json!({
-        "ioc": ioc.value, "ioc_type": ioc.kind.name(),
+        "ioc": ioc.value, "ioc_type": ioc.group.kind.name(),
+        "fields": ioc.group.fields, "standard_fields": ioc.group.is_standard(), "comment": ioc.comment,
         "result": verdict.name(), "coverage": if covered { "complete" } else { "partial" },
         "events": found.count, "events_minimum": verdict == Verdict::Match && !covered,
         "events_saved": found.saved
@@ -534,12 +569,15 @@ fn result_record<W>(ioc: &Ioc, found: &Found, results: &Results<W>, finished: bo
     record
 }
 
-/// How many indices have none of the fields for each kind of IOC
-fn unmapped_counts<W>(results: &Results<W>) -> BTreeMap<&'static str, usize> {
+/// How many indices have none of the fields for each group of IOCs
+fn unmapped_counts<W>(results: &Results<W>) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
-    for (_, kinds) in &results.unmapped {
-        let labels: BTreeSet<&str> = kinds.iter().map(|kind| kind.label()).collect();
-        for label in labels {
+    for (_, groups) in &results.unmapped {
+        let labels: BTreeSet<String> = groups.iter().map(Group::label).collect();
+        for mut label in labels {
+            if results.filtered {
+                label += " or filter";
+            }
             *counts.entry(label).or_default() += 1;
         }
     }
@@ -556,6 +594,7 @@ fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
         start: end - TimeDelta::days(options.days.context("no time range given")?),
         end,
         iocs: ioc::parse_list(&text)?,
+        filters: Vec::new(),
         search_message: options.search_message,
         owner: None,
     };
@@ -623,7 +662,7 @@ impl<W> Results<W> {
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
         for (index, absent) in finished {
-            searched.extend(scope.iocs.iter().map(|ioc| ioc.kind).filter(|kind| !absent.contains(kind)));
+            searched.extend(scope.iocs.iter().map(|ioc| &ioc.group).filter(|group| !absent.contains(group)).cloned());
             done.insert(index.clone());
             if !absent.is_empty() {
                 unmapped.push((index, absent));
@@ -633,6 +672,7 @@ impl<W> Results<W> {
             found,
             gaps: Vec::new(),
             searched,
+            filtered: !scope.filters.is_empty(),
             unmapped,
             failed_rows: Vec::new(),
             failed_pieces: Vec::new(),
@@ -658,11 +698,11 @@ impl<W> Results<W> {
             let key = |gap: &Gap| (gap.why == Why::Excluded, gap.why);
             key(a)
                 .cmp(&key(b))
-                .then_with(|| (&a.index, &a.kinds, &a.detail).cmp(&(&b.index, &b.kinds, &b.detail)))
+                .then_with(|| (&a.index, &a.groups, &a.detail).cmp(&(&b.index, &b.groups, &b.detail)))
                 .then(a.slice.from.cmp(&b.slice.from))
         });
         self.gaps.dedup_by(|next, gap| {
-            let same = (&gap.index, &gap.kinds, gap.why, &gap.detail) == (&next.index, &next.kinds, next.why, &next.detail)
+            let same = (&gap.index, &gap.groups, gap.why, &gap.detail) == (&next.index, &next.groups, next.why, &next.detail)
                 && next.slice.from <= gap.slice.to;
             if same {
                 gap.slice.to = gap.slice.to.max(next.slice.to);
@@ -676,7 +716,7 @@ impl Gap {
     fn record(&self) -> Value {
         json!({
             "index": self.index, "reason": self.why.name(), "detail": self.detail,
-            "ioc_types": self.kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(),
+            "ioc_types": type_names(&self.groups),
             "from": iso(self.slice.from), "to": iso(self.slice.to)
         })
     }
@@ -689,6 +729,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             elastic,
             target: &scope.target,
             iocs: &scope.iocs,
+            filters: &scope.filters,
             search_message: scope.search_message,
             earlier,
             timeout: limits.timeout,
@@ -784,14 +825,12 @@ impl<'a, W: Write> Hunt<'a, W> {
     /// Record indices the hunter chose not to search.
     fn exclude(&self, rows: &[Row]) {
         for row in rows {
-            self.add_gap(&row.name, self.kinds(), whole(row), Why::Excluded, format!("{} tier", row.actual));
+            self.add_gap(&row.name, self.groups(), whole(row), Why::Excluded, format!("{} tier", row.actual));
         }
     }
 
-    fn kinds(&self) -> Vec<Kind> {
-        let mut kinds: Vec<Kind> = self.iocs.iter().map(|ioc| ioc.kind).collect();
-        kinds.dedup(); // the IOC list is sorted by kind
-        kinds
+    fn groups(&self) -> Vec<Group> {
+        groups_of(self.iocs)
     }
 
     /// Look for matches that have no @timestamp, then save the list of gaps.
@@ -808,9 +847,9 @@ impl<'a, W: Write> Hunt<'a, W> {
             record["type"] = json!("not_searched");
             writeln!(results.out, "{record}")?;
         }
-        for (index, kinds) in &results.unmapped {
-            let kinds: Vec<_> = kinds.iter().map(|kind| kind.name()).collect();
-            let record = json!({ "type": "unmapped", "index": index, "ioc_types": kinds });
+        for (index, groups) in &results.unmapped {
+            let names: Vec<_> = groups.iter().map(Group::name).collect();
+            let record = json!({ "type": "unmapped", "index": index, "ioc_types": names });
             writeln!(results.out, "{record}")?;
         }
         for (ioc, found) in self.iocs.iter().zip(&results.found) {
@@ -849,7 +888,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             index = name.to_string();
         }
         if let Some(tier) = self.moved_to_excluded(&index) {
-            self.add_gap(&index, self.kinds(), whole, Why::Excluded, format!("moved to the {tier} tier"));
+            self.add_gap(&index, groups_of(self.iocs), whole, Why::Excluded, format!("moved to the {tier} tier"));
             self.finish_index(&index);
             return Ok(());
         }
@@ -857,28 +896,32 @@ impl<'a, W: Write> Hunt<'a, W> {
             self.results.lock().expect("a search panicked").failed_rows.push(row.clone());
             return Ok(());
         }
+        let groups = self.groups();
         let mut fields = BTreeMap::new();
         let mut absent = Vec::new();
         let mut finished = true;
-        for kind in self.kinds() {
+        for group in &groups {
             let (usable, problem) = match &caps {
-                Ok(caps) => usable_fields(caps, kind, self.search_message),
+                Ok(caps) => match blocked_by_filter(caps, self.filters) {
+                    Some(problem) => (Vec::new(), problem),
+                    None => usable_fields(caps, group, self.search_message),
+                },
                 Err(e) => (Vec::new(), Some((Why::from(e), format!("could not read its fields: {e:#}")))),
             };
             if let Some((why, detail)) = problem {
-                self.add_gap(&index, vec![kind], whole, why, detail);
+                self.add_gap(&index, vec![group.clone()], whole, why, detail);
                 finished = false;
             } else if usable.is_empty() {
-                absent.push(kind);
+                absent.push(group.clone());
             }
             if !usable.is_empty() {
-                fields.insert(kind, usable);
+                fields.insert(group, usable);
             }
         }
 
         {
             let mut results = self.results.lock().expect("a search panicked");
-            results.searched.extend(fields.keys());
+            results.searched.extend(fields.keys().map(|&group| group.clone()));
             if !absent.is_empty() {
                 results.unmapped.push((index.clone(), absent.clone()));
             }
@@ -895,9 +938,9 @@ impl<'a, W: Write> Hunt<'a, W> {
             let batch: Vec<(usize, Value)> = iocs
                 .iter()
                 .enumerate()
-                .filter(|(_, ioc)| earlier.is_none_or(|earlier| earlier.kinds.contains(&ioc.kind)))
+                .filter(|(_, ioc)| earlier.is_none_or(|earlier| earlier.groups.contains(&ioc.group)))
                 .filter_map(|(i, ioc)| {
-                    fields.get(&ioc.kind).map(|fields| (number * BATCH + i, ioc.query(fields)))
+                    fields.get(&ioc.group).map(|fields| (number * BATCH + i, ioc.query(fields)))
                 })
                 .collect();
             if batch.is_empty() {
@@ -919,7 +962,7 @@ impl<'a, W: Write> Hunt<'a, W> {
         finished &= self.search_pieces(pieces, last_try).await?;
 
         if finished {
-            let absent: Vec<_> = absent.iter().map(|kind| kind.name()).collect();
+            let absent: Vec<_> = absent.iter().map(Group::name).collect();
             let record = json!({ "type": "index_done", "index": original, "unmapped": absent });
             let mut results = self.results.lock().expect("a search panicked");
             writeln!(results.out, "{record}").context("could not save results")?;
@@ -1035,7 +1078,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             {
                 if let Some(tier) = self.moved_to_excluded(&name) {
                     finished = false;
-                    self.add_gap(&name, self.kinds_of(&piece), *slice, Why::Excluded, format!("moved to the {tier} tier"));
+                    self.add_gap(&name, self.groups_in(&piece), *slice, Why::Excluded, format!("moved to the {tier} tier"));
                     continue;
                 }
                 renames += 1;
@@ -1057,22 +1100,20 @@ impl<'a, W: Write> Hunt<'a, W> {
                     Some(shard) => format!("shard {shard}: {error:#}"),
                     None => format!("{error:#}"),
                 };
-                self.add_gap(index, self.kinds_of(&piece), *slice, Why::from(&error), detail);
+                self.add_gap(index, self.groups_in(&piece), *slice, Why::from(&error), detail);
             }
         }
         Ok(finished)
     }
 
-    fn kinds_of(&self, piece: &Piece) -> Vec<Kind> {
-        let mut kinds: Vec<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
-        kinds.dedup();
-        kinds
+    fn groups_in(&self, piece: &Piece) -> Vec<Group> {
+        groups_of(piece.batch.iter().map(|(i, _)| &self.iocs[*i]))
     }
 
     /// Search one piece. All of it succeeds, or none of it counts.
     async fn search_piece(&self, piece: &Piece) -> Result<(Vec<Match>, Duration)> {
         let Piece { slice, batch, .. } = piece;
-        let range = range(*slice);
+        let range = in_scope(*slice, self.filters);
         let filter = any_ioc(&range, batch);
 
         // Most slices have no hits, so ask the cheapest question first
@@ -1118,7 +1159,7 @@ impl<'a, W: Write> Hunt<'a, W> {
         &self,
         piece: &Piece,
         ioc: usize,
-        range: &Value,
+        range: &[Value],
         query: &Value,
         wanted: u64,
         bytes: &mut usize,
@@ -1160,7 +1201,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             // Reading each event and writing it again keeps it on one line
             let event: Value = hit._source.map_or(Ok(Value::Null), |event| serde_json::from_str(event.get()))?;
             Ok(json!({
-                "type": "event", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
+                "type": "event", "ioc": ioc.value, "ioc_type": ioc.group.kind.name(),
                 "index": hit._index, "id": hit._id, "event": event
             })
             .to_string())
@@ -1180,7 +1221,7 @@ impl<'a, W: Write> Hunt<'a, W> {
     /// A search that times out may still have seen matches. Save those, because
     /// a hunter wants to know. The piece stays a gap, so counts are minimums.
     async fn salvage(&self, piece: &Piece) -> Result<()> {
-        let range = range(piece.slice);
+        let range = in_scope(piece.slice, self.filters);
         let mut body = count_each(&any_ioc(&range, &piece.batch), &piece.batch);
         body["timeout"] = json!(format!("{}s", self.timeout));
         let Ok(reply) = self.elastic.search::<Value>(&piece.index, piece.shard, &body).await else {
@@ -1232,10 +1273,10 @@ impl<'a, W: Write> Hunt<'a, W> {
             return Ok(());
         }
         let summary_is_empty = summary.is_empty();
-        let kinds: BTreeSet<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
+        let groups = groups_of(piece.batch.iter().map(|(i, _)| &self.iocs[*i]));
         let record = json!({
             "type": "searched", "index": original_name(&piece.index), "batch": piece.batch_number,
-            "ioc_types": kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(), "shard": piece.shard, "shards": piece.shards,
+            "ioc_types": groups.iter().map(Group::name).collect::<Vec<_>>(), "shard": piece.shard, "shards": piece.shards,
             "from": iso(piece.slice.from), "to": iso(piece.slice.to), "matches": summary
         });
         events.push_str(&format!("{record}\n"));
@@ -1246,15 +1287,16 @@ impl<'a, W: Write> Hunt<'a, W> {
         Ok(())
     }
 
-    fn add_gap(&self, index: &str, kinds: Vec<Kind>, slice: Slice, why: Why, detail: String) {
+    fn add_gap(&self, index: &str, groups: Vec<Group>, slice: Slice, why: Why, detail: String) {
         let gaps = &mut self.results.lock().expect("a search panicked").gaps;
-        gaps.push(Gap { index: index.to_string(), kinds, slice, why, detail });
+        gaps.push(Gap { index: index.to_string(), groups, slice, why, detail });
     }
 
     async fn field_caps(&self, index: &str) -> Result<Value> {
         let mut fields: Vec<&str> =
-            self.iocs.iter().flat_map(|ioc| ioc.kind.fields()).copied().collect();
+            self.iocs.iter().flat_map(|ioc| &ioc.group.fields).map(String::as_str).collect();
         fields.push("message");
+        fields.extend(self.filters.iter().map(|filter| filter.field.as_str()));
         fields.sort();
         fields.dedup();
         let path = format!("{index}/_field_caps?include_unmapped=true&fields={}", fields.join(","));
@@ -1282,7 +1324,7 @@ impl<'a, W: Write> Hunt<'a, W> {
     /// `planned` holds the names of the indices to check. Data streams refuse
     /// events without a date, so their indices need no check. That saves a search
     /// of every index in most large clusters.
-    async fn count_undated(&self, planned: &BTreeSet<String>) -> Result<BTreeMap<Ioc, u64>> {
+    async fn count_undated(&self, planned: &BTreeSet<String>) -> Result<Undated> {
         let mut wanted: BTreeSet<&str> =
             planned.iter().map(|name| original_name(name)).filter(|name| !name.starts_with(".ds-")).collect();
         let mut counts = BTreeMap::new();
@@ -1318,12 +1360,12 @@ impl<'a, W: Write> Hunt<'a, W> {
     }
 
     /// Returns the counts for some indices, and which of them have moved.
-    async fn count_undated_in(&self, group: Vec<String>) -> Result<(BTreeMap<Ioc, u64>, Vec<String>)> {
+    async fn count_undated_in(&self, group: Vec<String>) -> Result<(Undated, Vec<String>)> {
         let batches: Vec<Vec<(usize, Value)>> = (0..self.iocs.len())
             .map(|i| {
                 let ioc = &self.iocs[i];
-                let mut fields = ioc.kind.fields().to_vec();
-                if self.search_message && ioc.kind != Kind::Cidr {
+                let mut fields: Vec<&str> = ioc.group.fields.iter().map(String::as_str).collect();
+                if self.search_message && ioc.group.kind.in_text() {
                     fields.push("message");
                 }
                 (i, ioc.query(&fields))
@@ -1335,11 +1377,12 @@ impl<'a, W: Write> Hunt<'a, W> {
         let (mut counts, mut moved) = (BTreeMap::new(), Vec::new());
         let mut queue = vec![(group, 0)];
         'groups: while let Some((mut group, tries)) = queue.pop() {
-            let mut found: BTreeMap<Ioc, u64> = BTreeMap::new();
+            let mut found: Undated = BTreeMap::new();
             for batch in &batches {
+                let mut scope: Vec<Value> = self.filters.iter().map(Filter::query).collect();
+                scope.push(any_of(batch));
                 let filter = json!({ "bool": {
-                    "must_not": { "exists": { "field": "@timestamp" } },
-                    "filter": any_of(batch)
+                    "must_not": { "exists": { "field": "@timestamp" } }, "filter": scope
                 }});
                 match self.count_each(&group.join(","), filter, batch).await {
                     Ok(counted) => found.extend(counted),
@@ -1368,19 +1411,19 @@ impl<'a, W: Write> Hunt<'a, W> {
     }
 
     /// How many events match the filter, for each IOC that has any
-    async fn count_each(&self, target: &str, filter: Value, batch: &[(usize, Value)]) -> Result<Vec<(Ioc, u64)>> {
+    async fn count_each(&self, target: &str, filter: Value, batch: &[(usize, Value)]) -> Result<Undated> {
         let body = json!({ "size": 0, "track_total_hits": true, "query": filter });
         let reply = self.search(target, None, body).await?;
         if reply["hits"]["total"]["value"].as_u64().context("no total in search reply")? == 0 {
-            return Ok(Vec::new());
+            return Ok(Undated::new());
         }
         let reply = self.search(target, None, count_each(&filter, batch)).await?;
-        let mut counts = Vec::new();
+        let mut counts = Undated::new();
         for (i, _) in batch {
             let count = reply["aggregations"]["iocs"]["buckets"][i.to_string()]["doc_count"].as_u64();
             let count = count.context("no count for an IOC")?;
             if count > 0 {
-                counts.push((self.iocs[*i].clone(), count));
+                counts.insert(undated_key(&self.iocs[*i]), count);
             }
         }
         Ok(counts)
@@ -1393,13 +1436,44 @@ fn range(slice: Slice) -> Value {
     }}})
 }
 
-fn any_ioc(range: &Value, batch: &[(usize, Value)]) -> Value {
-    json!({ "bool": { "filter": [range, any_of(batch)] } })
-}
-
 fn any_of(batch: &[(usize, Value)]) -> Value {
     let any: Vec<&Value> = batch.iter().map(|(_, query)| query).collect();
     json!({ "bool": { "should": any, "minimum_should_match": 1 } })
+}
+
+/// Events in this slice of time that pass the hunt's filters
+fn in_scope(slice: Slice, filters: &[Filter]) -> Vec<Value> {
+    std::iter::once(range(slice)).chain(filters.iter().map(Filter::query)).collect()
+}
+
+fn all_of(scope: &[Value], query: Value) -> Value {
+    json!({ "bool": { "filter": ([scope, &[query]].concat()) } })
+}
+
+fn any_ioc(range: &[Value], batch: &[(usize, Value)]) -> Value {
+    all_of(range, any_of(batch))
+}
+
+/// Everything a hunt looks for as a single search, to run in Kibana or to check
+/// what lauger does. A hunt runs it in pieces, with the fields each index has.
+pub fn whole_query(scope: &Scope) -> Value {
+    let batch: Vec<(usize, Value)> = scope
+        .iocs
+        .iter()
+        .map(|ioc| {
+            let mut fields: Vec<&str> = ioc.group.fields.iter().map(String::as_str).collect();
+            if scope.search_message && ioc.group.kind.in_text() {
+                fields.push("message");
+            }
+            ioc.query(&fields)
+        })
+        .enumerate()
+        .collect();
+    let slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() };
+    json!({
+        "size": 100, "track_total_hits": true, "sort": [{ "@timestamp": "desc" }],
+        "query": any_ioc(&in_scope(slice, &scope.filters), &batch)
+    })
 }
 
 /// Count each IOC's matches, with the first and last time.
@@ -1417,10 +1491,10 @@ fn count_each(filter: &Value, batch: &[(usize, Value)]) -> Value {
     })
 }
 
-fn events_of(range: &Value, query: &Value, size: u64) -> Value {
+fn events_of(range: &[Value], query: &Value, size: u64) -> Value {
     json!({
         "size": size, "sort": [{ "@timestamp": "asc" }],
-        "query": { "bool": { "filter": [range, query] } }
+        "query": all_of(range, query.clone())
     })
 }
 
@@ -1460,16 +1534,16 @@ fn split_caps(reply: &Value) -> HashMap<String, Value> {
     split
 }
 
-/// Which of a kind's fields this index can search, and what is wrong if it
+/// Which of a group's fields this index can search, and what is wrong if it
 /// can't search all of the ones it has. Having none of them is not a problem.
-fn usable_fields(caps: &Value, kind: Kind, search_message: bool) -> (Vec<&'static str>, Option<(Why, String)>) {
+fn usable_fields<'a>(caps: &Value, group: &'a Group, search_message: bool) -> (Vec<&'a str>, Option<(Why, String)>) {
+    let kind = group.kind;
     let mut wanted: Vec<(&str, &[&str])> = Vec::new();
     let kind_type = [kind.field_type()];
-    for &field in kind.fields() {
+    for field in &group.fields {
         wanted.push((field, &kind_type));
     }
-    // An IP range can't be looked up in free text
-    if search_message && kind != Kind::Cidr {
+    if search_message && kind.in_text() {
         wanted.push(("message", &["text", "match_only_text"]));
     }
 
@@ -1488,6 +1562,23 @@ fn usable_fields(caps: &Value, kind: Kind, search_message: bool) -> (Vec<&'stati
     let problem = (!broken.is_empty())
         .then(|| (Why::NotSearchable, format!("{} (not indexed, or an unexpected type)", broken.join(", "))));
     (usable, problem)
+}
+
+/// Can a filter keep this index from being searched properly? If a field that
+/// events must have is unmapped, none of them can pass, so there is nothing to
+/// search. If the field is mapped but not searchable, the filter can't be trusted.
+fn blocked_by_filter(caps: &Value, filters: &[Filter]) -> Option<Option<(Why, String)>> {
+    let mut unmapped = false;
+    for filter in filters {
+        match caps["fields"][&filter.field].as_object() {
+            Some(types) if types.values().any(|cap| cap["searchable"] != json!(true)) => {
+                return Some(Some((Why::NotSearchable, format!("{} (in a filter, not indexed)", filter.field))));
+            }
+            Some(_) => {}
+            None => unmapped |= matches!(filter.operator, Operator::Is | Operator::Exists),
+        }
+    }
+    unmapped.then_some(None)
 }
 
 /// The time this index covers. The plan's times are whole milliseconds, so
@@ -1515,11 +1606,26 @@ fn show(millis: i64) -> String {
     DateTime::from_timestamp_millis(millis).map_or("?".into(), plan::show)
 }
 
+fn groups_of<'a>(iocs: impl IntoIterator<Item = &'a Ioc>) -> Vec<Group> {
+    let groups: BTreeSet<&Group> = iocs.into_iter().map(|ioc| &ioc.group).collect();
+    groups.into_iter().cloned().collect()
+}
+
+fn type_names(groups: &[Group]) -> Vec<&'static str> {
+    let mut names: Vec<_> = groups.iter().map(|group| group.kind.name()).collect();
+    names.dedup(); // groups are sorted by kind
+    names
+}
+
+fn undated_key(ioc: &Ioc) -> (Group, String) {
+    (ioc.group.clone(), ioc.value.clone())
+}
+
 /// Was everything in scope searched for this IOC?
 fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
-    results.searched.contains(&ioc.kind)
-        && !results.gaps.iter().any(|gap| gap.kinds.contains(&ioc.kind))
-        && results.undated.as_ref().is_some_and(|undated| !undated.contains_key(ioc))
+    results.searched.contains(&ioc.group)
+        && !results.gaps.iter().any(|gap| gap.groups.contains(&ioc.group))
+        && results.undated.as_ref().is_some_and(|undated| !undated.contains_key(&undated_key(ioc)))
 }
 
 /// Until the hunt is finished, there is always more to search.
@@ -1550,7 +1656,9 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
         if verdict == Verdict::Match && !covered(ioc, results) {
             count.push('+');
         }
-        println!("{:<10} {count:>10}  {first:<17}  {last:<17}  {}{capped}", verdict.name(), ioc.value);
+        let fields =
+            if ioc.group.is_standard() { String::new() } else { format!("  (only in {})", ioc.group.fields.join(", ")) };
+        println!("{:<10} {count:>10}  {first:<17}  {last:<17}  {}{fields}{capped}", verdict.name(), ioc.value);
     }
     if !finished {
         return;
@@ -1567,7 +1675,7 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     let (excluded, problems): (Vec<&Gap>, Vec<&Gap>) =
         results.gaps.iter().partition(|gap| gap.why == Why::Excluded);
     for gap in problems.iter().take(GAPS_SHOWN) {
-        let kinds: Vec<&str> = gap.kinds.iter().map(|kind| kind.name()).collect();
+        let kinds = type_names(&gap.groups);
         println!(
             "  {}: {}, {} to {}, for {} ({})",
             gap.why.name(), gap.index, show(gap.slice.from), show(gap.slice.to), kinds.join("/"), gap.detail
@@ -1602,6 +1710,7 @@ mod tests {
     use super::*;
     use crate::fake::fake;
     use std::sync::atomic::Ordering;
+    use crate::ioc::Kind;
 
     const HOUR: i64 = 3_600_000;
 
@@ -1665,6 +1774,7 @@ mod tests {
             start: DateTime::from_timestamp_millis(0).unwrap(),
             end: DateTime::from_timestamp_millis(4 * HOUR).unwrap(),
             iocs: iocs.to_vec(),
+            filters: Vec::new(),
             search_message: false,
             owner: None,
         }
@@ -1965,7 +2075,83 @@ mod tests {
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
-        assert_eq!(results.unmapped, [("day".to_string(), vec![Kind::Domain])]);
+        assert_eq!(results.unmapped, [("day".to_string(), vec![Group::standard(Kind::Domain)])]);
+    }
+
+    #[tokio::test]
+    async fn narrowed_fields_are_covered_on_their_own() {
+        // Only destination.ip is mapped, so the second IOC was never searched for
+        let elastic = fake(|path, body| {
+            (200, if path.contains("_settings") {
+                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+            } else if path.contains("_field_caps") { ip_caps() } else { search_reply(body, -1) })
+        })
+        .await;
+        let mut iocs = ioc::parse_list(TWO_IPS).unwrap();
+        iocs[1].group.fields = vec!["source.ip".into()];
+        let options = options();
+        let scope = scope(&iocs);
+        let hunt = Hunt::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        hunt.search_all(vec![row("day")]).await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
+    }
+
+    #[test]
+    fn filter_fields_must_be_searchable() {
+        let blocked = |caps: Value, operator| {
+            let filter = Filter { field: "host.name".into(), operator, values: vec!["web".into()] };
+            blocked_by_filter(&json!({ "fields": caps }), &[filter]).map(|result| result.is_some())
+        };
+        let mapped = |searchable: bool| json!({ "host.name": { "keyword": { "searchable": searchable } } });
+        assert_eq!(blocked(mapped(true), Operator::Is), None);
+        assert_eq!(blocked(mapped(false), Operator::IsNot), Some(true));
+        assert_eq!(blocked(json!({}), Operator::Is), Some(false));
+        assert_eq!(blocked(json!({}), Operator::NotExists), None);
+    }
+
+    #[tokio::test]
+    async fn a_filter_no_index_can_apply_is_not_no_match() {
+        let elastic = fake(|path, body| {
+            (200, if path.contains("_settings") {
+                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+            } else if path.contains("_field_caps") {
+                ip_caps()
+            } else {
+                search_reply(body, -1)
+            })
+        })
+        .await;
+        let mut scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
+        scope.filters = vec![Filter { field: "host.name".into(), operator: Operator::Exists, values: Vec::new() }];
+        let options = options();
+        let hunt = Hunt::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        hunt.search_all(vec![row("day")]).await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
+        assert_eq!(verdict(&scope.iocs[0], &results.found[0], &results, true), Verdict::Partial);
+    }
+
+    #[test]
+    fn filters_are_in_every_search() {
+        let filter = Filter { field: "host.name".into(), operator: Operator::Exists, values: Vec::new() };
+        let mut scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
+        scope.filters = vec![filter.clone()];
+        let slice = Slice { from: 0, to: 1 };
+        let used = in_scope(slice, &scope.filters);
+        for query in [any_ioc(&used, &[]), events_of(&used, &json!({}), 1)["query"].clone(), whole_query(&scope)["query"].clone()] {
+            assert_eq!(query["bool"]["filter"][1], filter.query());
+        }
+    }
+
+    #[tokio::test]
+    async fn added_fields_must_exist() {
+        let elastic = fake(|_, _| (200, ip_caps())).await;
+        let mut iocs = ioc::parse_list(TWO_IPS).unwrap();
+        for (field, exists) in [("destination.ip", true), ("custom.ip", false)] {
+            iocs[0].group.fields = vec![field.into()];
+            assert_eq!(check_added_fields(&elastic, &scope(&iocs)).await.is_ok(), exists);
+        }
     }
 
     #[tokio::test]
@@ -2016,11 +2202,12 @@ mod tests {
                 }
             }
         }));
-        let usable = |name: &str| usable_fields(&split[name], Kind::Domain, false);
+        let (ip, domain) = (Group::standard(Kind::Ip), Group::standard(Kind::Domain));
+        let usable = |name: &str| usable_fields(&split[name], &domain, false);
         assert_eq!(usable("a"), (vec!["url.domain"], None));
         assert!(usable("b").1.is_some());
         assert_eq!(usable("c"), (vec![], None));
-        assert_eq!(usable_fields(&split["c"], Kind::Ip, false).0, ["source.ip"]);
+        assert_eq!(usable_fields(&split["c"], &ip, false).0, ["source.ip"]);
     }
 
     #[test]
@@ -2039,13 +2226,15 @@ mod tests {
             "url.domain": { "keyword": { "searchable": false } },
             "message": { "text": { "searchable": true } }
         }});
-        let (usable, problem) = usable_fields(&caps, Kind::Ip, false);
+        let ip = Group::standard(Kind::Ip);
+        let (usable, problem) = usable_fields(&caps, &ip, false);
         assert_eq!(usable, ["source.ip"]);
         assert!(problem.unwrap().1.contains("destination.ip"));
-        assert!(usable_fields(&caps, Kind::Domain, false).0.is_empty());
+        assert!(usable_fields(&caps, &Group::standard(Kind::Domain), false).0.is_empty());
         // Raw text is only searched when asked for, and never for IP ranges
-        assert_eq!(usable_fields(&caps, Kind::Ip, true).0, ["source.ip", "message"]);
-        assert_eq!(usable_fields(&caps, Kind::Cidr, true).0, ["source.ip"]);
+        assert_eq!(usable_fields(&caps, &Group::standard(Kind::Ip), true).0, ["source.ip", "message"]);
+        assert_eq!(usable_fields(&caps, &Group::standard(Kind::Cidr), true).0, ["source.ip"]);
+        assert!(usable_fields(&caps, &Group::standard(Kind::Subdomains), true).0.is_empty());
     }
 
     #[test]

@@ -130,6 +130,7 @@ async function begin() {
 let targets = [];
 const picked = new Set();
 let checkTimer;
+let fieldsTimer;
 let checkNumber = 0;
 
 async function loadTargets() {
@@ -170,6 +171,12 @@ function drawTargets() {
     chips.push(el("button", { type: "button", onclick: addTyped }, `Add ${find}`));
   }
   $("picked").replaceChildren(...chips);
+  const target = [...picked].join(",");
+  if (known.target !== target) {
+    known = { target: "", fields: null };
+    clearTimeout(fieldsTimer);
+    fieldsTimer = setTimeout(() => loadFields().then(iocsChanged).catch(() => {}), 500);
+  }
   $("target-count").textContent = picked.size ? `${picked.size} chosen` : "";
 }
 
@@ -179,23 +186,410 @@ function addTyped() {
   drawTargets();
 }
 
-async function checkIocs() {
-  const number = ++checkNumber;
-  const text = $("iocs").value;
-  if (!text.trim()) {
-    $("ioc-count").textContent = "";
-    $("rejected").replaceChildren();
-    return;
-  }
-  const { iocs, rejected } = await api("iocs", { iocs: text });
-  if (number !== checkNumber) return; // an older reply arrived late
-  $("ioc-count").textContent = plural(iocs.length, "IOC");
-  drawRejected(rejected);
+// The IOC table. The server works out and checks each row, so that the page
+// and the command line always agree. The hunter can then change any of it.
+
+const TYPES = {
+  ip: "IP", cidr: "IP range", domain: "Domain", "domain+subdomains": "Domain + subdomains",
+  md5: "MD5", sha1: "SHA-1", sha256: "SHA-256",
+};
+const TYPE_CHOICES = ["ip", "domain", "md5", "sha1", "sha256"];
+// Other names for the types in people's spreadsheets, without spaces and dashes
+const TYPE_WORDS = {
+  ip: "ip", ipv4: "ip", ipv6: "ip", ipaddress: "ip", ipaddr: "ip", cidr: "cidr", iprange: "cidr", subnet: "cidr",
+  domain: "domain", domainname: "domain", hostname: "domain", fqdn: "domain", md5: "md5", sha1: "sha1", sha256: "sha256",
+};
+const COMMENT_WORDS = ["comment", "comments", "note", "notes", "description", "context"];
+const plain = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+const typeNamed = (text) => TYPE_WORDS[plain(text)] ?? "";
+/// "*.bad.example" is a row for bad.example that includes subdomains
+const bare = (ioc) => ioc.replace(/^\*\./, "");
+
+let standardFields = {}; // type -> its fields, learned from the server
+const iocRows = () => [...$("iocs").rows];
+const cell = (row, name) => row.querySelector(`[name=${name}]`);
+
+function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" } = {}) {
+  const text = (name, value, label) =>
+    el("input", { type: "text", name, value, ariaLabel: label, autocomplete: "off", spellcheck: false });
+  const row = el("tr", {},
+    num(""),
+    el("td", {}, text("ioc", ioc, "IOC"), el("p", { className: "note" })),
+    el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
+      el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
+    el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
+      el("option", { value: "exact", title: "Also finds subdomains in data that has registered domain fields" }, "Exact"), el("option", { value: "subdomains" }, "With subdomains")),
+      el("span", { className: "fixed" })),
+    el("td", {}, el("button", { type: "button", name: "fields", hidden: true })),
+    el("td", {}, text("comment", comment, "Comment")),
+    el("td", {}, el("button", { type: "button", name: "remove", title: "Remove row", ariaLabel: "Remove row" }, "×")));
+  cell(row, "type").value = type;
+  // What the hunter chose. Empty means that lauger decides.
+  row.chosen = { match, fields };
+  row.found = null; // what the server made of it
+  return row;
 }
 
-function drawRejected(rejected) {
-  $("rejected").replaceChildren(...rejected.map(({ line, reason }) => el("li", {}, `Line ${line}: ${reason}`)));
+function rowRecord(row) {
+  const { match, fields } = row.chosen;
+  const type = cell(row, "type").value;
+  const domain = ["", "domain"].includes(type) && { exact: "domain", subdomains: "domain+subdomains" }[match];
+  return { ioc: cell(row, "ioc").value.trim(), type: domain || type, fields: fields ?? [], comment: cell(row, "comment").value.trim() };
 }
+const isBlank = ({ ioc, comment }) => !ioc && !comment;
+const iocRecords = () => iocRows().map(rowRecord);
+
+/// Call after any change. There is always an empty row at the end to type in.
+function iocsChanged() {
+  const last = iocRows().at(-1);
+  if (!last || !isBlank(rowRecord(last))) $("iocs").append(iocRow());
+  iocRows().forEach((row, i) => { row.cells[0].textContent = i + 1; });
+  checkNumber += 1; // a check on its way is out of date
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => checkIocs().catch(showError), 250);
+}
+
+/// Check the table and fill in each row. Returns the number of rows with
+/// problems, or null if the table changed meanwhile.
+async function checkIocs() {
+  const number = ++checkNumber;
+  const records = iocRecords();
+  // Blank rows are sent too, so that line numbers are row numbers
+  const reply = await api("iocs", { iocs: records.map((row) => (isBlank(row) ? { ioc: "" } : row)) });
+  if (number !== checkNumber) return null;
+  standardFields = reply.standard_fields;
+  const found = new Map(reply.lines.map((line) => [line.line, line]));
+  const reasons = new Map(reply.rejected.map((line) => [line.line, line.reason]));
+  const first = new Map(); // IOC -> the row it is first on
+  let same = 0;
+  iocRows().forEach((row, i) => {
+    const line = found.get(i + 1) ?? null;
+    const key = line && `${line.ioc_type} ${line.ioc}`;
+    const earlier = first.get(key);
+    if (line && !earlier) first.set(key, i + 1);
+    same += Boolean(earlier);
+    drawRow(row, line, reasons.get(i + 1), earlier);
+  });
+  $("ioc-count").textContent = [
+    plural(reply.iocs.length, "IOC"), same && plural(same, "duplicate"), reasons.size && plural(reasons.size, "problem"),
+  ].filter(Boolean).join(", ");
+  $("add-subdomains").hidden = !reply.lines.some((line) => line.ioc_type === "domain");
+  $("remove-problems").hidden = !reasons.size;
+  $("clear-iocs").hidden = records.every(isBlank);
+  return reasons.size;
+}
+
+function drawRow(row, line, reason, earlier) {
+  row.found = line;
+  row.className = reason ? "bad" : earlier ? "same" : "";
+  const ioc = cell(row, "ioc");
+  ioc.ariaInvalid = String(Boolean(reason));
+  ioc.title = line?.ioc.length > 40 ? line.ioc : "";
+  row.querySelector(".note").textContent =
+    reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
+      : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched." : "");
+  row.classList.toggle("unmapped", Boolean(line && isUnmapped(line)));
+  cell(row, "type").options[0].textContent = line ? `${TYPES[bareType(line)]} (auto)` : "Auto";
+  const domain = Boolean(line?.ioc_type.startsWith("domain"));
+  const match = cell(row, "match");
+  match.hidden = !domain;
+  if (domain) match.value = line.ioc_type === "domain" ? "exact" : "subdomains";
+  row.querySelector(".fixed").textContent = !line || domain ? "" : line.ioc_type === "cidr" ? "Whole range" : "Exact";
+  const fields = cell(row, "fields");
+  fields.hidden = !line;
+  if (!line) return;
+  fields.textContent = fieldsText(line);
+  fields.title = line.fields.join("\n");
+  fields.classList.toggle("changed", !line.standard_fields);
+  // Tidy up what was typed, but never under the hunter's hands
+  if (!row.contains(document.activeElement)) {
+    if (line.ioc.startsWith("*.")) row.chosen.match = "subdomains";
+    ioc.value = bare(line.ioc);
+    cell(row, "comment").value = line.comment;
+  }
+}
+const bareType = ({ ioc_type }) => (ioc_type === "domain+subdomains" ? "domain" : ioc_type);
+function fieldsText({ fields, standard_fields, ioc_type }) {
+  if (standard_fields) return `${fields.length} standard`;
+  const standard = standardFields[ioc_type] ?? [];
+  const left = standard.filter((name) => !fields.includes(name));
+  const added = fields.filter((name) => !standard.includes(name));
+  if (standard.length - left.length < 4) return `Only ${fields.join(", ")}`;
+  return ["Standard", left.length && `without ${left.join(", ")}`, added.length && `plus ${added.join(", ")}`].filter(Boolean).join(", ");
+}
+/// Nothing can be found in fields the data does not have, so warn before the hunt.
+const isUnmapped = ({ fields }) => known.fields && !$("message").checked && !fields.some((name) => known.fields[name]);
+
+function removeRows(rows) {
+  rows.forEach((row) => row.remove());
+  iocsChanged();
+}
+
+/// Split copied spreadsheet cells or CSV text into rows of cells.
+function readCells(text) {
+  const separator = ["\t", ",", ";"].find((c) => text.includes(c));
+  const rows = [[""]];
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    const row = rows.at(-1);
+    const end = row.length - 1;
+    if (quoted) {
+      if (c !== '"') row[end] += /\s/.test(c) ? " " : c;
+      else if (text[i + 1] === '"') { row[end] += c; i += 1; } else quoted = false;
+    } else if (c === '"' && row[end] === "") quoted = true;
+    else if (c === separator) row.push("");
+    else if (c === "\n") rows.push([""]);
+    else if (c !== "\r") row[end] += c;
+  }
+  const cells = rows.map((row) => row.map((value) => value.trim())).filter((row) => row.some(Boolean));
+  // A single line such as "a.example, b.example" is a list
+  return cells.length === 1 && separator !== "\t" ? cells[0].filter(Boolean).map((value) => [value]) : cells;
+}
+
+/// Turn pasted cells into rows. Columns that hold IOCs become rows, a column of
+/// types is used as such, and everything else goes into the comment.
+async function pasteCells(cells, row) {
+  const columns = Array.from({ length: Math.max(...cells.map((line) => line.length)) }, (_, i) => cells.map((line) => line[i] ?? ""));
+  const checks = await Promise.all(columns.map((column) => api("iocs", { iocs: column.map((ioc) => ({ ioc })) })));
+  const known = checks.map(({ lines }) => new Set(lines.map((line) => line.line - 1)));
+  // Headings are words. Anything else on the first line could be a mistyped IOC.
+  const heading = cells.length > 1 && known.every((lines) => !lines.has(0)) && known.some((lines) => lines.size)
+    && cells[0].every((text) => !text || (/^\p{L}[\p{L}\p{N} _#()/-]*$/u.test(text) && !/^[0-9a-f]{6,}$/i.test(text)));
+  const body = heading ? 1 : 0;
+  const filled = columns.map((column) => column.slice(body).filter(Boolean).length);
+  const all = columns.map((_, i) => i);
+  const used = all.length === 1 ? all : all.filter((i) => known[i].size && known[i].size * 2 >= filled[i]);
+  if (!used.length) {
+    $("pasted").textContent = "No column of IOCs was found in what you pasted, so nothing was added.";
+    return;
+  }
+  const others = all.filter((i) => !used.includes(i) && filled[i]);
+  const types = used.length === 1
+    ? others.find((i) => columns[i].slice(body).filter(typeNamed).length * 2 >= filled[i]) : undefined;
+  const comments = others.filter((i) => i !== types);
+  const comment = (line) => comments.filter((i) => line[i]).map((i) => {
+    const name = heading && cells[0][i];
+    return name && !COMMENT_WORDS.includes(plain(name)) ? `${name}: ${line[i]}` : line[i];
+  }).join("; ");
+
+  const added = cells.slice(body).flatMap((line) => {
+    const iocs = used.filter((i) => line[i]).map((i) => ({
+      ioc: line[i], type: types === undefined ? "" : typeNamed(line[types] ?? ""), comment: comment(line),
+    }));
+    // Never drop a line without a word: it shows up as a row with a problem
+    return iocs.length || !comment(line) ? iocs : [{ comment: comment(line) }];
+  }).map((record) => iocRow({ ...record, type: record.type === "cidr" ? "ip" : record.type }));
+  const target = row.isConnected ? row : iocRows().at(-1);
+  if (isBlank(rowRecord(target))) target.before(...added); else target.after(...added);
+  document.activeElement.blur(); // so that every row can be tidied
+  iocsChanged();
+  added.at(-1).scrollIntoView({ block: "nearest" });
+
+  const name = (i) => (heading && cells[0][i] ? `"${cells[0][i]}"` : `column ${i + 1}`);
+  const names = (list) => new Intl.ListFormat("en").format(list.map(name));
+  $("pasted").textContent = [
+    `Added ${plural(added.length, "row")}${all.length > 1 ? ` from ${names(used)}` : ""}.`,
+    types !== undefined && `Types came from ${name(types)}.`,
+    comments.length && `${names(comments)} went into Comment.`,
+    heading && all.length === 1 && `Left out the heading ${name(0)}.`,
+  ].filter(Boolean).map((text) => text[0].toUpperCase() + text.slice(1)).join(" ");
+}
+
+$("iocs").addEventListener("input", (event) => {
+  const row = event.target.closest("tr");
+  // With another IOC or type, earlier choices may no longer make sense
+  if (event.target.name === "ioc" || event.target.name === "type") row.chosen = { match: "", fields: null };
+  if (event.target.name === "match") {
+    row.chosen.match = event.target.value;
+    cell(row, "ioc").value = bare(cell(row, "ioc").value);
+  }
+  iocsChanged();
+});
+$("iocs").addEventListener("focusout", iocsChanged);
+$("iocs").addEventListener("click", (event) => {
+  const row = event.target.closest("tr");
+  if (event.target.name === "fields") openFields(row);
+  if (event.target.name !== "remove") return;
+  const next = row.nextElementSibling ?? row.previousElementSibling;
+  removeRows([row]);
+  cell(next?.isConnected ? next : iocRows()[0], "ioc").focus();
+});
+$("iocs").addEventListener("keydown", (event) => {
+  if (event.target.tagName !== "INPUT" || event.isComposing) return;
+  const step = { Enter: 1, ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const row = event.target.closest("tr");
+  const next = step > 0 ? row.nextElementSibling : row.previousElementSibling;
+  if (next) cell(next, event.target.name).focus();
+});
+$("iocs").addEventListener("paste", (event) => {
+  if (event.target.name !== "ioc") return;
+  const cells = readCells(event.clipboardData.getData("text/plain"));
+  if (cells.length < 2 && (cells[0] ?? []).length < 2) return; // one value, so an ordinary paste
+  event.preventDefault();
+  showError(null);
+  pasteCells(cells, event.target.closest("tr")).catch(showError);
+});
+$("add-subdomains").addEventListener("click", () => {
+  for (const row of iocRows()) if (row.found?.ioc_type === "domain") row.chosen.match = "subdomains";
+  iocsChanged();
+});
+$("remove-problems").addEventListener("click", () => removeRows(iocRows().filter((row) => row.className === "bad")));
+$("clear-iocs").addEventListener("click", () => {
+  removeRows(iocRows());
+  $("pasted").textContent = "";
+  cell(iocRows()[0], "ioc").focus();
+});
+
+// ---- Fields ----
+
+let known = { target: "", fields: null }; // the fields in the chosen data, name -> type
+
+/// Look up the fields of the chosen data, for suggestions. Hunts work without them.
+async function loadFields(target = [...picked].join(",")) {
+  if (!target || known.target === target) return;
+  known = { target, fields: null };
+  try {
+    const { fields } = await api(`fields?target=${encodeURIComponent(target)}`);
+    if (known.target !== target) return;
+    known.fields = fields;
+    $("known-fields").replaceChildren(...Object.entries(fields).map(([name, type]) => el("option", { value: name }, type)));
+  } catch (error) {
+    if (known.target === target) known.target = ""; // try again next time
+    throw error;
+  }
+}
+
+/// Let the hunter choose which fields to search for one IOC, or for all of its type.
+function openFields(row) {
+  const { ioc, ioc_type, fields } = row.found;
+  const type = TYPES[bareType(row.found)];
+  const standard = standardFields[ioc_type];
+  const chosen = new Set(fields);
+  const names = [...new Set([...standard, ...fields])];
+  const list = el("div", { className: "choices" });
+  const add = el("input", { type: "text", placeholder: "Add a field", ariaLabel: "Add a field", autocomplete: "off", spellcheck: false });
+  add.setAttribute("list", "known-fields");
+  const all = el("input", { type: "checkbox" });
+  const done = el("button", { type: "button", className: "primary" }, "Use these fields");
+  const draw = () => {
+    list.replaceChildren(...names.map((name) => el("label", { className: "check" },
+      el("input", { type: "checkbox", checked: chosen.has(name), onchange: (event) => {
+        if (event.target.checked) chosen.add(name); else chosen.delete(name);
+        done.disabled = !chosen.size;
+      } }),
+      el("span", { className: "mono" }, name),
+      known.fields && !known.fields[name] && el("span", { className: "hint" }, "not in the chosen data"))));
+    done.disabled = !chosen.size;
+  };
+  const addField = () => {
+    const name = add.value.trim();
+    if (!name) return;
+    if (!names.includes(name)) names.push(name);
+    chosen.add(name);
+    add.value = "";
+    draw();
+  };
+  add.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); addField(); } });
+  done.addEventListener("click", () => {
+    addField();
+    const same = chosen.size === standard.length && standard.every((name) => chosen.has(name));
+    const rows = all.checked ? iocRows().filter((other) => other.found && bareType(other.found) === bareType(row.found)) : [row];
+    for (const other of rows) other.chosen.fields = same ? null : [...chosen];
+    $("dialog").close();
+    iocsChanged();
+  });
+  draw();
+  openDialog(`Fields to search for ${bare(ioc)}`,
+    el("p", { className: "sub" }, "Fewer fields can miss events. The results will show what was searched."),
+    list,
+    el("p", { className: "row" }, add, el("button", { type: "button", onclick: addField }, "Add")),
+    el("label", { className: "check" }, all, el("span", {}, `Use for every ${type} in the table`)),
+    el("p", { className: "buttons" }, done,
+      el("button", { type: "button", onclick: () => { chosen.clear(); standard.forEach((name) => chosen.add(name)); draw(); } }, "Back to standard")));
+  loadFields().then(draw).catch(() => {});
+}
+
+function openDialog(title, ...content) {
+  $("dialog").replaceChildren(el("div", { className: "head" }, el("h2", {}, title),
+    el("button", { type: "button", onclick: () => $("dialog").close() }, "Close")), ...content);
+  $("dialog").showModal();
+}
+
+// ---- Filters, as in Kibana ----
+
+const OPERATORS = { is: "is", is_not: "is not", exists: "exists", not_exists: "does not exist" };
+const hasValues = (operator) => operator === "is" || operator === "is_not";
+function filterText({ field, operator, values = [] }) {
+  if (!hasValues(operator)) return `${field} ${OPERATORS[operator]}`;
+  return `${field} ${OPERATORS[operator]}${values.length > 1 ? " one of" : ""} ${values.join(", ")}`;
+}
+const sameFilter = (a) => (b) => filterText(a) === filterText(b);
+
+/// A row of filter pills, with a form to add or change one. Changes the list it is given.
+function filterBar(filters, changed) {
+  const bar = el("div", { className: "filters" });
+  let editing = null; // the position of the filter in the form
+  const draw = () => {
+    const pills = filters.map((filter, i) => el("span", { className: filter.operator.includes("not") ? "pill not" : "pill" },
+      el("button", { type: "button", title: "Change", onclick: () => { editing = i; draw(); } }, filterText(filter)),
+      el("button", { type: "button", title: "Remove", ariaLabel: `Remove ${filterText(filter)}`, onclick: () => {
+        filters.splice(i, 1);
+        editing = null;
+        draw();
+        changed();
+      } }, "×")));
+    const add = el("button", { type: "button", onclick: () => { editing = filters.length; draw(); } }, "Add filter");
+    bar.replaceChildren(...pills, ...(editing === null ? [add] : [form(filters[editing])]));
+    if (editing !== null) bar.querySelector("input").focus();
+  };
+  const form = (filter = { field: "", operator: "is", values: [] }) => {
+    const field = el("input", { type: "text", value: filter.field, placeholder: "Field, such as host.name", ariaLabel: "Field", autocomplete: "off", spellcheck: false });
+    field.setAttribute("list", "known-fields");
+    const operator = el("select", { ariaLabel: "Operator" }, Object.entries(OPERATORS).map(([value, label]) => el("option", { value }, label)));
+    operator.value = filter.operator;
+    const values = el("input", { type: "text", value: filter.values.join(", "), placeholder: "Value, or several with commas", ariaLabel: "Value", autocomplete: "off", spellcheck: false });
+    const unknown = el("span", { className: "r-partial" });
+    const check = () => {
+      values.hidden = !hasValues(operator.value);
+      const name = field.value.trim();
+      unknown.textContent = name && known.fields && !known.fields[name] ? "This field is not in the chosen data." : "";
+    };
+    const save = () => {
+      const next = {
+        field: field.value.trim(), operator: operator.value,
+        values: hasValues(operator.value) ? values.value.split(",").map((value) => value.trim()).filter(Boolean) : [],
+      };
+      if (!next.field) return field.focus();
+      if (hasValues(next.operator) && !next.values.length) return values.focus();
+      filters[editing] = next;
+      editing = null;
+      draw();
+      changed();
+    };
+    const cancel = () => { editing = null; draw(); };
+    const node = el("span", { className: "edit" }, field, operator, values,
+      el("button", { type: "button", onclick: save }, "Apply"), el("button", { type: "button", onclick: cancel }, "Cancel"), unknown);
+    node.addEventListener("input", check);
+    node.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target.tagName !== "BUTTON") { event.preventDefault(); save(); }
+      if (event.key === "Escape") cancel();
+    });
+    loadFields().then(check).catch(() => {});
+    check();
+    return node;
+  };
+  draw();
+  bar.draw = draw;
+  bar.editing = () => editing !== null;
+  return bar;
+}
+
+const huntFilters = [];
+const huntFilterBar = filterBar(huntFilters, () => {});
+$("filters").append(huntFilterBar);
 
 function drawRange() {
   $("days").hidden = $("range").value !== "days";
@@ -205,45 +599,89 @@ function drawRange() {
 function readRange() {
   const choice = $("range").value;
   if (choice !== "dates") return { last: `${choice === "days" ? $("days").value : choice}d` };
-  if (!$("from").value) throw new Error("Choose a start date.");
-  const range = { from: `${$("from").value}T00:00:00Z` };
-  // The end day is included, so stop at the start of the next one
-  if ($("to").value) {
-    const end = new Date(Date.parse(`${$("to").value}T00:00:00Z`) + 86_400_000);
-    if (end < new Date()) range.to = end.toISOString();
-  }
+  if (!$("from").value) throw new Error("Choose a start.");
+  const at = (id) => Date.parse(`${$(id).value}Z`);
+  const range = { from: new Date(at("from")).toISOString() };
+  if ($("to").value && at("to") < Date.now()) range.to = new Date(at("to")).toISOString();
   return range;
+}
+
+/// Fill in the form from the open hunt, to change it and hunt again.
+function huntAgain(moreFilters = []) {
+  $("iocs").replaceChildren(...hunt.iocs.map(({ ioc, ioc_type, fields, standard_fields, comment }) => iocRow({
+    ioc: bare(ioc), comment, fields: standard_fields ? null : fields,
+    match: { domain: "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
+  })));
+  iocsChanged();
+  $("pasted").textContent = "";
+  picked.clear();
+  hunt.target.split(",").forEach((name) => picked.add(name));
+  $("range").value = "dates";
+  const minute = 60_000;
+  $("from").value = new Date(hunt.from).toISOString().slice(0, 16);
+  $("to").value = new Date(Math.ceil(Date.parse(hunt.to) / minute) * minute).toISOString().slice(0, 16);
+  $("message").checked = hunt.search_message;
+  const filters = [...hunt.filters];
+  for (const filter of moreFilters) if (!filters.some(sameFilter(filter))) filters.push(filter);
+  huntFilters.splice(0, Infinity, ...structuredClone(filters));
+  huntFilterBar.draw();
+  drawRange();
+  drawTargets();
+  location.hash = "#/";
+  window.scrollTo(0, 0);
 }
 
 async function createHunt() {
   if ($("find").value.trim()) addTyped();
-  if (!$("iocs").value.trim()) throw new Error("Add at least one IOC.");
-  if (!picked.size) throw new Error("Choose at least one data stream or index.");
-  try {
-    const hunt = await api("hunts", {
-      target: [...picked].join(","), iocs: $("iocs").value, search_message: $("message").checked, ...readRange(),
-    });
-    location.hash = `#/hunt/${hunt.id}`;
-  } catch (error) {
-    if (error.rejected) drawRejected(error.rejected);
-    throw error;
+  if (iocRecords().every(isBlank)) throw new Error("Add at least one IOC.");
+  if (huntFilterBar.editing()) throw new Error("Apply or cancel the filter you are adding.");
+  clearTimeout(checkTimer);
+  const problems = await checkIocs();
+  if (problems === null) throw new Error("The IOC table changed just now. Try again.");
+  if (problems) {
+    iocRows().find((row) => row.className === "bad")?.scrollIntoView({ block: "nearest" });
+    throw new Error("Fix or remove the IOC rows marked in red.");
   }
+  if (!picked.size) throw new Error("Choose at least one data stream or index.");
+  const hunt = await api("hunts", {
+    target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: huntFilters,
+    search_message: $("message").checked, ...readRange(),
+  });
+  location.hash = `#/hunt/${hunt.id}`;
 }
 
 // ---- List of hunts ----
 
+const findHunt = el("input", { type: "search", placeholder: "Find a hunt", ariaLabel: "Find a hunt" });
+const onlyMine = el("input", { type: "checkbox" });
+
 async function drawHunts() {
   const { hunts } = await api("hunts");
-  const rows = hunts.map((hunt) => [
-    el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
-    el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
-    num(count(hunt.ioc_count)),
-    el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
-    hunt.state,
-  ]);
-  $("hunts").replaceChildren(el("h1", {}, "Hunts"), rows.length
-    ? table(["Searched", "Range (UTC)", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
-    : el("p", {}, "No hunts yet. ", el("a", { href: "#/" }, "Start one.")));
+  // On a server with sign-in, hunts have owners
+  const shared = hunts.some((hunt) => hunt.owner);
+  const list = el("div");
+  const draw = () => {
+    const text = findHunt.value.trim().toLowerCase();
+    const shown = hunts.filter((hunt) => (!shared || !onlyMine.checked || hunt.yours)
+      && [hunt.target, hunt.owner ?? "", hunt.state, ...hunt.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
+    const rows = shown.map((hunt) => [
+      el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
+      ...(shared ? [hunt.yours ? "You" : hunt.owner ?? ""] : []),
+      el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
+      hunt.filters.map(filterText).join("; "),
+      num(count(hunt.ioc_count)),
+      hunt.matches === null ? num("hidden") : el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
+      hunt.state,
+    ]);
+    list.replaceChildren(rows.length
+      ? table(["Searched", ...(shared ? ["Hunter"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+      : el("p", { className: "sub" }, "No hunts fit this view."));
+  };
+  findHunt.oninput = onlyMine.onchange = draw;
+  $("hunts").replaceChildren(el("h1", {}, "Hunts"), ...(hunts.length
+    ? [el("div", { className: "tools-row" }, findHunt, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
+    : [el("p", {}, "No hunts yet. ", el("a", { href: "#/" }, "Start one."))]));
+  draw();
 }
 
 // ---- One hunt ----
@@ -269,7 +707,7 @@ function drawHunt(latest) {
   drawReport();
 }
 
-const startable = () => ["ready", "stopped", "partial", "failed"].includes(hunt.state);
+const startable = () => hunt.yours !== false && ["ready", "stopped", "partial", "failed"].includes(hunt.state);
 
 function drawHead() {
   const link = (path, text) => el("a", { href: `/api/hunts/${hunt.id}/${path}`, download: "" }, text);
@@ -280,6 +718,7 @@ function drawHead() {
       await refresh();
     }),
   }, "Stop");
+  const query = el("button", { type: "button", onclick: () => act(query, openQuery) }, "Show query");
   parts.head.replaceChildren(
     el("div", { className: "head" },
       el("div", {},
@@ -288,9 +727,24 @@ function drawHead() {
           `${plural(hunt.ioc_count, "IOC")}, ${utc(hunt.from)} to ${utc(hunt.to)} UTC. `,
           el("strong", {}, `${hunt.state[0].toUpperCase()}${hunt.state.slice(1)}`))),
       el("div", { className: "buttons" },
-        hunt.report && link("events.csv", "Matching events (CSV)"),
-        hunt.report && link("file", "Results file"),
-        ["planning", "searching"].includes(hunt.state) && stop)));
+        el("button", { type: "button", onclick: () => huntAgain() }, "Change and hunt again"),
+        query,
+        hunt.report?.results && link("events.csv", "Matching events (CSV)"),
+        hunt.report?.results && link("file", "Results file"),
+        hunt.yours !== false && ["planning", "searching"].includes(hunt.state) && stop)));
+}
+
+/// The hunt as one search, for those who want to check it or run it in Kibana
+async function openQuery() {
+  const { request, body } = await api(`hunts/${hunt.id}/query`);
+  const text = `${request}\n${JSON.stringify(body, null, 2)}`;
+  const copy = el("button", { type: "button", onclick: () => act(copy, async () => {
+    await navigator.clipboard.writeText(text);
+    copy.textContent = "Copied";
+  }) }, "Copy");
+  openDialog("Elasticsearch query",
+    el("p", { className: "sub" }, "This whole hunt as one search, to paste into Dev Tools in Kibana. lauger runs it in pieces, one index and slice of time at a time, so that nothing times out unnoticed."),
+    el("p", { className: "buttons" }, copy), el("pre", {}, text));
 }
 
 /// The tiers in this hunt. An index can be spread over two, such as cold+frozen.
@@ -391,6 +845,14 @@ function drawReport() {
   const noDataBefore = plan?.no_data_before ?? report?.no_data_before;
   const out = [];
   const add = (...nodes) => out.push(...nodes);
+  const finding = document.activeElement === find;
+
+  if (hunt.filters.length) {
+    add(el("div", { className: "notice" },
+      el("p", {}, el("strong", {}, "Only some events are searched. "), "Results say nothing about events that don't pass these filters:"),
+      el("p", { className: "filters" }, hunt.filters.map((filter) =>
+        el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
+  }
 
   if (message) add(el("div", { className: "notice warn" }, el("p", {}, message)));
   if (plan?.failed_indices) {
@@ -411,26 +873,78 @@ function drawReport() {
       add(el("progress", { max: total || 1, value: done }),
         el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the hunt carries on.`));
     }
-    add(...results(report), ...coverage(report));
+    if (report.results) add(...results(report));
+    else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this hunt's data, so its results are hidden. You can still run it as yourself with Change and hunt again.")));
+    add(...coverage(report));
   }
   parts.report.replaceChildren(...out);
+  if (finding) find.focus();
   if (focus) [...parts.report.querySelectorAll("button")].find((b) => b.dataset.ioc === focus)?.focus();
 }
 
+const ORDER = { match: 0, partial: 1, "no match": 2 };
+const view = { sort: "result", down: false, result: null };
+const find = el("input", { type: "search", placeholder: "Find in results", ariaLabel: "Find in results" });
+find.addEventListener("input", () => drawReport());
+
+const COLUMNS = [
+  ["result", "Result", (row) => ORDER[row.result]],
+  ["ioc", "IOC", (row) => bare(row.ioc)],
+  ["type", "Type", (row) => TYPES[row.ioc_type]],
+  ["fields", "Fields searched", (row) => fieldsText(row)],
+  ["comment", "Comment", (row) => row.comment],
+  ["events", "Events", (row) => row.events],
+  ["first", "First match (UTC)", (row) => row.first_match ?? ""],
+  ["last", "Last match (UTC)", (row) => row.last_match ?? ""],
+];
+
 function results(report) {
-  const order = { match: 0, partial: 1, "no match": 2 };
-  const rows = [...report.results].sort((a, b) => order[a.result] - order[b.result]);
-  const tally = Object.keys(order)
-    .map((name) => [rows.filter((row) => row.result === name).length, name])
-    .filter(([n]) => n).map(([n, name]) => `${n} ${name}`).join(", ");
+  // Hunts from before these existed don't have them
+  const all = report.results.map((row) => ({ comment: "", fields: [], standard_fields: true, ...row }));
+  const tally = Object.keys(ORDER).map((name) => [name, all.filter((row) => row.result === name).length]).filter(([, n]) => n);
+  if (!tally.some(([name]) => name === view.result)) view.result = null;
+  const text = find.value.trim().toLowerCase();
+  const rows = all.filter((row) => (!view.result || row.result === view.result)
+    && [row.ioc, row.comment, TYPES[row.ioc_type], ...row.fields].some((value) => value.toLowerCase().includes(text)));
+  const key = COLUMNS.find(([name]) => name === view.sort)[2];
+  rows.sort((a, b) => {
+    const [x, y] = [key(a), key(b)];
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * (view.down ? -1 : 1);
+  });
+
+  const pick = (name, label) => el("button", {
+    type: "button", ariaPressed: String(view.result === name), data: { ioc: `only ${name}` },
+    onclick: () => { view.result = name; drawReport(); },
+  }, label);
+  const shown = COLUMNS.filter(([name]) => name !== "comment" || all.some((row) => row.comment));
+  const headings = shown.map(([name, label]) => el("th", {
+    className: name === "events" ? "num" : "", ariaSort: view.sort !== name ? "none" : view.down ? "descending" : "ascending",
+  }, el("button", { type: "button", data: { ioc: `sort ${name}` }, onclick: () => {
+    view.down = view.sort === name && !view.down;
+    view.sort = name;
+    drawReport();
+  } }, label, view.sort === name && (view.down ? " ↓" : " ↑"))));
+  const cells = (row) => ({
+    result: resultCell(row),
+    ioc: mono(row.ioc),
+    type: TYPES[row.ioc_type],
+    fields: el("td", { title: row.fields.join("\n"), className: row.standard_fields ? "" : "narrowed" }, row.fields.length ? fieldsText(row) : "Standard"),
+    comment: el("td", { className: "comment" }, row.comment),
+    events: num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
+    first: time(row.first_match),
+    last: time(row.last_match),
+  });
+  const saved = all.some((row) => row.events_saved);
   return [
-    el("h2", {}, `Results: ${tally}`),
-    table(["Result", "IOC", "Type", num("Events", "th"), "First match (UTC)", "Last match (UTC)", ""], rows.map((row) => [
-      resultCell(row), mono(row.ioc), row.ioc_type,
-      num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
-      time(row.first_match), time(row.last_match),
-      el("td", {}, row.events_saved > 0 && el("button", { data: { ioc: row.ioc }, onclick: () => openEvents(row) }, "Events")),
-    ])),
+    el("h2", {}, "Results"),
+    el("div", { className: "tools-row" },
+      el("div", { className: "segments" }, pick(null, `All ${all.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))),
+      find, saved && el("button", { type: "button", data: { ioc: "all events" }, onclick: () => openEvents(null) }, "All matching events")),
+    rows.length ? table([...headings, ""], rows.map((row) => {
+      const line = cells(row);
+      return [...shown.map(([name]) => line[name]),
+        el("td", {}, row.events_saved > 0 && el("button", { type: "button", data: { ioc: row.ioc }, onclick: () => openEvents(row) }, "Events"))];
+    })) : el("p", { className: "sub" }, "No results fit this view."),
   ];
 }
 
@@ -448,7 +962,7 @@ function coverage(report) {
         tiers.map((t) => [tierName(t.tier), ...[t.indices, t.searched, t.partial, t.excluded, t.left].map((n) => num(count(n)))])));
   }
   // One line for all the types that are missing from the same number of indices
-  const missing = Map.groupBy(report.unmapped, ({ indices }) => indices);
+  const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
   for (const [indices, group] of missing) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
@@ -458,12 +972,14 @@ function coverage(report) {
   if (report.undated_events) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }
-  if (report.not_searched_count) {
+  if (report.not_searched_count && !report.not_searched) {
+    out.push(el("p", { className: "sub" }, `Not searched: ${plural(report.not_searched_count, "part")}.`));
+  } else if (report.not_searched_count) {
     const gaps = report.not_searched;
     const details = el("details", { open: gapsOpen, ontoggle: () => { gapsOpen = details.open; } },
       el("summary", {}, `Not searched: ${plural(report.not_searched_count, "part")}`),
       table(["Reason", "Index", "From (UTC)", "To (UTC)", "IOC types", "Detail"], gaps.map((gap) =>
-        [gap.reason, mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.join(", "), gap.detail])),
+        [gap.reason, mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.map((type) => TYPES[type]).join(", "), gap.detail])),
       gaps.length < report.not_searched_count
         && el("p", { className: "sub" }, `Showing the first ${count(gaps.length)}. The results file has all of them.`));
     out.push(details);
@@ -471,48 +987,135 @@ function coverage(report) {
   return out;
 }
 
-/// A field of an event, whether it was logged as a.b or as { a: { b } }
-function field(event, path) {
-  const value = event[path] ?? path.split(".").reduce((node, key) => node?.[key], event);
-  return Array.isArray(value) ? value.join(", ") : value;
-}
-
 const SUMMARY = ["event.action", "host.name", "user.name", "process.name", "source.ip", "destination.ip", "dns.question.name", "url.domain", "file.name"];
 
-function openEvents({ ioc, events, events_saved }) {
+/// Every field of an event with its values, whether logged as a.b or { a: { b } }
+function flatten(value, path = "", found = new Map()) {
+  if (Array.isArray(value)) value.forEach((item) => flatten(item, path, found));
+  else if (value !== null && typeof value === "object") {
+    for (const [key, inner] of Object.entries(value)) flatten(inner, path ? `${path}.${key}` : key, found);
+  } else if (value !== null) found.set(path, [...(found.get(path) ?? []), String(value)]);
+  return found;
+}
+
+/// Matching events of one IOC, or of all of them, to look through and filter.
+function openEvents(row) {
   const id = hunt.id;
-  const query = `ioc=${encodeURIComponent(ioc)}`;
-  const list = el("tbody");
+  const filters = [];
+  const columns = [];
   let after = null;
-  const more = el("button", {
-    onclick: () => act(more, async () => {
-      const page = await api(`hunts/${id}/events?${query}&limit=100${after === null ? "" : `&after=${after}`}`);
-      list.append(...page.events.map(({ index, event }) => {
-        const summary = SUMMARY.map((path) => [path, field(event, path)]).filter(([, value]) => value !== undefined && value !== null)
-          .map(([path, value]) => `${path}: ${value}`).join("  ");
-        const stamp = field(event, "@timestamp");
-        const when = Number.isNaN(Date.parse(stamp)) ? String(stamp ?? "") : utc(stamp);
-        return el("tr", {}, el("td", { className: "time" }, when), mono(index),
-          el("td", {}, el("details", {}, el("summary", { className: "mono" }, summary || "Event"),
-            el("pre", {}, JSON.stringify(event, null, 2)))));
-      }));
-      after = page.next;
-      more.hidden = after === null;
-    }),
-  }, "Load more");
-  const heading = el("h2", { tabIndex: -1 }, `Events matching ${ioc}`);
-  parts.events.replaceChildren(
-    heading,
-    el("p", { className: "buttons" },
-      el("a", { href: `/api/hunts/${id}/events.csv?${query}`, download: "" }, "Download as CSV"),
-      el("button", { onclick: () => parts.events.replaceChildren() }, "Close"),
-      events_saved < events && el("span", { className: "sub" }, `${count(events_saved)} of ${count(events)} matching events were saved.`)),
-    el("div", { className: "scroll" }, el("table", {},
-      el("thead", {}, el("tr", {}, ["Time (UTC)", "Index", "Event"].map((text) => el("th", {}, text)))), list)),
-    el("p", {}, more));
-  more.click();
+  let number = 0; // of the latest load, because an older reply can come late
+
+  const query = () => new URLSearchParams({
+    ...(row && { ioc: row.ioc }), ...(filters.length && { filters: JSON.stringify(filters) }),
+  });
+  const headings = el("tr");
+  const list = el("tbody");
+  const chart = el("div");
+  const csv = el("a", { download: "" }, "Download as CSV");
+  const again = el("button", { type: "button", onclick: () => huntAgain(filters) }, "New hunt with these filters");
+  const more = el("button", { type: "button", onclick: () => act(more, load) }, "Load more");
+  let events = [];
+
+  const addFilter = (field, operator, value) => {
+    const same = filters.find((filter) => filter.field === field && filter.operator === operator);
+    if (same) { if (!same.values.includes(value)) same.values.push(value); } else filters.push({ field, operator, values: [value] });
+    bar.draw();
+    reload();
+  };
+  const toggleColumn = (field) => {
+    if (columns.includes(field)) columns.splice(columns.indexOf(field), 1); else columns.push(field);
+    draw();
+  };
+  const details = (event) => el("table", { className: "fields" }, el("tbody", {}, [...flatten(event)].flatMap(([field, values]) =>
+    values.map((value) => el("tr", {},
+      el("td", { className: "tools" },
+        el("button", { type: "button", title: "Filter for this value", ariaLabel: `Filter for ${field} ${value}`, onclick: () => addFilter(field, "is", value) }, "+"),
+        el("button", { type: "button", title: "Filter out this value", ariaLabel: `Filter out ${field} ${value}`, onclick: () => addFilter(field, "is_not", value) }, "−"),
+        el("button", { type: "button", title: "Show or hide as a column", ariaLabel: `Column ${field}`, onclick: () => toggleColumn(field) }, "▥")),
+      mono(field), mono(value))))));
+  const eventRow = ({ ioc, index, event }) => {
+    const found = flatten(event);
+    const stamp = found.get("@timestamp")?.[0];
+    const when = Number.isNaN(Date.parse(stamp)) ? stamp ?? "" : utc(stamp);
+    const summary = SUMMARY.filter((path) => found.has(path)).flatMap((path) =>
+      [el("span", { className: "key" }, path), ` ${found.get(path).join(", ")}  `]);
+    const open = el("button", { type: "button", className: "open", ariaExpanded: "false", ariaLabel: "Event details" }, "›");
+    const line = el("tr", {}, el("td", {}, open), el("td", { className: "time" }, when), !row && mono(bare(ioc)),
+      columns.length ? columns.map((field) => mono((found.get(field) ?? []).join(", "))) : el("td", { className: "mono" }, summary.length ? summary : JSON.stringify(event).slice(0, 200)));
+    open.addEventListener("click", () => {
+      const shown = open.ariaExpanded === "true";
+      open.ariaExpanded = String(!shown);
+      if (shown) line.nextElementSibling.remove();
+      else line.after(el("tr", { className: "detail" }, el("td", { colSpan: line.cells.length }, el("p", { className: "sub" }, `Index ${index}`), details(event))));
+    });
+    return line;
+  };
+  const draw = () => {
+    headings.replaceChildren(...["", "Time (UTC)", !row && "IOC", ...(columns.length ? columns : ["Event"])].filter((text) => text !== false).map((text) =>
+      el("th", {}, text, columns.includes(text) && el("button", { type: "button", title: "Remove column", ariaLabel: `Remove column ${text}`, onclick: () => toggleColumn(text) }, "×"))));
+    list.replaceChildren(...events.map(eventRow));
+    if (!events.length) list.append(el("tr", {}, el("td", { colSpan: headings.cells.length }, "No saved events pass these filters.")));
+  };
+  async function load() {
+    const mine = number;
+    const params = query();
+    if (after !== null) params.set("after", after);
+    const page = await api(`hunts/${id}/events?${params}`);
+    if (mine !== number) return;
+    events.push(...page.events);
+    after = page.next;
+    more.hidden = after === null;
+    draw();
+  }
+  function reload() {
+    number += 1;
+    const mine = number;
+    after = null;
+    events = [];
+    csv.href = `/api/hunts/${id}/events.csv?${query()}`;
+    again.hidden = !filters.length;
+    act(more, load);
+    api(`hunts/${id}/timeline?${query()}`).then((times) => { if (mine === number) chart.replaceChildren(...timeline(times)); }).catch(showError);
+  }
+  const bar = filterBar(filters, reload);
+
+  const totals = row ? [row] : hunt.report.results;
+  const sum = (name) => totals.reduce((total, result) => total + result[name], 0);
+  const heading = el("h2", { tabIndex: -1 }, row ? `Events matching ${row.ioc}` : "All matching events");
+  const capped = sum("events_saved") < sum("events");
+  const open = ["planning", "searching"].includes(hunt.state) || hunt.report.not_searched_count > 0;
+  parts.events.replaceChildren(el("div", {},
+    el("div", { className: "head" }, heading, el("div", { className: "buttons" }, again, csv,
+      el("button", { type: "button", onclick: () => parts.events.replaceChildren() }, "Close"))),
+    open && el("p", { className: "sub" }, "Not everything has been searched, so a gap in the chart does not mean that nothing happened."),
+    !row && el("p", { className: "sub" }, "An event that matches several IOCs is listed once for each."),
+    capped && el("p", { className: "sub" }, `${count(sum("events_saved"))} of ${count(sum("events"))} matching events were saved. The chart, the filters and this list cover only those.`),
+    bar, chart,
+    el("div", { className: "scroll" }, el("table", { className: "events" }, el("thead", {}, headings), list)),
+    el("p", {}, more)));
+  reload();
   heading.focus();
   heading.scrollIntoView();
+}
+
+/// Matches over time, as bars. The list below the chart has the exact values.
+function timeline({ from, step_ms, counts, events, unplaced }) {
+  if (events === unplaced) return [];
+  const start = Date.parse(from);
+  const most = Math.max(...counts);
+  const label = (time) => new Date(time).toISOString().slice(0, step_ms >= 86_400_000 ? 10 : 16).replace("T", " ");
+  const shown = el("p", { className: "sub", ariaLive: "polite" });
+  const describe = (i) => `${label(start + i * step_ms)} to ${label(start + (i + 1) * step_ms)} UTC: ${plural(counts[i], "event")}`;
+  const rest = `${plural(events, "event")} over time. The tallest bar is ${count(most)}.${unplaced ? ` ${plural(unplaced, "event")} not shown, without a usable time.` : ""}`;
+  shown.textContent = rest;
+  const bars = el("div", { className: "bars", role: "img", ariaLabel: rest }, counts.map((n, i) => {
+    const bar = el("i");
+    bar.style.height = n ? `${Math.max(4, (n / most) * 100)}%` : "0";
+    return el("span", { title: describe(i), onmouseenter: () => { shown.textContent = describe(i); } }, bar);
+  }));
+  bars.addEventListener("mouseleave", () => { shown.textContent = rest; });
+  return [shown, bars, el("p", { className: "axis" }, el("span", {}, label(start)), el("span", {}, label(start + counts.length * step_ms)))];
 }
 
 // ---- Moving between views ----
@@ -552,12 +1155,15 @@ function route() {
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
+  if (!iocRows().length) iocsChanged();
   if (page === "hunts") {
     drawHunts().catch(showError);
   } else if (page === "hunt") {
     hunt = null;
     drawn = "";
     gapsOpen = false;
+    view.result = null;
+    find.value = "";
     Object.values(parts).forEach((part) => part.replaceChildren());
     refresh();
   } else if (!targets.length) {
@@ -570,15 +1176,12 @@ $("form").addEventListener("submit", (event) => {
   event.preventDefault();
   act($("check"), createHunt);
 });
-$("iocs").addEventListener("input", () => {
-  clearTimeout(checkTimer);
-  checkTimer = setTimeout(() => checkIocs().catch(showError), 400);
-});
 $("find").addEventListener("input", drawTargets);
 $("find").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); if ($("find").value.trim()) addTyped(); }
 });
 $("range").addEventListener("change", drawRange);
+$("message").addEventListener("change", iocsChanged);
 window.addEventListener("hashchange", () => { if ($("sign-in").hidden) route(); });
 $("sign-in-form").addEventListener("submit", (event) => {
   event.preventDefault();

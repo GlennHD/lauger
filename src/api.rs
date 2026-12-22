@@ -8,6 +8,7 @@
 
 use crate::auth::{self, Access, Hunter, Web};
 use crate::hunt::{self, Progress, Ready, Tiers};
+use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope, iso};
 use crate::page;
@@ -27,7 +28,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
@@ -160,12 +161,15 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
+        .route("/api/fields", get(fields))
         .route("/api/iocs", post(check_iocs))
         .route("/api/hunts", get(list).post(create))
         .route("/api/hunts/{id}", get(show))
         .route("/api/hunts/{id}/start", post(start))
         .route("/api/hunts/{id}/stop", post(stop))
         .route("/api/hunts/{id}/events", get(events))
+        .route("/api/hunts/{id}/query", get(whole_query))
+        .route("/api/hunts/{id}/timeline", get(timeline))
         .route("/api/hunts/{id}/events.csv", get(events_csv))
         .route("/api/hunts/{id}/file", get(results_file))
         .with_state(server)
@@ -376,7 +380,7 @@ impl Entry {
             "id": id, "state": self.state.name(), "message": self.message,
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
-            "search_message": self.scope.search_message,
+            "search_message": self.scope.search_message, "filters": self.scope.filters,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
     }
@@ -391,7 +395,14 @@ impl Entry {
 }
 
 fn ioc_records(iocs: &[Ioc]) -> Value {
-    iocs.iter().map(|ioc| json!({ "ioc": ioc.value, "ioc_type": ioc.kind.name() })).collect()
+    iocs.iter().map(ioc_record).collect()
+}
+
+fn ioc_record(ioc: &Ioc) -> Value {
+    json!({
+        "ioc": ioc.value, "ioc_type": ioc.group.kind.name(),
+        "fields": ioc.group.fields, "standard_fields": ioc.group.is_standard(), "comment": ioc.comment
+    })
 }
 
 // Request handlers
@@ -404,6 +415,40 @@ async fn targets(Extension(hunter): Extension<Arc<Hunter>>) -> Reply<Json<Value>
         .await
         .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
     Ok(Json(group_targets(&reply)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    target: String,
+}
+
+/// The fields that can be searched, for suggestions
+async fn fields(
+    Extension(hunter): Extension<Arc<Hunter>>,
+    target: Result<Query<Target>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let target = parse_target(&target?.0.target).map_err(bad)?;
+    let elastic = hunter.elastic.share();
+    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for part in plan::split_target(&target) {
+        let caps = elastic
+            .get(&format!("{part}/_field_caps?fields=*&filters=-metadata,-parent,-nested"))
+            .await
+            .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+        for (name, caps) in caps["fields"].as_object().into_iter().flatten() {
+            let caps = caps.as_object().into_iter().flatten();
+            if caps.clone().any(|(_, cap)| cap["searchable"] == true) {
+                let kinds = caps.map(|(kind, _)| kind.clone()).filter(|kind| kind != "unmapped");
+                types.entry(name.clone()).or_default().extend(kinds);
+            }
+        }
+    }
+    let fields: BTreeMap<&String, &str> = types
+        .iter()
+        .map(|(name, types)| (name, if types.len() > 1 { "mixed" } else { types.first().map_or("", String::as_str) }))
+        .collect();
+    Ok(Json(json!({ "fields": fields })))
 }
 
 /// Data streams, and the standalone indices grouped into patterns.
@@ -437,21 +482,52 @@ fn pattern(name: &str) -> String {
     format!("{base}{separator}*")
 }
 
+/// An IOC list, as text with one IOC per line or as rows of a table
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum List {
+    Text(String),
+    Rows(Vec<ioc::Row>),
+}
+
+impl List {
+    fn check(self) -> Vec<ioc::Checked> {
+        match self {
+            List::Text(text) => ioc::check(&ioc::read_text(&text)),
+            List::Rows(rows) => ioc::check(&rows),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IocList {
-    iocs: String,
+    iocs: List,
 }
 
 async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Value>> {
-    let (iocs, rejected) = ioc::check_list(&body?.0.iocs);
-    Ok(Json(json!({ "iocs": ioc_records(&iocs), "rejected": rejected_records(&rejected) })))
+    let checked = body?.0.iocs.check();
+    let rejected = rejected_records(&checked);
+    let lines: Vec<Value> = checked
+        .iter()
+        .filter_map(|row| {
+            let mut record = ioc_record(row.ioc.as_ref().ok()?);
+            record["line"] = json!(row.line);
+            Some(record)
+        })
+        .collect();
+    let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
+    let standard: BTreeMap<&str, _> = ioc::KINDS.iter().map(|kind| (kind.name(), kind.fields())).collect();
+    Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected, "standard_fields": standard })))
 }
 
-fn rejected_records(rejected: &[ioc::Rejected]) -> Value {
-    rejected
+fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
+    checked
         .iter()
-        .map(|bad| json!({ "line": bad.line, "text": bad.text, "reason": bad.error.to_string() }))
+        .filter_map(|row| {
+            let error = row.ioc.as_ref().err()?;
+            Some(json!({ "line": row.line, "text": row.text, "reason": error.to_string() }))
+        })
         .collect()
 }
 
@@ -459,12 +535,14 @@ fn rejected_records(rejected: &[ioc::Rejected]) -> Value {
 #[serde(deny_unknown_fields)]
 struct NewHunt {
     target: String,
-    iocs: String,
+    iocs: List,
     last: Option<String>,
     from: Option<String>,
     to: Option<String>,
     #[serde(default)]
     search_message: bool,
+    #[serde(default)]
+    filters: Vec<Filter>,
 }
 
 impl NewHunt {
@@ -495,20 +573,31 @@ async fn create(
     body: Result<Json<NewHunt>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
-    let (iocs, rejected) = ioc::check_list(&new.iocs);
+    let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
+    let checked = new.iocs.check();
+    let rejected = rejected_records(&checked);
     if !rejected.is_empty() {
         let error = format!("{} lines of the IOC list were not understood", rejected.len());
         return Err(Failure(
             StatusCode::BAD_REQUEST,
-            json!({ "error": error, "rejected": rejected_records(&rejected) }),
+            json!({ "error": error, "rejected": rejected }),
         ));
     }
+    let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
     if iocs.is_empty() {
         return Err(bad("the IOC list is empty"));
     }
-    let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
     let target = parse_target(&new.target).map_err(bad)?;
-    let scope = Scope { target, start, end, iocs, search_message: new.search_message, owner: hunter.owner.clone() };
+    new.filters.iter().try_for_each(Filter::check).map_err(bad)?;
+    let scope = Scope {
+        target,
+        start,
+        end,
+        iocs,
+        filters: new.filters,
+        search_message: new.search_message,
+        owner: hunter.owner.clone(),
+    };
 
     let mut hunts = server.hunts();
     // A plan of a large cluster takes megabytes, and an old one is never used
@@ -608,9 +697,33 @@ async fn stop(
 #[serde(deny_unknown_fields)]
 struct Page {
     ioc: Option<String>,
+    filters: Option<String>,
     #[serde(default)]
     after: u64,
     limit: Option<usize>,
+}
+
+/// Which saved events to show
+struct Wanted {
+    ioc: Option<String>,
+    filters: Vec<Filter>,
+}
+
+impl Wanted {
+    /// The filters are the same JSON as in a new hunt.
+    fn new(ioc: Option<String>, filters: Option<String>) -> Reply<Self> {
+        let filters: Vec<Filter> = match filters {
+            Some(text) => serde_json::from_str(&text).map_err(|error| bad(format!("bad filters: {error}")))?,
+            None => Vec::new(),
+        };
+        filters.iter().try_for_each(Filter::check).map_err(bad)?;
+        Ok(Self { ioc, filters })
+    }
+
+    fn accepts(&self, record: &Value) -> bool {
+        self.ioc.as_ref().is_none_or(|ioc| record["ioc"] == *ioc)
+            && self.filters.iter().all(|filter| filter.accepts(&record["event"]))
+    }
 }
 
 /// The results file, or None if the hunt has not searched anything yet
@@ -634,9 +747,10 @@ async fn events(
     let Some(path) = find_file(&server, &id, &hunter)? else {
         return Ok(Json(json!({ "events": [], "next": null })));
     };
+    let wanted = Wanted::new(page.ioc, page.filters)?;
     let read = move || {
         let mut events = Vec::new();
-        let next = read_events(&path, page.after, page.ioc.as_deref(), |mut record| {
+        let next = read_events(&path, page.after, &wanted, |mut record| {
             if events.len() == limit {
                 return false;
             }
@@ -657,7 +771,7 @@ async fn events(
 
 /// Give each saved event from a position in the file onwards to `take`, until
 /// it returns false. Returns the position of the event it refused, if any.
-fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
+fn read_events(path: &Path, from: u64, wanted: &Wanted, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut file = BufReader::new(file);
@@ -673,7 +787,7 @@ fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(V
         // Checking that first saves reading the other records.
         if line.ends_with(b"\"type\":\"event\"}\n") {
             let record: Value = serde_json::from_slice(&line).context("not the start of a record")?;
-            if ioc.is_none_or(|ioc| record["ioc"] == ioc) && !take(record) {
+            if wanted.accepts(&record) && !take(record) {
                 return Ok(Some(position));
             }
         }
@@ -685,6 +799,77 @@ fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(V
 #[serde(deny_unknown_fields)]
 struct Only {
     ioc: Option<String>,
+    filters: Option<String>,
+}
+
+/// Saved events over time, in at most this many steps
+const STEPS: i64 = 60;
+
+async fn timeline(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<String>,
+    only: Result<Query<Only>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(only) = only?;
+    let wanted = Wanted::new(only.ioc, only.filters)?;
+    let path = find_file(&server, &id, &hunter)?;
+    let (from, to) = {
+        let mut hunts = server.hunts();
+        let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+        (scope.start.timestamp_millis(), scope.end.timestamp_millis())
+    };
+    let step = step(to - from);
+    let first = from.div_euclid(step);
+    let read = move || {
+        let mut counts = vec![0_u64; ((to - 1).div_euclid(step) - first + 1).max(1) as usize];
+        let (mut events, mut unplaced) = (0_u64, 0_u64);
+        if let Some(path) = path {
+            read_events(&path, 0, &wanted, |record| {
+                events += 1;
+                let time = event_time(&record["event"]["@timestamp"]);
+                let place = time.and_then(|time| usize::try_from(time.div_euclid(step) - first).ok());
+                match place.and_then(|place| counts.get_mut(place)) {
+                    Some(count) => *count += 1,
+                    None => unplaced += 1,
+                }
+                true
+            })?;
+        }
+        Ok::<_, anyhow::Error>(json!({
+            "from": iso(first * step), "step_ms": step, "counts": counts, "events": events, "unplaced": unplaced
+        }))
+    };
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(timeline)) => Ok(Json(timeline)),
+        Ok(Err(error)) => Err(failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))),
+        Err(error) => Err(failure(StatusCode::INTERNAL_SERVER_ERROR, error)),
+    }
+}
+
+/// A round length of time that cuts a range into few enough steps
+fn step(length: i64) -> i64 {
+    const MINUTE: i64 = 60_000;
+    let round = [1, 5, 15, 60, 180, 720, 1_440].map(|minutes| minutes * MINUTE);
+    let day = 1_440 * MINUTE;
+    round.into_iter().find(|step| length / step <= STEPS).unwrap_or_else(|| (length / STEPS / day + 1) * day)
+}
+
+/// Some sources log a date, others milliseconds since 1970
+fn event_time(value: &Value) -> Option<i64> {
+    let millis = value.as_i64().or_else(|| value.as_str()?.parse().ok());
+    millis.or_else(|| Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.timestamp_millis()))
+}
+
+/// The hunt as one Elasticsearch search
+async fn whole_query(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<Json<Value>> {
+    let mut hunts = server.hunts();
+    let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+    Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": hunt::whole_query(scope) })))
 }
 
 async fn events_csv(
@@ -693,13 +878,20 @@ async fn events_csv(
     UrlPath(id): UrlPath<String>,
     only: Result<Query<Only>, QueryRejection>,
 ) -> Reply<Response> {
-    let ioc = only?.0.ioc;
+    let Query(only) = only?;
+    let wanted = Wanted::new(only.ioc, only.filters)?;
     let path = find_file(&server, &id, &hunter)?;
+    let comments: HashMap<String, String> = {
+        let mut hunts = server.hunts();
+        let iocs = &server.find(&mut hunts, &id, &hunter)?.scope.iocs;
+        iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
+    };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
-        let mut text = String::from("timestamp,ioc,ioc_type,index,id,event\r\n");
+        let mut text = String::from("timestamp,ioc,ioc_type,comment,index,id,event\r\n");
         let mut open = true;
         if let Some(path) = path {
-            read_events(&path, 0, ioc.as_deref(), |record| {
+            read_events(&path, 0, &wanted, |mut record| {
+                record["comment"] = json!(record["ioc"].as_str().and_then(|ioc| comments.get(ioc)));
                 text.push_str(&csv_line(&record));
                 if text.len() >= CHUNK {
                     open = send(std::mem::take(&mut text).into_bytes());
@@ -715,7 +907,8 @@ async fn events_csv(
 fn csv_line(record: &Value) -> String {
     let event = &record["event"];
     // Some sources send "@timestamp" as one key and others as a number
-    let cells = [&event["@timestamp"], &record["ioc"], &record["ioc_type"], &record["index"], &record["id"], event];
+    let cells =
+        [&event["@timestamp"], &record["ioc"], &record["ioc_type"], &record["comment"], &record["index"], &record["id"], event];
     let cells: Vec<String> = cells
         .into_iter()
         .map(|value| {
@@ -960,9 +1153,15 @@ mod tests {
         let other = test.get(&format!("{hunt}/events?ioc=198.51.100.2")).await;
         assert_eq!(other["events"], json!([]));
 
+        // [{"field":"note","operator":"is","values":["x"]}], as part of a URL
+        let filters = "%5B%7B%22field%22:%22note%22,%22operator%22:%22is%22,%22values%22:%5B%22x%22%5D%7D%5D";
+        assert_eq!(test.get(&format!("{hunt}/events?filters={filters}")).await["events"], json!([]));
+        let timeline = test.get(&format!("{hunt}/timeline")).await;
+        assert_eq!((&timeline["events"], &timeline["unplaced"]), (&json!(2), &json!(2)));
+        assert_eq!(test.get(&format!("{hunt}/query")).await["body"]["size"], 100);
         let csv = test.text(&format!("{hunt}/events.csv")).await;
         assert_eq!(csv.lines().count(), 3);
-        assert!(csv.contains(r#""t","198.51.100.1","ip","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
+        assert!(csv.contains(r#""t","198.51.100.1","ip","","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
         let file = test.text(&format!("{hunt}/file")).await;
         assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
     }
@@ -1063,6 +1262,18 @@ mod tests {
         }
         let (_, reply) = test.post("hunts", hunt(json!({ "iocs": "198.51.100.1\nnonsense" }))).await;
         assert_eq!(reply["rejected"][0]["line"], 2);
+
+        let rows = json!([
+            { "ioc": "bad[.]example", "type": "domain+subdomains", "fields": ["url.domain"], "comment": "C2" },
+            { "ioc": "" },
+            { "ioc": "nonsense" }
+        ]);
+        let (_, reply) = test.post("iocs", json!({ "iocs": rows })).await;
+        assert_eq!(reply["lines"], json!([{
+            "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
+            "fields": ["url.domain"], "standard_fields": false, "comment": "C2"
+        }]));
+        assert_eq!(reply["rejected"][0]["line"], 3);
         assert_eq!(test.post("hunts/none/start", json!({})).await.0, 404);
         assert_eq!(test.get("hunts/none").await, json!({ "error": "no such hunt" }));
     }
@@ -1224,6 +1435,18 @@ mod tests {
                 "patterns": [{ "pattern": "plain", "indices": 1 }, { "pattern": "web-*", "indices": 2 }]
             })
         );
+    }
+
+    #[test]
+    fn timelines_have_round_steps() {
+        let day = 86_400_000;
+        assert_eq!(step(3_600_000), 60_000);
+        assert_eq!(step(7 * day), 3 * 3_600_000);
+        assert_eq!(step(30 * day), day / 2);
+        assert_eq!(step(180 * day), 4 * day);
+        assert_eq!(event_time(&json!("1970-01-01T00:00:01Z")), Some(1_000));
+        assert_eq!(event_time(&json!("5000")), Some(5_000));
+        assert_eq!(event_time(&json!("yesterday")), None);
     }
 
     #[test]

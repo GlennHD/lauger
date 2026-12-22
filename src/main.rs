@@ -6,6 +6,7 @@ mod fake;
 mod scale;
 #[cfg(test)]
 mod sim;
+mod filter;
 mod hunt;
 mod ioc;
 mod journal;

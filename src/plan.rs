@@ -137,7 +137,7 @@ pub async fn list(elastic: &Elastic, target: &str) -> Result<BTreeMap<String, Se
 
 /// Split a long target so that each part fits in a request. Every part keeps
 /// all the exclusions, such as "-logs-old".
-fn split_target(target: &str) -> Vec<String> {
+pub fn split_target(target: &str) -> Vec<String> {
     let (excluded, wanted): (Vec<&str>, Vec<&str>) = target.split(',').partition(|name| name.starts_with('-'));
     search::groups(wanted.into_iter().map(String::from))
         .into_iter()

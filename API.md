@@ -58,26 +58,49 @@ Elastic itself and are left out, but can still be typed as a target.
 }
 ```
 
+## GET /api/fields?target=logs-*
+
+The fields that can be searched in a target, with their types, for suggestions:
+`{"fields": {"host.name": "keyword", "source.ip": "ip"}}`.
+
 ## POST /api/iocs
 
-Check an IOC list without searching. The text has one IOC per line; blank lines
-and lines starting with `#` are ignored.
+Check an IOC list without searching. The list is either text or rows.
+
+As text, it has one IOC per line. Blank lines and lines starting with `#` are
+ignored. A type and a comment can follow, separated by commas or tabs.
 
 ```json
-{ "iocs": "198.51.100.7\nbad[.]example\nnot an ioc" }
+{ "iocs": "198.51.100.7\nbad[.]example,domain,from a report\nnot an ioc" }
 ```
+
+As rows, only `ioc` is needed. `fields` replaces the standard fields to search.
+
+```json
+{ "iocs": [{ "ioc": "bad[.]example", "type": "domain", "fields": ["url.domain"], "comment": "C2" }] }
+```
+
+The reply to the first example:
 
 ```json
 {
   "iocs": [
-    { "ioc": "198.51.100.7", "ioc_type": "ip" },
-    { "ioc": "bad.example", "ioc_type": "domain" }
+    { "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["source.ip", "..."], "standard_fields": true, "comment": "" },
+    { "ioc": "bad.example", "ioc_type": "domain", "fields": ["..."], "standard_fields": true, "comment": "from a report" }
   ],
-  "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }]
+  "lines": [{ "line": 1, "ioc": "198.51.100.7", "...": "..." }],
+  "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }],
+  "standard_fields": { "ip": ["source.ip", "..."] }
 }
 ```
 
-Types are `ip`, `cidr`, `domain`, `md5`, `sha1` and `sha256`.
+- `iocs` has no duplicates. A duplicate adds its fields and comment to the first.
+- `lines` has every line that was understood, with its number.
+- Types are `ip`, `cidr`, `domain`, `domain+subdomains`, `md5`, `sha1` and
+  `sha256`. `domain` matches that exact name. `domain+subdomains` is written
+  `*.bad.example`, and matches `bad.example` and every name below it.
+- For a URL, only the host is used, and the URL goes into the comment. Other text
+  after an IOC also becomes a comment, unless it holds another IOC.
 
 ## POST /api/hunts
 
@@ -94,6 +117,10 @@ Create a hunt and plan it, as the hunter who is signed in. Nothing is searched f
 
 - `target`: data streams, indices or patterns, separated by commas.
 - Range: either `last` in days, or `from` and `to` (`to` defaults to now).
+- `iocs`: text or rows, as above.
+- `filters`: optional. Only events that pass all of them are searched, such as
+  `[{"field": "host.name", "operator": "is", "values": ["web-1", "web-2"]}]`.
+  Operators are `is`, `is_not` (any of the values), `exists` and `not_exists`.
 - `search_message`: optional. Also search raw message text, which is very heavy.
 
 Replies 201 with the hunt, as below, in state `planning`. A list with any
@@ -118,9 +145,10 @@ Poll this while the hunt is `planning` or `searching`.
   "from": "2026-06-25T03:15:00.123+00:00",
   "to": "2026-12-22T03:15:00.123+00:00",
   "search_message": false,
+  "filters": [],
   "ioc_count": 2,
   "matches": 1,
-  "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip" }],
+  "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["source.ip"], "standard_fields": false, "comment": "" }],
   "plan": {
     "tiers": [{ "tier": "frozen", "indices": 90, "shards": 90, "events": 18000, "bytes": 5242880 }],
     "total": { "indices": 180, "shards": 180, "events": 36000, "bytes": 10485760 },
@@ -137,6 +165,7 @@ Poll this while the hunt is `planning` or `searching`.
     "results": [
       {
         "ioc": "198.51.100.7", "ioc_type": "ip",
+        "fields": ["source.ip"], "standard_fields": false, "comment": "",
         "result": "match", "coverage": "partial",
         "events": 4, "events_minimum": true, "events_saved": 4,
         "first_match": "2026-07-01T10:00:00+00:00",
@@ -209,7 +238,8 @@ moment later.
 Saved events, in the order they were found.
 
 Query: `ioc` (optional, exactly as in `results`), `limit` (1 to 1000, default
-100) and `after` (the `next` of the page before).
+100), `filters` (optional, the same JSON as in a new hunt, but compared letter for
+letter) and `after` (the `next` of the page before).
 
 ```json
 {
@@ -228,8 +258,19 @@ Query: `ioc` (optional, exactly as in `results`), `limit` (1 to 1000, default
 
 ## GET /api/hunts/{id}/events.csv
 
-The same events as a CSV download, with an optional `ioc`. Columns: `timestamp`,
-`ioc`, `ioc_type`, `index`, `id`, `event` (the whole event as JSON).
+The same events as a CSV download, with optional `ioc` and `filters`. Columns: `timestamp`,
+`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON).
+
+## GET /api/hunts/{id}/timeline
+
+How many saved events there are in each step of time, with optional `ioc` and
+`filters`: `{"from": "...", "step_ms": 86400000, "counts": [0, 4], "events": 4,
+"unplaced": 0}`. `unplaced` events have no usable time.
+
+## GET /api/hunts/{id}/query
+
+The whole hunt as one Elasticsearch search, to check it or run it in Kibana:
+`{"request": "GET logs-*/_search", "body": {...}}`.
 
 ## GET /api/hunts/{id}/file
 

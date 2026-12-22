@@ -8,7 +8,8 @@
 //! Each run also adds a "plan" record with the indices in scope. If one is
 //! deleted before it was searched, a resumed hunt can then say so.
 
-use crate::ioc::{Ioc, Kind};
+use crate::filter::Filter;
+use crate::ioc::{Group, Ioc};
 use crate::search::Slice;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -25,6 +26,8 @@ pub struct Scope {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub iocs: Vec<Ioc>,
+    /// Only events that pass all of these are searched
+    pub filters: Vec<Filter>,
     pub search_message: bool,
     /// Who may see the hunt on a server with sign-in
     pub owner: Option<String>,
@@ -50,7 +53,7 @@ impl Found {
 /// The parts of one index already searched for one batch of IOCs
 #[derive(Debug, Default)]
 pub struct Searched {
-    pub kinds: BTreeSet<Kind>,
+    pub groups: BTreeSet<Group>,
     pub parts: Vec<Part>,
 }
 
@@ -66,8 +69,8 @@ pub struct Part {
 /// What an earlier run finished
 #[derive(Debug, Default)]
 pub struct Journal {
-    /// Finished indices by original name, with the kinds of IOC unmapped there
-    pub done: BTreeMap<String, Vec<Kind>>,
+    /// Finished indices by original name, with the groups of IOCs unmapped there
+    pub done: BTreeMap<String, Vec<Group>>,
     /// Unfinished work, by original index name and batch number
     pub searched: HashMap<(String, usize), Searched>,
     pub found: Vec<Found>,
@@ -82,8 +85,8 @@ impl Scope {
         json!({
             "type": "hunt", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
-            "search_message": self.search_message, "owner": self.owner,
-            "iocs": self.iocs.iter().map(|ioc| [ioc.kind.name(), &ioc.value]).collect::<Vec<_>>()
+            "search_message": self.search_message, "owner": self.owner, "filters": self.filters,
+            "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
         })
     }
 
@@ -92,7 +95,9 @@ impl Scope {
         ensure!(record["version"] == json!(VERSION), "this file is from another version of lauger");
         let iocs = record["iocs"].as_array().context("no IOCs in the file")?.iter().map(|ioc| {
             let value = ioc[1].as_str().context("an IOC has no value")?.to_string();
-            Ok(Ioc { kind: kind(&ioc[0])?, value })
+            // Older files have no comments
+            let comment = ioc[2].as_str().unwrap_or_default().to_string();
+            Ok(Ioc { group: group(&ioc[0])?, value, comment })
         });
         let date = |field: &str| {
             DateTime::from_timestamp_millis(millis(&record[field])?).context("date out of range")
@@ -102,6 +107,10 @@ impl Scope {
             start: date("start")?,
             end: date("end")?,
             iocs: iocs.collect::<Result<_>>()?,
+            filters: match record.get("filters") {
+                Some(filters) => serde_json::from_value(filters.clone()).context("bad filters")?,
+                None => Vec::new(), // an older file
+            },
             search_message: record["search_message"].as_bool().context("a setting is missing")?,
             owner: record["owner"].as_str().map(String::from),
         })
@@ -151,7 +160,7 @@ impl Journal {
             Some("searched") => {
                 let batch = record["batch"].as_u64().context("no batch")? as usize;
                 let searched = self.searched.entry((index()?, batch)).or_default();
-                searched.kinds.extend(kinds(&record["ioc_types"])?);
+                searched.groups.extend(groups(&record["ioc_types"])?);
                 let slice = Slice { from: millis(&record["from"])?, to: millis(&record["to"])? };
                 let number = |field: &str| record[field].as_u64().map(|number| number as usize);
                 searched.parts.push(Part { slice, shard: number("shard"), shards: number("shards") });
@@ -168,7 +177,7 @@ impl Journal {
                 Ok(true)
             }
             Some("index_done") => {
-                self.done.insert(index()?, kinds(&record["unmapped"])?);
+                self.done.insert(index()?, groups(&record["unmapped"])?);
                 Ok(true)
             }
             Some("plan") => {
@@ -228,12 +237,12 @@ fn millis(value: &Value) -> Result<i64> {
     Ok(DateTime::parse_from_rfc3339(text)?.timestamp_millis())
 }
 
-fn kinds(value: &Value) -> Result<Vec<Kind>> {
-    value.as_array().context("no IOC types")?.iter().map(kind).collect()
+fn groups(value: &Value) -> Result<Vec<Group>> {
+    value.as_array().context("no IOC types")?.iter().map(group).collect()
 }
 
-fn kind(value: &Value) -> Result<Kind> {
-    value.as_str().and_then(Kind::from_name).context("unknown IOC type")
+fn group(value: &Value) -> Result<Group> {
+    value.as_str().and_then(Group::from_name).context("unknown IOC type")
 }
 
 #[cfg(test)]
@@ -245,7 +254,16 @@ mod tests {
             target: "logs".into(),
             start: DateTime::from_timestamp_millis(0).unwrap(),
             end: DateTime::from_timestamp_millis(9_000).unwrap(),
-            iocs: vec![Ioc { kind: Kind::Ip, value: "198.51.100.1".into() }],
+            iocs: vec![Ioc {
+                group: Group::from_name("ip:source.ip,custom.ip").unwrap(),
+                value: "198.51.100.1".into(),
+                comment: "C2, from a report".into(),
+            }],
+            filters: vec![Filter {
+                field: "host.name".into(),
+                operator: crate::filter::Operator::Is,
+                values: vec!["web-1".into()],
+            }],
             search_message: false,
             owner: Some("native1/bob".into()),
         }
@@ -283,7 +301,7 @@ mod tests {
     fn remaining_work_skips_finished_slices_and_shards() {
         let slice = |from, to| Slice { from, to };
         let searched = Searched {
-            kinds: BTreeSet::new(),
+            groups: BTreeSet::new(),
             parts: [(slice(0, 10), None), (slice(10, 20), Some(0)), (slice(10, 20), Some(2))]
                 .into_iter()
                 .map(|(slice, shard)| Part { slice, shard, shards: Some(3) })

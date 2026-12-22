@@ -5,7 +5,7 @@
 //! lauger claims.
 
 use crate::Elastic;
-use crate::ioc::{Ioc, Kind};
+use crate::ioc::Ioc;
 use crate::queue::Queue;
 use axum::Router;
 use axum::body::Bytes;
@@ -112,6 +112,7 @@ pub struct World {
     pub timeouts: usize,
     /// Bytes
     pub largest_reply: usize,
+    pub longest_path: usize,
     /// Events whose timestamps had to be read, by tier
     pub events_read: BTreeMap<&'static str, u64>,
     /// Searches of frozen data for IOCs, by name
@@ -175,6 +176,7 @@ impl World {
             .unwrap_or("other");
         *self.requests.entry(api).or_default() += 1;
         let clock = self.total_requests();
+        self.longest_path = self.longest_path.max(path.len() + query.len());
         for (_, name, step) in self.moves.extract_if(.., |(at, _, _)| *at <= clock).collect::<Vec<_>>() {
             match step {
                 Move::Tier(tier) => {
@@ -466,14 +468,10 @@ impl World {
     pub fn false_claims(&self, report: &Value, all: &[Index], iocs: &[Ioc], start: i64, end: i64) -> Vec<String> {
         let mut wrong = Vec::new();
         for (ioc, result) in iocs.iter().zip(report["results"].as_array().unwrap()) {
-            let field = match ioc.kind {
-                Kind::Ip | Kind::Cidr => "source.ip",
-                Kind::Domain => "url.domain",
-                _ => "file.hash.sha256",
-            };
+            let mapped = |index: &Index| ioc.group.fields.iter().any(|field| index.fields.contains(&field.as_str()));
             let in_scope: Vec<&Index> = all
                 .iter()
-                .filter(|index| index.first <= end && index.last >= start && index.fields.contains(&field))
+                .filter(|index| index.first <= end && index.last >= start && mapped(index))
                 .collect();
             let planted = in_scope
                 .iter()

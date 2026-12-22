@@ -1,5 +1,6 @@
 //! Hunts at the size of a real cluster, against the simulated one in sim.rs.
 
+use crate::filter::{Filter, Operator};
 use crate::Elastic;
 use crate::hunt::{self, Ready, Tiers};
 use crate::ioc::{self, Ioc};
@@ -50,7 +51,7 @@ impl Case {
         let path = std::env::temp_dir().join(format!("lauger-scale-{}-{name}.ndjson", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let scope =
-            Scope { target: ".ds-logs-*".into(), start: time(END - days * DAY), end: time(END - 1), iocs, search_message: false, owner: None };
+            Scope { target: ".ds-logs-*".into(), start: time(END - days * DAY), end: time(END - 1), iocs, filters: Vec::new(), search_message: false, owner: None };
         Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 } }
     }
 
@@ -194,6 +195,27 @@ async fn data_that_moves_to_an_excluded_tier_is_left_alone() {
     case.check(&world, &report, &all);
 }
 
+/// Hunters can pick streams one by one, which makes a target too long for one
+/// request, and add fields that only some indices have.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_targets_and_added_fields_work() {
+    let mut indices = sim::big_cluster(200, 1, END);
+    indices[150].fields.push("custom.ip");
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let mut case = Case::new("long", hundred(), 1);
+    let streams: Vec<String> = (0..200).map(|n| format!(".ds-logs-source{n:03}.events-prod-*")).collect();
+    case.scope.target = streams.join(",");
+    case.scope.iocs[0].group.fields = vec!["custom.ip".into()];
+    case.scope.filters =
+        vec![Filter { field: "source.ip".into(), operator: Operator::Exists, values: Vec::new() }];
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    assert_eq!(report["coverage"], "complete", "{}", report["problem"]);
+    let world = sim.lock().unwrap();
+    assert!(world.longest_path < 4_000, "{} bytes", world.longest_path);
+    case.check(&world, &report, &all);
+}
+
 /// A small, repeatable source of random numbers
 struct Random(u64);
 
@@ -232,6 +254,13 @@ async fn chaos(seed: u64) {
                 index.hits.push(Hit { time, ioc, shard: random.below(index.shards) });
             }
         }
+        if random.below(5) == 0 {
+            index.fields.push("custom.ip");
+            if random.below(3) == 0 {
+                let time = index.first + random.below(DAY as usize) as i64;
+                index.hits.push(Hit { time, ioc: ip(30 + random.below(3)), shard: 0 });
+            }
+        }
         match random.below(40) {
             0 => index.trouble.push(Trouble::Slow(HOUR * (1 + random.below(12) as i64))),
             1 => {
@@ -256,7 +285,11 @@ async fn chaos(seed: u64) {
     }
     let world = World { indices, moves, busy_every: 5 + random.below(20), ..Default::default() };
     let (sim, elastic) = sim::start(world).await;
-    let case = Case::new(&format!("chaos{seed}"), hundred(), 40);
+    let mut iocs = hundred();
+    for ioc in iocs.iter_mut().filter(|ioc| ioc.value.starts_with("198.51.100.3")) {
+        ioc.group.fields = vec!["custom.ip".into()];
+    }
+    let case = Case::new(&format!("chaos{seed}"), iocs, 40);
     let exclude: &[&str] = if seed.is_multiple_of(3) { &["frozen"] } else { &[] };
     let ready = case.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
     // What is deleted before a plan is finished was never in scope

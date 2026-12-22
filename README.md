@@ -10,8 +10,8 @@ fails, and tells you if any of the data was missed.
 
 lauger only reads from Elasticsearch. It does not enrich or score IOCs.
 
-> **Status:** early. It has been tried on one small Elasticsearch 9.5 cluster,
-> not yet at production scale. Sign-in for teams is new, and has not had an
+> **Status:** early. It has been tried on one small Elasticsearch 9.5 cluster and
+> on a simulated large one, not yet on a real cluster at production scale. Sign-in for teams is new, and has not had an
 > independent security review. See [Limits](#limits).
 
 ## Set up
@@ -55,10 +55,17 @@ One IOC per line. Blank lines and lines starting with `#` are ignored.
 203.0.113.7
 198.51.100.0/24
 bad[.]example[.]com
+*.bad.example
 44d88612fea8a8f36de82e1278abb02f
 ```
 
-IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. If any line is not
+IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. `bad.example`
+matches that exact name. `*.bad.example` also matches every subdomain, which is
+heavier to search.
+
+lauger works out each type. A type and a comment can follow the IOC, after commas:
+`setup.exe,domain,from a report`. Without the type, names that end like a file are
+refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
 ## Use it from the command line
@@ -83,7 +90,8 @@ lauger hunt "logs-*" --iocs iocs.txt --last 180d
   Use `--yes` to search it without asking, or `--no` to leave it out.
 - `--confirm cold,frozen` changes which tiers it asks about.
 - One search runs at a time. `--parallel 4` is faster, but puts more load on the
-  cluster.
+  cluster. At most half of the searches use frozen data at the same time, unless
+  `--parallel-frozen` says otherwise.
 - `--search-message` also searches raw message text. This is very heavy.
 
 Results are saved in `lauger-hunt-<time>.ndjson`, or in the file given with
@@ -103,13 +111,22 @@ whether anything matched.
 lauger serve
 ```
 
-Open <http://127.0.0.1:8080>. Paste the IOCs, choose the data and the time range,
+Open <http://127.0.0.1:8080>. Paste IOCs into the table, one per
+line or as columns from a spreadsheet. lauger fills in the type, how it is matched,
+the fields to search and a comment. Change any of it, and add filters such as
+`host.name is web-1` to search only some of the events. Then choose the data and the time range,
 and select **Check coverage** to see what would be searched. If the range
 includes frozen data, choose whether to search it. Then select **Start hunt**.
 
 Hunts run on the server, so you can close the tab and come back. If the server
 stops, unfinished hunts can be carried on after it restarts. Results are saved in
 the `hunts` folder.
+
+In the results you can sort, filter, see matches over time, and open events to
+filter for or filter out their values. **Show query** gives you the hunt as an
+Elasticsearch search for Kibana. **Change and hunt again** starts from the same
+settings. Filters and changed fields narrow what was searched, so the results
+always show them.
 
 The page uses a JSON API, described in [API.md](API.md).
 
@@ -173,20 +190,26 @@ that the API key or signed-in hunter can see. Check these before relying on it:
   `dns.question.name` and `file.hash.sha256`. The full list is in
   [src/ioc.rs](src/ioc.rs). An IOC that is only in a custom field or in raw text
   is not found. `--search-message` adds the `message` field. It does not apply to
-  IP ranges, which can't be looked up in text.
+  IP ranges or `*.` domains, which can't be looked up in text.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts them but still says "no match". If no index has one, the result is
-  "partial".
-- **Subdomains.** Domains are matched exactly. `example.com` finds a subdomain
-  only where a registered domain field was filled in.
+  "partial". The same goes for a filter's field: events without it can't pass
+  `is` or `exists`.
+- **Subdomains.** `example.com` is matched exactly, and finds a subdomain only
+  where a registered domain field was filled in. Use `*.example.com` to search for
+  all of them.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns
   if any of them match an IOC, but leaves them out of the results.
 - **New events.** A hunt covers what was indexed when it started.
 
 ## Limits
 
-- **Not proven at scale.** Large clusters, and hunts over real cold and frozen
-  data, have not been tried yet.
+- **Not proven on a large cluster.** lauger is tested against a simulated one: 200
+  data streams, 18,000 indices in four tiers, 100 IOCs and 40 hunts at once, with
+  timeouts, failed shards, and indices that move or disappear. That checks its
+  bookkeeping, not the speed of Elasticsearch. Real cold and frozen data, and the
+  load on a busy cluster, have not been tried. Start with a short range and the
+  default limits.
 - **Without `--sign-in`, one user on one computer.** Everyone who can open the
   page shares one API key and sees every hunt made that way. Do not put it on a
   network through a proxy or tunnel.
@@ -201,7 +224,7 @@ that the API key or signed-in hunter can see. Check these before relying on it:
 - **Saved events are capped** at 10,000 per IOC. Counts still include them all.
 - **Results files hold real log data**, and are not encrypted. Protect them like
   the logs themselves.
-- **URLs, email addresses and file names** are not supported as IOCs.
+- **Email addresses, file names and URL paths** are not supported as IOCs.
 
 ## Development
 
