@@ -109,7 +109,7 @@ th button.icon-only, .pill button.icon-only { width: auto; height: auto; padding
 .sheet .past { margin: 0; padding: 0 12px 7px; font-size: 13px; color: var(--dim); }
 .past strong { font-size: inherit; white-space: normal; }
 .ioc-name { font-family: var(--mono); font-size: 21px; }
-.data { min-width: 32ch; }
+.data { min-width: 36ch; }
 .data .mono > span { display: block; }
 .past-limits { min-width: 28ch; }
 .past-limits span { display: block; font-size: 13.5px; }
