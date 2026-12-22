@@ -32,7 +32,7 @@ enum Command {
         #[command(flatten)]
         limits: LimitArgs,
     },
-    /// Search for IOCs, and report anything that could not be searched
+    /// Search for IOCs, and report anything that was not searched
     Hunt {
         /// Data stream or index pattern (quote patterns: "logs-*")
         #[arg(value_parser = parse_target)]
@@ -58,7 +58,7 @@ enum Command {
         /// Search those tiers without asking first
         #[arg(long, conflicts_with = "no")]
         yes: bool,
-        /// Leave those tiers out without asking, and report them as not searched
+        /// Exclude those tiers without asking
         #[arg(long)]
         no: bool,
     },
@@ -191,7 +191,7 @@ async fn main() -> Result<()> {
             };
             hunt::run(&elastic, &options)
                 .await
-                .context("HUNT INCOMPLETE: do not treat missing IOCs as absent")
+                .context("HUNT INCOMPLETE: only \"match\" results can be relied on")
         }
     }
 }

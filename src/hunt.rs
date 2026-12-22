@@ -2,8 +2,8 @@
 //!
 //! Each index is searched on its own, over a slice of time. A slice that times
 //! out is cut in half and tried again. A slice that cannot be searched is
-//! recorded as a gap, and an IOC is only "not found" if it has no gaps and at
-//! least one index had a field that could hold it.
+//! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
+//! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
 use crate::ioc::{self, Ioc, Kind};
 use crate::plan::{self, Row};
@@ -42,14 +42,39 @@ pub struct Options {
     pub no: bool,
 }
 
-/// Something that was asked for but not searched
+/// Why something in scope was not searched
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Why {
+    TimedOut,
+    Failed,
+    Excluded,
+    NotSearchable,
+}
+
+impl Why {
+    fn name(self) -> &'static str {
+        match self {
+            Why::TimedOut => "timed out",
+            Why::Failed => "failed",
+            Why::Excluded => "excluded",
+            Why::NotSearchable => "not searchable",
+        }
+    }
+
+    fn from(error: &anyhow::Error) -> Self {
+        if is_timeout(error) { Why::TimedOut } else { Why::Failed }
+    }
+}
+
+/// Something in scope that was not searched
 #[derive(Debug, Clone, PartialEq)]
 struct Gap {
     index: String,
     /// The kinds of IOC affected
     kinds: Vec<Kind>,
     slice: Slice,
-    reason: String,
+    why: Why,
+    detail: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -75,8 +100,8 @@ struct Results<W> {
     gaps: Vec<Gap>,
     /// Kinds of IOC that at least one index had a field for
     searched: BTreeSet<Kind>,
-    /// Indices with no field for some kinds of IOC
-    no_fields: Vec<(String, Vec<Kind>)>,
+    /// Indices where the fields for some kinds of IOC are unmapped
+    unmapped: Vec<(String, Vec<Kind>)>,
     out: W,
     done: usize,
 }
@@ -94,9 +119,20 @@ struct Hunt<'a, W> {
 
 #[derive(Debug, PartialEq)]
 enum Verdict {
-    Found,
-    NotFound,
-    Unknown,
+    Match,
+    NoMatch,
+    /// No match so far, but not everything in scope was searched
+    Partial,
+}
+
+impl Verdict {
+    fn name(&self) -> &'static str {
+        match self {
+            Verdict::Match => "match",
+            Verdict::NoMatch => "no match",
+            Verdict::Partial => "partial",
+        }
+    }
 }
 
 pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
@@ -131,7 +167,7 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     let file = File::create_new(&path)
         .with_context(|| format!("could not create {}", path.display()))?;
 
-    // If the hunter left tiers out, leave them alone in every later search too
+    // If the hunter excluded tiers, leave them alone in every later search too
     let mut check_undated: BTreeSet<String> = light.iter().map(|row| row.name.clone()).collect();
     if search_heavy {
         check_undated.extend(heavy.iter().map(|row| row.name.clone()));
@@ -151,7 +187,7 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
         print(&iocs, &hunt.results.lock().expect("a search panicked"), false);
         hunt.search_all(heavy).await?;
     } else {
-        hunt.skip(&heavy);
+        hunt.exclude(&heavy);
     }
     let (results, undated) = hunt.finish(&check_undated).await?;
 
@@ -159,16 +195,16 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     if !options.search_message {
         println!("\nRaw message text was not searched. Add --search-message to include it (very heavy).");
     }
-    println!("\nMatching events and the full list of gaps: {}", path.display());
     let undated_ok = print_undated(&undated);
+    println!("\nResults, matching events and gaps are saved in {}", path.display());
     ensure!(
         results.gaps.is_empty(),
-        "{} gaps: some of the data asked for was not searched",
+        "{} parts of the data in scope were not searched",
         results.gaps.len()
     );
     ensure!(
         iocs.iter().all(|ioc| results.searched.contains(&ioc.kind)),
-        "nothing searched has a field for some of the IOCs"
+        "the fields for some of the IOCs are unmapped in every index searched"
     );
     ensure!(undated_ok, "events without an @timestamp were not checked");
     Ok(())
@@ -189,7 +225,7 @@ fn print_data_start(rows: &[Row], start: DateTime<Utc>) {
 }
 
 /// Some tiers are slow and heavy to search, so the hunter chooses. False means
-/// leave them out.
+/// exclude them.
 fn confirm_tiers(heavy: &[Row], options: &Options) -> Result<bool> {
     if heavy.is_empty() {
         return Ok(true);
@@ -205,8 +241,8 @@ fn confirm_tiers(heavy: &[Row], options: &Options) -> Result<bool> {
         return Ok(options.yes);
     }
     let stdin = std::io::stdin();
-    ensure!(stdin.is_terminal(), "add --yes to search them, or --no to leave them out");
-    print!("Search them too? If not, they are reported as not searched. [y/N] ");
+    ensure!(stdin.is_terminal(), "add --yes to search them, or --no to exclude them");
+    print!("Search them too? If not, they are reported as excluded. [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     stdin.lock().read_line(&mut answer)?;
@@ -220,7 +256,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             found,
             gaps: Vec::new(),
             searched: BTreeSet::new(),
-            no_fields: Vec::new(),
+            unmapped: Vec::new(),
             out,
             done: 0,
         });
@@ -246,9 +282,9 @@ impl<'a, W: Write> Hunt<'a, W> {
     }
 
     /// Record indices the hunter chose not to search.
-    fn skip(&self, rows: &[Row]) {
+    fn exclude(&self, rows: &[Row]) {
         for row in rows {
-            self.add_gap(&row.name, self.kinds(), whole(row), format!("left out ({} tier)", row.actual));
+            self.add_gap(&row.name, self.kinds(), whole(row), Why::Excluded, format!("{} tier", row.actual));
         }
     }
 
@@ -264,15 +300,27 @@ impl<'a, W: Write> Hunt<'a, W> {
         let mut results = self.results.into_inner().expect("a search panicked");
         for gap in &results.gaps {
             let record = json!({
-                "type": "not_searched", "index": gap.index, "reason": gap.reason,
+                "type": "not_searched", "index": gap.index, "reason": gap.why.name(), "detail": gap.detail,
                 "ioc_types": gap.kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(),
-                "from": show(gap.slice.from), "to": show(gap.slice.to)
+                "from": iso(gap.slice.from), "to": iso(gap.slice.to)
             });
             writeln!(results.out, "{record}")?;
         }
-        for (index, kinds) in &results.no_fields {
+        for (index, kinds) in &results.unmapped {
             let kinds: Vec<_> = kinds.iter().map(|kind| kind.name()).collect();
-            let record = json!({ "type": "no_fields", "index": index, "ioc_types": kinds });
+            let record = json!({ "type": "unmapped", "index": index, "ioc_types": kinds });
+            writeln!(results.out, "{record}")?;
+        }
+        for (ioc, found) in self.iocs.iter().zip(&results.found) {
+            let verdict = verdict(ioc, found, &results);
+            let mut record = json!({
+                "type": "result", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
+                "result": verdict.name(), "events": found.count, "events_saved": found.saved
+            });
+            if verdict == Verdict::Match {
+                record["first_match"] = json!(iso(found.first));
+                record["last_match"] = json!(iso(found.last));
+            }
             writeln!(results.out, "{record}")?;
         }
         results.out.flush()?;
@@ -297,10 +345,10 @@ impl<'a, W: Write> Hunt<'a, W> {
         for kind in self.kinds() {
             let (usable, problem) = match &caps {
                 Ok(caps) => usable_fields(caps, kind, self.search_message),
-                Err(e) => (Vec::new(), Some(format!("could not read its fields: {e:#}"))),
+                Err(e) => (Vec::new(), Some((Why::from(e), format!("could not read its fields: {e:#}")))),
             };
-            if let Some(reason) = problem {
-                self.add_gap(&index, vec![kind], whole, reason);
+            if let Some((why, detail)) = problem {
+                self.add_gap(&index, vec![kind], whole, why, detail);
             } else if usable.is_empty() {
                 absent.push(kind);
             }
@@ -313,7 +361,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             let mut results = self.results.lock().expect("a search panicked");
             results.searched.extend(fields.keys());
             if !absent.is_empty() {
-                results.no_fields.push((index.clone(), absent));
+                results.unmapped.push((index.clone(), absent));
             }
         }
 
@@ -364,7 +412,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             }
             let mut kinds: Vec<Kind> = batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
             kinds.dedup();
-            self.add_gap(index, kinds, slice, format!("{error:#}"));
+            self.add_gap(index, kinds, slice, Why::from(&error), format!("{error:#}"));
         }
         Ok(())
     }
@@ -468,17 +516,17 @@ impl<'a, W: Write> Hunt<'a, W> {
         Ok(())
     }
 
-    fn add_gap(&self, index: &str, kinds: Vec<Kind>, slice: Slice, reason: String) {
+    fn add_gap(&self, index: &str, kinds: Vec<Kind>, slice: Slice, why: Why, detail: String) {
         let gaps = &mut self.results.lock().expect("a search panicked").gaps;
         // Join neighbouring slices that failed for the same reason
         if let Some(last) = gaps.last_mut()
-            && (last.index.as_str(), &last.kinds, &last.reason) == (index, &kinds, &reason)
+            && (last.index.as_str(), &last.kinds, last.why, &last.detail) == (index, &kinds, why, &detail)
             && last.slice.to == slice.from
         {
             last.slice.to = slice.to;
             return;
         }
-        gaps.push(Gap { index: index.to_string(), kinds, slice, reason });
+        gaps.push(Gap { index: index.to_string(), kinds, slice, why, detail });
     }
 
     async fn field_caps(&self, index: &str) -> Result<Value> {
@@ -553,7 +601,7 @@ impl<'a, W: Write> Hunt<'a, W> {
 
 /// Which of a kind's fields this index can search, and what is wrong if it
 /// can't search all of the ones it has. Having none of them is not a problem.
-fn usable_fields(caps: &Value, kind: Kind, search_message: bool) -> (Vec<&'static str>, Option<String>) {
+fn usable_fields(caps: &Value, kind: Kind, search_message: bool) -> (Vec<&'static str>, Option<(Why, String)>) {
     let mut wanted: Vec<(&str, &[&str])> = Vec::new();
     let kind_type = [kind.field_type()];
     for &field in kind.fields() {
@@ -577,7 +625,7 @@ fn usable_fields(caps: &Value, kind: Kind, search_message: bool) -> (Vec<&'stati
         }
     }
     let problem = (!broken.is_empty())
-        .then(|| format!("cannot search {} (not searchable, or an unexpected type)", broken.join(", ")));
+        .then(|| (Why::NotSearchable, format!("{} (not indexed, or an unexpected type)", broken.join(", "))));
     (usable, problem)
 }
 
@@ -600,64 +648,66 @@ fn show(millis: i64) -> String {
     DateTime::from_timestamp_millis(millis).map_or("?".into(), plan::show)
 }
 
+/// For the results file
+fn iso(millis: i64) -> String {
+    DateTime::from_timestamp_millis(millis).map_or("?".into(), |time| time.to_rfc3339())
+}
+
 fn verdict<W>(ioc: &Ioc, found: &Found, results: &Results<W>) -> Verdict {
     if found.count > 0 {
-        Verdict::Found
+        Verdict::Match
     } else if !results.searched.contains(&ioc.kind)
         || results.gaps.iter().any(|gap| gap.kinds.contains(&ioc.kind))
     {
-        Verdict::Unknown
+        Verdict::Partial
     } else {
-        Verdict::NotFound
+        Verdict::NoMatch
     }
 }
 
 fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
-    println!("\n{:<10} {:>10}  {:<17}  {:<17}  IOC", "RESULT", "EVENTS", "FIRST SEEN", "LAST SEEN");
+    println!("\n{:<10} {:>10}  {:<17}  {:<17}  IOC", "RESULT", "EVENTS", "FIRST MATCH", "LAST MATCH");
     for (ioc, found) in iocs.iter().zip(&results.found) {
-        match verdict(ioc, found, results) {
-            Verdict::Found => {
-                let capped = if found.count > found.saved {
-                    format!("  (capped: saved {} of {})", found.saved, found.count)
-                } else {
-                    String::new()
-                };
-                println!(
-                    "{:<10} {:>10}  {:<17}  {:<17}  {}{capped}",
-                    "FOUND", found.count, show(found.first), show(found.last), ioc.value
-                );
-            }
-            _ if !finished => {
-                println!("{:<10} {:>10}  {:<17}  {:<17}  {}", "none yet", 0, "", "", ioc.value)
-            }
-            Verdict::NotFound => println!("{:<10} {:>10}  {:<17}  {:<17}  {}", "not found", 0, "", "", ioc.value),
-            Verdict::Unknown => println!("{:<10} {:>10}  {:<17}  {:<17}  {}", "UNKNOWN", "?", "", "", ioc.value),
-        }
+        // Until the hunt is finished, there is always more to search
+        let verdict = match verdict(ioc, found, results) {
+            Verdict::NoMatch if !finished => Verdict::Partial,
+            verdict => verdict,
+        };
+        let (first, last) = match verdict {
+            Verdict::Match => (show(found.first), show(found.last)),
+            _ => Default::default(),
+        };
+        let capped = if found.count > found.saved {
+            format!("  (capped: saved {} of {})", found.saved, found.count)
+        } else {
+            String::new()
+        };
+        println!("{:<10} {:>10}  {first:<17}  {last:<17}  {}{capped}", verdict.name(), found.count, ioc.value);
     }
     if !finished {
         return;
     }
-    let mut without: BTreeMap<&str, usize> = BTreeMap::new();
-    for (_, kinds) in &results.no_fields {
+    let covered = results.gaps.is_empty() && iocs.iter().all(|ioc| results.searched.contains(&ioc.kind));
+    println!("\nCoverage: {}", if covered { "complete" } else { "partial" });
+    let mut unmapped: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, kinds) in &results.unmapped {
         let labels: BTreeSet<&str> = kinds.iter().map(|kind| kind.label()).collect();
         for label in labels {
-            *without.entry(label).or_default() += 1;
+            *unmapped.entry(label).or_default() += 1;
         }
     }
-    println!();
-    for (label, count) in without {
-        println!("{count} of {} indices have no {label} fields.", results.done);
+    for (label, count) in unmapped {
+        println!("  {label} fields are unmapped in {count} of {} indices.", results.done);
     }
     if results.gaps.is_empty() {
-        println!("No searches failed or were skipped.");
         return;
     }
-    println!("\nNOT SEARCHED (counts above may be too low)");
+    println!("\nNot searched (event counts above may be too low)");
     for gap in results.gaps.iter().take(GAPS_SHOWN) {
         let kinds: Vec<&str> = gap.kinds.iter().map(|kind| kind.name()).collect();
         println!(
-            "  {}, {} to {}, for {}: {}",
-            gap.index, show(gap.slice.from), show(gap.slice.to), kinds.join("/"), gap.reason
+            "  {}: {}, {} to {}, for {} ({})",
+            gap.why.name(), gap.index, show(gap.slice.from), show(gap.slice.to), kinds.join("/"), gap.detail
         );
     }
     if results.gaps.len() > GAPS_SHOWN {
@@ -767,9 +817,9 @@ mod tests {
         })
         .await;
         let (verdicts, results, undated) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Found, Verdict::NotFound]);
+        assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
         assert_eq!(results.found[0], Found { count: 1, first: HOUR, last: HOUR, saved: 1 });
-        assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 1);
+        assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 3); // one event, two results
         assert_eq!(undated.unwrap(), 0);
     }
 
@@ -788,13 +838,13 @@ mod tests {
         })
         .await;
         let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Found, Verdict::NotFound]);
+        assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
         assert_eq!(results.found[0].count, 1); // not counted again after a cut
         assert!(results.gaps.is_empty());
     }
 
     #[tokio::test]
-    async fn data_that_never_finishes_is_unknown_not_missing() {
+    async fn data_that_never_finishes_is_partial_not_no_match() {
         let elastic = fake(|path, body| {
             if path.contains("_field_caps") {
                 return (200, ip_caps());
@@ -809,14 +859,15 @@ mod tests {
         })
         .await;
         let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Unknown, Verdict::Unknown]);
+        assert_eq!(verdicts, [Verdict::Partial, Verdict::Partial]);
         assert_eq!(results.gaps.len(), 1); // neighbouring slices are joined
+        assert_eq!(results.gaps[0].why, Why::TimedOut);
         assert_eq!(results.gaps[0].slice, Slice { from: HOUR, to: 2 * HOUR });
         assert!(String::from_utf8(results.out).unwrap().contains("not_searched"));
     }
 
     #[tokio::test]
-    async fn failed_shards_are_unknown() {
+    async fn failed_shards_are_partial() {
         let elastic = fake(|path, body| {
             if path.contains("_settings") {
                 return (200, json!({ "day": {} }));
@@ -827,7 +878,7 @@ mod tests {
         })
         .await;
         let (verdicts, _, undated) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Unknown, Verdict::Unknown]);
+        assert_eq!(verdicts, [Verdict::Partial, Verdict::Partial]);
         assert!(undated.is_err());
     }
 
@@ -846,12 +897,12 @@ mod tests {
         })
         .await;
         let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Found, Verdict::NotFound]);
+        assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
         assert!(results.gaps.is_empty());
     }
 
     #[tokio::test]
-    async fn deleted_indices_are_unknown() {
+    async fn deleted_indices_are_partial() {
         let elastic = fake(|path, body| {
             if path.starts_with("/day/") {
                 (404, json!({ "error": { "reason": "no such index [day]" } }))
@@ -863,22 +914,22 @@ mod tests {
         })
         .await;
         let (verdicts, _, undated) = hunt(&elastic, TWO_IPS).await;
-        assert_eq!(verdicts, [Verdict::Unknown, Verdict::Unknown]);
+        assert_eq!(verdicts, [Verdict::Partial, Verdict::Partial]);
         assert!(undated.is_err());
     }
 
     #[tokio::test]
-    async fn a_kind_no_index_has_a_field_for_is_unknown() {
+    async fn a_kind_no_index_has_a_field_for_is_partial() {
         let elastic = fake(|path, body| {
             (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, -1) })
         })
         .await;
         let (verdicts, _, _) = hunt(&elastic, "198.51.100.1\nbad.example").await;
-        assert_eq!(verdicts, [Verdict::NotFound, Verdict::Unknown]);
+        assert_eq!(verdicts, [Verdict::NoMatch, Verdict::Partial]);
     }
 
     #[tokio::test]
-    async fn one_index_with_the_field_is_enough_for_not_found() {
+    async fn one_index_with_the_field_is_enough_for_no_match() {
         let elastic = fake(|path, body| {
             (200, if path.starts_with("/dns/_field_caps") {
                 json!({ "fields": { "url.domain": { "keyword": { "searchable": true } } } })
@@ -894,8 +945,8 @@ mod tests {
         let hunt = Hunt::new(&elastic, &options, &iocs, Vec::new());
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
-        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::NotFound);
-        assert_eq!(results.no_fields, [("day".to_string(), vec![Kind::Domain])]);
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::NoMatch);
+        assert_eq!(results.unmapped, [("day".to_string(), vec![Kind::Domain])]);
     }
 
     #[test]
@@ -908,7 +959,7 @@ mod tests {
         }});
         let (usable, problem) = usable_fields(&caps, Kind::Ip, false);
         assert_eq!(usable, ["source.ip"]);
-        assert!(problem.unwrap().contains("destination.ip"));
+        assert!(problem.unwrap().1.contains("destination.ip"));
         assert!(usable_fields(&caps, Kind::Domain, false).0.is_empty());
         // Raw text is only searched when asked for, and never for IP ranges
         assert_eq!(usable_fields(&caps, Kind::Ip, true).0, ["source.ip", "message"]);
@@ -929,7 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tiers_left_out_are_unknown_but_the_rest_is_searched() {
+    async fn excluded_tiers_are_partial_but_the_rest_is_searched() {
         let elastic = fake(|path, body| {
             (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, HOUR) })
         })
@@ -938,9 +989,9 @@ mod tests {
         let options = options();
         let hunt = Hunt::new(&elastic, &options, &iocs, Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
-        hunt.skip(&[row("partial-day")]);
+        hunt.exclude(&[row("partial-day")]);
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
-        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::Found);
-        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::Unknown);
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::Match);
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::Partial);
     }
 }

@@ -1,0 +1,42 @@
+# Glossary
+
+lauger uses Elastic's words where they exist. Terms marked * are lauger's own.
+
+## Result for each IOC
+
+| Term | Meaning |
+|---|---|
+| match | At least one event matched. |
+| no match * | No events matched, and everything in scope was searched. |
+| partial | No events have matched so far, but not everything in scope was searched. |
+
+A match stays a match when coverage is partial, but its event count may be too low.
+
+## Coverage
+
+| Term | Meaning |
+|---|---|
+| scope * | The indices, time range and IOCs asked for. |
+| complete * | Everything in scope was searched. |
+| partial | Something in scope was not searched. |
+| unmapped | The index has none of the fields that hold this type of IOC. This makes a result partial only if it is true of every index searched. |
+
+## Why something was not searched
+
+| Term | Meaning |
+|---|---|
+| timed out | The search did not finish, even over the smallest slice of time. |
+| failed | Elasticsearch returned an error, or a shard did not answer. |
+| excluded * | The hunter chose to leave it out, such as the frozen tier. |
+| not searchable * | The field exists, but is not indexed or has an unexpected type. |
+
+lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
+out without searching, which is not a gap.
+
+## Other terms
+
+| Term | Meaning |
+|---|---|
+| IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
+| hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |
+| first match, last match * | The earliest and latest `@timestamp` that matched. Not "first seen" and "last seen", which ECS uses for when an intelligence source reported the indicator. |

@@ -10,7 +10,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 - Never present partial results as complete. If a request times out, a shard
   fails or an index is not searched, say the result is incomplete and exit
   with an error.
-- Never report "not found" for data that was not searched.
+- Never report "no match" for data that was not searched.
 - Get time ranges from `@timestamp`, never from index names.
 - Support both data streams and standalone indices.
 - Never print or commit `.env` or the API key. Use the lab key only.
@@ -35,6 +35,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 ## Good to know
 
+- Use the terms in `GLOSSARY.md` in code, output and saved files.
 - ILM renames indices when they reach cold (`restored-`) and frozen
   (`partial-`). The old name stays as an alias for standalone indices.
 - `plan` looks up indices in small groups, halving any that time out, then lists
@@ -48,10 +49,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 - `hunt` searches one index at a time (`--parallel` raises this) and halves any
   time slice that times out. Anything it cannot search becomes a gap, and an
-  IOC with a gap is "unknown", never "not found". Indices without a field for
-  an IOC type are only counted, unless no index has one.
+  IOC with a gap is "partial", never "no match". Indices where an IOC type's
+  fields are unmapped are only counted, unless they are unmapped everywhere.
 - `hunt` searches cheaper tiers first and asks before frozen (`--confirm` changes
-  which tiers). Tiers left out are reported as not searched.
+  which tiers). Tiers left out are reported as excluded.
 - `hunt` covers events that were indexed when it started.
 - Raw message text is only searched with `--search-message`, because it is heavy.
 
