@@ -46,7 +46,7 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 | `planning` | Looking up indices, tiers and sizes. | | yes |
 | `ready` | Planned. Waiting for `start`. | yes | |
 | `searching` | Searching. Results so far are shown. | | yes |
-| `stopped` | Stopped part way, by `stop` or a server restart. | yes | |
+| `stopped` | Stopped by `stop` or a server restart, maybe before it searched anything. | yes | |
 | `partial` | Finished, but something in scope was not searched. | yes | |
 | `complete` | Finished, and everything in scope was searched. | | |
 | `failed` | Could not go on. `message` says why. | yes | |
@@ -57,6 +57,12 @@ There are no queue positions. All running searches share one limit on requests
 (`--parallel`, 8 unless changed). The search with the fewest requests running goes
 next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
+
+## Health checks
+
+These need no sign-in. `GET /health` replies `ok` while the program runs. `GET /ready`
+replies `ok` if searches can be saved, and 503 if the results folder can't be written,
+such as when the disk is full. Neither says whether Elasticsearch works.
 
 ## GET /api/targets
 
@@ -223,7 +229,11 @@ rejected line is refused with 400, and `rejected` is added to the error.
 
 All searches, newest first: `{"searches": [...]}`. Each is like the one below, without
 `iocs`, `plan` and `report`, and with `matches`, the number of IOCs that match so
-far. Searches that were never started are forgotten when the server restarts.
+far. `matches` is null if nothing was searched yet, and then `coverage` is null too.
+With `coverage` `partial`, `matches` is a minimum. `created` is when the search was
+made, or null if its results file has another name.
+
+`?ioc=bad.example` lists only searches with that text in one of their IOCs or comments.
 
 ## GET /api/searches/{id}
 
@@ -232,7 +242,9 @@ Poll this while the search is `planning` or `searching`.
 ```json
 {
   "id": "20261222T031500123Z",
+  "created": "2026-12-22T03:15:00+00:00",
   "state": "searching",
+  "coverage": "partial",
   "message": null,
   "target": "lauger-fakedata-*",
   "from": "2026-06-25T03:15:00.123+00:00",
@@ -320,7 +332,10 @@ Poll this while the search is `planning` or `searching`.
 - `matched_fields`: the fields that matched, and in how many of the saved events.
 - `indices_without_fields`: indices that a "no match" says nothing about, because they
   have no field for this type of IOC.
-- `report` is null until the first search.
+- `report` is null until the first search, and `coverage` repeats the one in it.
+- `report.progress`: indices done, and how many there are to search. After a server
+  restart, `total` includes excluded ones. It is null for older files that did not
+  record it.
 - `result` is `match`, `no match` or `partial`. While a search is unfinished, an IOC
   without matches is always `partial`, never `no match`.
 - `events_minimum`: show the count with a plus sign, such as `4+`.
