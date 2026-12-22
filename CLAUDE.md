@@ -24,13 +24,21 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 
     cargo build
     cargo test
-    cargo clippy --all-targets
+    cargo clippy --all-targets -- -D warnings
+    cargo fmt
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- search logs-lauger.fake-default --iocs iocs.txt --last 365d
     cargo run --bin lauger -- import report.json --out iocs.txt
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
+
+GitHub runs `.github/workflows/checks.yml` on main and on pull requests only, to save
+minutes, so run the same locally before merging into main: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` and `npm test` in
+`tests/browser/`. Dependencies are checked for known holes when `Cargo.toml` or
+`Cargo.lock` change. Fix a test that fails now and then; don't retry it or give it more
+time.
 
 Each target holds 36,000 test events, in 26 and 180 indices.
 `lauger-planted-iocs` holds a few planted domains and hashes.

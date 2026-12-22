@@ -9,3 +9,4 @@ lauger-hunt-*.ndjson
 /searches
 /hunts
 __pycache__/
+node_modules/
