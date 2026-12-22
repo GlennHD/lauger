@@ -85,7 +85,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - If ILM moves an index to a tier that the analyst excluded, it is left alone.
 - After ILM renames an index of a data stream, someone who can only read the stream
   gets 403 for the old name, not 404.
-- A wildcard such as `*.bad.example` makes Elasticsearch read every distinct value in
+- Looking below a domain (`*.bad.example`) makes Elasticsearch read every distinct value in
   the index, however short the time slice. So `any_of` puts all domains in one
   pattern, and `narrow` halves the list to find which ones matched.
 - If shards fail, `search` asks each shard on its own and keeps what works.
@@ -117,6 +117,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   write them to disk, logs or errors. Each search has an owner in its results file.
 - Everyone sees every search, but anything that returns matches or events must call
   `Server::check_access` first, and anything that changes a search `Server::find_own`.
+- Elasticsearch doesn't say when a role hides documents or fields. `auth::limited` finds out
+  before each search, and such an index gets a gap ("limited by a role"), though it is searched.
 - Whatever returns results or changes something is written to the audit log first
   (`src/audit.rs`, `AUDIT.md`), and must not happen if that fails. Never put
   credentials or anything from an event in it. A test lists every request and what
@@ -142,7 +144,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
   records have `reused` or `partly_reused`. The earlier search can be a colleague's, so
   `Server::earlier` checks the access each time. If a change to lauger makes it find other
-  events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now.
+  events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now. The
+  comment there says what else to do, so that "no match" from before isn't trusted either:
+  `search::mark_outdated` and `history::indices` turn it into "partial".
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and
   `Server::remember` when a search is made or ends. Never write there what a file doesn't
@@ -195,8 +199,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 - `lab/` is a throwaway Elasticsearch with real hot, warm, cold and frozen nodes, and
   Keycloak. Anything in it may be changed. `lab/check.py` compares lauger with what
-  was planted, and `lab/schemas.py` does the same for many ways to map the same fields.
-  Run both after changing how `search`, `plan` or sign-in talk to Elasticsearch.
+  was planted, and `lab/schemas.py` does the same for many ways to map the same fields,
+  `lab/team.py` for analysts with different access, and `lab/keys.py` for API keys.
+  Run them after changing how `search`, `plan` or sign-in talk to Elasticsearch.
 
 ## Build order
 

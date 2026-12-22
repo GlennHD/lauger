@@ -642,9 +642,12 @@ Poll this while the search is `planning` or `searching`.
 - `plan.failed_indices`: indices that could not be looked up, for example because
   they are closed. The search goes on without them and reports them as not searched.
 - `reasons`: only on results that were not searched for everywhere, once the search is
-  finished. `timed out`, `failed`, `not searchable`, `excluded`, `unmapped` (no
+  finished. `timed out`, `failed`, `not searchable`, `excluded`, `limited by a role`, `unmapped` (no
   index has the fields), `no @timestamp` (a match has no time) or `not checked`
-  (events without a time were not looked for).
+  (events without a time were not looked for), or `older version`: see `report.outdated`.
+- `report.outdated`: true if an older version of lauger ran the search and missed ways in
+  which some of these IOCs can be logged. Their results are then never "no match". It
+  can't be started again, but `again` searches everything.
 - `plan.no_data_before`: set if the data starts more than a day after `from`. The
   search says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.
@@ -668,7 +671,7 @@ Poll this while the search is `planning` or `searching`.
   searched) and `excluded`. While searching, the rest are still to do. Empty for
   a stopped search after a server restart.
 - `report.no_data_before`: the same as in `plan`, but kept after a server restart.
-- `reason` is `timed out`, `failed`, `excluded` or `not searchable`.
+- `reason` is `timed out`, `failed`, `excluded`, `not searchable` or `limited by a role`.
 - `not_searched` holds the first 200, with excluded ones last.
   `not_searched_count` counts all of them.
 - `work`: what the metrics count, over all runs of the search. Null in older files
@@ -859,7 +862,7 @@ hand on, and `report.csv` as a table of IOCs.
 - `result` is `no match` only if the searches together covered everything that any of
   them had in scope, for this IOC. Anything else without a match is `partial`, with
   `reasons`: `not asked`, `other times`, `filters`, `fields`, `not searched`, `timed out`,
-  `failed`, `excluded`, `not searchable`, `not checked` (events without a time), `no
+  `failed`, `excluded`, `not searchable`, `limited by a role`, `not checked` (events without a time), `no
   @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
 - `events` is the most that one search saw, because searches can overlap.
 - `filters` and `left_out` (fields) are what all of the searches have in common.

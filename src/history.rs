@@ -13,10 +13,11 @@ use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
 use crate::expiry::{self, Run};
 use crate::ioc::{Group, Ioc, Kind, refang};
-use crate::journal::{Scope, iso};
+use crate::journal::{Scope, iso, note_like};
 use crate::links::Links;
 use crate::metrics;
 use crate::request::Slice;
+use crate::reuse::{SEARCHES_LIKE, missed_by};
 use crate::search::{Why, original_name};
 use crate::store::Store;
 use crate::time::Time;
@@ -94,6 +95,12 @@ pub fn add_unconfirmed(db: &Transaction, _: &Path) -> Result<()> {
     Ok(())
 }
 
+/// For `store::STEPS`: read every file again, because lauger makes something else of them now.
+pub fn read_again(db: &Transaction, _: &Path) -> Result<()> {
+    db.execute("UPDATE past_search SET modified = -1", [])?;
+    Ok(())
+}
+
 // Reading a results file
 
 /// What became of one index, for one group of IOCs
@@ -137,7 +144,9 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
     let mut not_searchable: HashMap<String, BTreeSet<Kind>> = HashMap::new();
     let mut unmapped: HashMap<String, Vec<Group>> = HashMap::new();
     let mut begun: HashMap<String, BTreeSet<Group>> = HashMap::new();
+    let mut limited: BTreeSet<String> = BTreeSet::new();
     let mut planned = false;
+    let mut like = None;
     for line in file.split(b'\n') {
         let line = line?;
         // Nearly all of a file is these, and their type comes last
@@ -151,9 +160,12 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
         let named = |field: &str| -> Option<Vec<Group>> {
             record[field].as_array()?.iter().map(|name| Group::from_name(name.as_str()?)).collect()
         };
+        note_like(&mut like, &record);
         match record["type"].as_str() {
             Some("plan") => {
                 planned = true;
+                let names = record["limited"].as_array().into_iter().flatten();
+                limited.extend(names.filter_map(|name| name.as_str().map(String::from)));
                 for index in record["indices"].as_array().context("no indices")? {
                     let time = |field: &str| Some(Time::parse(index[field].as_str()?).ok()?.millis());
                     let slice = Slice { from: time("from").context("no start")?, to: time("to").context("no end")? };
@@ -183,6 +195,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
         return Ok(None);
     }
     let names: BTreeSet<&String> = slices.keys().chain(done.keys()).chain(gaps.keys()).collect();
+    let missed = missed_by(like.unwrap_or(SEARCHES_LIKE));
     let mut all = BTreeMap::new();
     for name in names {
         let status = |group: &Group| match (done.get(name), gaps.get(name)) {
@@ -198,6 +211,12 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             _ if begun.get(name).is_some_and(|groups| groups.contains(group)) => Status::Partial,
             _ => Status::Missed,
         };
+        // Whoever searched it could not see everything in it
+        let status = |group: &Group| match status(group) {
+            Status::Searched if limited.contains(name) => Status::Partial,
+            Status::Unmapped if limited.contains(name) => Status::Missed,
+            status => status,
+        };
         // An earlier run planned it, but its events were gone by the last one
         if finished && !done.contains_key(name) && !gaps.contains_key(name) {
             continue;
@@ -207,7 +226,14 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             Looked {
                 slice: slices.get(name).map(|(slice, _)| *slice),
                 exact: slices.get(name).is_some_and(|(_, exact)| *exact),
-                groups: groups.iter().map(status).collect(),
+                groups: groups
+                    .iter()
+                    .map(|group| match status(group) {
+                        // An older lauger looked for these in fewer ways
+                        Status::Searched if missed.contains(&group.kind) => Status::Partial,
+                        status => status,
+                    })
+                    .collect(),
                 not_searchable: not_searchable.remove(name).filter(|_| !done.contains_key(name)).unwrap_or_default(),
             },
         );
@@ -1180,7 +1206,8 @@ mod tests {
         let all: Vec<String> = groups(&scope).iter().map(Group::name).collect();
         let plan: Vec<Value> =
             indices.iter().map(|(name, _)| json!({ "index": name, "from": iso(0), "to": iso(DAY) })).collect();
-        let mut lines = vec![scope.record(), json!({ "type": "plan", "indices": plan })];
+        let mut lines =
+            vec![scope.record(), json!({ "type": "plan", "searches_like": SEARCHES_LIKE, "indices": plan })];
         let complete = indices.iter().all(|(_, status)| *status != Status::Missed);
         for (name, status) in indices {
             lines.push(match status {
@@ -1208,7 +1235,10 @@ mod tests {
             })
             .collect();
         let sources: Vec<&str> = indices.iter().map(|(name, _)| *name).collect();
-        let report = json!({ "coverage": coverage, "results": results, "sources": sources, "progress": { "done": 1 } });
+        let report = json!({
+            "coverage": coverage, "results": results, "sources": sources, "progress": { "done": 1 },
+            "searches_like": SEARCHES_LIKE
+        });
         lines.push(json!({ "type": "report", "report": report }));
         lines.iter().map(|line| format!("{line}\n")).collect()
     }
@@ -1477,5 +1507,21 @@ mod tests {
             let setting = metrics::Setting::default();
             assert_eq!(totals.record(&setting, &found), expected.record(&setting, &different));
         }
+    }
+
+    #[test]
+    fn what_a_role_hid_is_not_covered() {
+        let iocs = crate::ioc::parse_list("203.0.113.7").unwrap();
+        let group = iocs[0].group.clone();
+        let index = |name: &str| json!({ "index": name, "from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z", "events": 5 });
+        let lines = [
+            json!({ "type": "plan", "limited": ["a"], "indices": [index("a"), index("b")] }),
+            json!({ "type": "index_done", "index": "a", "unmapped": [] }),
+            json!({ "type": "index_done", "index": "b", "unmapped": [] }),
+        ];
+        let file = lines.map(|line| line.to_string()).join("\n");
+        let found = indices(file.as_bytes(), &[group], true).unwrap().unwrap();
+        let status = |name: &str| found[name].groups[0];
+        assert!(status("a") == Status::Partial && status("b") == Status::Searched);
     }
 }

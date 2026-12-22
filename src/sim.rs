@@ -6,7 +6,7 @@
 
 use crate::Elastic;
 use crate::fields::fits;
-use crate::ioc::{Ioc, Kind};
+use crate::ioc::{self, Ioc, Kind};
 use crate::queue::Queue;
 use axum::Router;
 use axum::body::Bytes;
@@ -327,6 +327,9 @@ impl World {
         if path == "/_security/_authenticate" {
             let realm = json!({ "name": "native1" });
             return (200, json!({ "username": "ann", "roles": self.roles, "authentication_realm": realm }));
+        }
+        if path == "/_security/user/_privileges" {
+            return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
         }
         let api =
             ["_settings", "_search_shards", "_stats", "_field_caps", "_msearch", "_search", "_resolve", "_mapping"]
@@ -729,7 +732,7 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
         Value::Object(map) => {
             for (key, value) in map {
                 match key.as_str() {
-                    "term" | "wildcard" => {
+                    "term" => {
                         for (field, value) in value.as_object().unwrap() {
                             let text = value.as_str().or(value["value"].as_str()).unwrap();
                             found.insert((field.clone(), text.to_string()));
@@ -745,7 +748,8 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
                             );
                         }
                     }
-                    // Many values (a\.example|b\.example), or their subdomains .*\.(...)
+                    // Many hashes (a|b), or domains, always with a dot at the end or without:
+                    // (a\.example|b\.example)\.? or with what is below them (.*\.)?(...)\.?
                     "regexp" => {
                         for (field, value) in value.as_object().unwrap() {
                             let pattern = value["value"].as_str().unwrap();
@@ -760,9 +764,13 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
                                 }
                                 continue;
                             }
-                            let (start, names) = pattern.split_once('(').unwrap();
-                            let start = if start.is_empty() { "" } else { "*." };
-                            let names = names.strip_suffix(')').unwrap().split('|');
+                            let (start, names) = match pattern.strip_prefix(ioc::BELOW) {
+                                Some(names) => ("*.", names),
+                                None => ("", pattern),
+                            };
+                            let whole = names.strip_suffix(ioc::DOT);
+                            assert!(whole.is_some() || !names.contains("\\."), "misses the dot at the end: {pattern}");
+                            let names = whole.unwrap_or(names).trim_matches(['(', ')']).split('|');
                             found.extend(
                                 names.map(|name| (field.clone(), format!("{start}{}", name.replace('\\', "")))),
                             );

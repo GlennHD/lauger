@@ -48,6 +48,7 @@ const STEPS: &[(&str, Change)] = &[
     ("repeated requests", repeats::make_table),
     ("common values", common_values::make_table),
     ("expiry", expiry::make_tables),
+    ("domains with a dot", history::read_again),
 ];
 
 pub struct Store {

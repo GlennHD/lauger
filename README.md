@@ -530,18 +530,18 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   complete. It does not look for gaps in the middle of the range.
 - **Data the key can't read.** Elasticsearch leaves out indices that a pattern
   matches but the key has no access to, and lauger can't see that they exist.
+- **Events that a role hides.** If a role of whoever searches hides some documents or
+  fields, results are partial, "limited by a role". One case goes unnoticed: an API key
+  with roles of its own, whose owner has a role that hides fields.
 - **Other fields.** lauger shows which fields it searches, and suggests others that
   may hold IOCs, but it can't recognize every name. An IOC that is only in another
   field or in raw text is not found. `--search-message` adds the `message` field. It
   does not apply to IP ranges or domains with subdomains, which can't be looked up in
   text. Domains with the type `domain+exact` are looked up there.
 - **IPs stored as text.** They only match if the field holds nothing but the address,
-  so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
+  so `198.51.100.7:443` and `::ffff:198.51.100.7` are not found. IPv6 addresses are found in their usual
   spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
   there is none.
-- **Other ways to write a value.** A domain that a log stores with a dot at the end
-  (`bad.example.`, as some DNS servers do), and an IPv4 address stored as
-  `::ffff:198.51.100.7` in a text field, are not found.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass

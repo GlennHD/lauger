@@ -513,7 +513,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
         reasons.extend(outcome.gaps.iter().map(|gap| gap.reason.into()));
         if reasons.contains("not searched") {
             // The searches say more exactly why
-            let why = ["timed out", "failed", "not searchable", "excluded"];
+            let why = ["timed out", "failed", "not searchable", "excluded", "limited by a role", "older version"];
             reasons.extend(own_reasons.iter().filter(|reason| why.contains(&reason.as_str())).cloned());
         }
         if own_reasons.contains("no @timestamp") {

@@ -1267,7 +1267,7 @@ function waysToSearchAgain(search) {
 /// Choose how to search again. Each way says what it reads.
 function openAgain(ways) {
   const { id, report, can_start } = search;
-  const others = can_start === false;
+  const others = can_start === false && !report?.outdated;
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   // Errors go in the dialog, because it covers the usual place
   const run = async (button, work) => {
@@ -1504,7 +1504,9 @@ function fieldsFound(found, before = false) {
 const REASONS = {
   "timed out": "some requests timed out", failed: "some requests failed",
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
-  excluded: "excluded by choice", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
+  excluded: "excluded by choice", "limited by a role": "a role hides some events or fields",
+  unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
+  "older version": "an older version of lauger missed domains logged with a dot at the end",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
@@ -1561,7 +1563,9 @@ function drawReport() {
   }
 
   const { stopped_by, low_priority, yours, can_start } = search;
-  if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
+  if (report?.outdated) {
+    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "An older version of lauger ran this search. "), `It missed domains that are logged with a dot at the end. ${search.can_read ? "Use Search again to look for them." : ""}`)));
+  } else if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
     add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use Search again.`)));
   }
   if (stopped_by) {

@@ -44,12 +44,12 @@ def ioc_list():
     return lines + ["203.0.113.99", "203.0.113.250", "absent.example", lab.planted_hash(9)]
 
 
-def expected(tiers=None):
-    """Events that each IOC should have, if only these tiers are searched"""
+def expected(tiers=None, data=""):
+    """Events that each IOC should have, if only these tiers or this data are searched"""
     counts = dict.fromkeys(ioc.replace("tier", "*.tier").replace("absent", "*.absent") for ioc in ioc_list())
     counts = {ioc: 0 for ioc in counts}
     for name, tier in lab.planted_tiers().items():
-        if tiers is None or lab.tiers_now()[name] <= set(tiers):
+        if data in name and (tiers is None or lab.tiers_now()[name] <= set(tiers)):
             n = lab.TIERS.index(tier) + 1
             for ioc in (f"203.0.113.{n}", f"*.tier{n}.bad.example", lab.planted_hash(n)):
                 counts[ioc] += 3
@@ -77,7 +77,7 @@ def start(*args, url=lab.URL):
 
 def lauger(*args, **more):
     process = start(*args, **more)
-    text = process.communicate(timeout=500)[0]
+    text = process.communicate(timeout=1800)[0]
     return process.returncode, text
 
 
@@ -391,10 +391,13 @@ class Analyst:
         assert status == 200, f"{name} could not sign in"
         self.cookie = headers["Set-Cookie"].split(";")[0]
 
+    def headers(self):
+        return {"Cookie": self.cookie}
+
     def ask(self, method, path, body=None):
         connection = http.client.HTTPSConnection("localhost", self.server.port, timeout=60, context=self.server.trust)
         body = None if body is None else json.dumps(body)
-        connection.request(method, path, body, {"Cookie": self.cookie, "Content-Type": "application/json"})
+        connection.request(method, path, body, {**self.headers(), "Content-Type": "application/json"})
         reply = connection.getresponse()
         return reply.status, reply.headers, reply.read().decode()
 
@@ -413,13 +416,13 @@ class Analyst:
             time.sleep(0.1)
         raise AssertionError(f"still {search['state']}")
 
-    def plan(self, target=TARGET):
-        body = {"target": target, "iocs": "\n".join(ioc_list()), "last": "365d"}
+    def plan(self, target=TARGET, iocs=None, **more):
+        body = {"target": target, "iocs": "\n".join(iocs or ioc_list()), "last": "365d", **more}
         id = self.json("POST", "/api/searches", body, 201)["id"]
         return id, self.wait(id, "ready")
 
-    def start(self, id, frozen, *states):
-        self.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": frozen}}, 202)
+    def start(self, id, frozen, *states, **tiers):
+        self.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": frozen, **tiers}}, 202)
         return self.wait(id, *states)
 
 
@@ -452,13 +455,17 @@ class Server:
 
 
 def users():
-    """alice can read everything, bob one data stream, and carol only some of its events."""
+    """alice can read everything, and so can dave, through another role. bob reads one data
+    stream, and carol only some of its events. erin is an admin who can read nothing."""
     web = "logs-web.lab-default"
     roles = {
         "alice": {"names": NAMES, "privileges": PRIVILEGES},
         "bob": {"names": [web], "privileges": PRIVILEGES},
         "carol": {"names": [web], "privileges": PRIVILEGES, "query": {"term": {"host.name": "web-1"}}},
+        "dave": {"names": NAMES, "privileges": PRIVILEGES},
     }
+    lab.call("PUT", "_security/role/lab-admin", {})
+    lab.call("PUT", "_security/user/erin", {"password": lab.PASSWORD, "roles": ["lab-admin"]})
     for name, index in roles.items():
         lab.call("PUT", f"_security/role/lab-{name}", {"indices": [index]})
         lab.call("PUT", f"_security/user/{name}", {"password": lab.PASSWORD, "roles": [f"lab-{name}"]})
@@ -511,7 +518,7 @@ def check_sso():
     allow_sso()
     account = {"ELASTIC_SSO_USER": "lauger-sso", "ELASTIC_SSO_PASSWORD": lab.PASSWORD}
     delay = Proxy(lambda path, body: time.sleep(0.8) if "/_search" in path and "partial-" in path else None)
-    with Server("--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
+    with Server("--admin-role", "lab-admin", "--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
         running = {}
         for realm in ("lauger-saml", "lauger-oidc"):
             alice = SsoAnalyst(server, "alice", realm)
@@ -525,7 +532,7 @@ def check_sso():
             seen = {search["id"]: search for search in bob.json("GET", "/api/searches")["searches"]}[id]
             assert seen["can_read"] is False and seen["owner"] == "alice", seen
             bob.json("GET", f"/api/searches/{id}/events", status=403)
-            assert bob.plan()[1]["plan"]["total"]["indices"] == 7
+            assert bob.plan("logs-web.lab-default")[1]["plan"]["total"]["indices"] == 7
             print(f"  signed in with {realm}")
             mallory = SsoAnalyst(server, "mallory", realm)
             assert "sso=failed" in mallory.landed and not mallory.cookie, "someone without a role got in"
@@ -533,13 +540,34 @@ def check_sso():
             search = alice.wait(id, "complete")
             assert counts(search["report"]) == expected()
             print(f"  a search with single sign-on took {time.time() - began:.0f}s, with tokens that last 40s")
+
+        # The same person with another way to sign in is a colleague, until an admin links the names
+        first, (alice, _) = next(iter(running.items()))
+        other = SsoAnalyst(server, "alice", "lauger-oidc")
+        assert not other.json("GET", f"/api/searches/{first}")["yours"]
+        id = other.json("POST", f"/api/searches/{first}/again", {}, 201)["id"]
+        other.wait(id, "ready")
+        report = other.start(id, "search", "complete")["report"]
+        assert report["earlier"]["indices"] == len(lab.tiers_now()) and counts(report) == expected(), report["earlier"]
+        SsoAnalyst(server, "bob", "lauger-oidc").json("POST", f"/api/searches/{first}/again", {}, 403)
+        erin = Analyst(server, "erin")
+        link = {"old": "lauger-saml/alice", "new": "lauger-oidc/alice"}
+        assert {*link.values()} <= {*erin.json("GET", "/api/admin")["owners"]}
+        erin.json("POST", "/api/admin/names", {**link, "reason": "lab"})
+        search = other.json("GET", f"/api/searches/{first}")
+        assert search["yours"] and search["can_read"] and counts(search["report"]) == expected()
+        print("  the same analyst through SAML and OpenID Connect was linked by an admin")
+
+        for alice, _ in running.values():
             alice.json("POST", "/api/sign-out")
             alice.json("GET", "/api/searches", status=401)
 
 
 def check_web():
     users()
-    with Server() as server:
+    slow = threading.Event()
+    delay = Proxy(lambda path, body: time.sleep(0.5) if slow.is_set() and "/_search?" in f"{path}?" else None)
+    with Server(elastic=delay.url) as server:
         alice = Analyst(server, "alice")
         id, search = alice.plan()
         assert search["plan"]["needs_choice"] == ["frozen"] and search["plan"]["total"]["indices"] == 25, search["plan"]
@@ -554,6 +582,7 @@ def check_web():
 
         # Stop one in the middle, and carry on after a restart
         stopped, _ = alice.plan()
+        slow.set()
         alice.json("POST", f"/api/searches/{stopped}/start", {"tiers": {"frozen": "search"}}, 202)
         lab.wait_for("some progress", lambda: ((alice.json("GET", f"/api/searches/{stopped}")["report"] or {}).get("progress") or {}).get("done", 0) > 2)
         alice.json("POST", f"/api/searches/{stopped}/stop", status=202)
@@ -605,11 +634,6 @@ def check_web():
 def check_admins():
     """Taking over searches, and what admins can do, with real roles"""
     users()
-    # dave reads the same as alice through another role. erin is an admin who can read nothing.
-    lab.call("PUT", "_security/role/lab-dave", {"indices": [{"names": NAMES, "privileges": PRIVILEGES}]})
-    lab.call("PUT", "_security/role/lab-admin", {})
-    for name, role in (("dave", "lab-dave"), ("erin", "lab-admin")):
-        lab.call("PUT", f"_security/user/{name}", {"password": lab.PASSWORD, "roles": [role]})
     with Server("--admin-role", "lab-admin", "--dir", "admins") as server:
         alice, bob, carol, dave, erin = (Analyst(server, name) for name in ("alice", "bob", "carol", "dave", "erin"))
 
@@ -636,7 +660,7 @@ def check_admins():
         # carol sees only some events, so an index where alice sees more is searched again
         web = "logs-web.lab-default"
         some, _ = carol.plan(web)
-        few = sum(counts(carol.start(some, "search", "complete")["report"]).values())
+        few = sum(counts(carol.start(some, "search", "partial")["report"]).values())
         whole, _ = alice.plan(web)
         many = counts(alice.start(whole, "search", "complete")["report"])
         assert few < sum(many.values()), "carol should miss some"

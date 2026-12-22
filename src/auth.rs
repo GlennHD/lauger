@@ -6,9 +6,11 @@
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
 use crate::audit::{Action, Audit, Outcome, Who};
+use crate::fields::fits;
 use crate::keys::{self, Keys};
 use crate::links::Links;
 use crate::queue::{Member, Queue};
+use crate::search::{original_name, source_name};
 use crate::sso::{self, Auth, Kind, Realm};
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
@@ -181,6 +183,84 @@ pub async fn unconfirmed(elastic: &Elastic, mut names: BTreeSet<String>) -> BTre
         names.retain(|name| readable.get(name) != Some(&true));
     }
     names
+}
+
+/// Those of these indices in which a role hides events or fields from whoever searches,
+/// by original name. Elasticsearch leaves those events out without saying so.
+pub async fn limited<'a>(
+    elastic: &Elastic,
+    target: &str,
+    indices: impl Iterator<Item = &'a str>,
+) -> Result<BTreeSet<String>> {
+    let (roles, hides_events) = match elastic.get("_security/user/_privileges").await {
+        Ok(reply) => (list(&reply["indices"]), false),
+        // An API key with roles of its own can't ask that, but can look itself up.
+        // Its owner's roles limit it too, and only the second request notices those.
+        Err(error) if error.is::<HttpError>() => (key_roles(elastic).await?, hides_events(elastic, target).await?),
+        Err(error) => return Err(error),
+    };
+    let is_hidden = |index: &&str| hides_events || is_limited(&roles, target, index);
+    Ok(indices.filter(is_hidden).map(|index| original_name(index).into()).collect())
+}
+
+/// The index access that this API key was given, if any
+async fn key_roles(elastic: &Elastic) -> Result<Vec<Value>> {
+    let ask = async {
+        let user = elastic.get("_security/_authenticate").await?;
+        let Some(id) = user["api_key"]["id"].as_str() else { return Ok(Value::Null) };
+        elastic.get(&format!("_security/api_key?owner=true&id={id}")).await
+    };
+    let key = match ask.await {
+        Err(error) if error.is::<HttpError>() => Value::Null, // refused, or a cluster without security
+        reply => reply?,
+    };
+    let roles = key["api_keys"][0]["role_descriptors"].as_object().into_iter().flat_map(|roles| roles.values());
+    Ok(roles.flat_map(|role| list(&role["indices"])).collect())
+}
+
+/// Does a role hide events in any of the target? Elasticsearch refuses to explain a
+/// query then, whoever asks.
+async fn hides_events(elastic: &Elastic, target: &str) -> Result<bool> {
+    let ask = elastic.get(&format!("{target}/_validate/query?rewrite=true&ignore_unavailable=true")).await;
+    match ask {
+        Ok(_) => Ok(false),
+        Err(error) if error.to_string().contains("document level security") => Ok(true),
+        Err(error) => Err(error.context("could not check whether a role hides events")),
+    }
+}
+
+/// Elasticsearch writes one value without a list in some replies.
+fn list(value: &Value) -> Vec<Value> {
+    match value {
+        Value::Null => Vec::new(),
+        Value::Array(list) => list.clone(),
+        one => vec![one.clone()],
+    }
+}
+
+fn is_limited(roles: &[Value], target: &str, index: &str) -> bool {
+    let hides = |role: &Value| {
+        let shows_all =
+            |fields: &Value| list(&fields["grant"]).contains(&json!("*")) && list(&fields["except"]).is_empty();
+        let fields = list(&role["field_security"]);
+        !list(&role["query"]).is_empty() || !(fields.is_empty() || fields.iter().any(shows_all))
+    };
+    let names = [index.to_string(), original_name(index).to_string(), source_name(index)];
+    let is_for = |role: &Value, names: &[String]| {
+        let hides = hides(role);
+        list(&role["names"]).iter().filter_map(Value::as_str).any(|pattern| {
+            // Patterns that lauger can't read only count if they hide something
+            let is_simple = !pattern.starts_with('/') && !pattern.contains('?');
+            if is_simple { names.iter().any(|name| fits(pattern, name)) } else { hides }
+        })
+    };
+    let known: Vec<&Value> = roles.iter().filter(|role| is_for(role, &names)).collect();
+    if !known.is_empty() {
+        return known.into_iter().all(hides); // one role that shows everything is enough
+    }
+    // The access may be to an alias that the search asked for
+    let asked: Vec<String> = target.split(',').map(String::from).collect();
+    roles.iter().any(|role| hides(role) && is_for(role, &asked))
 }
 
 /// The person making a request
@@ -1440,6 +1520,65 @@ mod tests {
         for limited in [json!({ "only": {} }), Value::Null] {
             *lock(&roles) = limited;
             assert_eq!(server.identify(&"x".to_string().into()).await.unwrap().owner, "_es_api_key/k1");
+        }
+    }
+
+    #[test]
+    fn roles_that_hide_events_are_noticed() {
+        let role = |names: Value| json!({ "names": names, "privileges": ["read"] });
+        let query = |names: Value| json!({ "names": names, "query": ["{\"term\":{}}"] });
+        let fields = |names: Value, except: Value| json!({ "names": names, "field_security": [{ "grant": ["*"], "except": except }] });
+        let web = "partial-.ds-logs-web-prod-2026.01.01-000001";
+        for (roles, index, is_hidden) in [
+            (vec![role(json!(["logs-*"]))], web, false),
+            (vec![query(json!(["logs-*"]))], web, true),
+            (vec![query(json!(["partial-*"]))], web, true),
+            (vec![query(json!(["other-*"])), role(json!(["*"]))], web, false),
+            // Access adds up, so the other role shows everything
+            (vec![query(json!(["logs-*"])), role(json!(["logs-web-*"]))], web, false),
+            (vec![query(json!(["logs-*"])), role(json!(["logs-dns-*"]))], web, true),
+            (vec![fields(json!(["logs-*"]), json!([]))], web, false),
+            (vec![fields(json!(["logs-*"]), json!(["source.ip"]))], web, true),
+            (vec![json!({ "names": ["logs-*"], "field_security": [{ "grant": ["host.*"] }] })], web, true),
+            // Patterns that can't be read here only count if they hide something
+            (vec![query(json!(["/logs-.*/"]))], web, true),
+            (vec![query(json!(["logs-*"])), role(json!(["/logs-.*/"]))], web, true),
+            // Access to an alias
+            (vec![query(json!(["alias"]))], "web-1", true),
+            (vec![role(json!(["alias"]))], "web-1", false),
+            (vec![], web, false),
+        ] {
+            assert_eq!(is_limited(&roles, "alias,logs-web-prod", index), is_hidden, "{roles:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_keys_that_hide_events_are_noticed() {
+        // What the key was given, how Elasticsearch answers a request to explain a query, and what is hidden
+        let refused = "Validate with rewrite isn't supported if document level security is enabled";
+        for (role, validate, hidden) in [
+            (json!({ "names": ["*"] }), None, Some(0)),
+            (json!({ "names": ["*"] }), Some((400, refused)), Some(2)),
+            (json!({ "names": ["*"], "field_security": { "grant": ["host.*"] } }), None, Some(2)),
+            (json!({ "names": ["*"] }), Some((403, "unauthorized")), None),
+        ] {
+            let elastic = crate::fake::fake(move |path, _| {
+                let error = |status: u16, reason: &str| (status, json!({ "error": { "reason": reason } }));
+                match path.split('?').next().unwrap() {
+                    "/_security/user/_privileges" => error(400, "Cannot retrieve privileges for API keys"),
+                    "/_security/_authenticate" => (200, json!({ "api_key": { "id": "k1" } })),
+                    "/_security/api_key" => {
+                        (200, json!({ "api_keys": [{ "role_descriptors": { "r": { "indices": [role] } } }] }))
+                    }
+                    "/a,b/_validate/query" => {
+                        validate.map_or((200, json!({})), |(status, reason)| error(status, reason))
+                    }
+                    other => panic!("{other}"),
+                }
+            })
+            .await;
+            let found = limited(&elastic, "a,b", ["a", "b"].into_iter()).await;
+            assert_eq!(found.ok().map(|found| found.len()), hidden);
         }
     }
 }

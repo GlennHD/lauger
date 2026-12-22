@@ -58,6 +58,13 @@ pub struct Empty {
     actual: String,
 }
 
+#[cfg(test)]
+impl Empty {
+    pub fn new(name: &str) -> Self {
+        Self { name: name.into(), actual: "hot".into() }
+    }
+}
+
 impl Empty {
     pub fn is_on(&self, tier: &str) -> bool {
         is_on(&self.name, &self.actual, tier)
