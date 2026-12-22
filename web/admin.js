@@ -105,7 +105,7 @@ function drawLoad() {
       stat(count(searches.length - waiting), "Searches running", waiting ? `${count(waiting)} waiting for a turn` : "none waiting for a turn")),
     el("h2", {}, "Running and waiting searches"),
     rows.length
-      ? table(["Analyst", "Searched", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), el("th", { ariaLabel: "Actions" })], rows)
+      ? table(["Analyst", "Searched", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), el("th", {}, el("span", { className: "unseen" }, "Actions"))], rows)
       : el("p", { className: "sub" }, "Nothing is running."));
   if (focus) [...adminParts.load.querySelectorAll("button")].find((button) => button.dataset.key === focus)?.focus();
 }

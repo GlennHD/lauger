@@ -270,4 +270,5 @@ details[open] > summary { margin-bottom: 10px; }
 .limits fieldset { min-width: 0; margin: 0; padding: 12px 18px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .limits legend { padding: 0 6px; font-weight: 600; }
 .limits input[type=number] { max-width: 160px; }
+#admin th { position: relative; } /* keeps the hidden heading inside the table */
 #admin .why { width: 34ch; }

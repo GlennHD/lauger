@@ -211,6 +211,13 @@ impl Member {
         self.queue.join(analyst.into())
     }
 
+    /// How many searches have a request waiting for a turn
+    #[cfg(test)]
+    pub fn members_waiting(&self) -> usize {
+        let waiting = &self.queue.state().waiting;
+        waiting.iter().map(|w| w.member).collect::<std::collections::HashSet<_>>().len()
+    }
+
     /// Wait for a turn.
     pub async fn slot(&self, frozen: bool) -> Slot {
         let (turn, my_turn) = oneshot::channel();
