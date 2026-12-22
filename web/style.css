@@ -107,6 +107,18 @@ th button.icon-only, .pill button.icon-only { width: auto; height: auto; padding
 .sheet-buttons { margin: 10px 0 0; }
 .sheet-buttons:not(:has(button:not([hidden]))) { display: none; }
 
+.label .strong { color: inherit; font-size: inherit; font-weight: 600; }
+.label:has(> button) { align-items: center; }
+.found { padding: 8px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+.found p { margin: 2px 0; }
+.found .key { display: inline-block; min-width: 68px; color: var(--dim); }
+.why.wide-why { width: auto; max-width: 60ch; }
+.why.r-bad { color: var(--bad); }
+.field-notes { margin-top: 12px; }
+.field-notes p { margin: 0 0 8px; }
+h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+details .scroll { margin-top: 10px; }
+
 .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .pill { display: inline-flex; max-width: 100%; border: 1px solid var(--accent); border-radius: 4px; background: var(--panel); font-size: 13.5px; }
 .pill > * { padding: 3px 8px; border: 0; background: transparent; overflow-wrap: anywhere; text-align: left; }
