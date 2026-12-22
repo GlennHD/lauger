@@ -29,7 +29,7 @@ page has. The shared files should only gain a line or two.
 
 With 30,000 made-up saved searches (964 MB) the server starts in 0.1 seconds and uses 60 MB
 of memory. The first start after an upgrade reads every file, which took a minute. The
-metrics took 0.2 seconds, and grow with the number of searches.
+metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
 
