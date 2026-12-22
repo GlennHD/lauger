@@ -218,7 +218,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
       el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
     el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
-      el("option", { value: "exact" }, "This name only"), el("option", { value: "subdomains" }, "With subdomains")),
+      el("option", { value: "exact", title: "Also finds subdomains in data that has registered domain fields" }, "Exact"), el("option", { value: "subdomains" }, "With subdomains")),
       el("span", { className: "fixed" })),
     el("td", {}, el("button", { type: "button", name: "fields", hidden: true })),
     el("td", {}, text("comment", comment, "Comment")),
@@ -652,19 +652,36 @@ async function createHunt() {
 
 // ---- List of hunts ----
 
+const findHunt = el("input", { type: "search", placeholder: "Find a hunt", ariaLabel: "Find a hunt" });
+const onlyMine = el("input", { type: "checkbox" });
+
 async function drawHunts() {
   const { hunts } = await api("hunts");
-  const rows = hunts.map((hunt) => [
-    el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
-    el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
-    el("td", {}, hunt.filters.map(filterText).join("; ")),
-    num(count(hunt.ioc_count)),
-    el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
-    hunt.state,
-  ]);
-  $("hunts").replaceChildren(el("h1", {}, "Hunts"), rows.length
-    ? table(["Searched", "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
-    : el("p", {}, "No hunts yet. ", el("a", { href: "#/" }, "Start one.")));
+  // On a server with sign-in, hunts have owners
+  const shared = hunts.some((hunt) => hunt.owner);
+  const list = el("div");
+  const draw = () => {
+    const text = findHunt.value.trim().toLowerCase();
+    const shown = hunts.filter((hunt) => (!shared || !onlyMine.checked || hunt.yours)
+      && [hunt.target, hunt.owner ?? "", hunt.state, ...hunt.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
+    const rows = shown.map((hunt) => [
+      el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
+      ...(shared ? [hunt.yours ? "You" : hunt.owner ?? ""] : []),
+      el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
+      hunt.filters.map(filterText).join("; "),
+      num(count(hunt.ioc_count)),
+      hunt.matches === null ? num("hidden") : el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
+      hunt.state,
+    ]);
+    list.replaceChildren(rows.length
+      ? table(["Searched", ...(shared ? ["Hunter"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+      : el("p", { className: "sub" }, "No hunts fit this view."));
+  };
+  findHunt.oninput = onlyMine.onchange = draw;
+  $("hunts").replaceChildren(el("h1", {}, "Hunts"), ...(hunts.length
+    ? [el("div", { className: "tools-row" }, findHunt, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
+    : [el("p", {}, "No hunts yet. ", el("a", { href: "#/" }, "Start one."))]));
+  draw();
 }
 
 // ---- One hunt ----
@@ -690,7 +707,7 @@ function drawHunt(latest) {
   drawReport();
 }
 
-const startable = () => ["ready", "stopped", "partial", "failed"].includes(hunt.state);
+const startable = () => hunt.yours !== false && ["ready", "stopped", "partial", "failed"].includes(hunt.state);
 
 function drawHead() {
   const link = (path, text) => el("a", { href: `/api/hunts/${hunt.id}/${path}`, download: "" }, text);
@@ -712,9 +729,9 @@ function drawHead() {
       el("div", { className: "buttons" },
         el("button", { type: "button", onclick: () => huntAgain() }, "Change and hunt again"),
         query,
-        hunt.report && link("events.csv", "Matching events (CSV)"),
-        hunt.report && link("file", "Results file"),
-        ["planning", "searching"].includes(hunt.state) && stop)));
+        hunt.report?.results && link("events.csv", "Matching events (CSV)"),
+        hunt.report?.results && link("file", "Results file"),
+        hunt.yours !== false && ["planning", "searching"].includes(hunt.state) && stop)));
 }
 
 /// The hunt as one search, for those who want to check it or run it in Kibana
@@ -852,7 +869,9 @@ function drawReport() {
       add(el("progress", { max: total || 1, value: done }),
         el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the hunt carries on.`));
     }
-    add(...results(report), ...coverage(report));
+    if (report.results) add(...results(report));
+    else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this hunt's data, so its results are hidden. You can still run it as yourself with Change and hunt again.")));
+    add(...coverage(report));
   }
   parts.report.replaceChildren(...out);
   if (finding) find.focus();
@@ -939,7 +958,7 @@ function coverage(report) {
         tiers.map((t) => [tierName(t.tier), ...[t.indices, t.searched, t.partial, t.excluded, t.left].map((n) => num(count(n)))])));
   }
   // One line for all the types that are missing from the same number of indices
-  const missing = Map.groupBy(report.unmapped, ({ indices }) => indices);
+  const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
   for (const [indices, group] of missing) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
@@ -949,7 +968,9 @@ function coverage(report) {
   if (report.undated_events) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }
-  if (report.not_searched_count) {
+  if (report.not_searched_count && !report.not_searched) {
+    out.push(el("p", { className: "sub" }, `Not searched: ${plural(report.not_searched_count, "part")}.`));
+  } else if (report.not_searched_count) {
     const gaps = report.not_searched;
     const details = el("details", { open: gapsOpen, ontoggle: () => { gapsOpen = details.open; } },
       el("summary", {}, `Not searched: ${plural(report.not_searched_count, "part")}`),
