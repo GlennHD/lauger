@@ -70,7 +70,8 @@ impl Group {
 
     /// What to call the fields in a report
     pub fn label(&self) -> String {
-        if self.is_standard() { self.kind.label().into() } else { self.fields.join("/") }
+        let standard = self.fields.len() >= self.kind.fields().len() && self.fields.iter().all(|field| self.kind.is_ours(field));
+        if standard { self.kind.label().into() } else { self.fields.join("/") }
     }
 }
 
@@ -116,6 +117,12 @@ impl Kind {
             Kind::Sha1 => "SHA-1",
             Kind::Sha256 => "SHA-256",
         }
+    }
+
+    /// Did lauger choose this field, now or in an older version? Then it doesn't
+    /// have to exist. Registered domain fields used to be searched for exact ones.
+    pub fn is_ours(self, field: &str) -> bool {
+        self.fields().contains(&field) || (self == Kind::Domain && WITH_REGISTERED.contains(&field))
     }
 
     /// The ECS fields that can hold this kind of IOC.

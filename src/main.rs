@@ -89,7 +89,7 @@ enum Command {
         listen: IpAddr,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Hunters sign in with their own Elasticsearch access, and see only their own hunts
+        /// Hunters sign in with their own Elasticsearch access. Everyone sees every hunt, but results need read access to its data
         #[arg(long)]
         sign_in: bool,
         /// HTTPS certificate, with its chain (PEM)

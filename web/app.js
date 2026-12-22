@@ -315,7 +315,7 @@ function drawRow(row, line, reason, earlier) {
   ioc.title = line?.ioc.length > 40 ? line.ioc : "";
   row.querySelector(".note").textContent =
     reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
-      : line && findsMore(line) ? `Not exact: ${findsMore(line)} also finds subdomains.`
+      : line && findsMore(line) ? "Not exact: registered domain fields also find subdomains."
       : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched."
       : line && $("message").checked && !inText(line) ? `Not searched in raw message text${bareType(line) === "domain" ? ". Choose Exact for that" : ""}.` : "");
   row.classList.toggle("unmapped", Boolean(line && (findsMore(line) || isUnmapped(line))));
@@ -350,7 +350,7 @@ function fieldsText({ fields, standard_fields, ioc_type }) {
 }
 /// A registered domain field holds the parent of the name that was seen
 const findsMore = ({ ioc_type, fields }) =>
-  (ioc_type === "domain+exact" ? fields.filter((name) => name.endsWith("registered_domain")).join(" and ") : "");
+  ioc_type === "domain+exact" && fields.some((name) => name.endsWith("registered_domain"));
 /// Nothing can be found in fields the data does not have, so warn before the hunt.
 const isUnmapped = (line) =>
   known.fields && !($("message").checked && inText(line)) && !line.fields.some((name) => known.fields[name]);
@@ -812,10 +812,18 @@ function core(tiers, split) {
   }));
 }
 
+/// A hunt can be partial with everything searched, for example when the data has
+/// no fields for an IOC. Searching again would not change that.
+function nothingLeft() {
+  const { state, report } = hunt;
+  return state === "partial" && report && !report.not_searched_count && report.undated_events != null
+    && report.progress.done === report.progress.total;
+}
+
 function drawChoices() {
   const { plan, state } = hunt;
   parts.choose.replaceChildren();
-  if (!startable()) return;
+  if (!startable() || nothingLeft()) return;
   const before = hunt.report?.tiers ?? [];
   const asked = new Set(before.flatMap((t) => t.tier.split("+")));
   const excluded = new Set(before.filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
@@ -1000,7 +1008,7 @@ function coverage(report) {
   const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
   for (const [indices, group] of missing) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
-    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
+    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields${hunt.filters.length ? ", or lack a field that the filters need" : ""}.`));
   }
   if (hunt.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${hunt.owner} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
@@ -1010,7 +1018,8 @@ function coverage(report) {
     const left = [domains && `${plural(domains, "domain")} with subdomains`, ranges && plural(ranges, "IP range")].filter(Boolean);
     if (left.length) out.push(el("p", { className: "sub" }, `Raw message text was not searched for ${left.join(" and ")}.`));
   }
-  if (report.undated_events) {
+  // The problem above says so too, except in older hunts
+  if (report.undated_events && !report.problem?.includes("@timestamp")) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }
   if (report.not_searched_count && !report.not_searched) {

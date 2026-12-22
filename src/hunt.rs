@@ -265,7 +265,7 @@ async fn check_added_fields(elastic: &Elastic, scope: &Scope) -> Result<()> {
         .iocs
         .iter()
         .flat_map(|ioc| ioc.group.fields.iter().map(|field| (ioc.group.kind, field.as_str())))
-        .filter(|(kind, field)| !kind.fields().contains(field))
+        .filter(|(kind, field)| !kind.is_ours(field))
         .map(|(_, field)| field)
         .chain(scope.filters.iter().map(|filter| filter.field.as_str()))
         .collect();
@@ -513,7 +513,8 @@ fn problem<W>(iocs: &[Ioc], results: &Results<W>, undated: &Result<u64>) -> Opti
     } else {
         match undated {
             Ok(0) => None,
-            Ok(count) => Some(format!("{count} matching events have no @timestamp")),
+            Ok(1) => Some("1 matching event has no @timestamp and is not in the results".into()),
+            Ok(count) => Some(format!("{count} matching events have no @timestamp and are not in the results")),
             Err(_) => Some("events without an @timestamp were not checked".into()),
         }
     }
@@ -610,10 +611,7 @@ fn unmapped_counts<W>(results: &Results<W>) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for (_, groups) in &results.unmapped {
         let labels: BTreeSet<String> = groups.iter().map(Group::label).collect();
-        for mut label in labels {
-            if results.filtered {
-                label += " or filter";
-            }
+        for label in labels {
             *counts.entry(label).or_default() += 1;
         }
     }
@@ -1719,7 +1717,8 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     let covered = results.gaps.is_empty() && iocs.iter().all(|ioc| covered(ioc, results));
     println!("\nCoverage: {}", if covered { "complete" } else { "partial" });
     for (label, count) in unmapped_counts(results) {
-        println!("  {label} fields are unmapped in {count} of {} indices.", results.done.len());
+        let filter = if results.filtered { ", or a field that the filters need," } else { "" };
+        println!("  {label} fields{filter} are unmapped in {count} of {} indices.", results.done.len());
     }
     if results.gaps.is_empty() {
         return;
@@ -1751,6 +1750,7 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
 fn print_undated(undated: &Result<u64>) {
     match undated {
         Ok(0) => {}
+        Ok(1) => println!("\nWARNING: 1 matching event has no @timestamp, so it is not in the results above."),
         Ok(count) => println!(
             "\nWARNING: {count} matching events have no @timestamp, so they are not in the results above."
         ),
@@ -2214,6 +2214,9 @@ mod tests {
             iocs[0].group.fields = vec![field.into()];
             assert_eq!(check_added_fields(&elastic, &scope(&iocs)).await.is_ok(), exists);
         }
+        // An exact domain from an older hunt has fields that are not standard now
+        iocs[0].group = Group::from_name("domain").unwrap();
+        assert!(check_added_fields(&elastic, &scope(&iocs[..1])).await.is_ok());
     }
 
     #[tokio::test]
