@@ -142,7 +142,11 @@ pub async fn serve(elastic: Elastic, web: Web, dir: PathBuf, limits: Limits, con
     let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
     println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
     match tls {
-        Some(tls) => axum_server::from_tcp_rustls(listener.into_std()?, tls)?.serve(app).await?,
+        Some(tls) => {
+            // Connections that never ask for anything must not pile up
+            let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?;
+            server.first_request_timeout(Duration::from_secs(30)).serve(app).await?
+        }
         None => axum::serve(listener, app).await?,
     }
     Ok(())
