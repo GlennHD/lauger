@@ -181,12 +181,12 @@ let admin = false; // only decides what to show: the server checks each request
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin", "version"]) $(id).hidden = true;
   $("sign-in").hidden = false;
   stopNews();
 }
 
-function showUser({ user: name, admin: isAdmin }) {
+function showUser({ user: name, admin: isAdmin, version }) {
   // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
   user = name;
@@ -194,6 +194,8 @@ function showUser({ user: name, admin: isAdmin }) {
   $("admin-link").hidden = !admin;
   $("user-name").textContent = name ?? "";
   $("user").hidden = !name;
+  if (version) $("version").textContent = `lauger ${version}`;
+  $("version").hidden = !version;
   $("nav").hidden = false;
   $("sign-in").hidden = true;
   route();

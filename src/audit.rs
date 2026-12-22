@@ -187,7 +187,7 @@ impl Audit {
             }
         }
         let audit = Self { dir, state: Mutex::new(state) };
-        let mut details = json!({ "version": env!("CARGO_PKG_VERSION") });
+        let mut details = json!({ "version": crate::VERSION });
         if cut > 0 {
             details["unfinished_bytes_removed"] = json!(cut);
         }

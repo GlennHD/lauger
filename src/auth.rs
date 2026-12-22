@@ -9,6 +9,7 @@ use crate::audit::{Action, Audit, Outcome, Who};
 use crate::fields::fits;
 use crate::keys::{self, Keys};
 use crate::links::Links;
+use crate::monitor;
 use crate::queue::{Member, Queue};
 use crate::search::{original_name, source_name};
 use crate::sso::{self, Auth, Kind, Realm};
@@ -535,6 +536,9 @@ impl Access {
             (Self::SignIn(sign_in), None) => sign_in.analyst(headers).await,
             (Self::SignIn(sign_in), Some(key)) => Some(sign_in.key_analyst(key, client, audit).await?),
         };
+        if analyst.is_some() && !headers.contains_key(BY_ITSELF) {
+            monitor::used();
+        }
         Ok(analyst.map(|analyst| Caller { who: analyst.who(client), analyst }))
     }
 
@@ -926,7 +930,11 @@ pub async fn session(
     };
     let realms: Vec<Value> = realms.iter().map(|realm| json!({ "name": realm.name, "label": realm.label })).collect();
     let admin = analyst.as_ref().is_some_and(|analyst| analyst.is_admin());
-    Ok(Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms })))
+    // Not for whoever is not signed in
+    let version = analyst.is_some().then_some(crate::VERSION);
+    Ok(Json(json!({
+        "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms, "version": version
+    })))
 }
 
 fn too_many(wait: Duration) -> Response {
@@ -991,7 +999,10 @@ pub async fn sign_in(
 
     let (user, admin) = (identity.name.clone(), identity.admin);
     match server.open_session(&headers, client, identity, auth, &audit, credentials.method()) {
-        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Json(json!({ "sign_in": true, "user": user, "admin": admin })))
+        Ok(cookie) => (
+            [(header::SET_COOKIE, cookie)],
+            Json(json!({ "sign_in": true, "user": user, "admin": admin, "version": crate::VERSION })),
+        )
             .into_response(),
         Err(problem) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{problem:#}")),
     }

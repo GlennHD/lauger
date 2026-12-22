@@ -1,0 +1,26 @@
+# Tries automatic updates on a computer with systemd, when they change. See tests/updates/.
+name: Updates
+
+on:
+  push:
+    branches: [main]
+    paths: &paths [deploy/lauger-update*, deploy/lauger.service, tests/updates/**, .github/workflows/updates.yml]
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: updates-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  updates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo THROWAWAY=yes /usr/bin/python3 tests/updates/test.py

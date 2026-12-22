@@ -51,6 +51,9 @@ async function accessible(page, name) {
   }
 }
 
+/// The version is at the bottom of every page.
+const showsVersion = (page) => page.locator("#version").getByText(/^lauger (build-)?\d/).waitFor();
+
 /// Look at something else until the bell says that the search ended, and go back to it.
 async function hearAboutIt(page) {
   await page.goto(`${site}/#/searches`);
@@ -176,6 +179,7 @@ async function auditLogIsTidy(page) {
 /// Paste IOCs and click once. Only frozen data needs a second click.
 async function searchAtOnce(page) {
   await page.goto(`${site}/#/`);
+  await showsVersion(page);
   await page.getByText("The same data as in your last search.").waitFor();
   check(await page.evaluate(() => document.activeElement.name === "ioc"), "IOCs can't be pasted right away");
   await page.keyboard.insertText("203.0.113.9");

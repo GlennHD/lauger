@@ -57,8 +57,16 @@ use tokio::sync::Notify;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The build that GitHub made, such as "build-57", or the package's version for any other.
+/// `.github/workflows/checks.yml` sets this, and `deploy/lauger-update` compares it.
+const VERSION: &str = match option_env!("LAUGER_VERSION") {
+    Some(build) => build,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// IOC searches over long time ranges in Elasticsearch.
 #[derive(Parser)]
+#[command(version = VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

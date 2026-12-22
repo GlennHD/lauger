@@ -78,7 +78,7 @@ fn copy_all(dir: &Path, to: &Path) -> Result<Backup> {
     for name in names {
         files.push(copy_file(&from, to, name, || {})?);
     }
-    let backup = Backup { version: VERSION, made, lauger: env!("CARGO_PKG_VERSION").into(), files };
+    let backup = Backup { version: VERSION, made, lauger: crate::VERSION.into(), files };
     let mut list = store::create_new(&to.join(LIST))?;
     list.write_all(&serde_json::to_vec_pretty(&backup)?)?;
     list.sync_all()?;

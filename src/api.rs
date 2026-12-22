@@ -256,6 +256,7 @@ pub async fn serve(
         }
     });
     tokio::spawn(expiry::keep_removing(server.clone()));
+    monitor::used(); // counts from the start
     if let Some(address) = watching.monitor {
         let listener = tokio::net::TcpListener::bind(address)
             .await
@@ -2551,6 +2552,7 @@ pub mod tests {
         let text = page("metrics").await.unwrap().text().await.unwrap();
         for line in [
             "lauger_disk_low 1",
+            "lauger_unused_seconds 0",
             "lauger_requests_total{data=\"other\"} ",
             "lauger_active_searches{state=\"searching\"} 0",
         ] {
@@ -3288,7 +3290,8 @@ pub mod tests {
     #[tokio::test]
     async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
-        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "admin": false, "sso": [] }));
+        let nobody = json!({ "sign_in": true, "user": null, "admin": false, "sso": [], "version": null });
+        assert_eq!(test.get("session").await, nobody);
         for path in
             ["targets", "searches", "searches/x", "searches/x/events", "searches/x/events.csv", "searches/x/file"]
         {
