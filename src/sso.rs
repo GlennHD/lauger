@@ -124,7 +124,8 @@ impl Auth {
 /// One sign-in, shared by a session and its hunts, because each refresh token
 /// works only once
 pub struct Token {
-    /// lauger's own account, which Elasticsearch requires for these requests
+    /// lauger's own account, which Elasticsearch requires for these requests.
+    /// It must not share its limit on requests with the ones that wait for it.
     service: Arc<Elastic>,
     kind: Kind,
     began: Instant,
@@ -241,7 +242,7 @@ mod tests {
             }
         })
         .await;
-        let service = Arc::new(elastic.with_auth("service".to_string()));
+        let service = Arc::new(crate::auth::unlimited(&elastic.with_auth("service".to_string())));
         let request = Request { redirect: String::new(), memory: json!({ "id": "id1" }) };
         let token = parse_realm("saml:s").unwrap().authenticate(service, &request, "x").await.unwrap();
         (elastic.with_auth(Auth::Token(token)), made)

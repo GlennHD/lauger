@@ -185,7 +185,7 @@ impl Hunter {
 }
 
 /// The same access, but not waiting in line with searches
-fn unlimited(elastic: &Elastic) -> Elastic {
+pub fn unlimited(elastic: &Elastic) -> Elastic {
     Elastic { slots: Arc::new(Semaphore::new(8)), ..elastic.share() }
 }
 
@@ -246,7 +246,10 @@ impl Access {
         let checks = unlimited(&elastic);
         let sso = match sso {
             Some((realms, account)) => {
-                let service = Arc::new(checks.with_auth(account.header().map_err(anyhow::Error::msg)?));
+                let service = elastic.with_auth(account.header().map_err(anyhow::Error::msg)?);
+                // Requests hold their place in line while their token is renewed,
+                // so renewing must never wait in the same line
+                let service = Arc::new(unlimited(&service));
                 Some(Sso { realms, service, begun: Mutex::default() })
             }
             None => None,

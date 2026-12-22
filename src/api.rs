@@ -1355,13 +1355,14 @@ mod tests {
         }
     }
 
-    /// A server with sign-in, where Elasticsearch knows bob and eve. `locked`
+    /// A server with sign-in, where Elasticsearch knows ann, bob and eve. `locked`
     /// turns bob away.
     async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
         fake_with_auth(move |auth, path, body| {
             let user = match auth {
                 "Basic Ym9iOnB3" if !locked.load(Ordering::Relaxed) => "bob", // password "pw"
                 "Basic ZXZlOnB3" => "eve",
+                "Basic YW5uOnB3" => "ann",
                 _ => return (401, Value::Null),
             };
             if path == "/_security/_authenticate" {
@@ -1369,6 +1370,16 @@ mod tests {
                 return (200, json!({
                     "username": user, "authentication_type": "realm", "authentication_realm": realm
                 }));
+            }
+            // ann can read all the data, bob and eve only one index
+            if path == "/_security/user/_has_privileges" {
+                let names = body["index"][0]["names"].as_array().unwrap();
+                let can = |name: &str| json!({ "read": user == "ann" || name == "day" });
+                let index: Value = names.iter().map(|name| (name.as_str().unwrap().to_string(), can(name.as_str().unwrap()))).collect();
+                return (200, json!({ "index": index }));
+            }
+            if path == "/_security/user/_privileges" {
+                return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
             }
             (200, answer(path, body))
         })
@@ -1378,7 +1389,7 @@ mod tests {
     impl Test {
         async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
-            Self { url: listen_with(Access::sign_in(elastic, false), &dir).await, dir, client: reqwest::Client::new() }
+            Self { url: listen_with(Access::sign_in(elastic, false, None, None).unwrap(), &dir).await, dir, client: reqwest::Client::new() }
         }
 
         /// The same server in a browser of its own, signed in.
@@ -1406,9 +1417,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hunters_only_reach_their_own_hunts() {
+    async fn hunts_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
-        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null }));
+        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "sso": [] }));
         for path in ["targets", "hunts", "hunts/x", "hunts/x/events", "hunts/x/events.csv", "hunts/x/file"] {
             assert_eq!(test.status(path).await, 401, "{path}");
         }
@@ -1422,28 +1433,41 @@ mod tests {
         bob.wait(&hunt, "ready").await;
         bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         bob.wait(&hunt, "complete").await;
-        assert_eq!(eve.get("hunts").await, json!({ "hunts": [] }));
-        for path in ["", "/events", "/events.csv", "/file"] {
-            assert_eq!(bob.status(&format!("{hunt}{path}")).await, 200, "{path}");
-            assert_eq!(eve.status(&format!("{hunt}{path}")).await, 404, "{path}");
+        let ann = test.browser("ann").await;
+        for path in ["events", "timeline", "events.csv", "file"] {
+            assert_eq!(bob.status(&format!("{hunt}/{path}")).await, 200, "{path}");
+            assert_eq!(ann.status(&format!("{hunt}/{path}")).await, 200, "{path}");
+            assert_eq!(eve.status(&format!("{hunt}/{path}")).await, 403, "{path}");
         }
         for path in ["start", "stop"] {
-            assert_eq!(eve.post(&format!("{hunt}/{path}"), json!({})).await.0, 404, "{path}");
+            assert_eq!(ann.post(&format!("{hunt}/{path}"), json!({})).await.0, 403, "{path}");
         }
+        let (seen, hidden) = (ann.get(&hunt).await, eve.get(&hunt).await);
+        assert_eq!((&seen["owner"], &seen["yours"], &seen["can_read"]), (&json!("bob"), &json!(false), &json!(true)));
+        assert_eq!((&seen["matches"], &seen["report"]["results"][0]["result"]), (&json!(1), &json!("match")));
+        assert_eq!(hidden["iocs"][0]["ioc"], "198.51.100.1");
+        assert_eq!((&hidden["can_read"], &hidden["matches"], &hidden["plan"]), (&json!(false), &Value::Null, &Value::Null));
+        let shown: Vec<&String> = hidden["report"].as_object().unwrap().keys().collect();
+        assert_eq!(shown, ["coverage", "not_searched_count", "progress", "tiers"]);
+        assert_eq!(eve.get("hunts").await["hunts"][0]["matches"], Value::Null);
+        assert_eq!(ann.get("hunts").await["hunts"][0]["matches"], 1);
+        assert_eq!(bob.get(&hunt).await["yours"], true);
 
         // Nothing secret reaches the disk, and a new server knows the owner
         let file = bob.text(&format!("{hunt}/file")).await;
         assert!(file.contains("native1/bob") && !file.contains("Basic") && !file.contains("Ym9iOnB3"));
-        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false), &test.dir).await;
+        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
         let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
         let old_session = Test { url: again.url.clone(), dir: PathBuf::new(), client: bob.client.clone() };
         assert_eq!(old_session.status(&hunt).await, 401);
         assert_eq!(again.browser("bob").await.status(&hunt).await, 200);
-        assert_eq!(again.browser("eve").await.status(&hunt).await, 404);
+        assert_eq!(again.browser("ann").await.get(&hunt).await["report"], seen["report"]);
+        assert_eq!(again.browser("eve").await.get(&hunt).await["can_read"], false);
         // Without sign-in, the key in .env must not add to someone's hunt
         let local = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
         let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
-        assert_eq!(local.status(&hunt).await, 404);
+        assert_eq!(local.post(&format!("{hunt}/start"), json!({})).await.0, 403);
+        assert_eq!(local.status(&format!("{hunt}/file")).await, 403);
     }
 
     #[tokio::test]
@@ -1464,6 +1488,104 @@ mod tests {
         locked.store(false, Ordering::Relaxed);
         bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         bob.wait(&hunt, "complete").await;
+    }
+
+    #[tokio::test]
+    async fn single_sign_on_starts_a_session() {
+        let elastic = fake_with_auth(|auth, path, body| {
+            let service = "Basic bGF1Z2VyOnB3"; // lauger, "pw"
+            let tokens = json!({ "access_token": "a", "refresh_token": "r", "expires_in": 1200 });
+            match (path, auth) {
+                ("/_security/saml/prepare", a) if a == service => {
+                    (200, json!({ "redirect": "https://idp.example/saml", "id": "id1", "realm": body["realm"] }))
+                }
+                ("/_security/saml/authenticate", a) if a == service && body["content"] == "good+/=" => {
+                    assert_eq!(body["ids"], json!(["id1"]));
+                    (200, tokens)
+                }
+                ("/_security/oidc/prepare", a) if a == service => {
+                    (200, json!({ "redirect": "https://idp.example/oidc", "state": "s1", "nonce": "n1" }))
+                }
+                ("/_security/oidc/authenticate", a) if a == service => {
+                    let uri = body["redirect_uri"].as_str().unwrap();
+                    assert!(uri.starts_with("http://127.0.0.1:") && uri.ends_with("/sso/oidc?code=c&state=s1"), "{uri}");
+                    assert_eq!((&body["state"], &body["nonce"]), (&json!("s1"), &json!("n1")));
+                    (200, tokens)
+                }
+                ("/_security/_authenticate", "Bearer a") => (200, json!({
+                    "username": "bob", "authentication_type": "token", "authentication_realm": { "name": "okta" }
+                })),
+                _ => (401, Value::Null),
+            }
+        })
+        .await;
+        let realms = ["saml:okta=Company", "oidc:other"].map(|realm| crate::sso::parse_realm(realm).unwrap());
+        let account = Credentials::Password { username: "lauger".into(), password: "pw".into() };
+        let access = Access::sign_in(elastic, false, None, Some((realms.to_vec(), account))).unwrap();
+        let dir = std::env::temp_dir().join(format!("lauger-test-{}-sso", std::process::id()));
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let test = Test { url: listen_with(access, &dir).await, dir, client };
+        let site = test.url.trim_end_matches("/api").to_string();
+        assert_eq!(test.get("session").await["sso"][0], json!({ "name": "okta", "label": "Company" }));
+
+        let begin = async |realm: &str| {
+            let url = format!("{}/sso", test.url);
+            let reply = test.client.post(url).json(&json!({ "name": realm })).send().await.unwrap();
+            let cookie = reply.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert!(cookie.contains("; Secure; "), "{cookie}");
+            cookie.split(';').next().unwrap().to_string()
+        };
+        // As the identity provider's page sends it, from another website
+        let saml = async |cookie: &str, response: &str| {
+            let request = test.client.post(format!("{site}/sso/saml")).header("origin", "https://idp.example");
+            let body = format!("SAMLResponse={}", response.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D"));
+            let request = request.header("cookie", cookie).header("content-type", "application/x-www-form-urlencoded");
+            let reply = request.body(body).send().await.unwrap();
+            let cookies = reply.headers().get_all("set-cookie").iter().map(|c| c.to_str().unwrap().to_string());
+            let session = cookies.into_iter().find(|cookie| cookie.starts_with("lauger="));
+            (reply.headers()["location"].to_str().unwrap().to_string(), session)
+        };
+        let begun = begin("okta").await;
+        assert_eq!(saml("", "good+/=").await, ("/?sso=again".into(), None), "another browser");
+        let (location, session) = saml(&begun, "good+/=").await;
+        assert_eq!(location, "/");
+        let session = session.unwrap();
+        let request = test.client.get(format!("{}/session", test.url)).header("cookie", session.split(';').next().unwrap());
+        assert_eq!(request.send().await.unwrap().json::<Value>().await.unwrap()["user"], "bob");
+        assert_eq!(saml(&begun, "good+/=").await.0, "/?sso=again", "used twice");
+        assert_eq!(saml(&begin("okta").await, "bad").await, ("/?sso=failed".into(), None));
+        assert_eq!(saml(&begin("other").await, "good+/=").await.0, "/?sso=again", "the wrong kind");
+
+        // The token is for realm okta, not the one that was asked for
+        let request = test.client.get(format!("{site}/sso/oidc?code=c&state=s1"));
+        let reply = request.header("cookie", begin("other").await).send().await.unwrap();
+        assert_eq!(reply.headers()["location"], "/?sso=failed");
+    }
+
+    #[tokio::test]
+    async fn only_the_proxy_gets_in() {
+        let networks = |text: &str| vec![crate::auth::parse_network(text).unwrap()];
+        for (network, proto, host, status) in [
+            ("127.0.0.0/8", "https", "lauger.example", 200),
+            ("127.0.0.0/8", "http", "lauger.example", 403),
+            ("127.0.0.0/8", "https", "evil.example", 403),
+            ("10.0.0.0/8", "https", "lauger.example", 403),
+        ] {
+            let proxy = auth::Proxy::new("https://lauger.example", networks(network)).unwrap();
+            let elastic = elastic_with_users(Arc::default()).await;
+            let access = Access::sign_in(elastic, false, Some(proxy), None).unwrap();
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-proxy", std::process::id()));
+            let test = Test { url: listen_with(access, &dir).await, dir, client: reqwest::Client::new() };
+            let request = test.client.post(format!("{}/sign-in", test.url)).header("host", host);
+            let request = request.header("x-forwarded-proto", proto).header("origin", "https://lauger.example");
+            let reply = request.json(&json!({ "username": "bob", "password": "pw" })).send().await.unwrap();
+            assert_eq!(reply.status().as_u16(), status, "{network} {proto} {host}");
+            if status == 200 {
+                let cookie = reply.headers()["set-cookie"].to_str().unwrap();
+                assert!(cookie.starts_with("__Host-lauger=") && cookie.ends_with("; Secure"), "{cookie}");
+            }
+            assert_eq!(test.client.get(test.url.replace("/api", "/health")).send().await.unwrap().status(), 200);
+        }
     }
 
     #[tokio::test]

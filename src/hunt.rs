@@ -1690,6 +1690,19 @@ mod tests {
     }
 
     #[test]
+    fn backing_indices_go_by_their_data_stream() {
+        for (index, source) in [
+            (".ds-logs-a.b-default-2026.07.01-000001", "logs-a.b-default"),
+            ("partial-.ds-logs-a-2026.07.01-000001", "logs-a"),
+            ("restored-web-2026.07.01", "web-2026.07.01"),
+            (".ds-logs-a-000001", ".ds-logs-a-000001"),
+            ("web-2026.07.01-000001", "web-2026.07.01-000001"),
+        ] {
+            assert_eq!(source_name(index), source);
+        }
+    }
+
+    #[test]
     fn chosen_tiers_need_a_yes() {
         let mut frozen = row("partial-day");
         frozen.actual = "frozen".into();
