@@ -1,8 +1,10 @@
 //! Reading an IOC list, and turning each IOC into an Elasticsearch query.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -10,15 +12,60 @@ pub enum Kind {
     Ip,
     Cidr,
     Domain,
+    /// A domain and everything below it. The value starts with `*.`
+    Subdomains,
     Md5,
     Sha1,
     Sha256,
 }
 
+/// How some of the IOCs are searched for. Coverage is tracked for each group.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Ioc {
+pub struct Group {
     pub kind: Kind,
+    /// The standard fields of this kind, unless the hunter changed them
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ioc {
+    pub group: Group,
     pub value: String,
+    /// The hunter's own note. It never changes what is searched.
+    pub comment: String,
+}
+
+impl Group {
+    pub fn standard(kind: Kind) -> Self {
+        Self { kind, fields: kind.fields().iter().map(|field| field.to_string()).collect() }
+    }
+
+    pub fn is_standard(&self) -> bool {
+        self.fields == self.kind.fields()
+    }
+
+    /// The name used in results files, such as `ip` or `ip:source.ip,client.ip`
+    pub fn name(&self) -> String {
+        if self.is_standard() {
+            return self.kind.name().into();
+        }
+        format!("{}:{}", self.kind.name(), self.fields.join(","))
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.split_once(':') {
+            Some((kind, fields)) => Some(Self {
+                kind: Kind::from_name(kind)?,
+                fields: fields.split(',').map(String::from).collect(),
+            }),
+            None => Kind::from_name(name).map(Self::standard),
+        }
+    }
+
+    /// What to call the fields in a report
+    pub fn label(&self) -> String {
+        if self.is_standard() { self.kind.label().into() } else { self.fields.join("/") }
+    }
 }
 
 impl Kind {
@@ -27,6 +74,7 @@ impl Kind {
             Kind::Ip => "ip",
             Kind::Cidr => "cidr",
             Kind::Domain => "domain",
+            Kind::Subdomains => "domain+subdomains",
             Kind::Md5 => "md5",
             Kind::Sha1 => "sha1",
             Kind::Sha256 => "sha256",
@@ -34,16 +82,15 @@ impl Kind {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Kind::Ip, Kind::Cidr, Kind::Domain, Kind::Md5, Kind::Sha1, Kind::Sha256]
-            .into_iter()
-            .find(|kind| kind.name() == name)
+        use Kind::*;
+        [Ip, Cidr, Domain, Subdomains, Md5, Sha1, Sha256].into_iter().find(|kind| kind.name() == name)
     }
 
     /// What to call this kind's fields in a report.
     pub fn label(self) -> &'static str {
         match self {
             Kind::Ip | Kind::Cidr => "IP",
-            Kind::Domain => "domain",
+            Kind::Domain | Kind::Subdomains => "domain",
             Kind::Md5 => "MD5",
             Kind::Sha1 => "SHA-1",
             Kind::Sha256 => "SHA-256",
@@ -63,7 +110,7 @@ impl Kind {
                 "dns.resolved_ip",
                 "related.ip",
             ],
-            Kind::Domain => &[
+            Kind::Domain | Kind::Subdomains => &[
                 "dns.question.name",
                 "dns.question.registered_domain",
                 "url.domain",
@@ -109,57 +156,164 @@ impl Kind {
             _ => "keyword",
         }
     }
+
+    /// Free text is split into words, so only whole values can be found in it.
+    pub fn in_text(self) -> bool {
+        !matches!(self, Kind::Cidr | Kind::Subdomains)
+    }
 }
 
-/// A line of an IOC list that was not understood
-pub struct Rejected {
+/// One row of an IOC list. Only the IOC is needed; the rest is worked out.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Row {
+    pub ioc: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub fields: Vec<String>,
+    pub comment: String,
+}
+
+/// A row, and what it was understood to be
+pub struct Checked {
     pub line: usize,
     pub text: String,
-    pub error: anyhow::Error,
+    pub ioc: Result<Ioc>,
 }
 
-/// One IOC per line. Blank lines and lines starting with # are ignored.
-pub fn check_list(text: &str) -> (Vec<Ioc>, Vec<Rejected>) {
-    let mut iocs = BTreeSet::new(); // also removes duplicates
-    let mut rejected = Vec::new();
-    for (number, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match parse(line) {
-            Ok(ioc) => {
-                iocs.insert(ioc);
+/// One IOC per line. Blank lines and lines starting with # are ignored. A type
+/// and a comment can follow the IOC, separated by commas or tabs.
+pub fn read_text(text: &str) -> Vec<Row> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with('#') {
+                return Row::default();
             }
-            Err(error) => rejected.push(Rejected { line: number + 1, text: line.to_string(), error }),
+            let mut cells = line.splitn(3, [',', '\t']).map(|cell| cell.trim().to_string());
+            let mut next = || cells.next().unwrap_or_default();
+            Row { ioc: next(), kind: next(), comment: next(), fields: Vec::new() }
+        })
+        .collect()
+}
+
+/// Work out each row that is not blank.
+pub fn check(rows: &[Row]) -> Vec<Checked> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| !(row.ioc.trim().is_empty() && row.kind.is_empty() && row.comment.trim().is_empty()))
+        .map(|(i, row)| Checked { line: i + 1, text: row.ioc.clone(), ioc: check_row(row) })
+        .collect()
+}
+
+fn check_row(row: &Row) -> Result<Ioc> {
+    let text = row.ioc.trim();
+    ensure!(!text.is_empty(), "there is no IOC on this row");
+    let mut comment = row.comment.trim().to_string();
+    let (kind, value) = if !row.kind.is_empty() {
+        let kind = Kind::from_name(&row.kind.to_lowercase())
+            .with_context(|| format!("{:?} is not a type of IOC", row.kind))?;
+        parse_as(text, kind)?
+    } else if let Some((first, rest)) = text.split_once(char::is_whitespace)
+        && let Ok(found) = parse(first)
+    {
+        // Text after an IOC is a comment, but it must not hide another IOC
+        let words = rest.split(|c: char| c.is_whitespace() || ",;".contains(c));
+        if let Some(other) = words.map(|word| word.trim_matches(['(', ')', '"', '\''])).find(|word| parse(word).is_ok()) {
+            bail!("{other:?} is also an IOC. Put it on a row of its own, or move it to the comment");
+        }
+        let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "#-–—:|".contains(c));
+        comment = join(rest, &comment);
+        found
+    } else {
+        parse(text)?
+    };
+
+    let mut group = Group::standard(kind);
+    if !row.fields.is_empty() {
+        for field in &row.fields {
+            let valid = |c: char| c.is_ascii_alphanumeric() || "._-@".contains(c);
+            ensure!(!field.is_empty() && field.chars().all(valid), "{field:?} is not a field name");
+            ensure!(field != "message", "use the raw message text option to search message");
+        }
+        group.fields = in_order(kind, row.fields.iter().cloned().collect());
+    }
+    Ok(Ioc { group, value, comment })
+}
+
+/// Standard fields first, so that the same fields always make the same group
+fn in_order(kind: Kind, mut fields: BTreeSet<String>) -> Vec<String> {
+    let mut ordered: Vec<String> =
+        kind.fields().iter().filter(|field| fields.remove(**field)).map(|field| field.to_string()).collect();
+    ordered.extend(fields);
+    ordered
+}
+
+fn join(a: &str, b: &str) -> String {
+    if a.is_empty() || b.is_empty() || a == b { format!("{}{}", a, if a == b { "" } else { b }) } else { format!("{a}; {b}") }
+}
+
+/// The IOCs, sorted and without duplicates. A duplicate adds its fields and
+/// comment to the first one.
+pub fn merge(iocs: impl IntoIterator<Item = Ioc>) -> Vec<Ioc> {
+    let mut merged: BTreeMap<(Kind, String), Ioc> = BTreeMap::new();
+    for ioc in iocs {
+        match merged.entry((ioc.group.kind, ioc.value.clone())) {
+            Entry::Vacant(entry) => {
+                entry.insert(ioc);
+            }
+            Entry::Occupied(mut entry) => {
+                let first = entry.get_mut();
+                let fields = first.group.fields.drain(..).chain(ioc.group.fields).collect();
+                first.group.fields = in_order(ioc.group.kind, fields);
+                first.comment = join(&first.comment, &ioc.comment);
+            }
         }
     }
-    (iocs.into_iter().collect(), rejected)
+    merged.into_values().collect()
 }
 
-/// Like `check_list`, but anything not understood is an error, so no IOC is
+/// Read a list for a hunt. Anything not understood is an error, so no IOC is
 /// ever silently dropped.
 pub fn parse_list(text: &str) -> Result<Vec<Ioc>> {
-    let (iocs, rejected) = check_list(text);
-    if let Some(bad) = rejected.into_iter().next() {
-        return Err(bad.error.context(format!("IOC list, line {}", bad.line)));
+    let mut iocs = Vec::new();
+    for row in check(&read_text(text)) {
+        iocs.push(row.ioc.with_context(|| format!("IOC list, line {}", row.line))?);
     }
     ensure!(!iocs.is_empty(), "the IOC list is empty");
-    Ok(iocs)
+    Ok(merge(iocs))
 }
 
-fn parse(text: &str) -> Result<Ioc> {
-    // Reports often write IOCs as 203[.]0[.]113[.]7 so they can't be clicked
-    let value = text.replace("[.]", ".").to_lowercase();
+/// Endings of file names that are not also top-level domains
+const FILE_ENDINGS: &[&str] = &[
+    "7z", "apk", "asp", "aspx", "bat", "bin", "bmp", "bz2", "cfg", "chm", "cmd", "conf", "cpl", "csv",
+    "dat", "dll", "dmg", "doc", "docm", "docx", "elf", "exe", "gif", "gz", "hta", "htm", "html", "img",
+    "ini", "iso", "jar", "jpeg", "jpg", "js", "jse", "json", "jsp", "lnk", "log", "msi", "ocx", "pdf",
+    "php", "pif", "png", "ppt", "pptm", "pptx", "ps1", "rar", "rtf", "scr", "sys", "tar", "tgz", "tmp",
+    "txt", "vbe", "vbs", "vhd", "vhdx", "wsf", "xls", "xlsb", "xlsm", "xlsx", "xml",
+];
+
+/// Reports often write IOCs as 203[.]0[.]113[.]7 so they can't be clicked
+fn refang(text: &str) -> String {
+    let mut value = text.to_lowercase();
+    for dot in ["[.]", "(.)", "[dot]", "(dot)"] {
+        value = value.replace(dot, ".");
+    }
+    value.replace("[:]", ":").trim_end_matches('.').to_string()
+}
+
+/// Work out what kind of IOC this is
+fn parse(text: &str) -> Result<(Kind, String)> {
+    let value = refang(text);
 
     if let Ok(ip) = value.parse::<IpAddr>() {
-        return Ok(Ioc { kind: Kind::Ip, value: ip.to_string() });
+        return Ok((Kind::Ip, ip.to_string()));
     }
     if let Some((ip, bits)) = value.split_once('/')
         && let (Ok(ip), Ok(bits)) = (ip.parse::<IpAddr>(), bits.parse::<u8>())
     {
         ensure!(bits <= if ip.is_ipv4() { 32 } else { 128 }, "{text:?} is not a valid IP range");
-        return Ok(Ioc { kind: Kind::Cidr, value: format!("{ip}/{bits}") });
+        return Ok((Kind::Cidr, format!("{ip}/{bits}")));
     }
     if value.chars().all(|c| c.is_ascii_hexdigit()) {
         let kind = match value.len() {
@@ -168,13 +322,47 @@ fn parse(text: &str) -> Result<Ioc> {
             64 => Kind::Sha256,
             _ => bail!("{text:?} is not an IP, domain, MD5, SHA-1 or SHA-256"),
         };
-        return Ok(Ioc { kind, value });
+        return Ok((kind, value));
     }
-    let domain = value.trim_end_matches('.');
-    if is_domain(domain) {
-        return Ok(Ioc { kind: Kind::Domain, value: domain.to_string() });
+    if let Some(domain) = value.strip_prefix("*.")
+        && is_domain(domain)
+    {
+        return Ok((Kind::Subdomains, value));
+    }
+    if is_domain(&value) {
+        let ending = value.rsplit('.').next().unwrap_or_default();
+        ensure!(
+            !FILE_ENDINGS.contains(&ending),
+            "{text:?} looks like a file name, which can't be searched. If it is a domain, set its type to domain"
+        );
+        return Ok((Kind::Domain, value));
+    }
+    if value.contains('/') {
+        let address = value.split_once("://").map_or(value.as_str(), |(_, rest)| rest);
+        let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = host.rsplit_once(':').map_or(host, |(host, _port)| host);
+        if host.parse::<IpAddr>().is_ok() || is_domain(host) {
+            bail!("URLs can't be searched. Enter {host} to search for the host");
+        }
     }
     bail!("{text:?} is not an IP, IP range, domain, MD5, SHA-1 or SHA-256")
+}
+
+/// Read an IOC whose type was given
+fn parse_as(text: &str, kind: Kind) -> Result<(Kind, String)> {
+    if matches!(kind, Kind::Domain | Kind::Subdomains) {
+        let value = refang(text);
+        let domain = value.strip_prefix("*.").unwrap_or(&value);
+        ensure!(is_domain(domain), "{text:?} is not a domain");
+        let value = if kind == Kind::Subdomains { format!("*.{domain}") } else { domain.to_string() };
+        return Ok((kind, value));
+    }
+    // A range is an IP too
+    let fits = |found: Kind| found == kind || (kind, found) == (Kind::Ip, Kind::Cidr);
+    parse(text).ok().filter(|(found, _)| fits(*found)).with_context(|| {
+        let name = if kind == Kind::Cidr { "IP range" } else { kind.label() };
+        format!("{text:?} is not a valid {name}")
+    })
 }
 
 fn is_domain(text: &str) -> bool {
@@ -194,11 +382,15 @@ impl Ioc {
     pub fn query(&self, fields: &[&str]) -> Value {
         let any: Vec<Value> = fields
             .iter()
-            .map(|&field| match self.kind {
-                _ if field == "message" => json!({ "match_phrase": { field: self.value } }),
-                Kind::Ip | Kind::Cidr => json!({ "term": { field: self.value } }),
+            .flat_map(|&field| match self.group.kind {
+                _ if field == "message" => vec![json!({ "match_phrase": { field: self.value } })],
+                Kind::Ip | Kind::Cidr => vec![json!({ "term": { field: self.value } })],
+                Kind::Subdomains => vec![
+                    json!({ "term": { field: { "value": &self.value[2..], "case_insensitive": true } } }),
+                    json!({ "wildcard": { field: { "value": self.value, "case_insensitive": true } } }),
+                ],
                 // Some tools log hashes and domains in upper or mixed case
-                _ => json!({ "term": { field: { "value": self.value, "case_insensitive": true } } }),
+                _ => vec![json!({ "term": { field: { "value": self.value, "case_insensitive": true } } })],
             })
             .collect();
         json!({ "bool": { "should": any, "minimum_should_match": 1 } })
@@ -210,7 +402,15 @@ mod tests {
     use super::*;
 
     fn kind(text: &str) -> Kind {
-        parse(text).unwrap().kind
+        parse(text).unwrap().0
+    }
+
+    fn one(text: &str) -> Ioc {
+        parse_list(text).unwrap().remove(0)
+    }
+
+    fn error(text: &str) -> String {
+        parse(text).unwrap_err().to_string()
     }
 
     #[test]
@@ -226,8 +426,38 @@ mod tests {
 
     #[test]
     fn values_are_tidied() {
-        assert_eq!(parse("203[.]0[.]113[.]7").unwrap().value, "203.0.113.7");
-        assert_eq!(parse("Bad.Example.COM.").unwrap().value, "bad.example.com");
+        assert_eq!(parse("203[.]0[.]113[.]7").unwrap().1, "203.0.113.7");
+        assert_eq!(parse("Bad.Example.COM.").unwrap().1, "bad.example.com");
+    }
+
+    #[test]
+    fn a_type_can_be_given() {
+        let types = |text| parse_list(text).unwrap().into_iter().map(|ioc| (ioc.group.kind, ioc.value)).collect::<Vec<_>>();
+        assert_eq!(types("invoice.exe,domain"), [(Kind::Domain, "invoice.exe".into())]);
+        assert_eq!(types("bad.example\tdomain+subdomains"), [(Kind::Subdomains, "*.bad.example".into())]);
+        assert_eq!(types("*.bad.example, Domain"), [(Kind::Domain, "bad.example".into())]);
+        assert_eq!(types("203.0.113.7,ip"), [(Kind::Ip, "203.0.113.7".into())]);
+        assert_eq!(types("203.0.113.0/24,ip"), [(Kind::Cidr, "203.0.113.0/24".into())]);
+        for bad in ["203.0.113.7,md5", "203.0.113.7,domain", "bad.example,ip", "bad.example,filename", ",ip"] {
+            assert!(parse_list(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn file_names_and_urls_are_explained() {
+        assert!(error("Invoice.EXE").contains("file name"));
+        assert!(error("hxxps://bad[.]example:8443/a.php").contains("Enter bad.example "));
+        assert!(error("http://203.0.113.7/x").contains("Enter 203.0.113.7 "));
+    }
+
+    #[test]
+    fn subdomains_are_searched_only_when_asked_for() {
+        assert_eq!(kind("*.bad.example"), Kind::Subdomains);
+        assert!(!one("bad.example").query(&["url.domain"]).to_string().contains("wildcard"));
+        let query = one("*[.]Bad.example").query(&["url.domain"]);
+        let any = &query["bool"]["should"];
+        assert_eq!(any[0]["term"]["url.domain"]["value"], json!("bad.example"));
+        assert_eq!(any[1]["wildcard"]["url.domain"]["value"], json!("*.bad.example"));
     }
 
     #[test]
@@ -241,17 +471,46 @@ mod tests {
     }
 
     #[test]
+    fn comments_are_kept() {
+        assert_eq!(one("203.0.113.7,,C2, seen twice").comment, "C2, seen twice");
+        assert_eq!(one("203[.]0.113.7 - C2 server").comment, "C2 server");
+        assert_eq!(one("203.0.113.7,,first\n203[.]0.113.7,,second").comment, "first; second");
+        // A second IOC must not disappear into a comment
+        assert!(parse_list("203.0.113.7 (198.51.100.1)").is_err());
+        assert!(parse_list(",,no IOC here").is_err());
+    }
+
+    #[test]
+    fn fields_can_be_changed() {
+        let row = |fields: &[&str]| Row {
+            ioc: "203.0.113.7".into(),
+            fields: fields.iter().map(|field| field.to_string()).collect(),
+            ..Row::default()
+        };
+        let read = |fields: &[&str]| check(&[row(fields)]).remove(0).ioc;
+        let group = read(&["custom.ip", "source.ip", "custom.ip"]).unwrap().group;
+        assert_eq!(group.name(), "ip:source.ip,custom.ip");
+        assert_eq!(Group::from_name(&group.name()), Some(group));
+        assert_eq!(read(Kind::Ip.fields()).unwrap().group.name(), "ip");
+        for bad in ["", "a b", "a,b", "a*", "message"] {
+            assert!(read(&[bad]).is_err(), "{bad:?} should be rejected");
+        }
+        let merged = merge([read(&["source.ip"]).unwrap(), read(&["custom.ip"]).unwrap()]);
+        assert_eq!(merged[0].group.name(), "ip:source.ip,custom.ip");
+    }
+
+    #[test]
     fn duplicates_are_removed() {
         assert_eq!(parse_list("203.0.113.7\r\n\r\n203[.]0.113.7\r\n").unwrap().len(), 1);
     }
 
     #[test]
     fn hashes_and_domains_ignore_case() {
-        let query = parse("bad.example").unwrap().query(&["url.domain", "message"]);
+        let query = one("bad.example").query(&["url.domain", "message"]);
         let any = &query["bool"]["should"];
         assert_eq!(any[0]["term"]["url.domain"]["case_insensitive"], json!(true));
         assert_eq!(any[1]["match_phrase"]["message"], json!("bad.example"));
-        let query = parse("203.0.113.0/24").unwrap().query(&["source.ip"]);
+        let query = one("203.0.113.0/24").query(&["source.ip"]);
         assert_eq!(query["bool"]["should"][0]["term"]["source.ip"], json!("203.0.113.0/24"));
     }
 }

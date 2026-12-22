@@ -5,7 +5,7 @@
 //! index that needs nothing more adds an "index_done" record. A resumed hunt
 //! trusts everything up to the last of these records and cuts off the rest.
 
-use crate::ioc::{Ioc, Kind};
+use crate::ioc::{Group, Ioc};
 use crate::search::Slice;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -45,7 +45,7 @@ impl Found {
 /// The parts of one index already searched for one batch of IOCs
 #[derive(Debug, Default)]
 pub struct Searched {
-    pub kinds: BTreeSet<Kind>,
+    pub groups: BTreeSet<Group>,
     /// Slices of time, for one shard or for all of them
     pub parts: Vec<(Slice, Option<usize>)>,
 }
@@ -53,8 +53,8 @@ pub struct Searched {
 /// What an earlier run finished
 #[derive(Debug, Default)]
 pub struct Journal {
-    /// Finished indices by original name, with the kinds of IOC unmapped there
-    pub done: BTreeMap<String, Vec<Kind>>,
+    /// Finished indices by original name, with the groups of IOCs unmapped there
+    pub done: BTreeMap<String, Vec<Group>>,
     /// Unfinished work, by original index name and batch number
     pub searched: HashMap<(String, usize), Searched>,
     pub found: Vec<Found>,
@@ -68,7 +68,7 @@ impl Scope {
             "type": "hunt", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
             "search_message": self.search_message,
-            "iocs": self.iocs.iter().map(|ioc| [ioc.kind.name(), &ioc.value]).collect::<Vec<_>>()
+            "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
         })
     }
 
@@ -77,7 +77,9 @@ impl Scope {
         ensure!(record["version"] == json!(VERSION), "this file is from another version of lauger");
         let iocs = record["iocs"].as_array().context("no IOCs in the file")?.iter().map(|ioc| {
             let value = ioc[1].as_str().context("an IOC has no value")?.to_string();
-            Ok(Ioc { kind: kind(&ioc[0])?, value })
+            // Older files have no comments
+            let comment = ioc[2].as_str().unwrap_or_default().to_string();
+            Ok(Ioc { group: group(&ioc[0])?, value, comment })
         });
         let date = |field: &str| {
             DateTime::from_timestamp_millis(millis(&record[field])?).context("date out of range")
@@ -135,7 +137,7 @@ impl Journal {
             Some("searched") => {
                 let batch = record["batch"].as_u64().context("no batch")? as usize;
                 let searched = self.searched.entry((index()?, batch)).or_default();
-                searched.kinds.extend(kinds(&record["ioc_types"])?);
+                searched.groups.extend(groups(&record["ioc_types"])?);
                 let slice = Slice { from: millis(&record["from"])?, to: millis(&record["to"])? };
                 searched.parts.push((slice, record["shard"].as_u64().map(|shard| shard as usize)));
                 for new in record["matches"].as_array().context("no matches")? {
@@ -151,7 +153,7 @@ impl Journal {
                 Ok(true)
             }
             Some("index_done") => {
-                self.done.insert(index()?, kinds(&record["unmapped"])?);
+                self.done.insert(index()?, groups(&record["unmapped"])?);
                 Ok(true)
             }
             // Events count once their "searched" record follows. The report at
@@ -198,12 +200,12 @@ fn millis(value: &Value) -> Result<i64> {
     Ok(DateTime::parse_from_rfc3339(text)?.timestamp_millis())
 }
 
-fn kinds(value: &Value) -> Result<Vec<Kind>> {
-    value.as_array().context("no IOC types")?.iter().map(kind).collect()
+fn groups(value: &Value) -> Result<Vec<Group>> {
+    value.as_array().context("no IOC types")?.iter().map(group).collect()
 }
 
-fn kind(value: &Value) -> Result<Kind> {
-    value.as_str().and_then(Kind::from_name).context("unknown IOC type")
+fn group(value: &Value) -> Result<Group> {
+    value.as_str().and_then(Group::from_name).context("unknown IOC type")
 }
 
 #[cfg(test)]
@@ -215,7 +217,11 @@ mod tests {
             target: "logs".into(),
             start: DateTime::from_timestamp_millis(0).unwrap(),
             end: DateTime::from_timestamp_millis(9_000).unwrap(),
-            iocs: vec![Ioc { kind: Kind::Ip, value: "198.51.100.1".into() }],
+            iocs: vec![Ioc {
+                group: Group::from_name("ip:source.ip,custom.ip").unwrap(),
+                value: "198.51.100.1".into(),
+                comment: "C2, from a report".into(),
+            }],
             search_message: false,
         }
     }
@@ -252,7 +258,7 @@ mod tests {
     fn remaining_work_skips_finished_slices_and_shards() {
         let slice = |from, to| Slice { from, to };
         let searched = Searched {
-            kinds: BTreeSet::new(),
+            groups: BTreeSet::new(),
             parts: vec![(slice(0, 10), None), (slice(10, 20), Some(0)), (slice(10, 20), Some(2))],
         };
         assert_eq!(

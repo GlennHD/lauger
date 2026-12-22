@@ -50,7 +50,26 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .range select, .range input[type=date] { width: auto; }
 .range input[type=number] { width: 100px; }
 .check { display: flex; gap: 8px; align-items: baseline; }
-.rejected { margin: 8px 0 0; padding: 0; list-style: none; color: var(--match); font-size: 13.5px; overflow-wrap: anywhere; }
+.wide { grid-column: 1 / -1; }
+.sheet { max-height: 400px; overflow: auto; }
+.sheet table { min-width: 720px; }
+.sheet th { position: sticky; top: 0; z-index: 1; background: var(--panel); box-shadow: inset 0 -1px var(--line); }
+.sheet td { padding: 0; border-right: 1px solid var(--line); vertical-align: middle; }
+.sheet td:last-child { border-right: 0; text-align: center; }
+.sheet td.num { width: 52px; padding: 0 12px; color: var(--dim); }
+.sheet td:nth-child(2) { width: 48%; }
+.sheet td:nth-child(3) { width: 200px; }
+.sheet td:nth-child(4) { padding: 4px 12px; font-size: 13.5px; overflow-wrap: anywhere; }
+.sheet td:nth-child(5) { width: 40px; }
+.sheet input, .sheet select { width: 100%; padding: 7px 12px; border: 0; border-radius: 0; background: transparent; }
+.sheet input { font: 13.5px/1.5 var(--mono); }
+.sheet select option { background: var(--panel); }
+.sheet :focus-visible { outline-offset: -2px; }
+.sheet td button { padding: 2px 9px; border-color: transparent; background: transparent; color: var(--dim); }
+.sheet .bad td { background: color-mix(in srgb, var(--match) 9%, transparent); }
+.sheet .bad td:nth-child(4) { color: var(--match); }
+.sheet .same td:nth-child(4) { color: var(--dim); }
+.sheet-buttons { margin: 10px 0 0; }
 summary { cursor: pointer; }
 .targets { max-height: 210px; overflow: auto; margin-top: 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
 .targets label { display: flex; gap: 8px; padding: 4px 10px; font: 13.5px/1.6 var(--mono); overflow-wrap: anywhere; }

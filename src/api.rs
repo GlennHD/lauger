@@ -24,7 +24,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
@@ -355,7 +355,14 @@ impl Entry {
 }
 
 fn ioc_records(iocs: &[Ioc]) -> Value {
-    iocs.iter().map(|ioc| json!({ "ioc": ioc.value, "ioc_type": ioc.kind.name() })).collect()
+    iocs.iter().map(ioc_record).collect()
+}
+
+fn ioc_record(ioc: &Ioc) -> Value {
+    json!({
+        "ioc": ioc.value, "ioc_type": ioc.group.kind.name(),
+        "fields": ioc.group.fields, "standard_fields": ioc.group.is_standard(), "comment": ioc.comment
+    })
 }
 
 // Request handlers
@@ -401,21 +408,51 @@ fn pattern(name: &str) -> String {
     format!("{base}{separator}*")
 }
 
+/// An IOC list, as text with one IOC per line or as rows of a table
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum List {
+    Text(String),
+    Rows(Vec<ioc::Row>),
+}
+
+impl List {
+    fn check(self) -> Vec<ioc::Checked> {
+        match self {
+            List::Text(text) => ioc::check(&ioc::read_text(&text)),
+            List::Rows(rows) => ioc::check(&rows),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IocList {
-    iocs: String,
+    iocs: List,
 }
 
 async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Value>> {
-    let (iocs, rejected) = ioc::check_list(&body?.0.iocs);
-    Ok(Json(json!({ "iocs": ioc_records(&iocs), "rejected": rejected_records(&rejected) })))
+    let checked = body?.0.iocs.check();
+    let rejected = rejected_records(&checked);
+    let lines: Vec<Value> = checked
+        .iter()
+        .filter_map(|row| {
+            let mut record = ioc_record(row.ioc.as_ref().ok()?);
+            record["line"] = json!(row.line);
+            Some(record)
+        })
+        .collect();
+    let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
+    Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected })))
 }
 
-fn rejected_records(rejected: &[ioc::Rejected]) -> Value {
-    rejected
+fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
+    checked
         .iter()
-        .map(|bad| json!({ "line": bad.line, "text": bad.text, "reason": bad.error.to_string() }))
+        .filter_map(|row| {
+            let error = row.ioc.as_ref().err()?;
+            Some(json!({ "line": row.line, "text": row.text, "reason": error.to_string() }))
+        })
         .collect()
 }
 
@@ -423,7 +460,7 @@ fn rejected_records(rejected: &[ioc::Rejected]) -> Value {
 #[serde(deny_unknown_fields)]
 struct NewHunt {
     target: String,
-    iocs: String,
+    iocs: List,
     last: Option<String>,
     from: Option<String>,
     to: Option<String>,
@@ -458,18 +495,20 @@ async fn create(
     body: Result<Json<NewHunt>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
-    let (iocs, rejected) = ioc::check_list(&new.iocs);
+    let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
+    let checked = new.iocs.check();
+    let rejected = rejected_records(&checked);
     if !rejected.is_empty() {
         let error = format!("{} lines of the IOC list were not understood", rejected.len());
         return Err(Failure(
             StatusCode::BAD_REQUEST,
-            json!({ "error": error, "rejected": rejected_records(&rejected) }),
+            json!({ "error": error, "rejected": rejected }),
         ));
     }
+    let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
     if iocs.is_empty() {
         return Err(bad("the IOC list is empty"));
     }
-    let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
     let target = parse_target(&new.target).map_err(bad)?;
     let scope = Scope { target, start, end, iocs, search_message: new.search_message };
 
@@ -647,11 +686,17 @@ async fn events_csv(
 ) -> Reply<Response> {
     let ioc = only?.0.ioc;
     let path = find_file(&server, &id)?;
+    let comments: HashMap<String, String> = {
+        let hunts = server.hunts();
+        let iocs = &hunts.get(&id).ok_or_else(no_hunt)?.scope.iocs;
+        iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
+    };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
-        let mut text = String::from("timestamp,ioc,ioc_type,index,id,event\r\n");
+        let mut text = String::from("timestamp,ioc,ioc_type,comment,index,id,event\r\n");
         let mut open = true;
         if let Some(path) = path {
-            read_events(&path, 0, ioc.as_deref(), |record| {
+            read_events(&path, 0, ioc.as_deref(), |mut record| {
+                record["comment"] = json!(record["ioc"].as_str().and_then(|ioc| comments.get(ioc)));
                 text.push_str(&csv_line(&record));
                 if text.len() >= CHUNK {
                     open = send(std::mem::take(&mut text).into_bytes());
@@ -667,7 +712,8 @@ async fn events_csv(
 fn csv_line(record: &Value) -> String {
     let event = &record["event"];
     // Some sources send "@timestamp" as one key and others as a number
-    let cells = [&event["@timestamp"], &record["ioc"], &record["ioc_type"], &record["index"], &record["id"], event];
+    let cells =
+        [&event["@timestamp"], &record["ioc"], &record["ioc_type"], &record["comment"], &record["index"], &record["id"], event];
     let cells: Vec<String> = cells
         .into_iter()
         .map(|value| {
@@ -900,7 +946,7 @@ mod tests {
 
         let csv = test.text(&format!("{hunt}/events.csv")).await;
         assert_eq!(csv.lines().count(), 3);
-        assert!(csv.contains(r#""t","198.51.100.1","ip","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
+        assert!(csv.contains(r#""t","198.51.100.1","ip","","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
         let file = test.text(&format!("{hunt}/file")).await;
         assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
     }
@@ -1001,6 +1047,18 @@ mod tests {
         }
         let (_, reply) = test.post("hunts", hunt(json!({ "iocs": "198.51.100.1\nnonsense" }))).await;
         assert_eq!(reply["rejected"][0]["line"], 2);
+
+        let rows = json!([
+            { "ioc": "bad[.]example", "type": "domain+subdomains", "fields": ["url.domain"], "comment": "C2" },
+            { "ioc": "" },
+            { "ioc": "nonsense" }
+        ]);
+        let (_, reply) = test.post("iocs", json!({ "iocs": rows })).await;
+        assert_eq!(reply["lines"], json!([{
+            "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
+            "fields": ["url.domain"], "standard_fields": false, "comment": "C2"
+        }]));
+        assert_eq!(reply["rejected"][0]["line"], 3);
         assert_eq!(test.post("hunts/none/start", json!({})).await.0, 404);
         assert_eq!(test.get("hunts/none").await, json!({ "error": "no such hunt" }));
     }

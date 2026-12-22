@@ -128,23 +128,212 @@ function addTyped() {
   drawTargets();
 }
 
-async function checkIocs() {
-  const number = ++checkNumber;
-  const text = $("iocs").value;
-  if (!text.trim()) {
-    $("ioc-count").textContent = "";
-    $("rejected").replaceChildren();
-    return;
-  }
-  const { iocs, rejected } = await api("iocs", { iocs: text });
-  if (number !== checkNumber) return; // an older reply arrived late
-  $("ioc-count").textContent = plural(iocs.length, "IOC");
-  drawRejected(rejected);
+// The IOC table. The server works out and checks the types, so that the page
+// and the command line always agree.
+
+const TYPES = {
+  ip: "IP", cidr: "IP range", domain: "Domain", "domain+subdomains": "Domain + subdomains",
+  md5: "MD5", sha1: "SHA-1", sha256: "SHA-256",
+};
+// Other names for the types in people's spreadsheets, without spaces and dashes
+const TYPE_WORDS = {
+  ip: "ip", ipv4: "ip", ipv6: "ip", ipaddress: "ip", ipaddr: "ip", cidr: "cidr", iprange: "cidr", subnet: "cidr",
+  domain: "domain", domainname: "domain", hostname: "domain", fqdn: "domain", md5: "md5", sha1: "sha1", sha256: "sha256",
+};
+const typeNamed = (text) => TYPE_WORDS[text.toLowerCase().replace(/[^a-z0-9]/g, "")] ?? "";
+
+const iocRows = () => [...$("iocs").rows];
+const iocInput = (row) => row.querySelector("input");
+const iocType = (row) => row.querySelector("select");
+const iocValue = (row) => iocInput(row).value.trim();
+
+function iocRow(value = "", type = "") {
+  const row = el("tr", {},
+    num(""),
+    el("td", {}, el("input", { type: "text", value, ariaLabel: "IOC", autocomplete: "off", spellcheck: false })),
+    el("td", {}, el("select", { ariaLabel: "Type" },
+      el("option", { value: "" }, "Auto"),
+      Object.entries(TYPES).map(([name, label]) => el("option", { value: name }, label)))),
+    el("td"),
+    el("td", {}, el("button", { type: "button", title: "Remove row", ariaLabel: "Remove row" }, "×")));
+  iocType(row).value = type;
+  return row;
 }
 
-function drawRejected(rejected) {
-  $("rejected").replaceChildren(...rejected.map(({ line, reason }) => el("li", {}, `Line ${line}: ${reason}`)));
+/// Call after any change. There is always an empty row at the end to type in.
+function iocsChanged() {
+  const last = iocRows().at(-1);
+  if (!last || iocValue(last)) $("iocs").append(iocRow());
+  iocRows().forEach((row, i) => { row.cells[0].textContent = i + 1; });
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => checkIocs().catch(showError), 300);
 }
+
+/// One line for each row, so line numbers are row numbers.
+function iocText() {
+  return iocRows().map((row) => {
+    const type = iocType(row).value;
+    return iocValue(row) && iocValue(row) + (type && `\t${type}`);
+  }).join("\n");
+}
+
+function searched({ ioc, ioc_type }) {
+  if (ioc_type === "domain") return `${ioc} only, not its subdomains`;
+  if (ioc_type === "domain+subdomains") return `${ioc.slice(2)} and all its subdomains`;
+  if (ioc_type === "cidr") return `Every address in ${ioc}`;
+  return ioc_type === "ip" ? ioc : `Files with this ${TYPES[ioc_type]} hash`;
+}
+
+/// Check the table and show the outcome on each row. Returns the number of
+/// rows with problems.
+async function checkIocs() {
+  const number = ++checkNumber;
+  const rows = iocRows();
+  const text = iocText();
+  const { iocs, lines } = text.trim() ? await api("iocs", { iocs: text }) : { iocs: [], lines: [] };
+  if (number !== checkNumber) return 0; // the table has changed, and a newer check is on its way
+  const found = new Map(lines.map((line) => [line.line, line]));
+  const first = new Map(); // IOC -> the row it is first on
+  let problems = 0;
+  let same = 0;
+  let domains = 0;
+  rows.forEach((row, i) => {
+    const line = found.get(i + 1);
+    const filled = iocValue(row) !== "";
+    const bad = filled && !line?.ioc;
+    const key = line?.ioc && `${line.ioc_type} ${line.ioc}`;
+    const earlier = key && first.get(key);
+    let note = "";
+    if (bad) note = line?.reason ?? "Starts with #, so it would be ignored";
+    else if (earlier) note = `Same as row ${earlier}, so searched once`;
+    else if (key) { note = searched(line); first.set(key, i + 1); }
+    problems += bad;
+    same += Boolean(earlier);
+    domains += line?.ioc_type === "domain";
+    row.className = bad ? "bad" : earlier ? "same" : "";
+    row.dataset.type = line?.ioc_type ?? "";
+    row.cells[3].textContent = note;
+    iocInput(row).ariaInvalid = String(bad);
+    iocType(row).options[0].textContent = line?.ioc_type ? `${TYPES[line.ioc_type]} (auto)` : "Auto";
+  });
+  $("ioc-count").textContent = [
+    plural(iocs.length, "IOC"), same && plural(same, "duplicate"), problems && plural(problems, "problem"),
+  ].filter(Boolean).join(", ");
+  $("add-subdomains").hidden = !domains;
+  $("remove-problems").hidden = !problems;
+  $("clear-iocs").hidden = !text.trim();
+  return problems;
+}
+
+function removeRows(rows) {
+  rows.forEach((row) => row.remove());
+  iocsChanged();
+}
+
+/// Split copied spreadsheet cells or CSV text into rows of cells.
+function readCells(text) {
+  const separator = ["\t", ",", ";"].find((c) => text.includes(c));
+  const rows = [[""]];
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    const row = rows.at(-1);
+    const end = row.length - 1;
+    if (quoted) {
+      if (c !== '"') row[end] += /\s/.test(c) ? " " : c;
+      else if (text[i + 1] === '"') { row[end] += c; i += 1; } else quoted = false;
+    } else if (c === '"' && row[end] === "") quoted = true;
+    else if (c === separator) row.push("");
+    else if (c === "\n") rows.push([""]);
+    else if (c !== "\r") row[end] += c;
+  }
+  const cells = rows.map((row) => row.map((cell) => cell.trim())).filter((row) => row.some(Boolean));
+  // A single line such as "a.example, b.example" is a list
+  return cells.length === 1 && separator !== "\t" ? cells[0].filter(Boolean).map((cell) => [cell]) : cells;
+}
+
+/// Add pasted cells at a row. Columns that hold IOCs are used, and one with
+/// their types if there is one. Says which columns were left out.
+async function pasteCells(cells, row) {
+  const columns = Array.from({ length: Math.max(...cells.map((line) => line.length)) }, (_, i) => cells.map((line) => line[i] ?? ""));
+  const checks = await Promise.all(columns.map((column) => api("iocs", { iocs: column.join("\n") })));
+  const known = checks.map(({ lines }) => new Set(lines.filter((line) => line.ioc).map((line) => line.line - 1)));
+  // Headings are words. Anything else on the first line could be a mistyped IOC.
+  const heading = cells.length > 1 && cells[0].every((cell) => /^[\p{L}\p{N} _#()/-]*$/u.test(cell))
+    && known.every((lines) => !lines.has(0)) && known.some((lines) => lines.size)
+    && cells[0].some((cell) => /^\p{L}/u.test(cell) && !/^[0-9a-f]+$/i.test(cell));
+  const body = heading ? 1 : 0;
+  const filled = columns.map((column) => column.slice(body).filter(Boolean).length);
+  const all = columns.map((_, i) => i);
+  const used = all.length === 1 ? all : all.filter((i) => known[i].size && known[i].size * 2 >= filled[i]);
+  if (!used.length) {
+    $("pasted").textContent = "No column of IOCs was found in what you pasted, so nothing was added.";
+    return;
+  }
+  const types = used.length === 1
+    ? all.find((i) => i !== used[0] && columns[i].slice(body).filter(typeNamed).length * 2 >= Math.max(1, filled[i])) : undefined;
+  const added = [];
+  for (const line of cells.slice(body)) {
+    for (const i of used) {
+      if (line[i]) added.push(iocRow(line[i], types === undefined ? "" : typeNamed(line[types] ?? "")));
+    }
+  }
+  if (iocValue(row)) row.after(...added); else row.before(...added);
+  iocsChanged();
+  added.at(-1).scrollIntoView({ block: "nearest" });
+
+  const name = (i) => (heading && cells[0][i] ? `"${cells[0][i]}"` : `column ${i + 1}`);
+  const names = (list) => new Intl.ListFormat("en").format(list.map(name));
+  const left = all.filter((i) => !used.includes(i) && i !== types && filled[i]);
+  $("pasted").textContent = [
+    `Added ${plural(added.length, "row")}${all.length > 1 ? ` from ${names(used)}` : ""}.`,
+    types !== undefined && `Types came from ${name(types)}.`,
+    left.length && `Left out ${names(left)}.`,
+    heading && all.length === 1 && `Left out the heading ${name(0)}.`,
+  ].filter(Boolean).join(" ");
+}
+
+$("iocs").addEventListener("input", (event) => {
+  const row = event.target.closest("tr");
+  row.className = "";
+  row.cells[3].textContent = "";
+  iocsChanged();
+});
+$("iocs").addEventListener("click", (event) => {
+  if (!event.target.closest("button")) return;
+  const row = event.target.closest("tr");
+  const next = row.nextElementSibling ?? row.previousElementSibling;
+  removeRows([row]);
+  iocInput(next ?? iocRows()[0]).focus();
+});
+$("iocs").addEventListener("keydown", (event) => {
+  if (event.target.tagName !== "INPUT" || event.isComposing) return;
+  const step = { Enter: 1, ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const row = event.target.closest("tr");
+  const next = step > 0 ? row.nextElementSibling : row.previousElementSibling;
+  if (next) iocInput(next).focus();
+});
+$("iocs").addEventListener("paste", (event) => {
+  if (event.target.tagName !== "INPUT") return;
+  const cells = readCells(event.clipboardData.getData("text/plain"));
+  if (cells.length < 2 && (cells[0] ?? []).length < 2) return; // one value, so an ordinary paste
+  event.preventDefault();
+  showError(null);
+  pasteCells(cells, event.target.closest("tr")).catch(showError);
+});
+$("add-subdomains").addEventListener("click", () => {
+  for (const row of iocRows()) if (row.dataset.type === "domain") iocType(row).value = "domain+subdomains";
+  iocsChanged();
+});
+$("remove-problems").addEventListener("click", () => removeRows(iocRows().filter((row) => row.className === "bad")));
+$("clear-iocs").addEventListener("click", () => {
+  removeRows(iocRows());
+  $("pasted").textContent = "";
+  iocInput(iocRows()[0]).focus();
+});
+iocsChanged();
 
 function drawRange() {
   $("days").hidden = $("range").value !== "days";
@@ -166,17 +355,17 @@ function readRange() {
 
 async function createHunt() {
   if ($("find").value.trim()) addTyped();
-  if (!$("iocs").value.trim()) throw new Error("Add at least one IOC.");
-  if (!picked.size) throw new Error("Choose at least one data stream or index.");
-  try {
-    const hunt = await api("hunts", {
-      target: [...picked].join(","), iocs: $("iocs").value, search_message: $("message").checked, ...readRange(),
-    });
-    location.hash = `#/hunt/${hunt.id}`;
-  } catch (error) {
-    if (error.rejected) drawRejected(error.rejected);
-    throw error;
+  if (!iocText().trim()) throw new Error("Add at least one IOC.");
+  clearTimeout(checkTimer);
+  if (await checkIocs()) {
+    iocRows().find((row) => row.className === "bad")?.scrollIntoView({ block: "nearest" });
+    throw new Error("Fix or remove the IOC rows marked in red.");
   }
+  if (!picked.size) throw new Error("Choose at least one data stream or index.");
+  const hunt = await api("hunts", {
+    target: [...picked].join(","), iocs: iocText(), search_message: $("message").checked, ...readRange(),
+  });
+  location.hash = `#/hunt/${hunt.id}`;
 }
 
 // ---- List of hunts ----
@@ -371,7 +560,7 @@ function results(report) {
   return [
     el("h2", {}, `Results: ${tally}`),
     table(["Result", "IOC", "Type", num("Events", "th"), "First match (UTC)", "Last match (UTC)", ""], rows.map((row) => [
-      resultCell(row), mono(row.ioc), row.ioc_type,
+      resultCell(row), mono(row.ioc), TYPES[row.ioc_type],
       num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
       time(row.first_match), time(row.last_match),
       el("td", {}, row.events_saved > 0 && el("button", { data: { ioc: row.ioc }, onclick: () => openEvents(row) }, "Events")),
@@ -407,7 +596,7 @@ function coverage(report) {
     const details = el("details", { open: gapsOpen, ontoggle: () => { gapsOpen = details.open; } },
       el("summary", {}, `Not searched: ${plural(report.not_searched_count, "part")}`),
       table(["Reason", "Index", "From (UTC)", "To (UTC)", "IOC types", "Detail"], gaps.map((gap) =>
-        [gap.reason, mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.join(", "), gap.detail])),
+        [gap.reason, mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.map((type) => TYPES[type]).join(", "), gap.detail])),
       gaps.length < report.not_searched_count
         && el("p", { className: "sub" }, `Showing the first ${count(gaps.length)}. The results file has all of them.`));
     out.push(details);
@@ -513,10 +702,6 @@ $("hunt").append(parts.head, parts.notes, parts.choose, parts.report, parts.even
 $("form").addEventListener("submit", (event) => {
   event.preventDefault();
   act($("check"), createHunt);
-});
-$("iocs").addEventListener("input", () => {
-  clearTimeout(checkTimer);
-  checkTimer = setTimeout(() => checkIocs().catch(showError), 400);
 });
 $("find").addEventListener("input", drawTargets);
 $("find").addEventListener("keydown", (event) => {

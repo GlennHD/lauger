@@ -54,10 +54,16 @@ One IOC per line. Blank lines and lines starting with `#` are ignored.
 203.0.113.7
 198.51.100.0/24
 bad[.]example[.]com
+*.bad.example
 44d88612fea8a8f36de82e1278abb02f
 ```
 
-IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. If any line is not
+IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. `bad.example`
+matches that exact name. `*.bad.example` also matches every subdomain, which is
+heavier to search.
+
+lauger works out each type. To set it yourself, add it after a comma, such as
+`setup.exe,domain`. Without that, names ending like a file are refused. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
 ## Use it from the command line
@@ -102,7 +108,9 @@ whether anything matched.
 lauger serve
 ```
 
-Open <http://127.0.0.1:8080>. Paste the IOCs, choose the data and the time range,
+Open <http://127.0.0.1:8080>. Fill in the IOC table, or paste
+one or more columns from a spreadsheet. Each row shows its type, which you can
+change, and any problem. Then choose the data and the time range,
 and select **Check coverage** to see what would be searched. If the range
 includes frozen data, choose whether to search it. Then select **Start hunt**.
 
@@ -142,12 +150,13 @@ that the API key can see. Check these before relying on it:
   `dns.question.name` and `file.hash.sha256`. The full list is in
   [src/ioc.rs](src/ioc.rs). An IOC that is only in a custom field or in raw text
   is not found. `--search-message` adds the `message` field. It does not apply to
-  IP ranges, which can't be looked up in text.
+  IP ranges or `*.` domains, which can't be looked up in text.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts them but still says "no match". If no index has one, the result is
   "partial".
-- **Subdomains.** Domains are matched exactly. `example.com` finds a subdomain
-  only where a registered domain field was filled in.
+- **Subdomains.** `example.com` is matched exactly, and finds a subdomain only
+  where a registered domain field was filled in. Use `*.example.com` to search for
+  all of them.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns
   if any of them match an IOC, but leaves them out of the results.
 - **New events.** A hunt covers what was indexed when it started.

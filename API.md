@@ -42,10 +42,11 @@ Elastic itself and are left out, but can still be typed as a target.
 ## POST /api/iocs
 
 Check an IOC list without searching. The text has one IOC per line; blank lines
-and lines starting with `#` are ignored.
+and lines starting with `#` are ignored. A type can follow the IOC, after a comma
+or tab. Otherwise it is worked out.
 
 ```json
-{ "iocs": "198.51.100.7\nbad[.]example\nnot an ioc" }
+{ "iocs": "198.51.100.7\nbad[.]example,domain\nnot an ioc" }
 ```
 
 ```json
@@ -54,11 +55,20 @@ and lines starting with `#` are ignored.
     { "ioc": "198.51.100.7", "ioc_type": "ip" },
     { "ioc": "bad.example", "ioc_type": "domain" }
   ],
-  "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }]
+  "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }],
+  "lines": [
+    { "line": 1, "ioc": "198.51.100.7", "ioc_type": "ip" },
+    { "line": 2, "ioc": "bad.example", "ioc_type": "domain" },
+    { "line": 3, "reason": "..." }
+  ]
 }
 ```
 
-Types are `ip`, `cidr`, `domain`, `md5`, `sha1` and `sha256`.
+`iocs` has no duplicates. `lines` has every line that is not blank or a comment.
+
+Types are `ip`, `cidr`, `domain`, `domain+subdomains`, `md5`, `sha1` and `sha256`.
+`domain` matches that exact name. `domain+subdomains` is written `*.bad.example`,
+and matches `bad.example` and every name below it.
 
 ## POST /api/hunts
 

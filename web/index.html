@@ -18,12 +18,20 @@
 <main id="new" hidden>
   <h1>New hunt</h1>
   <form id="form">
-    <section class="field">
-      <div class="label"><label for="iocs">IOCs, one per line</label><span id="ioc-count" aria-live="polite"></span></div>
-      <textarea id="iocs" rows="14" spellcheck="false" autocomplete="off"
-        placeholder="203.0.113.7&#10;198.51.100.0/24&#10;bad[.]example[.]com&#10;44d88612fea8a8f36de82e1278abb02f"></textarea>
-      <p class="hint">IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. Defanged dots like [.] are fine.</p>
-      <ul id="rejected" class="rejected"></ul>
+    <section class="field wide">
+      <div class="label"><span id="ioc-label">IOCs</span><span id="ioc-count" aria-live="polite"></span></div>
+      <div class="scroll sheet">
+        <table aria-labelledby="ioc-label">
+          <thead><tr><th class="num">Row</th><th>IOC</th><th>Type</th><th>What is searched</th><th></th></tr></thead>
+          <tbody id="iocs"></tbody>
+        </table>
+      </div>
+      <p id="pasted" class="hint" aria-live="polite">Type here, or paste one or more columns from a spreadsheet. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. Defanged dots like [.] are fine.</p>
+      <p class="buttons sheet-buttons">
+        <button id="add-subdomains" type="button" hidden>Include subdomains of all domains</button>
+        <button id="remove-problems" type="button" hidden>Remove rows with problems</button>
+        <button id="clear-iocs" type="button" hidden>Clear table</button>
+      </p>
     </section>
     <div>
       <section class="field">
@@ -45,7 +53,7 @@
           <span id="dates"><input id="from" type="date" aria-label="From"> to <input id="to" type="date" aria-label="To"></span>
         </div>
       </section>
-      <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy)</span></span></label>
+      <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and not for IP ranges or subdomains)</span></span></label>
     </div>
     <p class="actions"><button id="check" class="primary">Check coverage</button>
       <span class="hint">Shows what the hunt would search. Nothing is searched for IOCs yet.</span></p>
