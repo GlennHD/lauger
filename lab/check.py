@@ -591,8 +591,69 @@ def check_web():
         assert sum(counts(bob.start(own, "search", "complete")["report"]).values()) == len(web)
 
 
+def check_admins():
+    """Taking over searches, and what admins can do, with real roles"""
+    users()
+    # dave reads the same as alice through another role. erin is an admin who can read nothing.
+    lab.call("PUT", "_security/role/lab-dave", {"indices": [{"names": NAMES, "privileges": PRIVILEGES}]})
+    lab.call("PUT", "_security/role/lab-admin", {})
+    for name, role in (("dave", "lab-dave"), ("erin", "lab-admin")):
+        lab.call("PUT", f"_security/user/{name}", {"password": lab.PASSWORD, "roles": [role]})
+    with Server("--admin-role", "lab-admin", "--dir", "admins") as server:
+        alice, bob, carol, dave, erin = (Analyst(server, name) for name in ("alice", "bob", "carol", "dave", "erin"))
+
+        # dave carries on where alice left out the frozen data
+        first, _ = alice.plan()
+        alice.start(first, "exclude", "partial")
+        for analyst in (bob, carol, erin):
+            analyst.json("POST", f"/api/searches/{first}/again", {}, 403)
+        id = dave.json("POST", f"/api/searches/{first}/again", {}, 201)["id"]
+        plan = dave.wait(id, "ready")["plan"]
+        assert plan["earlier"]["owner"] == "alice" and plan["earlier"]["indices"] > 0, plan["earlier"]
+        assert plan["earlier"]["changed"] == 0 and plan["earlier"]["unfinished"] > 0, plan["earlier"]
+        print(f"  {plan['earlier']['indices']} indices used again, {plan['left']['total']['indices']} searched")
+
+        # Outside the hours, the frozen part waits
+        hour = time.gmtime().tm_hour
+        hours = {"from": (hour + 2) % 24, "to": (hour + 3) % 24}
+        erin.json("POST", "/api/admin/limits", {"frozen_hours": hours})
+        dave.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": "search"}}, 202)
+        lab.wait_for("the search to rest", lambda: dave.json("GET", f"/api/searches/{id}")["rests_until"] == hours["from"])
+        erin.json("POST", "/api/admin/limits", {})
+        assert counts(dave.wait(id, "complete")["report"]) == expected()
+
+        # carol sees only some events, so an index where alice sees more is searched again
+        web = "logs-web.lab-default"
+        some, _ = carol.plan(web)
+        few = sum(counts(carol.start(some, "search", "complete")["report"]).values())
+        whole, _ = alice.plan(web)
+        many = counts(alice.start(whole, "search", "complete")["report"])
+        assert few < sum(many.values()), "carol should miss some"
+        carol.json("POST", f"/api/searches/{whole}/again", {}, 403)
+        id = alice.json("POST", f"/api/searches/{some}/again", {}, 201)["id"]
+        alice.wait(id, "ready")
+        assert counts(alice.start(id, "search", "complete")["report"]) == many
+
+        # An admin links a name to themselves and still sees nothing
+        owners = erin.json("GET", "/api/admin")["owners"]
+        old = next(name for name in owners if name.endswith("/alice"))
+        me = old.replace("/alice", "/erin")
+        erin.json("POST", "/api/admin/names", {"old": old, "new": me, "reason": "lab"})
+        search = erin.json("GET", f"/api/searches/{first}")
+        assert search["yours"] and not search["can_read"] and search["matches"] is None, search
+        for path in ("events", "file"):
+            erin.json("GET", f"/api/searches/{first}/{path}", None, 403)
+        erin.json("POST", f"/api/searches/{first}/again", {}, 403)
+        erin.json("POST", "/api/admin/names/remove", {"old": old})
+
+        taken = erin.json("GET", f"/api/admin/audit?action=take-over-search&search={first}")["entries"]
+        who = [(entry["user"].split("/")[1], entry["refused"]) for entry in taken]
+        assert who == [("erin", True), ("dave", False), ("erin", True), ("carol", True), ("bob", True)], who
+        dave.json("GET", "/api/admin/audit", None, 403)
+
+
 CHECKS = [check_plan, check_asks_first, check_search, check_decline_then_add, check_kill_and_resume, check_again,
-          check_web, check_timeouts, check_node_stopped, check_renamed_during_search]
+          check_web, check_admins, check_timeouts, check_node_stopped, check_renamed_during_search]
 
 EVERY_LAB = [check.__name__.removeprefix("check_") for check in CHECKS]
 CHECKS.append(check_sso)

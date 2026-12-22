@@ -1177,13 +1177,15 @@ function drawHead() {
       await refresh();
     }),
   }, icon("square"), "Stop");
+  const others = search.can_start === false;
   const again = el("button", {
-    data: { tip: "The same IOCs and data, up to now. Only what is new or has changed is searched." },
+    data: { tip: others ? "Make a search of your own that goes on where this one ended, up to now. It keeps the results of data that has not changed, and uses your access for the rest."
+      : "The same IOCs and data, up to now. Only what is new or has changed is searched." },
     onclick: () => act(again, async () => {
       const { id } = await api(`searches/${search.id}/again`, {});
       location.hash = `#/search/${id}`;
     }),
-  }, icon("search-check"), "Search new data");
+  }, icon("search-check"), others && search.state !== "complete" ? "Carry on yourself" : "Search new data");
   const query = iconButton("code", "Show query", () => act(query, openQuery));
   parts.head.replaceChildren(
     el("div", { className: "head" },
@@ -1193,7 +1195,7 @@ function drawHead() {
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. Made ${search.owner ? `by ${search.yours ? "you" : search.owner} ` : ""}on ${utc(search.created)} UTC. `,
           el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
       el("div", { className: "buttons" },
-        search.can_start !== false && ["stopped", "partial", "complete", "failed"].includes(search.state) && again,
+        search.can_read !== false && ["stopped", "partial", "complete", "failed"].includes(search.state) && again,
         iconButton("repeat", "Change and search again", () => searchAgain()),
         query,
         investigationButton(search),
@@ -1413,14 +1415,16 @@ function comparedWith(earlier) {
     return [el("div", { className: "notice" }, el("p", {}, `Everything is searched, because the results of the earlier search can't be used: ${earlier.problem}.`))];
   }
   const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
+  const carriedOn = earlier.owner && el("p", {}, el("strong", {}, "Carries on from "), el("a", { className: "in-text", href: `#/search/${search.earlier}` }, `a search by ${earlier.owner}`), ".");
   const from = earlier.from.flatMap((search, i) => [i > 0 && ", ", link(search), earlier.from.length > 1 && ` (${count(search.indices)})`]);
   const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
   const rest = parts.reduce((sum, [n]) => sum + n, 0);
   const details = el("details", { open: earlierOpen, ontoggle: () => { earlierOpen = details.open; } },
     el("summary", {}, "How lauger knows what has not changed"),
-    el("p", {}, "Elasticsearch numbers every write to an index. Results are used again only if those numbers, the searched fields, the number of events in this range, and your user name and roles are the same as then. So an event that arrives late is found, however old it is."),
+    el("p", {}, `Elasticsearch numbers every write to an index. Results are used again only if those numbers, the searched fields, the number of events in this range${earlier.owner ? "" : ", and your user name and roles"} are the same as then.${earlier.owner ? ` You can read all of the data that ${earlier.owner} searched, or this would not be possible.` : ""} So an event that arrives late is found, however old it is.`),
     el("p", {}, "Two changes can go unnoticed: another script in a runtime field, and a role that now shows other events, but as many. To read everything again, use Change and search again."));
   return [el("div", { className: "notice" },
+    carriedOn,
     el("p", {}, el("strong", {}, `${count(earlier.indices)} of ${plural(earlier.indices + rest, "index", "indices")} not searched again. `),
       ...(earlier.indices ? ["They have not changed, so their results come from the search of ", ...from, ". "] : []),
       parts.length ? `The rest (${count(rest)}): ${parts.map(([n, what]) => `${count(n)} ${what}`).join("; ")}.` : ""),
@@ -1447,7 +1451,7 @@ function drawReport() {
 
   const { stopped_by, low_priority, yours, can_start } = search;
   if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
-    add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use Change and search again.`)));
+    add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use ${search.can_read ? "Carry on yourself" : "Change and search again"}.`)));
   }
   if (stopped_by) {
     add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),

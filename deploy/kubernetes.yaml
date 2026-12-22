@@ -1,0 +1,97 @@
+# lauger on Kubernetes, behind an ingress that handles HTTPS. Change the image, the
+# public address, the ingress's network and the storage class. First create the
+# settings, for example:
+#   kubectl create secret generic lauger --from-literal=ELASTIC_URL=https://...
+#
+# Only one lauger can use a data folder, so this is a StatefulSet with one replica:
+# the old pod is gone before the new one starts. Don't raise the replicas.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lauger
+spec:
+  serviceName: lauger
+  replicas: 1
+  selector:
+    matchLabels: { app: lauger }
+  template:
+    metadata:
+      labels: { app: lauger }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+    spec:
+      automountServiceAccountToken: false
+      # Time to write what running searches have found
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: lauger
+          image: registry.example.com/lauger:0.1.0
+          args:
+            - serve
+            - --sign-in
+            - --listen=0.0.0.0
+            # What analysts type, and where the ingress's connections come from
+            - --public-url=https://lauger.example.com
+            - --proxy=10.0.0.0/16
+            - --dir=/data/searches
+            - --monitor=0.0.0.0:9100
+          envFrom:
+            - secretRef: { name: lauger }
+          ports:
+            - { name: web, containerPort: 8080 }
+            - { name: monitor, containerPort: 9100 }
+          # /ready fails only when results can't be saved, not when Elasticsearch is down
+          readinessProbe:
+            httpGet: { path: /ready, port: web }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: web }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 4Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        # A block disk, such as EBS. A network file system such as EFS does not work.
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3
+        resources:
+          requests: { storage: 100Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lauger
+spec:
+  selector: { app: lauger }
+  ports:
+    - { name: web, port: 80, targetPort: web }
+---
+# The counters have no sign-in. Let only your monitoring system reach them.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lauger-monitor
+spec:
+  selector: { app: lauger }
+  ports:
+    - { name: monitor, port: 9100, targetPort: monitor }
