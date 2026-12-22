@@ -229,8 +229,10 @@ let checkTimer;
 let fieldsTimer;
 let checkNumber = 0;
 
+let targetsLoaded = false;
 async function loadTargets() {
   const found = await api("targets");
+  targetsLoaded = true;
   targets = [
     ...found.data_streams.map((name) => ({ name, note: "" })),
     ...found.patterns.map(({ pattern, indices }) => ({ name: pattern, note: plural(indices, "index", "indices") })),
@@ -262,7 +264,7 @@ function drawTargets() {
       el("span", {}, name), (by || note) && el("span", { className: "hint" }, by ? `in ${by}` : note));
   });
   const top = $("targets").scrollTop;
-  $("targets").replaceChildren(...(rows.length ? rows : [el("p", {}, "Nothing in the list matches.")]));
+  $("targets").replaceChildren(...(rows.length ? rows : [el("p", {}, targets.length ? "Nothing in the list matches." : targetsLoaded ? "Your Elasticsearch access has no data to search." : "Loading.")]));
   $("targets").scrollTop = top;
 
   // Hundreds of names would push the rest of the page away
@@ -1026,6 +1028,7 @@ function searchAgain(moreFilters = []) {
   window.scrollTo(0, 0);
 }
 
+const pasteHint = $("pasted").textContent;
 async function createSearch() {
   if ($("find").value.trim()) addTyped();
   if (iocRecords().every(isBlank)) throw new Error("Add at least one IOC.");
@@ -1043,6 +1046,13 @@ async function createSearch() {
     fields: rules, search_message: $("message").checked, ...readRange(),
   });
   await joinInvestigation(search.id);
+  // Yesterday's IOCs and filters must not slip into the next search. The data and the
+  // range stay, and "Change and search again" brings everything back.
+  $("iocs").replaceChildren();
+  $("pasted").textContent = pasteHint;
+  $("message").checked = false;
+  searchFilters.splice(0, Infinity);
+  searchFilterBar.draw();
   location.hash = `#/search/${search.id}`;
 }
 
@@ -1096,7 +1106,7 @@ async function drawSearches() {
       el("td", { className: STATES[search.state] ?? "" }, search.state),
     ]);
     list.replaceChildren(rows.length
-      ? table(["Made (UTC)", "Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+      ? table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
       : el("p", { className: "sub" }, "No searches fit this view."));
     more.hidden = !next;
   };
@@ -1180,7 +1190,7 @@ function drawHead() {
       el("div", {},
         el("h1", { data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
-          `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. `,
+          `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. Made ${search.owner ? `by ${search.yours ? "you" : search.owner} ` : ""}on ${utc(search.created)} UTC. `,
           el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
       el("div", { className: "buttons" },
         search.can_start !== false && ["stopped", "partial", "complete", "failed"].includes(search.state) && again,
@@ -1277,6 +1287,8 @@ function drawChoices() {
   const asked = new Set(before.flatMap((t) => t.tier.split("+")));
   const excluded = new Set(before.filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
   const ask = plan?.needs_choice ?? [];
+  // Gaps by choice come last in this list
+  const onlyExcluded = state === "partial" && search.report?.not_searched?.[0]?.reason === "excluded" && search.report.undated_events != null;
   // Heavy tiers are left out until the analyst ticks them once. After that, keep the last choice.
   choices = Object.fromEntries(planTiers().map((tier) =>
     [tier, asked.has(tier) ? !excluded.has(tier) : !ask.includes(tier)]));
@@ -1307,7 +1319,10 @@ function drawChoices() {
       : "Nothing is left to search. Start it to get the results up to now.";
     const { frozen_hours: hours } = search;
     if (hours && choices.frozen && leftOn("frozen").indices) warning.textContent += ` Frozen data is only searched from ${hour(hours.from)} to ${hour(hours.to)} UTC, so that part waits until then.`;
-    start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length;
+    // Without one of the excluded tiers, there would be nothing to do
+    const idle = onlyExcluded && ![...excluded].some((tier) => choices[tier]);
+    if (idle) warning.textContent = `Everything else was searched. To search ${[...excluded].join(" and ")} too, tick it.`;
+    start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length || idle;
   };
   const box = (tier) => el("label", { className: "check" },
     el("input", {
@@ -1376,7 +1391,7 @@ function fieldsFound(found, before = false) {
 const REASONS = {
   "timed out": "some requests timed out", failed: "some requests failed",
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
-  excluded: "left out by choice", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
+  excluded: "excluded by choice", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
@@ -1392,7 +1407,7 @@ function resultCell({ result, reasons }) {
 }
 
 /// What this search took from an earlier one, and why that is right
-function comparedWith(earlier, total) {
+function comparedWith(earlier) {
   if (!earlier) return [];
   if (earlier.problem) {
     return [el("div", { className: "notice" }, el("p", {}, `Everything is searched, because the results of the earlier search can't be used: ${earlier.problem}.`))];
@@ -1400,14 +1415,15 @@ function comparedWith(earlier, total) {
   const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
   const from = earlier.from.flatMap((search, i) => [i > 0 && ", ", link(search), earlier.from.length > 1 && ` (${count(search.indices)})`]);
   const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
+  const rest = parts.reduce((sum, [n]) => sum + n, 0);
   const details = el("details", { open: earlierOpen, ontoggle: () => { earlierOpen = details.open; } },
     el("summary", {}, "How lauger knows what has not changed"),
     el("p", {}, "Elasticsearch numbers every write to an index. Results are used again only if those numbers, the searched fields, the number of events in this range, and your user name and roles are the same as then. So an event that arrives late is found, however old it is."),
     el("p", {}, "Two changes can go unnoticed: another script in a runtime field, and a role that now shows other events, but as many. To read everything again, use Change and search again."));
   return [el("div", { className: "notice" },
-    el("p", {}, el("strong", {}, `${count(earlier.indices)} of ${plural(total, "index", "indices")} not searched again. `),
+    el("p", {}, el("strong", {}, `${count(earlier.indices)} of ${plural(earlier.indices + rest, "index", "indices")} not searched again. `),
       ...(earlier.indices ? ["They have not changed, so their results come from the search of ", ...from, ". "] : []),
-      parts.length ? `The rest (${count(parts.reduce((sum, [n]) => sum + n, 0))}): ${parts.map(([n, what]) => `${count(n)} ${what}`).join("; ")}.` : ""),
+      parts.length ? `The rest (${count(rest)}): ${parts.map(([n, what]) => `${count(n)} ${what}`).join("; ")}.` : ""),
     earlier.gone > 0 && el("p", {}, `${plural(earlier.gone, "index", "indices")} of the earlier search ${earlier.gone === 1 ? "has" : "have"} no data in this range any more. This search says nothing about ${earlier.gone === 1 ? "it" : "them"}, but the earlier one still does.`),
     details)];
 }
@@ -1456,7 +1472,7 @@ function drawReport() {
     add(el("div", { className: "notice warn" },
       el("p", {}, `No data before ${utc(noDataBefore)} UTC. This search says nothing about earlier times.`)));
   }
-  add(...comparedWith(report?.earlier ?? plan?.earlier, report?.progress.total ?? plan?.total.indices ?? 0));
+  add(...comparedWith(report?.earlier ?? plan?.earlier));
   parts.notes.replaceChildren(...out.splice(0));
   if (report) {
     if (state === "searching") {
@@ -1534,7 +1550,7 @@ function results(report) {
   } }, label, view.sort === name && icon(view.down ? "arrow-down" : "arrow-up"))));
   const cells = (row) => ({
     result: resultCell(row),
-    ioc: mono(row.ioc),
+    ioc: mono(bare(row.ioc)),
     type: TYPES[row.ioc_type],
     fields: foundIn(row, report),
     comment: el("td", { className: "comment" }, row.comment),
@@ -1777,7 +1793,7 @@ function route() {
   if (!["", "search", "searches", "ioc", "investigations", "investigation", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
   for (const id of ["new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
-    if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
+    if (link.hash === `#/${{ search: "searches", ioc: "searches", investigation: "investigations" }[page] ?? page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {

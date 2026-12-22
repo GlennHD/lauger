@@ -185,7 +185,7 @@ def check_plan():
     for row in rows:
         assert truth[row[-1]] == {row[1]}, row
     total = [line.split() for line in text.splitlines() if line.startswith("total")][0]
-    assert total[1:4] == ["25", "39", "500000"], total
+    assert total[1:4] == ["25", "39", str(25 * lab.EVENTS)], total
     size = lab.call("GET", f"{TARGET}/_stats/store")["_all"]["primaries"]["store"]["total_data_set_size_in_bytes"]
     assert abs(float(total[4]) - size / 2**20) < 0.1, (total, size)
     print(f"  read {frozen_fetched() - before} bytes of frozen data; sizes: {total[4]} MB")

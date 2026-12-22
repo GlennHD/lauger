@@ -79,7 +79,9 @@ function pastResult(look) {
   return look.result === "no match" ? ["r-none", "no match"] : ["r-partial", "no match so far, partial"];
 }
 
-/// A few words under an IOC in the table
+const daysOf = ({ from, to }) => Math.max(1, Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000));
+
+/// A line under an IOC in the table, short enough that a long list stays readable
 function pastNote({ ioc, ioc_type, searches, related_searches, running, latest, latest_match }) {
   const all = searches + related_searches;
   const sentence = (look) => {
@@ -89,12 +91,11 @@ function pastNote({ ioc, ioc_type, searches, related_searches, running, latest, 
       look.relation === "wider" && `as part of ${look.ioc}`, look.relation === "narrower" && "only the exact domain",
       look.filters.length && "only filtered events", !look.automatic_fields && "only chosen fields",
     ].filter(Boolean);
-    return el("span", { data: { tip: [targetName(look.target), ...pastLimits(look)].join("\n") } },
-      el("strong", { className }, result[0].toUpperCase() + result.slice(1)), `: ${analystOf(look)}${look.created ? ` on ${day(look.created)}` : ""}`, el("br"),
-      [`${day(look.from)} to ${day(look.to)}`, pastIndices(look), ...limits].join(", "));
+    return el("span", { data: { tip: [targetName(look.target), `${day(look.from)} to ${day(look.to)}`, ...pastLimits(look)].join("\n") } },
+      el("strong", { className }, result[0].toUpperCase() + result.slice(1)), `: ${[`${analystOf(look)}${look.created ? ` on ${day(look.created)}` : ""}`, plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
   };
   return [
-    running && el("span", {}, `${analystOf(running)} ${running.yours && running.owner ? "are" : "is"} searching for this now`),
+    running && el("span", {}, `${analystOf(running)} ${running.yours && running.owner ? "are" : "is"} searching for this now. `),
     latest && sentence(latest),
     latest_match && latest_match.id !== latest.id && sentence(latest_match),
     el("a", { href: historyLink({ ioc, ioc_type }) }, !latest ? "Show it" : all > 1 ? `All ${all >= 1000 ? "1,000+" : count(all)} searches` : "Details"),
@@ -123,9 +124,10 @@ async function drawHistory() {
   const draw = () => {
     const shared = searches.some((look) => look.owner);
     const noted = searches.some((look) => look.comment);
+    const limited = searches.some((look) => pastLimits(look).length);
     list.replaceChildren(table(
-      ["Made", ...(shared ? ["Analyst"] : []), "Data", "Range (UTC)", "Result", num("Indices searched", "th"), "Limits", ...(noted ? ["Comment"] : []), "State"],
-      searches.map((look) => historyRow(look, shared, noted))));
+      ["Made", ...(shared ? ["Analyst"] : []), "Data", "Range (UTC)", "Result", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
+      searches.map((look) => historyRow(look, shared, noted, limited))));
     more.hidden = !next;
   };
   const again = el("button", { type: "button", className: "primary", onclick: () => {
@@ -145,7 +147,7 @@ async function drawHistory() {
   draw();
 }
 
-function historyRow(look, shared, noted) {
+function historyRow(look, shared, noted, limited) {
   const running = ["planning", "waiting", "searching"].includes(look.state);
   const [className, result] = look.searched ? pastResult(look) : ["r-none", running ? "" : "nothing searched"];
   const why = look.can_read && look.searched ? (look.reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; ") : "";
@@ -157,7 +159,7 @@ function historyRow(look, shared, noted) {
     el("td", { className: "time" }, `${day(look.from)} to ${day(look.to)}`),
     el("td", { className }, result[0]?.toUpperCase() + result.slice(1), why && el("span", { className: "why" }, why[0].toUpperCase() + why.slice(1))),
     num(!look.searched && !indices ? "" : indices ? `${count(indices.searched)} of ${count(indices.total)}` : "not known"),
-    el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit))),
+    ...(limited ? [el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit)))] : []),
     ...(noted ? [el("td", { className: "comment" }, look.comment)] : []),
     el("td", { className: STATES[look.state] ?? "" }, look.state),
   ];

@@ -104,7 +104,6 @@ th button.icon-only, .pill button.icon-only { width: auto; height: auto; padding
 .sheet .note { margin: 0; padding: 0 12px 7px; font-size: 13px; color: var(--dim); }
 .sheet .note:empty, .past:empty { display: none; }
 .sheet .past { margin: 0; padding: 0 12px 7px; font-size: 13px; color: var(--dim); }
-.past span { display: block; margin-bottom: 4px; }
 .past strong { font-size: inherit; white-space: normal; }
 .ioc-name { font-family: var(--mono); font-size: 21px; }
 .data { min-width: 24ch; }
@@ -207,7 +206,7 @@ button.danger:hover { border-color: var(--bad); }
 .hot { --tier: var(--hot); } .warm { --tier: var(--warm); } .cold { --tier: var(--cold); } .frozen { --tier: var(--frozen); } .other { --tier: var(--dim); }
 .tier::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 8px; border-radius: 2px; background: var(--tier); }
 
-.scroll + .sub { margin-top: 12px; }
+.scroll + :is(.sub, details) { margin-top: 12px; }
 .scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 7px 12px; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--line); }
@@ -255,7 +254,7 @@ pre { margin: 0; padding: 10px 12px; font: 12.5px/1.5 var(--mono); white-space: 
 .stat p { margin: 0; }
 .stat-label { color: var(--dim); font-weight: 600; font-size: 13.5px; }
 .stat .stat-value { margin: 4px 0; font-size: 46px; font-weight: 650; line-height: 1.1; letter-spacing: -.02em; white-space: nowrap; }
-.found .stat-value { color: var(--match); }
+.matched .stat-value { color: var(--match); }
 .tiers { margin-top: 16px; }
 .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 14px; }
 .chart { padding: 16px 18px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
@@ -269,6 +268,7 @@ details[open] > summary { margin-bottom: 10px; }
 /* Admin */
 .limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; align-items: start; }
 .limits fieldset { min-width: 0; margin: 0; padding: 12px 18px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.head + div > .stats { margin-top: 16px; }
 .limits legend { padding: 0 6px; font-weight: 600; }
 .limits input[type=number] { max-width: 160px; }
 #admin th { position: relative; } /* keeps the hidden heading inside the table */
