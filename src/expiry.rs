@@ -41,7 +41,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// From setting a limit to the first removal, so that analysts can keep what they need
@@ -335,8 +335,11 @@ struct Stored {
     until: Option<i64>,
 }
 
-fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
-    let mut find = db.prepare_cached(
+/// Finds all searches, or one of them. That one is a query of its own, which can use the
+/// index, because `expire` makes everyone wait for it.
+fn find_stored(one: bool) -> String {
+    let which = if one { "s.id = ?1" } else { "?1 IS NULL" };
+    format!(
         "WITH held (search, until) AS (
           SELECT x.search, CASE i.status WHEN 'open' THEN 9223372036854775807 ELSE i.updated + ?2 END
            FROM investigation_search x JOIN investigation i ON i.id = x.investigation
@@ -346,8 +349,12 @@ fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
          SELECT s.id, s.owner, s.created, s.target, s.sources, s.runs, e.upto, h.until
          FROM past_search s LEFT JOIN expired e ON e.search = s.id
           LEFT JOIN (SELECT search, max(until) AS until FROM held GROUP BY search) h ON h.search = s.id
-         WHERE ?1 IS NULL OR s.id = ?1 ORDER BY s.created, s.id",
-    )?;
+         WHERE {which} ORDER BY s.created, s.id"
+    )
+}
+
+fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
+    let mut find = db.prepare_cached(&find_stored(id.is_some()))?;
     let read = |row: &Row| {
         let runs: Option<String> = row.get(5)?;
         Ok(Stored {
@@ -476,6 +483,7 @@ fn remove_expired(server: &Server, now: i64) -> Result<()> {
         if server.is_stopping() {
             return Ok(());
         }
+        let start = Instant::now();
         if search.runs.is_none() {
             problems.push(format!("{}: its results file is damaged, so its events stay", search.id));
         } else if search.is_past(upto)
@@ -484,6 +492,8 @@ fn remove_expired(server: &Server, now: i64) -> Result<()> {
         {
             problems.push(format!("{}: {error:#}", search.id));
         }
+        // Years of searches can expire at once, so leave half of the time to the analysts
+        std::thread::sleep(start.elapsed());
     }
     clean_up(server.dir())?;
     problems.iter().for_each(|problem| eprintln!("Could not remove expired events of {problem}"));
@@ -837,6 +847,19 @@ mod tests {
 
     fn removals(test: &Test) -> usize {
         test.audited().iter().filter(|line| line["event"]["action"] == "remove-events").count()
+    }
+
+    #[test]
+    fn one_search_is_found_without_reading_all() {
+        let dir = TestDir::new("expiry-query");
+        let store = crate::store::Store::open(&dir.0).unwrap();
+        let steps: Vec<String> = store
+            .read(|db| {
+                let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {}", find_stored(true)))?;
+                explain.query_map(params!["x", 0], |row| row.get(3))?.collect::<rusqlite::Result<_>>()
+            })
+            .unwrap();
+        assert!(steps.iter().any(|step| step.starts_with("SEARCH s USING INDEX")), "{steps:?}");
     }
 
     #[tokio::test]

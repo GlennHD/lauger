@@ -1478,8 +1478,7 @@ struct NewSearch {
 impl NewSearch {
     fn range(&self) -> Result<(Time, Time)> {
         let time = |text: &str| -> Result<Time> {
-            let time = Time::parse(text);
-            Ok(time.with_context(|| format!("{text:?} is not a time such as 2026-07-01T00:00:00Z"))?.into())
+            Time::parse(text).with_context(|| format!("{text:?} is not a time such as 2026-07-01T00:00:00Z"))
         };
         match (&self.last, &self.from) {
             (Some(last), None) => {
@@ -2649,6 +2648,7 @@ pub mod tests {
 
     /// A results file can be gigabytes, and many searches can end at once.
     #[tokio::test]
+    #[expect(clippy::await_holding_lock, reason = "that pages don't wait for it is what this tests")]
     async fn pages_do_not_wait_while_a_results_file_is_read() {
         let access = Access::local(fake(|path, body| (200, answer(path, body))).await);
         let (test, server) = Test::and_server("reading", access, |_| {}).await;
@@ -3533,12 +3533,16 @@ pub mod tests {
 
         // Everything but frozen data is searched
         let first = bob.begin().await;
-        while bob.get(&first).await["rests_until"] != from {
+        let rests = loop {
+            let seen = bob.get(&first).await;
+            // What it has done can be shared a moment later
+            if seen["rests_until"] == from && seen["report"]["progress"]["done"] == 1 {
+                break seen;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let rests = bob.get(&first).await;
+        };
         assert_eq!((&rests["state"], &rests["matches"]), (&json!("searching"), &json!(1)));
-        assert_eq!((&rests["report"]["progress"]["done"], &rests["frozen_hours"]), (&json!(1), &hours));
+        assert_eq!(rests["frozen_hours"], hours);
         assert_eq!(rests["report"]["results"][1]["result"], "partial", "never no match");
         // It does not keep others from running, and can be stopped
         let second = bob.begin().await;

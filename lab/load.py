@@ -268,6 +268,7 @@ def main():
     parser.add_argument("--streams", type=int, default=200)
     parser.add_argument("--history", type=int, default=0)
     parser.add_argument("--frozen-ms", type=int, default=0, help="how long a search of frozen data takes")
+    parser.add_argument("--made", type=pathlib.Path, metavar="FOLDER", help="keep the history here, to start from it the next time")
     parser.add_argument("--only-start", type=int, metavar="SECONDS", help="stop this long after starting the searches")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--keep", action="store_true", help="keep the folder")
@@ -304,8 +305,11 @@ def run(options, cluster, server, folder, stop):
     global phase
     people = [Person(n, f"analyst{n}") for n in range(options.analysts)]
     people += [Person(40 + n, f"script{n}", key=True) for n in range(options.scripts)]
+    if options.made and options.made.exists():
+        shutil.copytree(options.made, folder)
+        set_expiry(folder, 365)
     server.start()
-    if options.history:
+    if options.history and not (options.made and options.made.exists()):
         people[0].sign_in()
         templates = []
         for target in (".ds-logs-source000*,.ds-logs-source001*", ".ds-logs-*"):
@@ -319,6 +323,8 @@ def run(options, cluster, server, folder, stop):
         say("made %d results files, %d MB" % size(folder))
         server.start()  # reads them all
         server.kill()
+        if options.made:
+            shutil.copytree(folder, options.made)
         set_expiry(folder, 365)
         server.start()
 

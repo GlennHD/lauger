@@ -405,7 +405,7 @@ impl Import {
 
     fn indicator(&mut self, at: &str, object: &Value, mut context: About, now: Time) {
         let text = |key: &str| object[key].as_str().unwrap_or_default();
-        let time = |key: &str| object[key].as_str().map(|time| Time::parse(time));
+        let time = |key: &str| object[key].as_str().map(Time::parse);
         context.comment.extend(["name", "description"].map(|key| text(key).to_string()));
         match time("valid_until") {
             Some(Ok(until)) if until <= now => context.marks.push(format!("expired {}", until.format("%Y-%m-%d"))),
