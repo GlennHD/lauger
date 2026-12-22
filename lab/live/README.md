@@ -1,0 +1,111 @@
+# Fresh events for a lab
+
+`live.py` keeps sending made-up log events to a lab Elasticsearch, so that testers have new data to
+search with lauger. It plants known IOCs in them at fixed times. This is the only thing in `lab/` that
+writes to an Elasticsearch on another computer, so never point it at one with real logs.
+
+It is a small Python program without other packages, and runs as a service, such as on the
+[Google Cloud VM](../../deploy/gcp.md) that lauger runs on.
+
+## What it creates
+
+Five data streams, each with one index template, `lauger-live-<source>`. It creates no ILM policy, no
+roles and no users, and it doesn't touch other data. It needs Elasticsearch 8.14 or later.
+
+| Data stream | Share of events | How it stores IPs, domains and hashes |
+|---|---|---|
+| `logs-firewall.live-default` | 40% | ECS: `source.ip`, `destination.ip` |
+| `logs-dns.live-default` | 25% | ECS: `source.ip`, `dns.question.name`, `dns.resolved_ip` |
+| `logs-proxy.live-default` | 15% | Other names, not stored as IPs: `client_ip`, `dst_ip`, `url_domain`, and `message` |
+| `logs-endpoint.live-default` | 10% | ECS: `file.hash.md5`, `.sha1` and `.sha256` |
+| `logs-windows.live-default` | 10% | One flattened field, `event_data` |
+
+**Elasticsearch deletes the events itself**, with the retention in the templates (a data stream lifecycle of
+30 days). It starts a new index about once a week and deletes whole indices, so events stay for up to 37 days.
+All of them stay on hot nodes.
+
+## What it costs
+
+At 60 events a minute, which is the default:
+
+| | |
+|---|---|
+| Events | 86,400 a day |
+| Sent by the VM | about 9 MB a day, 270 MB a month. Google's free tier has 1 GB a month, which lauger shares |
+| Disk in Elasticsearch | 10 to 20 MB a day for each copy. With one replica, up to 1.5 GB in all once old events expire |
+| Memory on the VM | about 20 MB. systemd stops it at 64 MB |
+
+It stops for the day after sending 10 MB, also if it was restarted, so it can't use more than
+310 MB a month. These were measured on Elasticsearch 9.5.5 in Docker, not on Elastic Cloud.
+
+## Set it up
+
+1. **Prepare Elasticsearch.** Run `python3 live.py console`, paste what it prints in Kibana under **Dev Tools**, select
+   all of it and run it. It makes the templates and the data streams. This needs the cluster privilege
+   `manage_index_templates`, and `create_index` on `logs-*.live-default`.
+2. **Make its API key**, also in Dev Tools. This needs `manage_own_api_key`, and a key never has more access than
+   whoever makes it:
+
+   ```
+   POST _security/api_key
+   {
+     "name": "lauger-live",
+     "role_descriptors": {
+       "add_events": {
+         "indices": [
+           {
+             "names": ["logs-firewall.live-default", "logs-dns.live-default", "logs-endpoint.live-default", "logs-proxy.live-default", "logs-windows.live-default"],
+             "privileges": ["create_doc"]
+           }
+         ]
+       }
+     }
+   }
+   ```
+
+   Copy the `encoded` value. This key can only add events to these data streams. It can't read, change or delete any.
+3. **Install it.** Send `live.py`, `lauger-live.service` and `setup.sh` to the VM, and run this in their folder. It asks for
+   the key, and uses the address of Elasticsearch that lauger has there:
+
+   ```
+   sudo ./setup.sh
+   ```
+
+It ends with "It works", or with what went wrong.
+
+## What to search for
+
+`python3 live.py iocs` prints this list to paste in lauger, with `logs-*.live-default` as the data to search:
+
+| IOC | Planted | In |
+|---|---|---|
+| `203.0.113.50` | every hour at :07 | firewall, proxy, windows |
+| `c2.live-beacon.example` | every hour at :23 | dns, proxy, windows |
+| `2001:db8:bad::50` | every day at 14:12 | firewall, windows |
+| a file: `a2955ada2677ea4d9b6c7dd61be85ed147d62ccd9ad50d27a9982424d43507ed` (SHA-256), `f76fe36cb8e4589e42fe0c63783415166e0e97d6` (SHA-1), `5b0cc3152a8fe2f59ed710d4765aeb3c` (MD5) | every day at 09:41 | endpoint, and windows with only the SHA-256 |
+| `203.0.113.52` | every day at 18:05 | the raw message of proxy, so it is only found with **Also search raw message text** |
+| `203.0.113.51` | every Monday at 03:30 | firewall |
+| `203.0.113.59`, `live-never.example` | never | nowhere |
+
+Times are UTC, and each source gets one event. Nothing is planted while the service is stopped, so the log says what
+really arrived: `journalctl -u lauger-live -o cat | grep planted`. All addresses and names are reserved for
+documentation and tests, so none of them belong to anyone.
+
+## Change or stop it
+
+- **Another rate:** change `EVENTS_PER_MINUTE` in `/etc/lauger-live/settings`, then `sudo systemctl restart lauger-live`. A higher
+  rate also needs a higher `MAX_MB_PER_DAY`: twice the events need about 15 MB a day, and up to twice the disk.
+- **Pause:** `sudo systemctl stop lauger-live`, and `start` to go on. After a restart of the VM it runs again.
+- **Stop it from Kibana:** delete the API key `lauger-live` under **Stack Management > API keys**. The service then ends by itself.
+- **See what it does:** `journalctl -u lauger-live -n 20`
+
+To remove everything, run `sudo ./setup.sh --remove` on the VM first, and then this in Dev Tools. It deletes the events for good:
+
+```
+DELETE _data_stream/logs-firewall.live-default,logs-dns.live-default,logs-endpoint.live-default,logs-proxy.live-default,logs-windows.live-default
+
+DELETE _index_template/lauger-live-*
+
+DELETE _security/api_key
+{ "name": "lauger-live", "owner": true }
+```

@@ -109,3 +109,4 @@ lauger needs no user or key of its own.
 - **Upgrade, or change the address of Elasticsearch:** run step 2.3 again with the new file or address. Searches are kept.
 - **Look at the log:** `journalctl -u lauger -n 50`. See also [When something breaks](../docs/server.md#when-something-breaks).
 - **Back up:** see [Back up and restore](../docs/server.md#back-up-and-restore). Nothing is copied off this VM by itself.
+- **New events to search:** [`lab/live/`](../lab/live/README.md) keeps adding made-up ones to the lab, from this same VM.
