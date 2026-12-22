@@ -77,7 +77,7 @@ def start(*args, url=lab.URL):
 
 def lauger(*args, **more):
     process = start(*args, **more)
-    text = process.communicate(timeout=500)[0]
+    text = process.communicate(timeout=1800)[0]
     return process.returncode, text
 
 
