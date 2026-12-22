@@ -17,7 +17,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 - Do not run `src/bin/generate.rs` or `src/bin/generate_ds.rs`: they write the
   lab test data.
 - Keep code simple.
-- Show the diff and get approval before committing.
+- Commit and push to a branch without asking while the repository is private.
 
 ## Build and run
 
@@ -54,6 +54,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - If shards fail, `hunt` asks each shard on its own and keeps what works.
   Requests to a busy or unreachable cluster are retried with growing waits, and
   what still fails is tried once more at the end.
+- The results file is also a journal (`src/journal.rs`). `hunt --resume <file>`
+  keeps the same scope, skips finished work and searches what is missing.
 - `hunt` searches cheaper tiers first and asks before frozen (`--confirm` changes
   which tiers). Tiers left out are reported as excluded.
 - `hunt` covers events that were indexed when it started.

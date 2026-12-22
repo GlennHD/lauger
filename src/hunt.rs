@@ -8,6 +8,7 @@
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
 use crate::ioc::{self, Ioc, Kind};
+use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::plan::{self, Row};
 use crate::search::{self, ShardsFailed, Slice, halve, is_timeout, millis};
 use crate::{Elastic, HttpError};
@@ -15,10 +16,10 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -31,9 +32,12 @@ const MAX_RENAMES: u32 = 3;
 const GAPS_SHOWN: usize = 20;
 
 pub struct Options {
-    pub target: String,
-    pub iocs: PathBuf,
-    pub days: i64,
+    /// The results file of a hunt to carry on with. Otherwise, the next three
+    /// are needed.
+    pub resume: Option<PathBuf>,
+    pub target: Option<String>,
+    pub iocs: Option<PathBuf>,
+    pub days: Option<i64>,
     pub out: Option<PathBuf>,
     pub parallel: usize,
     /// Seconds before a search is cut in half
@@ -77,6 +81,8 @@ struct Piece {
     shards: usize,
     shard: Option<usize>,
     slice: Slice,
+    /// Which group of IOCs this is
+    batch_number: usize,
     /// Each IOC's position in the list, and its query for this index
     batch: Arc<Vec<(usize, Value)>>,
 }
@@ -90,14 +96,6 @@ struct Gap {
     slice: Slice,
     why: Why,
     detail: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct Found {
-    count: u64,
-    first: i64,
-    last: i64,
-    saved: u64,
 }
 
 /// What one search slice returned for one IOC
@@ -120,6 +118,9 @@ struct Results<W> {
     /// Work that failed, to try again at the end
     failed_rows: Vec<Row>,
     failed_pieces: Vec<Piece>,
+    /// Events saved from searches that timed out. They are written last, so
+    /// that a resumed hunt drops them and finds them again.
+    late_events: String,
     out: W,
     done: usize,
 }
@@ -129,6 +130,8 @@ struct Hunt<'a, W> {
     target: &'a str,
     iocs: &'a [Ioc],
     search_message: bool,
+    /// Work an earlier run finished in indices it did not
+    earlier: HashMap<(String, usize), Searched>,
     timeout: u64,
     parallel: usize,
     total: usize,
@@ -154,41 +157,61 @@ impl Verdict {
 }
 
 pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
-    let text = std::fs::read_to_string(&options.iocs)
-        .with_context(|| format!("could not read {}", options.iocs.display()))?;
-    let iocs = ioc::parse_list(&text)?;
-
-    let end = Utc::now();
-    let start = end - TimeDelta::days(options.days);
+    let (scope, journal) = match &options.resume {
+        Some(path) => journal::read(BufReader::new(open(path)?))
+            .with_context(|| format!("could not resume from {}", path.display()))?,
+        None => new_hunt(options)?,
+    };
+    let Scope { target, start, end, iocs, .. } = &scope;
     let limits = plan::Limits { parallel: options.parallel, timeout: options.timeout };
-    let plan = plan::fetch(elastic, &options.target, start, end, &limits).await?;
+    let plan = plan::fetch(elastic, target, *start, *end, &limits).await?;
     println!(
         "Hunt for {} IOCs in {}, {} to {}\n",
         iocs.len(),
-        options.target,
-        plan::show(start),
-        plan::show(end)
+        target,
+        plan::show(*start),
+        plan::show(*end)
     );
     plan::print_totals(&plan);
-    print_data_start(&plan.rows, start);
+    print_data_start(&plan.rows, *start);
     // Cheap tiers first, so the hunter has results before the slow part starts
+    let total = plan.rows.len();
+    let planned: Vec<String> = plan.rows.iter().map(|row| row.name.clone()).collect();
     let mut rows = plan.rows;
+    rows.retain(|row| !journal.done.contains_key(original_name(&row.name)));
+    let done = total - rows.len();
+    if options.resume.is_some() {
+        println!("\nResuming: {done} of {total} indices are already done.");
+    }
     rows.sort_by_key(Row::cost);
     let (heavy, light): (Vec<Row>, Vec<Row>) =
         rows.into_iter().partition(|row| options.confirm.iter().any(|tier| row.is_on(tier)));
     let search_heavy = confirm_tiers(&heavy, options)?;
 
-    let path = options.out.clone().unwrap_or_else(|| {
+    let path = options.resume.clone().or(options.out.clone()).unwrap_or_else(|| {
         PathBuf::from(format!("lauger-hunt-{}.ndjson", end.format("%Y%m%dT%H%M%SZ")))
     });
-    // create_new refuses to overwrite the results of an earlier hunt
-    let file = File::create_new(&path)
-        .with_context(|| format!("could not create {}", path.display()))?;
+    let mut file = match &options.resume {
+        Some(path) => {
+            let mut file = open(path)?;
+            // Cut off unfinished work and the old report
+            file.set_len(journal.length)?;
+            file.seek(SeekFrom::End(0))?;
+            file
+        }
+        // create_new refuses to overwrite the results of an earlier hunt
+        None => File::create_new(&path).with_context(|| format!("could not create {}", path.display()))?,
+    };
+    if options.resume.is_none() {
+        writeln!(file, "{}", scope.record())?;
+    }
 
     // If the hunter excluded tiers, leave them alone in every later search too
-    let mut check_undated: BTreeSet<String> = light.iter().map(|row| row.name.clone()).collect();
-    if search_heavy {
-        check_undated.extend(heavy.iter().map(|row| row.name.clone()));
+    let mut check_undated: BTreeSet<String> = planned.into_iter().collect();
+    if !search_heavy {
+        for row in &heavy {
+            check_undated.remove(&row.name);
+        }
     }
     check_undated.extend(
         plan.empty
@@ -197,24 +220,28 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
             .map(|index| index.name.clone()),
     );
 
-    let mut hunt = Hunt::new(elastic, options, &iocs, file);
-    hunt.total = light.len() + if search_heavy { heavy.len() } else { 0 };
+    let mut hunt = Hunt::new(elastic, options, &scope, journal, file);
+    hunt.results.get_mut().expect("a search panicked").done = done;
+    hunt.total = done + light.len() + if search_heavy { heavy.len() } else { 0 };
     hunt.search_all(light).await?;
     if search_heavy && !heavy.is_empty() {
         println!("\nRESULTS SO FAR, before searching {}:", options.confirm.join("/"));
-        print(&iocs, &hunt.results.lock().expect("a search panicked"), false);
+        print(iocs, &hunt.results.lock().expect("a search panicked"), false);
         hunt.search_all(heavy).await?;
     } else {
         hunt.exclude(&heavy);
     }
     let (results, undated) = hunt.finish(&check_undated).await?;
 
-    print(&iocs, &results, true);
-    if !options.search_message {
+    print(iocs, &results, true);
+    if !scope.search_message {
         println!("\nRaw message text was not searched. Add --search-message to include it (very heavy).");
     }
     let undated_ok = print_undated(&undated);
     println!("\nResults, matching events and gaps are saved in {}", path.display());
+    if !results.gaps.is_empty() {
+        println!("To search only what is missing: lauger hunt --resume \"{}\"", path.display());
+    }
     ensure!(
         results.gaps.is_empty(),
         "{} parts of the data in scope were not searched",
@@ -226,6 +253,27 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     );
     ensure!(undated_ok, "events without an @timestamp were not checked");
     Ok(())
+}
+
+fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
+    let path = options.iocs.as_ref().context("no IOC list given")?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let end = Utc::now();
+    let scope = Scope {
+        target: options.target.clone().context("no target given")?,
+        start: end - TimeDelta::days(options.days.context("no time range given")?),
+        end,
+        iocs: ioc::parse_list(&text)?,
+        search_message: options.search_message,
+    };
+    let journal = Journal { found: vec![Found::default(); scope.iocs.len()], ..Default::default() };
+    Ok((scope, journal))
+}
+
+fn open(path: &Path) -> Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true).open(path).with_context(|| format!("could not open {}", path.display()))
 }
 
 /// Retention may have deleted the start of the range. Say so, because a hunt
@@ -268,23 +316,33 @@ fn confirm_tiers(heavy: &[Row], options: &Options) -> Result<bool> {
 }
 
 impl<'a, W: Write> Hunt<'a, W> {
-    fn new(elastic: &'a Elastic, options: &'a Options, iocs: &'a [Ioc], out: W) -> Self {
-        let found = vec![Found::default(); iocs.len()];
+    fn new(elastic: &'a Elastic, options: &Options, scope: &'a Scope, journal: Journal, out: W) -> Self {
+        let Journal { done, searched: earlier, found, .. } = journal;
+        let mut searched = BTreeSet::new();
+        let mut unmapped = Vec::new();
+        for (index, absent) in done {
+            searched.extend(scope.iocs.iter().map(|ioc| ioc.kind).filter(|kind| !absent.contains(kind)));
+            if !absent.is_empty() {
+                unmapped.push((index, absent));
+            }
+        }
         let results = Mutex::new(Results {
             found,
             gaps: Vec::new(),
-            searched: BTreeSet::new(),
-            unmapped: Vec::new(),
+            searched,
+            unmapped,
             failed_rows: Vec::new(),
             failed_pieces: Vec::new(),
+            late_events: String::new(),
             out,
             done: 0,
         });
         Self {
             elastic,
-            target: &options.target,
-            iocs,
-            search_message: options.search_message,
+            target: &scope.target,
+            iocs: &scope.iocs,
+            search_message: scope.search_message,
+            earlier,
             timeout: options.timeout,
             parallel: options.parallel,
             total: 0,
@@ -339,6 +397,7 @@ impl<'a, W: Write> Hunt<'a, W> {
         self.retry_failed().await?;
         let undated = self.count_undated(check_undated).await;
         let mut results = self.results.into_inner().expect("a search panicked");
+        write!(results.out, "{}", results.late_events)?;
         for gap in &results.gaps {
             let record = json!({
                 "type": "not_searched", "index": gap.index, "reason": gap.why.name(), "detail": gap.detail,
@@ -388,6 +447,7 @@ impl<'a, W: Write> Hunt<'a, W> {
         }
         let mut fields = BTreeMap::new();
         let mut absent = Vec::new();
+        let mut finished = true;
         for kind in self.kinds() {
             let (usable, problem) = match &caps {
                 Ok(caps) => usable_fields(caps, kind, self.search_message),
@@ -395,6 +455,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             };
             if let Some((why, detail)) = problem {
                 self.add_gap(&index, vec![kind], whole, why, detail);
+                finished = false;
             } else if usable.is_empty() {
                 absent.push(kind);
             }
@@ -407,30 +468,46 @@ impl<'a, W: Write> Hunt<'a, W> {
             let mut results = self.results.lock().expect("a search panicked");
             results.searched.extend(fields.keys());
             if !absent.is_empty() {
-                results.unmapped.push((index.clone(), absent));
+                results.unmapped.push((index.clone(), absent.clone()));
             }
         }
 
-        // Pair each IOC's position in the list with its query for this index
-        let queries: Vec<(usize, Value)> = self
-            .iocs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, ioc)| fields.get(&ioc.kind).map(|fields| (i, ioc.query(fields))))
-            .collect();
-        let pieces = queries
-            .chunks(BATCH)
-            .map(|batch| Piece {
+        let original = original_name(&index);
+        let mut pieces = Vec::new();
+        for (number, iocs) in self.iocs.chunks(BATCH).enumerate() {
+            let earlier = self.earlier.get(&(original.to_string(), number));
+            // Pair each IOC's position in the list with its query for this index.
+            // Fields added since an earlier run only hold events newer than the hunt.
+            let batch: Vec<(usize, Value)> = iocs
+                .iter()
+                .enumerate()
+                .filter(|(_, ioc)| earlier.is_none_or(|earlier| earlier.kinds.contains(&ioc.kind)))
+                .filter_map(|(i, ioc)| {
+                    fields.get(&ioc.kind).map(|fields| (number * BATCH + i, ioc.query(fields)))
+                })
+                .collect();
+            if batch.is_empty() {
+                continue;
+            }
+            let batch = Arc::new(batch);
+            let parts = earlier.map_or(vec![(whole, None)], |earlier| earlier.remaining(whole, row.shards));
+            pieces.extend(parts.into_iter().map(|(slice, shard)| Piece {
                 index: index.clone(),
                 shards: row.shards,
-                shard: None,
-                slice: whole,
-                batch: Arc::new(batch.to_vec()),
-            })
-            .collect();
-        self.search_pieces(pieces, last_try).await?;
+                shard,
+                slice,
+                batch_number: number,
+                batch: batch.clone(),
+            }));
+        }
+        finished &= self.search_pieces(pieces, last_try).await?;
 
         let mut results = self.results.lock().expect("a search panicked");
+        if finished {
+            let absent: Vec<_> = absent.iter().map(|kind| kind.name()).collect();
+            let record = json!({ "type": "index_done", "index": original, "unmapped": absent });
+            writeln!(results.out, "{record}").context("could not save results")?;
+        }
         results.done += 1;
         eprintln!("[{}/{}] {index}", results.done, self.total);
         Ok(())
@@ -438,13 +515,15 @@ impl<'a, W: Write> Hunt<'a, W> {
 
     /// Work through pieces, cutting up the ones that fail. On the last try, what
     /// still fails is a gap. Before that, it is put aside for the last try.
-    async fn search_pieces(&self, pieces: Vec<Piece>, last_try: bool) -> Result<()> {
+    /// Returns true if everything was searched.
+    async fn search_pieces(&self, pieces: Vec<Piece>, last_try: bool) -> Result<bool> {
+        let mut finished = true;
         let mut renames = 0;
         let mut queue: Vec<(Piece, u32)> = pieces.into_iter().map(|piece| (piece, 0)).collect();
         while let Some((mut piece, tries)) = queue.pop() {
             let error = match self.search_piece(&piece).await {
                 Ok(matches) => {
-                    self.save(matches)?;
+                    self.save(&piece, matches, true)?;
                     continue;
                 }
                 Err(error) => error,
@@ -476,6 +555,7 @@ impl<'a, W: Write> Hunt<'a, W> {
                 piece.index = name;
                 queue.push((piece, 0));
             } else if last_try {
+                finished = false;
                 if is_timeout(&error) {
                     self.salvage(&piece).await?;
                 }
@@ -487,10 +567,11 @@ impl<'a, W: Write> Hunt<'a, W> {
                 };
                 self.add_gap(index, kinds, *slice, Why::from(&error), detail);
             } else {
+                finished = false;
                 self.results.lock().expect("a search panicked").failed_pieces.push(piece);
             }
         }
-        Ok(())
+        Ok(finished)
     }
 
     /// Search one piece. All of it succeeds, or none of it counts.
@@ -577,30 +658,47 @@ impl<'a, W: Write> Hunt<'a, W> {
             };
             matches.push(Match { ioc: *i, count, first, last, events });
         }
-        self.save(matches)
+        self.save(piece, matches, false)
     }
 
-    fn save(&self, matches: Vec<Match>) -> Result<()> {
+    /// Add a piece's matches to the results. If the piece is finished, its
+    /// events and the record that says so are written in one go.
+    fn save(&self, piece: &Piece, matches: Vec<Match>, finished: bool) -> Result<()> {
         let mut results = self.results.lock().expect("a search panicked");
-        let Results { found, out, .. } = &mut *results;
+        let mut events = String::new();
+        let mut summary = Vec::new();
         for new in matches {
             let ioc = &self.iocs[new.ioc];
-            let found = &mut found[new.ioc];
-            found.first = if found.count == 0 { new.first } else { found.first.min(new.first) };
-            found.last = found.last.max(new.last);
-            found.count += new.count;
+            let found = &mut results.found[new.ioc];
             // Another search may have saved events since this one started
             let room = MAX_SAVED.saturating_sub(found.saved) as usize;
+            let mut saved = 0;
             for hit in new.events.iter().take(room) {
                 let record = json!({
                     "type": "event", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
                     "index": hit["_index"], "id": hit["_id"], "event": hit["_source"]
                 });
-                writeln!(out, "{record}").context("could not save results")?;
-                found.saved += 1;
+                events.push_str(&format!("{record}\n"));
+                saved += 1;
             }
+            found.add(&Found { count: new.count, first: new.first, last: new.last, saved });
+            summary.push(json!({
+                "ioc": new.ioc, "events": new.count, "events_saved": saved,
+                "first_match": iso(new.first), "last_match": iso(new.last)
+            }));
         }
-        Ok(())
+        if !finished {
+            results.late_events.push_str(&events);
+            return Ok(());
+        }
+        let kinds: BTreeSet<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
+        let record = json!({
+            "type": "searched", "index": original_name(&piece.index), "batch": piece.batch_number,
+            "ioc_types": kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(), "shard": piece.shard,
+            "from": iso(piece.slice.from), "to": iso(piece.slice.to), "matches": summary
+        });
+        events.push_str(&format!("{record}\n"));
+        results.out.write_all(events.as_bytes()).context("could not save results")
     }
 
     fn add_gap(&self, index: &str, kinds: Vec<Kind>, slice: Slice, why: Why, detail: String) {
@@ -768,11 +866,6 @@ fn show(millis: i64) -> String {
     DateTime::from_timestamp_millis(millis).map_or("?".into(), plan::show)
 }
 
-/// For the results file
-fn iso(millis: i64) -> String {
-    DateTime::from_timestamp_millis(millis).map_or("?".into(), |time| time.to_rfc3339())
-}
-
 /// Was everything in scope searched for this IOC?
 fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
     results.searched.contains(&ioc.kind)
@@ -907,7 +1000,8 @@ mod tests {
     async fn hunt(elastic: &Elastic, list: &str) -> (Vec<Verdict>, Results<Vec<u8>>, Result<u64>) {
         let iocs = ioc::parse_list(list).unwrap();
         let options = options();
-        let hunt = Hunt::new(elastic, &options, &iocs, Vec::new());
+        let scope = scope(&iocs);
+        let hunt = Hunt::new(elastic, &options, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
         let (results, undated) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         let verdicts =
@@ -915,11 +1009,26 @@ mod tests {
         (verdicts, results, undated)
     }
 
+    fn scope(iocs: &[Ioc]) -> Scope {
+        Scope {
+            target: "logs".into(),
+            start: DateTime::from_timestamp_millis(0).unwrap(),
+            end: DateTime::from_timestamp_millis(4 * HOUR).unwrap(),
+            iocs: iocs.to_vec(),
+            search_message: false,
+        }
+    }
+
+    fn journal(scope: &Scope) -> Journal {
+        Journal { found: vec![Found::default(); scope.iocs.len()], ..Default::default() }
+    }
+
     fn options() -> Options {
         Options {
-            target: "logs".into(),
-            iocs: PathBuf::new(),
-            days: 1,
+            resume: None,
+            target: None,
+            iocs: None,
+            days: None,
             out: None,
             parallel: 2,
             timeout: 60,
@@ -947,7 +1056,7 @@ mod tests {
         let (verdicts, results, undated) = hunt(&elastic, TWO_IPS).await;
         assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
         assert_eq!(results.found[0], Found { count: 1, first: HOUR, last: HOUR, saved: 1 });
-        assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 3); // one event, two results
+        assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 5); // event, searched, index done, two results
         assert_eq!(undated.unwrap(), 0);
     }
 
@@ -1018,7 +1127,8 @@ mod tests {
     async fn hunt_three_shards(elastic: &Elastic) -> (Vec<Ioc>, Results<Vec<u8>>) {
         let iocs = ioc::parse_list(TWO_IPS).unwrap();
         let options = options();
-        let hunt = Hunt::new(elastic, &options, &iocs, Vec::new());
+        let scope = scope(&iocs);
+        let hunt = Hunt::new(elastic, &options, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![Row { shards: 3, ..row("day") }]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::new()).await.unwrap();
         (iocs, results)
@@ -1093,6 +1203,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resumed_hunt_searches_only_what_is_missing() {
+        // The first run can't read shard 2. The second run can, and it sees the
+        // index under its frozen name.
+        let first = fake(|path, body| {
+            if path.contains("_field_caps") {
+                return (200, ip_caps());
+            }
+            let mut reply = search_reply(body, if shard(path) == Some("1") { HOUR } else { -1 });
+            if matches!(shard(path), None | Some("2")) {
+                reply["_shards"] = json!({ "total": 3, "successful": 2, "failed": 1 });
+            }
+            (200, reply)
+        })
+        .await;
+        let (_, results) = hunt_three_shards(&first).await;
+        let mut file = format!("{}\n", scope(&ioc::parse_list(TWO_IPS).unwrap()).record()).into_bytes();
+        file.extend(&results.out);
+        let (scope, journal) = journal::read(file.as_slice()).unwrap();
+        file.truncate(journal.length as usize);
+
+        let second = fake(|path, body| {
+            let field_caps = path.contains("_field_caps");
+            assert!(field_caps || shard(path) == Some("2"), "{path} was already searched");
+            (200, if field_caps { ip_caps() } else { search_reply(body, 2 * HOUR) })
+        })
+        .await;
+        let options = options();
+        let hunt = Hunt::new(&second, &options, &scope, journal, file);
+        hunt.search_all(vec![Row { shards: 3, ..row("partial-day") }]).await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::new()).await.unwrap();
+        assert!(results.gaps.is_empty());
+        assert_eq!(results.found[0], Found { count: 2, first: HOUR, last: 2 * HOUR, saved: 2 });
+        let (_, journal) = journal::read(results.out.as_slice()).unwrap();
+        assert!(journal.done.contains_key("day"));
+        assert_eq!(String::from_utf8(results.out).unwrap().matches("\"type\":\"event\"").count(), 2);
+    }
+
+    #[tokio::test]
     async fn renamed_indices_are_followed() {
         let elastic = fake(|path, body| {
             if path.starts_with("/day/") {
@@ -1152,7 +1300,8 @@ mod tests {
         .await;
         let iocs = ioc::parse_list("bad.example").unwrap();
         let options = options();
-        let hunt = Hunt::new(&elastic, &options, &iocs, Vec::new());
+        let scope = scope(&iocs);
+        let hunt = Hunt::new(&elastic, &options, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::NoMatch);
@@ -1197,7 +1346,8 @@ mod tests {
         .await;
         let iocs = ioc::parse_list(TWO_IPS).unwrap();
         let options = options();
-        let hunt = Hunt::new(&elastic, &options, &iocs, Vec::new());
+        let scope = scope(&iocs);
+        let hunt = Hunt::new(&elastic, &options, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
         hunt.exclude(&[row("partial-day")]);
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();

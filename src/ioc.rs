@@ -33,6 +33,12 @@ impl Kind {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Kind::Ip, Kind::Cidr, Kind::Domain, Kind::Md5, Kind::Sha1, Kind::Sha256]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+
     /// What to call this kind's fields in a report.
     pub fn label(self) -> &'static str {
         match self {

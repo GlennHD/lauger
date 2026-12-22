@@ -1,0 +1,263 @@
+//! The results file doubles as a journal, so a stopped hunt can carry on.
+//!
+//! It starts with a "hunt" record holding what was asked for. Each finished
+//! piece adds its events and then a "searched" record, written together. Each
+//! index that needs nothing more adds an "index_done" record. A resumed hunt
+//! trusts everything up to the last of these records and cuts off the rest.
+
+use crate::ioc::{Ioc, Kind};
+use crate::search::Slice;
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::BufRead;
+
+const VERSION: u64 = 1;
+
+/// What the hunter asked for. Resuming never changes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scope {
+    pub target: String,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub iocs: Vec<Ioc>,
+    pub search_message: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Found {
+    pub count: u64,
+    pub first: i64,
+    pub last: i64,
+    pub saved: u64,
+}
+
+impl Found {
+    pub fn add(&mut self, new: &Found) {
+        self.first = if self.count == 0 { new.first } else { self.first.min(new.first) };
+        self.last = self.last.max(new.last);
+        self.count += new.count;
+        self.saved += new.saved;
+    }
+}
+
+/// The parts of one index already searched for one batch of IOCs
+#[derive(Debug, Default)]
+pub struct Searched {
+    pub kinds: BTreeSet<Kind>,
+    /// Slices of time, for one shard or for all of them
+    pub parts: Vec<(Slice, Option<usize>)>,
+}
+
+/// What an earlier run finished
+#[derive(Debug, Default)]
+pub struct Journal {
+    /// Finished indices by original name, with the kinds of IOC unmapped there
+    pub done: BTreeMap<String, Vec<Kind>>,
+    /// Unfinished work, by original index name and batch number
+    pub searched: HashMap<(String, usize), Searched>,
+    pub found: Vec<Found>,
+    /// Bytes of the file to keep
+    pub length: u64,
+}
+
+impl Scope {
+    pub fn record(&self) -> Value {
+        json!({
+            "type": "hunt", "version": VERSION, "target": self.target,
+            "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
+            "search_message": self.search_message,
+            "iocs": self.iocs.iter().map(|ioc| [ioc.kind.name(), &ioc.value]).collect::<Vec<_>>()
+        })
+    }
+
+    fn read(record: &Value) -> Result<Self> {
+        ensure!(record["type"] == "hunt", "this is not a lauger results file that can be resumed");
+        ensure!(record["version"] == json!(VERSION), "this file is from another version of lauger");
+        let iocs = record["iocs"].as_array().context("no IOCs in the file")?.iter().map(|ioc| {
+            let value = ioc[1].as_str().context("an IOC has no value")?.to_string();
+            Ok(Ioc { kind: kind(&ioc[0])?, value })
+        });
+        let date = |field: &str| {
+            DateTime::from_timestamp_millis(millis(&record[field])?).context("date out of range")
+        };
+        Ok(Self {
+            target: record["target"].as_str().context("no target in the file")?.to_string(),
+            start: date("start")?,
+            end: date("end")?,
+            iocs: iocs.collect::<Result<_>>()?,
+            search_message: record["search_message"].as_bool().context("a setting is missing")?,
+        })
+    }
+}
+
+/// Read the file of an earlier hunt.
+pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
+    let mut line = Vec::new();
+    let mut position = file.read_until(b'\n', &mut line)? as u64;
+    let header = serde_json::from_slice(&line).context("the file has no complete first line")?;
+    let scope = Scope::read(&header)?;
+    let mut journal = Journal {
+        found: vec![Found::default(); scope.iocs.len()],
+        length: position,
+        ..Default::default()
+    };
+
+    let mut broken = None;
+    loop {
+        line.clear();
+        let read = file.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok((scope, journal));
+        }
+        // A crash can cut the last line short, but never an earlier one
+        if let Some(position) = broken {
+            bail!("the file is damaged at byte {position}");
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            broken = Some(position);
+            continue;
+        };
+        position += read as u64;
+        if journal.add(&record).with_context(|| format!("bad record before byte {position}"))? {
+            journal.length = position;
+        }
+    }
+}
+
+impl Journal {
+    /// Returns true if everything up to this record can be trusted.
+    fn add(&mut self, record: &Value) -> Result<bool> {
+        let index = || Ok::<_, anyhow::Error>(record["index"].as_str().context("no index")?.to_string());
+        match record["type"].as_str() {
+            Some("searched") => {
+                let batch = record["batch"].as_u64().context("no batch")? as usize;
+                let searched = self.searched.entry((index()?, batch)).or_default();
+                searched.kinds.extend(kinds(&record["ioc_types"])?);
+                let slice = Slice { from: millis(&record["from"])?, to: millis(&record["to"])? };
+                searched.parts.push((slice, record["shard"].as_u64().map(|shard| shard as usize)));
+                for new in record["matches"].as_array().context("no matches")? {
+                    let number = |field: &str| new[field].as_u64().context("a number is missing");
+                    let found = self.found.get_mut(number("ioc")? as usize).context("unknown IOC")?;
+                    found.add(&Found {
+                        count: number("events")?,
+                        first: millis(&new["first_match"])?,
+                        last: millis(&new["last_match"])?,
+                        saved: number("events_saved")?,
+                    });
+                }
+                Ok(true)
+            }
+            Some("index_done") => {
+                self.done.insert(index()?, kinds(&record["unmapped"])?);
+                Ok(true)
+            }
+            // Events count once their "searched" record follows. The report at
+            // the end of a finished hunt is written again after resuming.
+            _ => Ok(false),
+        }
+    }
+}
+
+impl Searched {
+    /// What is left of an index with this many shards.
+    pub fn remaining(&self, whole: Slice, shards: usize) -> Vec<(Slice, Option<usize>)> {
+        // Between two neighbouring edges, every part covers all or nothing
+        let mut edges = BTreeSet::from([whole.from, whole.to]);
+        for (slice, _) in &self.parts {
+            edges.extend([slice.from, slice.to].into_iter().filter(|t| (whole.from..whole.to).contains(t)));
+        }
+        let edges: Vec<i64> = edges.into_iter().collect();
+        let mut left: Vec<(Slice, Option<usize>)> = Vec::new();
+        for pair in edges.windows(2) {
+            let slice = Slice { from: pair[0], to: pair[1] };
+            let covering: Vec<Option<usize>> = self
+                .parts
+                .iter()
+                .filter(|(part, _)| part.from <= slice.from && slice.to <= part.to)
+                .map(|(_, shard)| *shard)
+                .collect();
+            if covering.is_empty() {
+                left.push((slice, None));
+            } else if !covering.contains(&None) {
+                left.extend((0..shards).map(Some).filter(|n| !covering.contains(n)).map(|n| (slice, n)));
+            }
+        }
+        left
+    }
+}
+
+pub fn iso(millis: i64) -> String {
+    DateTime::from_timestamp_millis(millis).map_or("?".into(), |time| time.to_rfc3339())
+}
+
+fn millis(value: &Value) -> Result<i64> {
+    let text = value.as_str().context("a time is missing")?;
+    Ok(DateTime::parse_from_rfc3339(text)?.timestamp_millis())
+}
+
+fn kinds(value: &Value) -> Result<Vec<Kind>> {
+    value.as_array().context("no IOC types")?.iter().map(kind).collect()
+}
+
+fn kind(value: &Value) -> Result<Kind> {
+    value.as_str().and_then(Kind::from_name).context("unknown IOC type")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope {
+            target: "logs".into(),
+            start: DateTime::from_timestamp_millis(0).unwrap(),
+            end: DateTime::from_timestamp_millis(9_000).unwrap(),
+            iocs: vec![Ioc { kind: Kind::Ip, value: "198.51.100.1".into() }],
+            search_message: false,
+        }
+    }
+
+    fn searched() -> String {
+        json!({
+            "type": "searched", "index": "a", "batch": 0, "shard": null, "ioc_types": ["ip"],
+            "from": iso(0), "to": iso(5_000),
+            "matches": [{ "ioc": 0, "events": 2, "events_saved": 1, "first_match": iso(1), "last_match": iso(9) }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_cut_off_file_keeps_only_finished_work() {
+        let good = format!("{}\n{{\"type\":\"event\"}}\n{}\n", scope().record(), searched());
+        for tail in ["", "{\"type\":\"event\"}\n", "{\"type\":\"event\"}\n{\"type\":\"sear"] {
+            let (read_scope, journal) = read(format!("{good}{tail}").as_bytes()).unwrap();
+            assert_eq!(read_scope, scope());
+            assert_eq!(journal.length, good.len() as u64);
+            assert_eq!(journal.found, [Found { count: 2, first: 1, last: 9, saved: 1 }]);
+        }
+    }
+
+    #[test]
+    fn damaged_and_foreign_files_are_refused() {
+        let damaged = format!("{}\nnonsense\n{}\n", scope().record(), searched());
+        for bad in [damaged.as_str(), "", "{\"type\":\"event\"}\n", "text\n"] {
+            assert!(read(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn remaining_work_skips_finished_slices_and_shards() {
+        let slice = |from, to| Slice { from, to };
+        let searched = Searched {
+            kinds: BTreeSet::new(),
+            parts: vec![(slice(0, 10), None), (slice(10, 20), Some(0)), (slice(10, 20), Some(2))],
+        };
+        assert_eq!(
+            searched.remaining(slice(0, 30), 3),
+            [(slice(10, 20), Some(1)), (slice(20, 30), None)]
+        );
+        assert!(searched.remaining(slice(0, 10), 3).is_empty());
+    }
+}

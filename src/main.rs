@@ -2,6 +2,7 @@
 mod fake;
 mod hunt;
 mod ioc;
+mod journal;
 mod plan;
 mod search;
 
@@ -36,14 +37,18 @@ enum Command {
     /// Search for IOCs, and report anything that was not searched
     Hunt {
         /// Data stream or index pattern (quote patterns: "logs-*")
-        #[arg(value_parser = parse_target)]
-        target: String,
+        #[arg(value_parser = parse_target, required_unless_present = "resume")]
+        target: Option<String>,
         /// File of IPs, IP ranges, domains and file hashes, one per line
-        #[arg(long, value_name = "FILE")]
-        iocs: PathBuf,
+        #[arg(long, value_name = "FILE", required_unless_present = "resume")]
+        iocs: Option<PathBuf>,
         /// How far back to look, in days, such as 180d
-        #[arg(long, value_name = "DAYS", value_parser = parse_days)]
-        last: i64,
+        #[arg(long, value_name = "DAYS", value_parser = parse_days, required_unless_present = "resume")]
+        last: Option<i64>,
+        /// Carry on with a stopped or partial hunt, using its results file
+        #[arg(long, value_name = "FILE",
+              conflicts_with_all = ["target", "iocs", "last", "out", "search_message"])]
+        resume: Option<PathBuf>,
         /// Where to save matching events [default: lauger-hunt-<time>.ndjson]
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
@@ -231,8 +236,9 @@ async fn main() -> Result<()> {
                 .await
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
-        Command::Hunt { target, iocs, last, out, limits, confirm, search_message, yes, no } => {
+        Command::Hunt { resume, target, iocs, last, out, limits, confirm, search_message, yes, no } => {
             let options = hunt::Options {
+                resume,
                 target,
                 iocs,
                 days: last,
@@ -303,6 +309,15 @@ mod tests {
     fn plan_needs_a_target_and_a_range() {
         assert!(parse(&["lauger", "plan", "logs-*"]).is_err());
         assert!(parse(&["lauger", "plan", "--last", "7d"]).is_err());
+    }
+
+    #[test]
+    fn hunt_needs_a_search_or_a_file_to_resume() {
+        let search = ["lauger", "hunt", "logs-*", "--iocs", "i.txt", "--last", "7d"];
+        assert!(parse(&search).is_ok());
+        assert!(parse(&search[..5]).is_err());
+        assert!(parse(&["lauger", "hunt", "--resume", "r.ndjson"]).is_ok());
+        assert!(parse(&["lauger", "hunt", "--resume", "r.ndjson", "--last", "7d"]).is_err());
     }
 
     #[test]
