@@ -223,10 +223,6 @@ impl Member {
         Watch { queue: self.queue.clone(), id: self.id }
     }
 
-    pub fn slots(&self) -> Slots {
-        self.queue.state().slots
-    }
-
     /// Change how many requests may run at once. Those already running finish.
     pub fn set_slots(&self, slots: Slots) {
         self.queue.state().slots = slots;

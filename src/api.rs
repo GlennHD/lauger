@@ -7,6 +7,7 @@
 //! Everyone sees every search, but its results only if Elasticsearch lets them
 //! read the data (`Server::check_access`).
 
+use crate::admin::{self, Notice};
 use crate::auth::{self, Access, Credentials, Analyst, Web};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::fields::{self, Rules};
@@ -17,6 +18,7 @@ use crate::metrics::{self, Past, Setting, Totals};
 use crate::page;
 use crate::sso::Realm;
 use crate::plan::{self, Limits};
+use crate::queue::{Load, Member, Watch};
 use crate::store::Store;
 use crate::templates::{self, Refusal, Template};
 use crate::{Elastic, parse_days, parse_target};
@@ -54,9 +56,11 @@ const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum State {
+pub enum State {
     Planning,
     Ready,
+    /// Started, but others go first
+    Waiting,
     Searching,
     Stopped,
     Partial,
@@ -65,10 +69,15 @@ enum State {
 }
 
 impl State {
+    pub fn is_active(self) -> bool {
+        matches!(self, State::Planning | State::Waiting | State::Searching)
+    }
+
     fn name(self) -> &'static str {
         match self {
             State::Planning => "planning",
             State::Ready => "ready",
+            State::Waiting => "waiting",
             State::Searching => "searching",
             State::Stopped => "stopped",
             State::Partial => "partial",
@@ -78,32 +87,44 @@ impl State {
     }
 }
 
-struct Entry {
-    scope: Scope,
-    state: State,
-    message: Option<String>,
+pub struct Entry {
+    pub scope: Scope,
+    pub state: State,
+    pub message: Option<String>,
     /// Waiting for the analyst to start it, and when it was planned
     ready: Option<(Instant, Ready)>,
     plan: Value,
     report: Progress,
     /// Sending on this stops the search
     stop: Option<oneshot::Sender<()>>,
+    /// Since when it waits for its turn, and what to send on when that comes
+    pub waiting: Option<(Instant, oneshot::Sender<()>)>,
+    /// Counts for the limits on how many searches run at once
+    pub has_turn: bool,
+    /// What it asks of the cluster, while its task runs
+    pub watch: Option<Watch>,
+    /// The admin who stopped it last. Its owner can start it again.
+    pub stopped_by: Option<Notice>,
+    pub low_priority: Option<Notice>,
 }
 
-struct Server {
-    limits: Limits,
+pub struct Server {
+    pub limits: Limits,
     /// Tiers the analyst must choose to search or exclude
     confirm: Vec<String>,
     dir: PathBuf,
     searches: Mutex<BTreeMap<String, Entry>>,
     /// Templates and settings
-    store: Store,
+    pub store: Store,
+    /// If there are admins, the queue they set limits for
+    queue: Option<Member>,
+    team_limits: Mutex<admin::Limits>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
 }
 
 /// An error reply
-struct Failure(StatusCode, Value);
+pub struct Failure(StatusCode, Value);
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
@@ -123,20 +144,20 @@ impl From<QueryRejection> for Failure {
     }
 }
 
-fn failure(status: StatusCode, error: impl std::fmt::Display) -> Failure {
+pub fn failure(status: StatusCode, error: impl std::fmt::Display) -> Failure {
     Failure(status, json!({ "error": error.to_string() }))
 }
 
-fn bad(error: impl std::fmt::Display) -> Failure {
+pub fn bad(error: impl std::fmt::Display) -> Failure {
     failure(StatusCode::BAD_REQUEST, error)
 }
 
 /// Something is wrong on the server, such as a full disk
-fn broken(error: impl Into<anyhow::Error>) -> Failure {
+pub fn broken(error: impl Into<anyhow::Error>) -> Failure {
     failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", error.into()))
 }
 
-type Reply<T> = Result<T, Failure>;
+pub type Reply<T> = Result<T, Failure>;
 
 /// Owners are "<realm>/<user name>".
 fn owner_name(owner: &str) -> Option<String> {
@@ -164,9 +185,10 @@ pub async fn serve(
         .await
         .with_context(|| format!("could not listen on {}", web.listen))?;
     let address = listener.local_addr()?;
-    let server = Server::open(dir, limits, confirm)?;
     let access =
         if web.sign_in { Access::sign_in(elastic, tls.is_some(), web.proxy, sso)? } else { Access::local(elastic) };
+    let access = access.with_admins(web.admin_role);
+    let server = Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?;
     let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
     println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
     match tls {
@@ -207,6 +229,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}/timeline", get(timeline))
         .route("/api/searches/{id}/events.csv", get(events_csv))
         .route("/api/searches/{id}/file", get(results_file))
+        .merge(admin::router())
         .with_state(server)
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
@@ -255,14 +278,52 @@ impl Server {
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
-        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), store, checking: Default::default() })
+        admin::load(&store, &mut searches)?;
+        let searches = Mutex::new(searches);
+        let (queue, team_limits, checking) = Default::default();
+        Ok(Self { limits, confirm, dir, searches, store, queue, team_limits, checking })
     }
 
-    fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+    /// Without admins nobody could change limits and priorities, so then none apply.
+    fn with_admins(mut self, queue: Option<Member>) -> Result<Self> {
+        if queue.is_some() {
+            self.queue = queue;
+            self.use_limits(self.store.setting::<admin::Setting>(admin::SETTING)?.limits);
+        } else {
+            self.searches().values_mut().for_each(|entry| entry.low_priority = None);
+        }
+        Ok(self)
+    }
+
+    fn use_limits(&self, limits: admin::Limits) {
+        if let Some(queue) = &self.queue {
+            queue.set_slots(admin::slots(&limits, &self.limits));
+            *self.team_limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
+        }
+    }
+
+    pub fn change_limits(&self, setting: &admin::Setting) -> Result<()> {
+        let mut searches = self.searches(); // one change at a time
+        self.store.change_setting(admin::SETTING, setting)?;
+        self.use_limits(setting.limits.clone());
+        self.begin_waiting(&mut searches);
+        Ok(())
+    }
+
+    fn begin_waiting(&self, searches: &mut BTreeMap<String, Entry>) {
+        admin::begin_waiting(&self.team_limits.lock().unwrap_or_else(PoisonError::into_inner), searches);
+    }
+
+    /// What everyone together asks of the cluster, and how much of it is for frozen data
+    pub fn load(&self) -> (Load, usize) {
+        self.queue.as_ref().map(Member::total).unwrap_or_default()
+    }
+
+    pub fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
         self.searches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn find<'a>(&self, searches: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
+    pub fn find<'a>(&self, searches: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
         searches.get_mut(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such search"))
     }
 
@@ -287,7 +348,7 @@ impl Server {
     }
 
     /// Find out what the analyst can read, for one search or for all of them.
-    async fn learn(&self, id: Option<&str>, analyst: &Analyst) {
+    pub async fn learn(&self, id: Option<&str>, analyst: &Analyst) {
         let sources: BTreeSet<String> = {
             let searches = self.searches();
             let wanted = searches.iter().filter(|(name, _)| id.is_none_or(|id| id == *name)).map(|(_, entry)| entry);
@@ -318,22 +379,39 @@ impl Server {
     }
 
     /// Run a search in the background, until it ends or is stopped. Without
-    /// choices, only plan it. The caller has checked that it isn't running.
+    /// choices, only plan it. With them it waits for its turn first, so call
+    /// `begin_waiting` afterwards. The caller has checked that it isn't running.
     /// The task keeps the analyst's access until it ends, even if they sign out.
     fn run(self: &Arc<Self>, analyst: &Analyst, id: &str, entry: &mut Entry, choices: Option<Choices>) {
         let (stop, stopped) = oneshot::channel();
         entry.stop = Some(stop);
         entry.state = State::Planning;
         entry.message = None;
-        let ready = entry.ready.take().filter(|(planned, _)| planned.elapsed() < PLAN_LIFETIME);
+        let turn = choices.is_some().then(|| {
+            let (begin, turn) = oneshot::channel();
+            entry.waiting = Some((Instant::now(), begin));
+            entry.state = State::Waiting;
+            turn
+        });
+        let ready = entry.ready.take();
 
         let (server, id, elastic) = (self.clone(), id.to_string(), analyst.elastic.share());
+        let watch = elastic.queue.watch();
+        watch.set_low(entry.low_priority.is_some());
+        entry.watch = Some(watch);
         let refused = match analyst.owner {
             Some(_) => "Elasticsearch no longer accepts the sign-in this search was using: sign out and in, then start it again",
             None => "Elasticsearch does not accept ELASTIC_API_KEY",
         };
         tokio::spawn(async move {
-            let work = AssertUnwindSafe(server.work(&elastic, &id, ready.map(|(_, ready)| ready), choices)).catch_unwind();
+            let work = async {
+                if let Some(turn) = turn {
+                    turn.await.context("the search lost its turn")?;
+                }
+                let ready = ready.filter(|(planned, _)| planned.elapsed() < PLAN_LIFETIME);
+                server.work(&elastic, &id, ready.map(|(_, ready)| ready), choices).await
+            };
+            let work = AssertUnwindSafe(work).catch_unwind();
             // Whichever finishes first wins, and the other is dropped. A dropped
             // search closes its connections, so Elasticsearch cancels the requests.
             let (state, message) = tokio::select! {
@@ -352,11 +430,14 @@ impl Server {
             {
                 eprintln!("Could not save why {id} failed: {error:#}");
             }
-            if let Some(entry) = server.searches().get_mut(&id) {
+            let mut searches = server.searches();
+            if let Some(entry) = searches.get_mut(&id) {
                 entry.state = state;
                 entry.message = message;
-                entry.stop = None;
+                (entry.stop, entry.waiting, entry.watch) = (None, None, None);
+                entry.has_turn = false;
             }
+            server.begin_waiting(&mut searches);
         });
     }
 
@@ -451,7 +532,37 @@ impl Entry {
             plan: Value::Null,
             report: Progress::default(),
             stop: None,
+            waiting: None,
+            has_turn: false,
+            watch: None,
+            stopped_by: None,
+            low_priority: None,
         }
+    }
+
+    /// It is this search's turn.
+    pub fn begin(&mut self) {
+        if let Some((_, turn)) = self.waiting.take() {
+            self.has_turn = true;
+            self.state = State::Planning;
+            self.message = None;
+            let _ = turn.send(()); // an error means it was just stopped
+        }
+    }
+
+    /// Finished work is kept. The state changes a moment later.
+    pub fn stop(&mut self) -> Reply<()> {
+        if !self.state.is_active() {
+            return Err(failure(StatusCode::CONFLICT, format!("the search is {}", self.state.name())));
+        }
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(()); // an error means it has just finished
+        }
+        Ok(())
+    }
+
+    pub fn progress(&self) -> Value {
+        self.report.lock().unwrap_or_else(PoisonError::into_inner)["progress"].clone()
     }
 
     /// The data it has touched. Unknown before the first search, and in files
@@ -478,7 +589,7 @@ impl Entry {
         owner_name(self.scope.owner.as_deref()?)
     }
 
-    fn summary(&self, id: &str, analyst: &Analyst) -> Value {
+    pub fn summary(&self, id: &str, analyst: &Analyst) -> Value {
         let can_read = self.can_read(analyst);
         let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         let count = |results: &Vec<Value>| results.iter().filter(|record| record["result"] == "match").count();
@@ -490,6 +601,8 @@ impl Entry {
             "owner": self.owner_name(), "yours": self.scope.owner == analyst.owner, "can_read": can_read,
             // Can hold names of data
             "message": self.message.as_ref().filter(|_| can_read),
+            "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
+            "low_priority": self.low_priority,
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
             "search_message": self.scope.search_message, "filters": self.scope.filters, "fields": self.scope.rules,
@@ -941,15 +1054,19 @@ async fn start(
     }
     let mut searches = server.searches();
     let entry = server.find_own(&mut searches, &id, &analyst)?;
-    if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
+    if entry.state.is_active() || entry.state == State::Complete {
         return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
     }
     let needed = entry.plan["needs_choice"].as_array().map_or(&[][..], |tiers| tiers);
     if let Some(tier) = needed.iter().filter_map(Value::as_str).find(|tier| !choices.contains_key(*tier)) {
         return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
     }
+    if entry.stopped_by.take().is_some() {
+        admin::save(&server.store, &id, admin::Action::Stopped, None).map_err(broken)?;
+    }
     server.run(&analyst, &id, entry, Some(choices));
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &analyst))))
+    server.begin_waiting(&mut searches);
+    Ok((StatusCode::ACCEPTED, Json(server.find(&mut searches, &id)?.record(&id, &analyst))))
 }
 
 async fn stop(
@@ -959,12 +1076,7 @@ async fn stop(
 ) -> Reply<(StatusCode, Json<Value>)> {
     let mut searches = server.searches();
     let entry = server.find_own(&mut searches, &id, &analyst)?;
-    if !matches!(entry.state, State::Planning | State::Searching) {
-        return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
-    }
-    if let Some(stop) = entry.stop.take() {
-        let _ = stop.send(()); // an error means it has just finished
-    }
+    entry.stop()?;
     Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &analyst))))
 }
 
@@ -1332,6 +1444,7 @@ mod tests {
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
         let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
+        let server = server.with_admins(access.admin_queue()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
         let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
@@ -1643,7 +1756,12 @@ mod tests {
     /// A server with sign-in, where Elasticsearch knows ann, bob and eve. `locked`
     /// turns bob away.
     async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
-        fake_with_auth(move |auth, path, body| {
+        elastic_with(locked, Arc::default()).await
+    }
+
+    /// While `busy`, searches of the frozen index never finish.
+    async fn elastic_with(locked: Arc<AtomicBool>, busy: Arc<AtomicBool>) -> Elastic {
+        let elastic = fake_with_auth(move |auth, path, body| {
             let user = match auth {
                 "Basic Ym9iOnB3" if !locked.load(Ordering::Relaxed) => "bob", // password "pw"
                 "Basic ZXZlOnB3" => "eve",
@@ -1652,8 +1770,9 @@ mod tests {
             };
             if path == "/_security/_authenticate" {
                 let realm = json!({ "name": "native1" });
+                let roles = if user == "eve" { json!(["analyst", "lauger_admin"]) } else { json!(["analyst"]) };
                 return (200, json!({
-                    "username": user, "authentication_type": "realm", "authentication_realm": realm
+                    "username": user, "roles": roles, "authentication_type": "realm", "authentication_realm": realm
                 }));
             }
             // ann can read all the data, bob and eve only one index
@@ -1666,15 +1785,33 @@ mod tests {
             if path == "/_security/user/_privileges" {
                 return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
             }
+            if path == "/partial-old/_search" && busy.load(Ordering::Relaxed) {
+                return (429, Value::Null);
+            }
             (200, answer(path, body))
         })
-        .await
+        .await;
+        Elastic { first_wait: Duration::from_secs(60), ..elastic }
+    }
+
+    /// eve is an admin of lauger, but can read only one of the two indices.
+    fn with_admins(elastic: Elastic) -> Access {
+        Access::sign_in(elastic, false, None, None).unwrap().with_admins(Some("lauger_admin".into()))
     }
 
     impl Test {
         async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
-            Self { url: listen_with(Access::sign_in(elastic, false, None, None).unwrap(), &dir).await, dir, client: reqwest::Client::new() }
+            Self { url: listen_with(with_admins(elastic), &dir).await, dir, client: reqwest::Client::new() }
+        }
+
+        /// Make a search and start it, frozen data included.
+        async fn begin(&self) -> String {
+            let search = self.create().await;
+            self.wait(&search, "ready").await;
+            let (status, reply) = self.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+            assert_eq!(status, 202, "{reply}");
+            search
         }
 
         /// The same server in a browser of its own, signed in.
@@ -1735,7 +1872,7 @@ mod tests {
     #[tokio::test]
     async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
-        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "sso": [] }));
+        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "admin": false, "sso": [] }));
         for path in ["targets", "searches", "searches/x", "searches/x/events", "searches/x/events.csv", "searches/x/file"] {
             assert_eq!(test.status(path).await, 401, "{path}");
         }
@@ -1783,6 +1920,122 @@ mod tests {
         let local = test.restarted(Access::local(fake(|_, _| (500, Value::Null)).await)).await;
         assert_eq!(local.post(&format!("{search}/start"), json!({})).await.0, 403);
         assert_eq!(local.status(&format!("{search}/file")).await, 403);
+    }
+
+    #[tokio::test]
+    async fn admins_manage_searches_but_see_no_more_results() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let test = Test::with_sign_in("admins", elastic_with(Arc::default(), busy.clone()).await).await;
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        assert_eq!((&bob.get("session").await["admin"], &eve.get("session").await["admin"]), (&json!(false), &json!(true)));
+        let search = bob.begin().await;
+        while bob.get(&search).await["matches"] != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Only admins get in
+        assert_eq!((test.status("admin").await, bob.status("admin").await), (401, 403));
+        let (stop, priority) = (format!("admin/{search}/stop"), format!("admin/{search}/priority"));
+        for (path, body) in [
+            (stop.as_str(), json!({ "reason": "x" })),
+            (&priority, json!({ "low": true, "reason": "x" })),
+            ("admin/limits", json!({})),
+        ] {
+            assert_eq!(bob.post(path, body).await.0, 403, "{path}");
+        }
+
+        // They see the load, but not what was found
+        let page = eve.get("admin").await;
+        let shown = &page["searches"][0];
+        assert_eq!((&shown["owner"], &shown["state"], &shown["matches"]), (&json!("bob"), &json!("searching"), &Value::Null));
+        assert_eq!((&shown["progress"], &shown["load"]["seconds"]), (&json!({ "done": 1, "total": 2 }), &json!(0)));
+        assert_eq!(page["most"], json!({ "requests": 4, "frozen_requests": 4 }));
+        assert!(!page.to_string().contains("198.51.100"));
+        assert_eq!(eve.status(&format!("{search}/events")).await, 403);
+        assert_eq!(eve.post(&format!("{search}/stop"), json!({})).await.0, 403);
+
+        // Others are always told why
+        for reason in ["", "  ", "two\nlines", &"x".repeat(301)] {
+            assert_eq!(eve.post(&stop, json!({ "reason": reason })).await.0, 400, "{reason:?}");
+            assert_eq!(eve.post(&priority, json!({ "low": true, "reason": reason })).await.0, 400, "{reason:?}");
+        }
+        assert_eq!(eve.post(&priority, json!({ "low": true, "reason": "very large" })).await.0, 200);
+        assert_eq!(bob.get(&search).await["low_priority"]["reason"], "very large");
+        assert_eq!(eve.post(&stop, json!({ "reason": " cluster upgrade " })).await.0, 202);
+        let stopped = bob.wait(&search, "stopped").await;
+        assert_eq!((&stopped["stopped_by"]["by"], &stopped["stopped_by"]["reason"]), (&json!("eve"), &json!("cluster upgrade")));
+        assert_eq!((&stopped["matches"], &stopped["coverage"]), (&json!(1), &json!("partial")));
+        assert_eq!(eve.post(&stop, json!({ "reason": "again" })).await.0, 409);
+        assert_eq!(eve.get("admin").await["searches"], json!([]));
+
+        // Its owner still knows after a restart, and can carry on
+        busy.store(false, Ordering::Relaxed);
+        let again = test.restarted(with_admins(elastic_with_users(Arc::default()).await)).await;
+        let (bob, eve) = (again.browser("bob").await, again.browser("eve").await);
+        let after = bob.get(&search).await;
+        assert_eq!((&after["stopped_by"], &after["low_priority"]), (&stopped["stopped_by"], &stopped["low_priority"]));
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = bob.wait(&search, "complete").await;
+        assert_eq!((&done["stopped_by"], &done["low_priority"]["by"]), (&Value::Null, &json!("eve")));
+        assert_eq!(eve.post(&priority, json!({ "low": false })).await.1["low_priority"], Value::Null);
+        assert_eq!(eve.get(&search).await["matches"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn searches_wait_for_the_limits() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let test = Test::with_sign_in("limits", elastic_with(Arc::default(), busy.clone()).await).await;
+        let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
+        for bad in [json!({ "requests": 5 }), json!({ "searches": 0 }), json!({ "paused": "" }), json!({ "sarches": 1 })] {
+            assert_eq!(eve.post("admin/limits", bad.clone()).await.0, 400, "{bad}");
+        }
+        assert_eq!(eve.post("admin/limits", json!({ "searches_each": 1, "searches": 2 })).await.0, 200);
+
+        let state = async |search: &str| bob.get(search).await["state"].clone();
+        let first = bob.begin().await;
+        let second = bob.begin().await;
+        let waiting = bob.get(&second).await;
+        assert_eq!(waiting["state"], "waiting");
+        assert!(waiting["message"].as_str().unwrap().contains("Each analyst may run 1"), "{waiting}");
+        assert_eq!(bob.post(&format!("{second}/start"), json!({})).await.0, 409);
+        // Someone else does not have to wait for bob, until the team's limit
+        let other = ann.begin().await;
+        ann.wait(&other, "searching").await;
+        assert!(bob.get(&second).await["message"].as_str().unwrap().contains("whole team may run 2"));
+
+        // One that waits can be stopped
+        let third = bob.begin().await;
+        assert_eq!(bob.post(&format!("{third}/stop"), json!({})).await.0, 202);
+        bob.wait(&third, "stopped").await;
+        assert_eq!(state(&second).await, "waiting");
+        // The next one begins by itself
+        bob.post(&format!("{first}/stop"), json!({})).await;
+        bob.wait(&second, "searching").await;
+
+        // Pausing
+        assert_eq!(eve.post("admin/limits", json!({ "paused": "upgrade at noon" })).await.0, 200);
+        assert_eq!(state(&second).await, "searching", "running ones go on");
+        let fourth = bob.begin().await;
+        let paused = bob.get(&fourth).await;
+        assert_eq!((&paused["state"], &paused["message"]), (&json!("waiting"), &json!("An admin has paused new searches: upgrade at noon")));
+
+        // The limits outlast a restart, but don't bind a server without admins
+        busy.store(false, Ordering::Relaxed);
+        let again = test.restarted(with_admins(elastic_with_users(Arc::default()).await)).await;
+        assert_eq!(again.browser("eve").await.get("admin").await["limits"]["paused"], "upgrade at noon");
+        let search = again.browser("bob").await.begin().await;
+        assert_eq!(again.browser("bob").await.get(&search).await["state"], "waiting");
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let restarted = test.restarted(access).await;
+        let without = restarted.browser("bob").await;
+        let search = without.begin().await;
+        without.wait(&search, "complete").await;
+
+        assert_eq!(eve.post("admin/limits", json!({})).await.0, 200);
+        bob.wait(&fourth, "searching").await;
+        for search in [&second, &fourth] {
+            bob.post(&format!("{search}/stop"), json!({})).await;
+        }
     }
 
     #[tokio::test]
