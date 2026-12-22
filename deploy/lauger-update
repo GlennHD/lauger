@@ -94,14 +94,12 @@ def say(state, news):
 # ---- GitHub ----
 
 
-def ask_github(path, token, accept="application/vnd.github+json", body=None):
+def ask_github(path, token, accept="application/vnd.github+json"):
     config = json.loads(CONFIG.read_text())
     api = config.get("api", "https://api.github.com")
-    request = urllib.request.Request(f"{api}{path}", data=body)
+    request = urllib.request.Request(f"{api}{path}")
     request.add_header("Accept", accept)
     request.add_header("User-Agent", "lauger-update")
-    if body:
-        request.add_header("Content-Type", "application/json")
     # Not sent along to the storage that a download is redirected to
     request.add_unredirected_header("Authorization", f"Bearer {token}")
     return urllib.request.urlopen(request, timeout=60)
@@ -439,10 +437,10 @@ def read_token():
     print("The token works, and only root on this server can read it.")
 
 
-def allowed(path, token, body=None):
+def allowed(path, token):
     """The status of a request"""
     try:
-        with ask_github(path, token, body=body) as reply:
+        with ask_github(path, token) as reply:
             return reply.status, reply.read()
     except urllib.error.HTTPError as error:
         return error.code, b""
@@ -451,7 +449,7 @@ def allowed(path, token, body=None):
 
 
 def check_token(token):
-    """It must read this repository, and be able to do nothing else."""
+    """It must read this repository. GitHub has no harmless way to ask whether it can also write."""
     if not re.fullmatch("github_pat_[A-Za-z0-9_]+", token):
         raise Problem("that is not a fine-grained token, which starts with github_pat_. Other kinds can do too much")
     ours = repository()
@@ -460,16 +458,13 @@ def check_token(token):
         raise Problem("GitHub does not know this token")
     if status != 200:
         raise Problem(f"this token can't read {ours}: select that repository, and Contents: Read-only")
-    # Without a name for the new branch this does nothing. Only a token that may write gets
-    # as far as being told so.
-    status, _ = allowed(f"/repos/{ours}/git/refs", token, body=b"{}")
-    if status not in (403, 404):
-        raise Problem("this token can change the repository: set Contents to Read-only")
+    # Only a warning, because a token that works must not be refused by mistake
     status, others = allowed("/user/repos?visibility=private&per_page=100", token)
     for other in json.loads(others) if status == 200 else []:
         name = other["full_name"]
-        if name.lower() != ours.lower() and allowed(f"/repos/{name}/contents/", token)[0] == 200:
-            raise Problem(f"this token can also read {name}: under Repository access, select only {ours}")
+        if other.get("private") and name.lower() != ours.lower() and allowed(f"/repos/{name}/contents/", token)[0] == 200:
+            print(f"WARNING: this token can also read {name}. One for only {ours} is safer.")
+            break
 
 
 def ago(seconds):

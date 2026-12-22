@@ -72,7 +72,7 @@ Server(("127.0.0.1", 8080), Page).serve_forever()
 
 builds = {}
 newest = None
-github = {"write": False, "damaged": False, "token_sent_to_storage": False, "downloads": 0}
+github = {"other": False, "damaged": False, "token_sent_to_storage": False, "downloads": 0}
 
 
 def publish(number, format=1, works=True):
@@ -108,12 +108,10 @@ class GitHub(BaseHTTPRequestHandler):
         if self.path == "/repos/me/lauger/releases":
             return self.answer(200, b"[]")
         if self.path.startswith("/user/repos"):
-            return self.answer(200, b'[{"full_name": "me/lauger"}, {"full_name": "me/other"}]')
+            return self.answer(200, b'[{"full_name": "me/lauger", "private": true}, {"full_name": "me/other", "private": true}]')
+        if self.path == "/repos/me/other/contents/" and github["other"]:
+            return self.answer(200, b"[]")
         self.answer(404)
-
-    def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        self.answer(422 if github["write"] else 403)
 
     def log_message(self, *_):
         pass
@@ -278,11 +276,10 @@ def test():
     print("a new token")
     enter = ("setsid", "lauger-update", "token")  # without a terminal, it reads the input
     assert "not a fine-grained" in run(*enter, text="ghp_classic\n")[1]
-    github["write"] = True
-    assert "can change the repository" in run(*enter, text=f"{TOKEN}\n")[1]
-    github["write"] = False
-    code, output = run(*enter, text=f"{TOKEN}\n")
-    assert code == 0 and TOKEN not in output, output
+    for other in (True, False):
+        github["other"] = other
+        code, output = run(*enter, text=f"{TOKEN}\n")
+        assert code == 0 and TOKEN not in output and ("WARNING" in output) == other, output
     assert (Path("/etc/lauger-update") / "token").stat().st_mode & 0o777 == 0o600
     time.sleep(2)
     assert "build-8 is installed" in run("lauger-update", "now")[1]
