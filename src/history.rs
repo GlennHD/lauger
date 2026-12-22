@@ -602,7 +602,7 @@ pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<Stri
     store.read(|db| {
         let ranges = ranges(db)?;
         let mut running = Vec::new();
-        for (id, _) in live.iter().filter(|(_, state)| matches!(state, State::Planning | State::Searching)) {
+        for (id, _) in live.iter().filter(|(_, state)| state.is_active()) {
             let mut find = db.prepare_cached("SELECT created, number FROM past_search WHERE id = ?1")?;
             running.extend(find.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?);
         }
@@ -903,7 +903,7 @@ mod tests {
             std::time::Duration::ZERO,
             queue,
         );
-        Analyst::new(None, None, elastic)
+        Analyst::new(None, None, false, elastic)
     }
 
     struct Folder {

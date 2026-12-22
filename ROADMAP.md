@@ -13,11 +13,11 @@ everything works without internet access or paid services.
 |---|---|---|---|---|
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
 | 5 | [Searched before](#5-searched-before) | L | | now |
-| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | | now |
+| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
 | 7 | [Investigations](#7-investigations) | L | | now |
 | 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
-| 10 | [Expiry](#10-expiry) | M | 6 | after 6 |
+| 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
@@ -84,31 +84,20 @@ users with different access. 50,000 searches in under a second.
 
 ### 6. Admins and fair limits
 
-**Problem.** Only the owner can stop a search. If they are on holiday, a heavy one can
-only be stopped by restarting the server for everyone. The queue is fair to each
-search, not each analyst, so ten searches get ten shares. And owners are named by realm,
-so moving to single sign-on cuts people off from their own searches.
+Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 
-**What the analyst sees.** "3 of your 5 searches are running, 2 are waiting." Admins get
-a page with running searches, their load, and settings.
-
-**Design.**
-
-- An admin is whoever has a chosen Elasticsearch role (`--admin-role`). lauger
-  still keeps no user list. API keys are never admins, because Elasticsearch doesn't
-  list their roles.
-- Admins can stop any search, pause new ones, set limits and link an old user name to a
-  new one. **They can't see results they have no access to.**
-- What admins do goes in the audit log ([AUDIT.md](AUDIT.md)), which needs a page for them.
-- Share the queue by analyst first, then by search. Limit searches running for each
-  analyst, and allow frozen data only at set hours if wanted.
+- **Link an old user name to a new one.** Owners are named by realm, so moving to single
+  sign-on cuts people off from their own searches. An owner sees results without a check
+  of their access, so a link must not skip `check_access`, or an admin could link
+  themselves to anyone.
 - **Carry on for someone else** makes a new search for what is missing, with the new
-  analyst's access, linked to the old one.
+  analyst's access, linked to the old one. Until then, **Change and search again** starts
+  from the beginning.
+- **Frozen data only at set hours,** if the Elastic admins want that.
+- **A page to read the audit log.** Decide first whether every admin should see what
+  their colleagues did.
 
-**Files.** `src/queue.rs`, `src/auth.rs`, new `src/admin.rs` and `web/admin.js`.
-
-**Test.** One analyst with 20 searches and one with a single search get equal turns. An
-admin without access to the data is refused its events.
+**Test.** An admin without access to the data is refused its events after linking a name.
 
 ### 7. Investigations
 
@@ -260,7 +249,7 @@ Each has a default, so nothing waits for an answer.
 | Decision | Who | Until then |
 |---|---|---|
 | How long to keep events, results and the audit log | Team lead, legal | Keep everything |
-| Which Elasticsearch role makes someone a lauger admin | Elastic admins | No admins |
+| Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour |
 | Whether lauger may hold a key for scheduled searches | Team lead, Elastic admins | No: the page shows what is due, and an analyst starts it |

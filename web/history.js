@@ -146,7 +146,7 @@ async function drawHistory() {
 }
 
 function historyRow(look, shared, noted) {
-  const running = ["planning", "searching"].includes(look.state);
+  const running = ["planning", "waiting", "searching"].includes(look.state);
   const [className, result] = look.searched ? pastResult(look) : ["r-none", running ? "" : "nothing searched"];
   const why = look.can_read && look.searched ? (look.reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; ") : "";
   const { indices } = look;
