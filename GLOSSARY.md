@@ -17,7 +17,7 @@ minimum, shown with a plus sign, such as `4+`.
 
 | Term | Meaning |
 |---|---|
-| scope * | The indices, time range and IOCs asked for. |
+| scope * | The indices, time range, filters, IOCs and fields asked for. |
 | complete * | Everything in scope was searched. |
 | partial | Something in scope was not searched. |
 | unmapped | The index has none of the fields that hold this type of IOC. This makes a result partial only if it is true of every index searched. |
@@ -49,6 +49,8 @@ out without searching, which is not a gap.
 
 | Term | Meaning |
 |---|---|
+| filter | A condition that events must pass to be searched, as in Kibana. "No match" says nothing about events that a filter leaves out. |
+| standard fields * | The ECS fields searched for a type of IOC, unless the hunter changes them. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |
 | first match, last match * | The earliest and latest `@timestamp` that matched. Not "first seen" and "last seen", which ECS uses for when an intelligence source reported the indicator. |

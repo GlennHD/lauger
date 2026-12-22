@@ -63,8 +63,9 @@ IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. `bad.example`
 matches that exact name. `*.bad.example` also matches every subdomain, which is
 heavier to search.
 
-lauger works out each type. To set it yourself, add it after a comma, such as
-`setup.exe,domain`. Without that, names ending like a file are refused. If any line is not
+lauger works out each type. A type and a comment can follow the IOC, after commas:
+`setup.exe,domain,from a report`. Without the type, names that end like a file are
+refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
 ## Use it from the command line
@@ -109,15 +110,22 @@ whether anything matched.
 lauger serve
 ```
 
-Open <http://127.0.0.1:8080>. Fill in the IOC table, or paste
-one or more columns from a spreadsheet. Each row shows its type, which you can
-change, and any problem. Then choose the data and the time range,
+Open <http://127.0.0.1:8080>. Paste IOCs into the table, one per
+line or as columns from a spreadsheet. lauger fills in the type, how it is matched,
+the fields to search and a comment. Change any of it, and add filters such as
+`host.name is web-1` to search only some of the events. Then choose the data and the time range,
 and select **Check coverage** to see what would be searched. If the range
 includes frozen data, choose whether to search it. Then select **Start hunt**.
 
 Hunts run on the server, so you can close the tab and come back. If the server
 stops, unfinished hunts can be carried on after it restarts. Results are saved in
 the `hunts` folder.
+
+In the results you can sort, filter, see matches over time, and open events to
+filter for or filter out their values. **Show query** gives you the hunt as an
+Elasticsearch search for Kibana. **Change and hunt again** starts from the same
+settings. Filters and changed fields narrow what was searched, so the results
+always show them.
 
 The page uses a JSON API, described in [API.md](API.md).
 
@@ -210,7 +218,7 @@ that the API key or signed-in hunter can see. Check these before relying on it:
 - **Saved events are capped** at 10,000 per IOC. Counts still include them all.
 - **Results files hold real log data**, and are not encrypted. Protect them like
   the logs themselves.
-- **URLs, email addresses and file names** are not supported as IOCs.
+- **Email addresses, file names and URL paths** are not supported as IOCs.
 
 ## Development
 

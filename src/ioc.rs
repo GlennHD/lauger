@@ -69,6 +69,9 @@ impl Group {
     }
 }
 
+pub const KINDS: [Kind; 7] =
+    [Kind::Ip, Kind::Cidr, Kind::Domain, Kind::Subdomains, Kind::Md5, Kind::Sha1, Kind::Sha256];
+
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
@@ -83,8 +86,7 @@ impl Kind {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        use Kind::*;
-        [Ip, Cidr, Domain, Subdomains, Md5, Sha1, Sha256].into_iter().find(|kind| kind.name() == name)
+        KINDS.into_iter().find(|kind| kind.name() == name)
     }
 
     /// What to call this kind's fields in a report.
@@ -227,7 +229,14 @@ fn check_row(row: &Row) -> Result<Ioc> {
         comment = join(rest, &comment);
         found
     } else {
-        parse(text)?
+        match (parse(text), url_host(text)) {
+            (Err(_), Some(found)) => {
+                // Only the host can be searched for, so keep the rest in view
+                comment = join(&format!("URL: {text}"), &comment);
+                found
+            }
+            (found, _) => found?,
+        }
     };
 
     let mut group = Group::standard(kind);
@@ -333,29 +342,35 @@ fn parse(text: &str) -> Result<(Kind, String)> {
         let ending = value.rsplit('.').next().unwrap_or_default();
         ensure!(
             !FILE_ENDINGS.contains(&ending),
-            "{text:?} looks like a file name, which can't be searched. If it is a domain, set its type to domain"
+            "{text:?} looks like a file name, which can't be searched. If it is a domain, set its type to Domain"
         );
         return Ok((Kind::Domain, value));
     }
-    if value.contains('/') {
-        let address = value.split_once("://").map_or(value.as_str(), |(_, rest)| rest);
-        let host = address.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = host.rsplit_once(':').map_or(host, |(host, _port)| host);
-        if host.parse::<IpAddr>().is_ok() || is_domain(host) {
-            bail!("URLs can't be searched. Enter {host} to search for the host");
-        }
-    }
     bail!("{text:?} is not an IP, IP range, domain, MD5, SHA-1 or SHA-256")
+}
+
+/// The host in a URL, if it is one
+fn url_host(text: &str) -> Option<(Kind, String)> {
+    let value = refang(text);
+    let address = value.split_once("://").map_or(value.as_str(), |(_, rest)| rest);
+    let (host, _path) = address.split_once(['/', '?', '#']).unwrap_or((address, ""));
+    let host = host.rsplit_once('@').map_or(host, |(_user, host)| host);
+    let host = host.rsplit_once(':').map_or(host, |(host, _port)| host);
+    parse(host).ok().filter(|(kind, _)| value != host && matches!(kind, Kind::Ip | Kind::Domain))
 }
 
 /// Read an IOC whose type was given
 fn parse_as(text: &str, kind: Kind) -> Result<(Kind, String)> {
     if matches!(kind, Kind::Domain | Kind::Subdomains) {
         let value = refang(text);
-        let domain = value.strip_prefix("*.").unwrap_or(&value);
-        ensure!(is_domain(domain), "{text:?} is not a domain");
-        let value = if kind == Kind::Subdomains { format!("*.{domain}") } else { domain.to_string() };
-        return Ok((kind, value));
+        let domain = value.strip_prefix("*.");
+        ensure!(is_domain(domain.unwrap_or(&value)), "{text:?} is not a domain");
+        return Ok(match (kind, domain) {
+            // Writing "*." asks for subdomains, whatever the type says
+            (_, Some(_)) => (Kind::Subdomains, value),
+            (Kind::Subdomains, None) => (kind, format!("*.{value}")),
+            (_, None) => (kind, value),
+        });
     }
     // A range is an IP too
     let fits = |found: Kind| found == kind || (kind, found) == (Kind::Ip, Kind::Cidr);
@@ -435,7 +450,7 @@ mod tests {
         let types = |text| parse_list(text).unwrap().into_iter().map(|ioc| (ioc.group.kind, ioc.value)).collect::<Vec<_>>();
         assert_eq!(types("invoice.exe,domain"), [(Kind::Domain, "invoice.exe".into())]);
         assert_eq!(types("bad.example\tdomain+subdomains"), [(Kind::Subdomains, "*.bad.example".into())]);
-        assert_eq!(types("*.bad.example, Domain"), [(Kind::Domain, "bad.example".into())]);
+        assert_eq!(types("*.bad.example, Domain"), [(Kind::Subdomains, "*.bad.example".into())]);
         assert_eq!(types("203.0.113.7,ip"), [(Kind::Ip, "203.0.113.7".into())]);
         assert_eq!(types("203.0.113.0/24,ip"), [(Kind::Cidr, "203.0.113.0/24".into())]);
         for bad in ["203.0.113.7,md5", "203.0.113.7,domain", "bad.example,ip", "bad.example,filename", ",ip"] {
@@ -446,8 +461,15 @@ mod tests {
     #[test]
     fn file_names_and_urls_are_explained() {
         assert!(error("Invoice.EXE").contains("file name"));
-        assert!(error("hxxps://bad[.]example:8443/a.php").contains("Enter bad.example "));
-        assert!(error("http://203.0.113.7/x").contains("Enter 203.0.113.7 "));
+        for (url, host) in [
+            ("hxxps://bad[.]example:8443/a.php", "bad.example"),
+            ("http://user@203.0.113.7/x", "203.0.113.7"),
+            ("bad.example/a", "bad.example"),
+        ] {
+            let ioc = one(url);
+            assert_eq!((ioc.value.as_str(), ioc.comment), (host, format!("URL: {url}")));
+        }
+        assert!(parse_list("https://bad/x").is_err());
     }
 
     #[test]

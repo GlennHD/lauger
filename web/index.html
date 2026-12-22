@@ -46,24 +46,24 @@
       <div class="label"><span id="ioc-label">IOCs</span><span id="ioc-count" aria-live="polite"></span></div>
       <div class="scroll sheet">
         <table aria-labelledby="ioc-label">
-          <thead><tr><th class="num">Row</th><th>IOC</th><th>Type</th><th>What is searched</th><th></th></tr></thead>
+          <thead><tr><th class="num">Row</th><th>IOC</th><th>Type</th><th>Match</th><th>Fields</th><th>Comment</th><th></th></tr></thead>
           <tbody id="iocs"></tbody>
         </table>
       </div>
-      <p id="pasted" class="hint" aria-live="polite">Type here, or paste one or more columns from a spreadsheet. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. Defanged dots like [.] are fine.</p>
+      <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256.</p>
       <p class="buttons sheet-buttons">
         <button id="add-subdomains" type="button" hidden>Include subdomains of all domains</button>
         <button id="remove-problems" type="button" hidden>Remove rows with problems</button>
         <button id="clear-iocs" type="button" hidden>Clear table</button>
       </p>
     </section>
-    <div>
-      <section class="field">
+    <section class="field">
         <div class="label"><label for="find">Data streams and indices</label><span id="target-count"></span></div>
         <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
         <div id="picked" class="chips"></div>
         <div id="targets" class="targets"></div>
-      </section>
+    </section>
+    <div>
       <section class="field">
         <div class="label"><label for="range">Time range</label></div>
         <div class="range">
@@ -71,11 +71,15 @@
             <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
             <option value="90">Last 90 days</option><option value="180">Last 180 days</option>
             <option value="365">Last 365 days</option>
-            <option value="days">Other number of days</option><option value="dates">Between dates (UTC)</option>
+            <option value="days">Other number of days</option><option value="dates">Between two times (UTC)</option>
           </select>
           <input id="days" type="number" min="1" max="36500" value="60" aria-label="Days back">
-          <span id="dates"><input id="from" type="date" aria-label="From"> to <input id="to" type="date" aria-label="To"></span>
+          <span id="dates"><input id="from" type="datetime-local" aria-label="From"> to <input id="to" type="datetime-local" aria-label="To, empty for now"></span>
         </div>
+      </section>
+      <section class="field">
+        <div class="label"><span>Filters</span><span>Optional. Search only some of the events.</span></div>
+        <div id="filters"></div>
       </section>
       <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and not for IP ranges or subdomains)</span></span></label>
     </div>
@@ -84,6 +88,8 @@
   </form>
 </main>
 
+<datalist id="known-fields"></datalist>
+<dialog id="dialog"></dialog>
 <main id="hunts" hidden></main>
 <main id="hunt" hidden></main>
 </body>

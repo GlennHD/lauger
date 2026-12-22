@@ -515,7 +515,8 @@ async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Va
         })
         .collect();
     let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
-    Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected })))
+    let standard: BTreeMap<&str, _> = ioc::KINDS.iter().map(|kind| (kind.name(), kind.fields())).collect();
+    Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected, "standard_fields": standard })))
 }
 
 fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
