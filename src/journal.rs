@@ -110,7 +110,10 @@ impl Scope {
 
     pub fn read(record: &Value) -> Result<Self> {
         // Older files call it a "hunt"
-        ensure!(record["type"] == "search" || record["type"] == "hunt", "this is not a lauger results file that can be resumed");
+        ensure!(
+            record["type"] == "search" || record["type"] == "hunt",
+            "this is not a lauger results file that can be resumed"
+        );
         ensure!(record["version"] == json!(VERSION), "this file is from another version of lauger");
         let iocs = record["iocs"].as_array().context("no IOCs in the file")?.iter().map(|ioc| {
             let value = ioc[1].as_str().context("an IOC has no value")?.to_string();
@@ -118,9 +121,7 @@ impl Scope {
             let comment = ioc[2].as_str().unwrap_or_default().to_string();
             Ok(Ioc { group: group(&ioc[0])?, value, comment })
         });
-        let date = |field: &str| {
-            DateTime::from_timestamp_millis(millis(&record[field])?).context("date out of range")
-        };
+        let date = |field: &str| DateTime::from_timestamp_millis(millis(&record[field])?).context("date out of range");
         Ok(Self {
             target: record["target"].as_str().context("no target in the file")?.to_string(),
             start: date("start")?,
@@ -346,7 +347,10 @@ mod tests {
             let (read_scope, journal) = read(format!("{good}{tail}").as_bytes()).unwrap();
             assert_eq!(read_scope, scope());
             assert_eq!(journal.length, good.len() as u64);
-            assert_eq!(journal.found, [Found { count: 2, first: 1, last: 9, saved: 1, fields: BTreeMap::from([("a_ip".into(), 1)]) }]);
+            assert_eq!(
+                journal.found,
+                [Found { count: 2, first: 1, last: 9, saved: 1, fields: BTreeMap::from([("a_ip".into(), 1)]) }]
+            );
         }
     }
 
@@ -368,10 +372,7 @@ mod tests {
                 .map(|(slice, shard)| Part { slice, shard, shards: Some(3) })
                 .collect(),
         };
-        assert_eq!(
-            searched.remaining(slice(0, 30), 3),
-            [(slice(10, 20), Some(1)), (slice(20, 30), None)]
-        );
+        assert_eq!(searched.remaining(slice(0, 30), 3), [(slice(10, 20), Some(1)), (slice(20, 30), None)]);
         assert!(searched.remaining(slice(0, 10), 3).is_empty());
         // Once shrunk to one shard, what was searched shard by shard is searched again
         assert_eq!(searched.remaining(slice(0, 20), 1), [(slice(10, 20), None)]);

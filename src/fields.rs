@@ -5,11 +5,11 @@
 //! counts. Other fields are found by name: ECS, common names from other schemas,
 //! and what the analysts add. A search then uses the fields each index really has.
 
-use crate::{Elastic, HttpError};
 use crate::filter::{Filter, Operator};
 use crate::ioc::{Group, Kind};
 use crate::journal::Scope;
 use crate::request::{self, is_timeout};
+use crate::{Elastic, HttpError};
 use anyhow::{Result, ensure};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -111,18 +111,65 @@ impl Class {
     fn common(self) -> &'static [&'static str] {
         match self {
             Class::Ip => &[
-                "*_ip", "*.ip", "srcip", "dstip", "*ip_address", "*ip_addr", "*ipaddr", "*_ipv4", "*_ipv6",
-                "*Ip", "*IP", "*IpAddress", "*IPAddress", "*SourceAddress", "*DestAddress", "*DestinationAddress",
-                "srcaddr", "dstaddr", "src_addr", "dst_addr", "id.orig_h", "id.resp_h",
+                "*_ip",
+                "*.ip",
+                "srcip",
+                "dstip",
+                "*ip_address",
+                "*ip_addr",
+                "*ipaddr",
+                "*_ipv4",
+                "*_ipv6",
+                "*Ip",
+                "*IP",
+                "*IpAddress",
+                "*IPAddress",
+                "*SourceAddress",
+                "*DestAddress",
+                "*DestinationAddress",
+                "srcaddr",
+                "dstaddr",
+                "src_addr",
+                "dst_addr",
+                "id.orig_h",
+                "id.resp_h",
             ],
             Class::Domain => &[
-                "src_domain", "dst_domain", "dest_domain", "source_domain", "destination_domain", "url_domain",
-                "dns_domain", "dns_query", "*dns.rrname", "*dns.query.rrname", "*query_name", "*QueryName",
-                "*DestinationHostname", "*tls.sni", "*tls_sni", "*http.hostname",
+                "src_domain",
+                "dst_domain",
+                "dest_domain",
+                "source_domain",
+                "destination_domain",
+                "url_domain",
+                "dns_domain",
+                "dns_query",
+                "*dns.rrname",
+                "*dns.query.rrname",
+                "*query_name",
+                "*QueryName",
+                "*DestinationHostname",
+                "*tls.sni",
+                "*tls_sni",
+                "*http.hostname",
             ],
             Class::Hash => &[
-                "md5", "*.md5", "*_md5", "*MD5", "sha1", "*.sha1", "*_sha1", "*SHA1", "sha256", "*.sha256",
-                "*_sha256", "*SHA256", "hash", "*file_hash", "*filehash", "*fileHash", "*FileHash",
+                "md5",
+                "*.md5",
+                "*_md5",
+                "*MD5",
+                "sha1",
+                "*.sha1",
+                "*_sha1",
+                "*SHA1",
+                "sha256",
+                "*.sha256",
+                "*_sha256",
+                "*SHA256",
+                "hash",
+                "*file_hash",
+                "*filehash",
+                "*fileHash",
+                "*FileHash",
             ],
         }
     }
@@ -348,9 +395,8 @@ impl Lookup {
         // Listing where fields are unmapped would double the reply
         let options = "include_unmapped=true&filter_path=-fields.*.unmapped,-fields.*.object";
         let mut replies = ask(elastic, indices, options, &self.names, &self.at_once).await?;
-        let any_ip = |group: &Group| {
-            Class::of(group.kind) == Class::Ip && group.fields.iter().any(|field| field == AUTOMATIC)
-        };
+        let any_ip =
+            |group: &Group| Class::of(group.kind) == Class::Ip && group.fields.iter().any(|field| field == AUTOMATIC);
         if self.groups.iter().any(any_ip) {
             let body = json!({ "fields": ["*"] });
             replies.push(elastic.field_caps(indices, &format!("{options}&types=ip"), &body).await?);
@@ -399,7 +445,8 @@ impl Lookup {
                 }
                 let Some(how) = How::from_type(kind) else {
                     // Some sources store an IPv4 address as a number
-                    let number = Class::of(group.kind) == Class::Ip && ["long", "unsigned_long", "integer"].contains(&kind.as_str());
+                    let number = Class::of(group.kind) == Class::Ip
+                        && ["long", "unsigned_long", "integer"].contains(&kind.as_str());
                     if want == Want::Named || number {
                         bad.push((name, format!("has type {kind}")));
                     }
@@ -463,9 +510,10 @@ impl Lookup {
     /// Names and patterns that someone typed, rather than lauger's own
     fn typed(&self) -> BTreeSet<&str> {
         let classes: BTreeSet<Class> = self.groups.iter().map(|group| Class::of(group.kind)).collect();
-        let own = self.groups.iter().flat_map(|group| {
-            strings(&group.fields).filter(|field| *field != AUTOMATIC && !group.kind.is_ours(field))
-        });
+        let own = self
+            .groups
+            .iter()
+            .flat_map(|group| strings(&group.fields).filter(|field| *field != AUTOMATIC && !group.kind.is_ours(field)));
         own.chain(classes.iter().flat_map(|class| strings(&self.rules.of(*class).add)))
             .chain(self.filters.iter().map(|filter| filter.field.as_str()))
             .collect()
@@ -474,7 +522,13 @@ impl Lookup {
 
 /// Ask about fields. Elasticsearch refuses patterns that are too complex together,
 /// so ask for fewer at once until it accepts them, and remember that in `at_once`.
-async fn ask(elastic: &Elastic, indices: &str, options: &str, names: &[String], at_once: &AtomicUsize) -> Result<Vec<Value>> {
+async fn ask(
+    elastic: &Elastic,
+    indices: &str,
+    options: &str,
+    names: &[String],
+    at_once: &AtomicUsize,
+) -> Result<Vec<Value>> {
     'smaller: loop {
         let size = at_once.load(Ordering::Relaxed).min(names.len()).max(1);
         let mut replies = Vec::new();
@@ -726,9 +780,9 @@ pub fn from_record(record: &Value, group: &Group) -> Vec<Field> {
 
 /// Wide patterns for fields worth a second look. `hint` then goes by whole words.
 const HINTS: &[&str] = &[
-    "*ip*", "*IP*", "*Ip*", "*addr*", "*Addr*", "*domain*", "*Domain*", "*host*", "*Host*", "*dns*", "*DNS*",
-    "*fqdn*", "*FQDN*", "*sni*", "*query*", "*Query*", "*hash*", "*Hash*", "*md5*", "*MD5*", "*sha1*", "*SHA1*",
-    "*sha256*", "*SHA256*",
+    "*ip*", "*IP*", "*Ip*", "*addr*", "*Addr*", "*domain*", "*Domain*", "*host*", "*Host*", "*dns*", "*DNS*", "*fqdn*",
+    "*FQDN*", "*sni*", "*query*", "*Query*", "*hash*", "*Hash*", "*md5*", "*MD5*", "*sha1*", "*SHA1*", "*sha256*",
+    "*SHA256*",
 ];
 
 /// Every matching field in a target, with its types. Which index has which is
@@ -792,7 +846,8 @@ pub fn suggest(
                     None => false,
                 });
                 let out = listed(strings(&rules.of(class).leave_out), name) || name.starts_with("threat.");
-                fits && !out && !used.contains(base(name))
+                fits && !out
+                    && !used.contains(base(name))
                     && (base(name) == name.as_str() || !all.contains_key(base(name)))
             })
             .map(|(name, types)| (name.clone(), types.iter().cloned().collect::<Vec<_>>().join(", ")))
@@ -809,8 +864,7 @@ pub fn suggestions(fields: &BTreeMap<Class, Vec<(String, String)>>) -> Value {
     fields
         .iter()
         .map(|(class, fields)| {
-            let fields: Vec<Value> =
-                fields.iter().map(|(name, kind)| json!({ "field": name, "type": kind })).collect();
+            let fields: Vec<Value> = fields.iter().map(|(name, kind)| json!({ "field": name, "type": kind })).collect();
             (class.name().to_string(), json!(fields))
         })
         .collect::<Map<_, _>>()
@@ -848,8 +902,21 @@ fn hint(class: Class, name: &str) -> bool {
     match class {
         Class::Ip => {
             let joined = last.strip_suffix("ip").is_some_and(|start| {
-                ["", "src", "dst", "dest", "source", "destination", "client", "server", "remote", "local", "nat", "peer"]
-                    .contains(&start)
+                [
+                    "",
+                    "src",
+                    "dst",
+                    "dest",
+                    "source",
+                    "destination",
+                    "client",
+                    "server",
+                    "remote",
+                    "local",
+                    "nat",
+                    "peer",
+                ]
+                .contains(&start)
             });
             (joined || ["ips", "ipv4", "ipv6", "ipaddr", "ipaddress", "addr", "address"].contains(&last))
                 && !has(&["mac", "email", "mail", "from", "to", "cc", "bcc", "sender", "reply", "memory", "street"])
@@ -951,8 +1018,20 @@ mod tests {
 
     #[test]
     fn ips_are_found_by_type_and_by_name() {
-        let fields = ["peer:ip", "dst_ip:keyword", "source.ip:ip", "host.ip:ip", "threat.indicator.ip:ip", "zip:keyword", "is_vpn_ip:boolean", "istio.pilot.no.ip:long"];
-        assert_eq!(find(IP, Rules::default(), &fields), (vec!["dst_ip".into(), "peer".into(), "source.ip".into()], None));
+        let fields = [
+            "peer:ip",
+            "dst_ip:keyword",
+            "source.ip:ip",
+            "host.ip:ip",
+            "threat.indicator.ip:ip",
+            "zip:keyword",
+            "is_vpn_ip:boolean",
+            "istio.pilot.no.ip:long",
+        ];
+        assert_eq!(
+            find(IP, Rules::default(), &fields),
+            (vec!["dst_ip".into(), "peer".into(), "source.ip".into()], None)
+        );
     }
 
     #[test]
@@ -1002,7 +1081,8 @@ mod tests {
     fn fields_in_nested_objects_know_their_path() {
         let lookup = lookup(IP, Rules::default(), false);
         let caps = index(&["net:nested", "net.peer.ip:ip", "source.ip:ip"]);
-        let paths: Vec<_> = lookup.usable(&caps, &lookup.groups[0]).fields.into_iter().map(|field| field.nested).collect();
+        let paths: Vec<_> =
+            lookup.usable(&caps, &lookup.groups[0]).fields.into_iter().map(|field| field.nested).collect();
         assert_eq!(paths, [Some("net".into()), None]);
     }
 
@@ -1079,9 +1159,17 @@ mod tests {
     #[test]
     fn likely_fields_are_suggested() {
         let all: BTreeMap<String, BTreeSet<String>> = [
-            ("host.ip", "ip"), ("dst_ip", "keyword"), ("client_address", "keyword"), ("email.from.address", "keyword"),
-            ("description", "text"), ("recipient", "keyword"), ("winlog.event_data.RemoteHost", "keyword"),
-            ("host.name", "keyword"), ("file_sha256", "keyword"), ("commit_hash", "keyword"), ("hashes_seen", "long"),
+            ("host.ip", "ip"),
+            ("dst_ip", "keyword"),
+            ("client_address", "keyword"),
+            ("email.from.address", "keyword"),
+            ("description", "text"),
+            ("recipient", "keyword"),
+            ("winlog.event_data.RemoteHost", "keyword"),
+            ("host.name", "keyword"),
+            ("file_sha256", "keyword"),
+            ("commit_hash", "keyword"),
+            ("hashes_seen", "long"),
         ]
         .into_iter()
         .map(|(name, kind)| (name.to_string(), BTreeSet::from([kind.to_string()])))

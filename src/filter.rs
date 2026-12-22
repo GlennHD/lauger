@@ -140,6 +140,9 @@ mod tests {
     fn filters_read_like_sentences() {
         assert_eq!(filter(Operator::Is, &["a", "b"]).to_string(), "host.name is one of a, b");
         assert_eq!(filter(Operator::NotExists, &[]).to_string(), "host.name does not exist");
-        assert_eq!(filter(Operator::IsNot, &["a"]).query()["bool"]["must_not"]["bool"]["should"][0]["match_phrase"], json!({ "host.name": "a" }));
+        assert_eq!(
+            filter(Operator::IsNot, &["a"]).query()["bool"]["must_not"]["bool"]["should"][0]["match_phrase"],
+            json!({ "host.name": "a" })
+        );
     }
 }

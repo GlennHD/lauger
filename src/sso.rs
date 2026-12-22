@@ -181,7 +181,8 @@ impl Token {
     }
 
     async fn renew(&self, refresh: &str) -> Result<Tokens> {
-        let over = || HttpError { status: 401, kind: String::new(), reason: "the single sign-on session has ended".into() };
+        let over =
+            || HttpError { status: 401, kind: String::new(), reason: "the single sign-on session has ended".into() };
         if self.began.elapsed() > TOKEN_LIFETIME {
             return Err(over().into());
         }
@@ -295,8 +296,7 @@ mod tests {
     async fn an_ended_sign_in_is_refused() {
         let (elastic, _) = token(1200).await;
         let Auth::Token(token) = &elastic.auth else { unreachable!() };
-        *token.tokens.lock().await =
-            Tokens { access: "gone".into(), refresh: "used".into(), renew_at: Instant::now() };
+        *token.tokens.lock().await = Tokens { access: "gone".into(), refresh: "used".into(), renew_at: Instant::now() };
         let error = elastic.get("x").await.unwrap_err();
         assert_eq!(error.downcast_ref::<HttpError>().unwrap().status, 401);
         // The search is told to stop

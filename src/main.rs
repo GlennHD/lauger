@@ -4,14 +4,9 @@ mod auth;
 mod backup;
 #[cfg(test)]
 mod fake;
-#[cfg(test)]
-mod scale;
-#[cfg(test)]
-mod sim;
 mod fields;
 mod filter;
 mod import;
-mod search;
 mod ioc;
 mod journal;
 mod metrics;
@@ -19,6 +14,11 @@ mod page;
 mod plan;
 mod queue;
 mod request;
+#[cfg(test)]
+mod scale;
+mod search;
+#[cfg(test)]
+mod sim;
 mod sso;
 mod store;
 mod templates;
@@ -225,10 +225,8 @@ impl LimitArgs {
 
 /// Turn "365d" into 365.
 fn parse_days(text: &str) -> Result<i64, String> {
-    let days = text
-        .strip_suffix('d')
-        .and_then(|number| number.parse().ok())
-        .ok_or("use a number of days, such as 365d")?;
+    let days =
+        text.strip_suffix('d').and_then(|number| number.parse().ok()).ok_or("use a number of days, such as 365d")?;
     if !(1..=36_500).contains(&days) {
         return Err("must be between 1d and 36500d".into());
     }
@@ -550,9 +548,7 @@ async fn main() -> Result<()> {
                 yes,
                 no,
             };
-            search::run(&elastic, &options)
-                .await
-                .context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
+            search::run(&elastic, &options).await.context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
         }
         Command::Backup { folder, dir } => backup::backup(&dir, &folder),
         Command::Restore { folder, dir } => backup::restore(&folder, &dir),
@@ -565,8 +561,7 @@ async fn main() -> Result<()> {
                 tls: tls_cert.zip(tls_key),
                 proxy: public_url.map(|url| auth::Proxy::new(&url, proxy)).transpose()?,
             };
-            let elastic =
-                if sign_in { Elastic::without_key(&limits) } else { Elastic::from_env(&limits) }?;
+            let elastic = if sign_in { Elastic::without_key(&limits) } else { Elastic::from_env(&limits) }?;
             let sso = if sso.is_empty() {
                 None
             } else {

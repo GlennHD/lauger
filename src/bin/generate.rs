@@ -1,17 +1,13 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{Duration, NaiveDate};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const DAYS: i64 = 180;
 const EVENTS_PER_DAY: i64 = 200;
 
 // (days ago, destination IP): the answer key
-const PLANTED: [(i64, &str); 4] = [
-    (3, "203.0.113.7"),
-    (45, "203.0.113.7"),
-    (120, "198.51.100.23"),
-    (170, "203.0.113.99"),
-];
+const PLANTED: [(i64, &str); 4] =
+    [(3, "203.0.113.7"), (45, "203.0.113.7"), (120, "198.51.100.23"), (170, "203.0.113.99")];
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -36,12 +32,7 @@ async fn main() -> Result<()> {
             "destination": { "properties": { "ip": { "type": "ip" } } },
             "host": { "properties": { "name": { "type": "keyword" } } }
         }}});
-        let res = client
-            .put(format!("{url}/{index}"))
-            .header("Authorization", &auth)
-            .json(&mappings)
-            .send()
-            .await?;
+        let res = client.put(format!("{url}/{index}")).header("Authorization", &auth).json(&mappings).send().await?;
         if !res.status().is_success() {
             let status = res.status();
             let text = res.text().await?;

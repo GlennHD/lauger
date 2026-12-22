@@ -111,13 +111,20 @@ fn stix_indicators_are_read_or_explained() {
 #[test]
 fn stix_patterns() {
     let values = |pattern: &str| {
-        stix_pattern(pattern).map(|values| values.into_iter().map(|v| v.map(|v| v.1).unwrap_or_else(|_| "?".into())).collect::<Vec<_>>())
+        stix_pattern(pattern)
+            .map(|values| values.into_iter().map(|v| v.map(|v| v.1).unwrap_or_else(|_| "?".into())).collect::<Vec<_>>())
     };
     assert_eq!(values("[domain-name:value = 'a.example']").unwrap(), ["a.example"]);
     assert_eq!(values("[ipv4-addr:value IN ('203.0.113.1', '203.0.113.2')] /* note */").unwrap().len(), 2);
-    assert_eq!(values("([ipv4-addr:value = 'a'] OR [ipv6-addr:value = 'b']) OR [url:value = 'it\\'s']").unwrap(), ["a", "b", "it's"]);
+    assert_eq!(
+        values("([ipv4-addr:value = 'a'] OR [ipv6-addr:value = 'b']) OR [url:value = 'it\\'s']").unwrap(),
+        ["a", "b", "it's"]
+    );
     assert_eq!(values("[file:hashes.'SHA-256' = 'x' OR file:hashes.\"MD5\" = 'y']").ok(), None);
-    assert_eq!(values("[network-traffic:dst_ref.value = 'a' OR email-message:to_refs[0].value = 'b']").unwrap(), ["a", "?"]);
+    assert_eq!(
+        values("[network-traffic:dst_ref.value = 'a' OR email-message:to_refs[0].value = 'b']").unwrap(),
+        ["a", "?"]
+    );
     for refused in [
         "[ipv4-addr:value = 'a' AND ipv4-addr:value = 'b']",
         "[ipv4-addr:value = 'a'] FOLLOWEDBY [ipv4-addr:value = 'b']",
@@ -145,10 +152,14 @@ fn stix_patterns() {
 
 #[test]
 fn csv_columns_are_guessed_and_can_be_chosen() {
-    let text = "Indicator;Kind;Note;Seen by\n203.0.113.7;IPv4;C2;ann\nsetup.exe;Domain;\"a; b\"\n\nnonsense;;odd\n;;no ioc\n";
+    let text =
+        "Indicator;Kind;Note;Seen by\n203.0.113.7;IPv4;C2;ann\nsetup.exe;Domain;\"a; b\"\n\nnonsense;;odd\n;;no ioc\n";
     let found = import(text);
     assert_eq!(iocs(&found), ["203.0.113.7 ip", "*.setup.exe domain+subdomains"]);
-    assert_eq!(found.columns.iter().map(|c| c.used_as).collect::<Vec<_>>(), [Use::Ioc, Use::Type, Use::Comment, Use::Comment]);
+    assert_eq!(
+        found.columns.iter().map(|c| c.used_as).collect::<Vec<_>>(),
+        [Use::Ioc, Use::Type, Use::Comment, Use::Comment]
+    );
     assert_eq!(found.iocs[0].comment, "C2; Seen by: ann");
     assert_eq!(found.iocs[1].comment, "a; b");
     assert_eq!(found.problems.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(), ["line 5", "line 6"]);
