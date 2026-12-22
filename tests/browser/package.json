@@ -1,0 +1,10 @@
+{
+  "name": "lauger-browser-test",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node test.mjs" },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright": "1.63.0"
+  }
+}

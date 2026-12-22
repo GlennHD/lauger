@@ -11,7 +11,6 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
 | 5 | [Searched before](#5-searched-before) | L | | now |
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
 | 7 | [Investigations](#7-investigations) | L | | now |
@@ -22,8 +21,7 @@ everything works without internet access or paid services.
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 2 and 9 barely touch each other. After that,
-5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
+**Building at the same time.** 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
@@ -35,22 +33,6 @@ memory. The list was one 2.5 MB reply without pages. It works, but memory grows 
 every search ever made.
 
 ## The pieces
-
-### 2. Tests on every change
-
-**Problem.** Nothing runs the tests when code reaches main, and several pieces will be
-built at once.
-
-**What the analyst sees.** Fewer things that break after an upgrade.
-
-**Design.** GitHub Actions: build, tests and clippy on each push. A browser test on the
-simulated cluster that makes a search, reads the results and runs axe in light and dark.
-A check of dependencies for known security holes. Each night, more random
-failures (`LAUGER_SEEDS`) and `lab/check.py` on a real Elasticsearch.
-
-**Files.** New `.github/workflows/` and `tests/browser/`.
-
-**Test.** A branch that breaks a test, and one that breaks a label, must both fail.
 
 ### 5. Searched before
 
@@ -224,6 +206,8 @@ websites are still refused.
 
 ### 13. Later
 
+- **Nightly checks:** more random failures (`LAUGER_SEEDS`) and `lab/check.py` on a real
+  Elasticsearch. The checks on each push don't run these, to keep them short.
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
 - **Shared IOC lists** with versions, so that a search says which one it used.
