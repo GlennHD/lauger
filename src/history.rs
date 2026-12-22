@@ -87,6 +87,9 @@ pub enum Status {
 pub struct Looked {
     /// The time it covers. Older files don't say.
     pub slice: Option<Slice>,
+    /// Whether that starts and ends with an event. If the index could not be looked
+    /// up, it is the whole range of the search.
+    pub exact: bool,
     /// For each of the groups asked for
     pub groups: Vec<Status>,
 }
@@ -101,7 +104,7 @@ pub fn groups(scope: &Scope) -> Vec<Group> {
 /// indices were in scope. `finished` says whether it ends with a report: before
 /// that, whatever is not done was missed.
 pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<Option<BTreeMap<String, Looked>>> {
-    let mut slices: BTreeMap<String, Slice> = BTreeMap::new();
+    let mut slices: BTreeMap<String, (Slice, bool)> = BTreeMap::new();
     let mut done: HashMap<String, Vec<Group>> = HashMap::new();
     let mut gaps: HashMap<String, BTreeSet<Kind>> = HashMap::new();
     let mut unmapped: HashMap<String, Vec<Group>> = HashMap::new();
@@ -128,7 +131,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
                         Some(DateTime::parse_from_rfc3339(index[field].as_str()?).ok()?.timestamp_millis())
                     };
                     let slice = Slice { from: time("from").context("no start")?, to: time("to").context("no end")? };
-                    slices.insert(index["index"].as_str().context("no index")?.into(), slice);
+                    let name = index["index"].as_str().context("no index")?;
+                    // A later plan can know of events that came after it was searched
+                    if !done.contains_key(name) {
+                        slices.insert(name.into(), (slice, !index["events"].is_null()));
+                    }
                 }
             }
             Some("index_done") => drop(done.insert(index(), named("unmapped").context("no IOC types")?)),
@@ -167,7 +174,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
         }
         all.insert(
             name.clone(),
-            Looked { slice: slices.get(name).copied(), groups: groups.iter().map(status).collect() },
+            Looked {
+                slice: slices.get(name).map(|(slice, _)| *slice),
+                exact: slices.get(name).is_some_and(|(_, exact)| *exact),
+                groups: groups.iter().map(status).collect(),
+            },
         );
     }
     Ok(Some(all))

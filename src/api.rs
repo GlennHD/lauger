@@ -857,7 +857,7 @@ fn group_targets(reply: &Value) -> Value {
 }
 
 /// "logs-2026.07.01" becomes "logs-*". Names with no number at the end stay.
-fn pattern(name: &str) -> String {
+pub fn pattern(name: &str) -> String {
     let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || ".-_".contains(c));
     let end = &name[base.len()..];
     if base.is_empty() || !end.contains(|c: char| c.is_ascii_digit()) {

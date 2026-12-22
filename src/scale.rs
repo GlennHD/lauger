@@ -1,6 +1,8 @@
 //! Searches at the size of a real cluster, against the simulated one in sim.rs.
 
 use crate::Elastic;
+use crate::auth::Analyst;
+use crate::combined::{self, Evidence, Input};
 use crate::filter::{Filter, Operator};
 use crate::history::{self, Status};
 use crate::ioc::{self, Ioc};
@@ -438,6 +440,115 @@ async fn chaos(seed: u64) {
     let deleted = count > sim.lock().unwrap().indices.len();
     println!("seed {seed}: then {}", report["coverage"]);
     assert!(deleted || report["coverage"] == "complete", "seed {seed}: {}", report["not_searched"]);
+}
+
+/// Several searches of an investigation, each with its own IOCs, dates and troubles.
+/// Together they may only claim what the cluster knows they searched.
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_together_claim_no_more_than_they_covered() {
+    let seeds = std::env::var("LAUGER_SEEDS").unwrap_or("0..12".into());
+    let (first, last) = seeds.split_once("..").unwrap();
+    let all: Vec<[usize; 3]> = stream::iter(first.parse().unwrap()..last.parse().unwrap())
+        .map(|seed| async move { tokio::spawn(several(seed)).await.unwrap() })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    let total = |n: usize| all.iter().map(|counts| counts[n]).sum::<usize>();
+    println!("{} no match, {} match, {} partial", total(0), total(1), total(2));
+    assert!((0..3).all(|n| total(n) > 50), "this tests too little");
+}
+
+async fn several(seed: u64) -> [usize; 3] {
+    const DAYS: i64 = 40;
+    let mut random = Random(seed + 1_000);
+    let mut indices = sim::big_cluster(3, DAYS, END);
+    for index in &mut indices {
+        if random.below(3) == 0 {
+            index.fields.retain(|field| *field != "url.domain");
+        }
+        if random.below(10) == 0 {
+            let time = index.first + random.below(DAY as usize) as i64;
+            index.hits.push(Hit { time, ioc: ip(random.below(12)), shard: 0, field: None });
+        }
+        match random.below(60) {
+            0 => index.trouble.push(Trouble::Red),
+            1 => index.trouble.push(Trouble::Closed),
+            2 => index.trouble.push(Trouble::Stuck(index.first, index.first + HOUR)),
+            _ => {}
+        }
+    }
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let iocs = hundred();
+    let mut inputs = Vec::new();
+    for n in 0..5 {
+        // The first two halves meet somewhere, and so do their data
+        let middle = 5 + random.below(30) as i64;
+        let (from, to) = match n {
+            0 => (DAYS, 0),
+            1 => (DAYS, middle),
+            2 => (middle + [0, 0, 1][random.below(3)], 0),
+            _ => (1 + random.below(DAYS as usize) as i64, 0),
+        };
+        let some = 3 + random.below(4);
+        let own = iocs.iter().enumerate().filter(|(i, _)| n == 0 && i % 5 != 0 || n > 0 && i % 7 < some);
+        let mut case = Case::new(&format!("several{seed}-{n}"), own.map(|(_, ioc)| ioc.clone()).collect(), from);
+        let hour = random.below(24) as i64 * HOUR;
+        case.scope.end = DateTime::from_timestamp_millis(END - 1 - to * DAY - if to > 0 { hour } else { 0 }).unwrap();
+        case.scope.target = [".ds-logs-*", ".ds-logs-source000*", ".ds-logs-source00*"][random.below(3)].into();
+        let exclude: &[&str] = [&["frozen"][..], &["cold"], &[], &[]][random.below(4)];
+        let ready = case.plan(&elastic).await.unwrap();
+        case.search_ready(&elastic, ready, exclude).await.unwrap();
+        if random.below(2) == 0 {
+            sim.lock().unwrap().indices.iter_mut().for_each(|index| index.trouble.clear());
+        }
+        if random.below(4) == 0 {
+            // It was cut off, and the file ends somewhere
+            let text = std::fs::read(&case.path).unwrap();
+            std::fs::write(&case.path, &text[..text.len() * (1 + random.below(3)) / 4]).unwrap();
+        }
+        // Made on the last day, or long after
+        let id = ["19700720T000000000Z", "19710101T000000000Z"][random.below(2)];
+        let evidence = Evidence::read(id, &case.path).unwrap();
+        inputs.push(Input::new(n.to_string(), Some(std::sync::Arc::new(evidence)), None, &analyst()));
+    }
+
+    let world = sim.lock().unwrap();
+    let mut counts = [0; 3];
+    // Any selection of them, and in any order
+    for picked in 1..1 << inputs.len() {
+        let some: Vec<Input> = (0..inputs.len())
+            .filter(|n| picked >> n & 1 == 1)
+            .map(|n| Input { id: inputs[n].id.clone(), part: inputs[n].part, evidence: inputs[n].evidence.clone() })
+            .collect();
+        let combined = combined::combine(&some, &analyst());
+        for row in &combined.rows {
+            let ioc = iocs.iter().find(|ioc| ioc.value == row.ioc && ioc.group.kind == row.kind).unwrap();
+            counts[["no match", "match", "partial"].iter().position(|name| *name == row.result).unwrap()] += 1;
+            let mut planted = 0;
+            for index in &all {
+                for piece in combined.scope.get(&index.original).into_iter().flatten() {
+                    let hits = index.hits.iter().filter(|hit| hit.ioc == row.ioc);
+                    planted += hits.filter(|hit| (piece.from..piece.to).contains(&hit.time)).count();
+                    if row.complete {
+                        let covered = world.was_covered(index, ioc, piece.from, piece.to - 1);
+                        assert!(covered, "seed {seed}, {picked:b}: {} is complete without {}", row.ioc, index.original);
+                    }
+                }
+            }
+            assert!(row.result != "no match" || planted == 0, "seed {seed}, {picked:b}: {} was there", row.ioc);
+        }
+    }
+    counts
+}
+
+fn analyst() -> Analyst {
+    let queue = crate::queue::Queue::start(1, 1);
+    Analyst::new(
+        None,
+        None,
+        Elastic::new(reqwest::Client::new(), "http://127.0.0.1:1", String::new(), Duration::ZERO, queue),
+    )
 }
 
 /// A search that only needs hot data must not wait behind many that are busy
