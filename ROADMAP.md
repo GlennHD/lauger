@@ -12,14 +12,13 @@ everything works without internet access or paid services.
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
-| 7 | [Investigations](#7-investigations) | L | | now |
 | 8 | [Search only new data](#8-search-only-new-data) | M | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 7, 8 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
+**Building at the same time.** 8 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
@@ -39,31 +38,6 @@ Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 - **Carry on for someone else** makes a new search for what is missing, with the new
   analyst's access, linked to the old one. Until then, **Change and search again** starts
   from the beginning.
-
-### 7. Investigations
-
-**Problem.** One incident takes many searches by several people, over weeks. Links
-and conclusions end up in chat, and are gone when someone leaves.
-
-**What the analyst sees.** A page for each investigation: its searches, one table of
-all IOCs with combined coverage, notes, tags, who is on it, and open or closed. It
-exports as one report with what was and wasn't searched.
-
-**Design.** Small on purpose. lauger holds the searching, and a link points to
-the case in a tool made for that, such as
-[Elastic Security](https://www.elastic.co/docs/explore-analyze/cases/create-cases) or TheHive.
-
-- Notes are plain text, with their author and time. Edits keep the earlier text.
-- Everyone can read and add. Opening one never shows matches from a search that the
-  analyst can't read, and the page says that some are hidden.
-- Analysts can mark a match as expected or suspicious, with a reason.
-- Two people changing the same thing get a warning, not a lost change.
-
-**Files.** New `src/investigations.rs` and `web/investigations.js`. One button on
-the page of a search.
-
-**Test.** Two people editing at once. Hidden matches must not show in counts, tables or
-exports. Combined coverage compared with the simulated cluster.
 
 ### 8. Search only new data
 

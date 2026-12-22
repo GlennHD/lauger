@@ -1,0 +1,416 @@
+//! The report of an investigation as a file to hand on: a web page that needs nothing
+//! else and prints well, or a table of the IOCs as CSV. Both say what was not searched.
+//!
+//! IOCs, comments and names of data are untrusted, so everything goes through `esc`.
+
+use crate::api::csv_cell;
+use serde_json::{Value, json};
+use std::fmt::Write;
+
+const STYLE: &str = "
+body { font: 14px/1.5 'Segoe UI', system-ui, sans-serif; color: #182126; max-width: 1100px; margin: 32px auto; padding: 0 20px; }
+h1 { font-size: 24px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 28px 0 8px; }
+p { margin: 6px 0; } .dim { color: #586670; } .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+table { width: 100%; border-collapse: collapse; margin: 8px 0; }
+th, td { text-align: left; vertical-align: top; padding: 5px 10px 5px 0; border-bottom: 1px solid #d3dade; overflow-wrap: break-word; }
+th { color: #586670; font-size: 13px; } .num { text-align: right; white-space: nowrap; } .mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+.long { display: inline-block; min-width: 9em; overflow-wrap: anywhere; }
+.match { color: #1f7a3d; font-weight: 600; } .partial { color: #8a5300; font-weight: 600; }
+.box { padding: 10px 14px; border: 1px solid #d3dade; border-left-width: 5px; margin: 14px 0; } .box.warn { border-color: #8a5300; } .box.good { border-color: #1f7a3d; }
+.note { border-top: 1px solid #d3dade; padding: 8px 0; }
+@media print { body { margin: 0; max-width: none; } tr, .note, .box { break-inside: avoid; } }
+";
+
+/// Text for a web page
+fn esc(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn text(value: &Value) -> String {
+    esc(value.as_str().unwrap_or_default())
+}
+
+/// "2026-07-01T10:00:00.123+00:00" becomes "2026-07-01 10:00"
+fn time(value: &Value) -> String {
+    text(value).chars().take(16).collect::<String>().replace('T', " ")
+}
+
+fn day(value: &Value) -> String {
+    text(value).chars().take(10).collect()
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn number(value: &Value) -> u64 {
+    value.as_u64().unwrap_or(0)
+}
+
+fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What each reason in the report means, for someone who has never seen lauger. The
+/// page has the same in `WHY`.
+fn reason(name: &str) -> &str {
+    match name {
+        "not asked" => "no search looked for it in some of the data",
+        "other times" => "some times were not searched for it",
+        "filters" => "some data was only searched with filters",
+        "fields" => "some data was only searched in fewer fields",
+        "not searched" => "some data could not be searched, or was left out",
+        "timed out" => "some requests timed out",
+        "failed" => "some requests failed",
+        "excluded" => "some data was left out by choice",
+        "not searchable" => "some fields can't be searched",
+        "not checked" => "events without a time were not checked",
+        "no @timestamp" => "a matching event has no time",
+        "unmapped" => "the data has no fields for it",
+        "no data" => "there was no data to search",
+        "hidden" => "some searches are hidden from whoever made this report",
+        "running" => "a search is still running",
+        "nothing searched" => "a search did not search anything",
+        "lost" => "the results of a search are gone",
+        other => other,
+    }
+}
+
+fn reasons(row: &Value) -> String {
+    let mut names: Vec<&str> = list(&row["reasons"]).filter_map(Value::as_str).collect();
+    // The others say more exactly why
+    if names.iter().any(|name| ["timed out", "failed", "excluded", "not searchable"].contains(name)) {
+        names.retain(|name| *name != "not searched");
+    }
+    names.into_iter().map(reason).collect::<Vec<_>>().join("; ")
+}
+
+fn events(row: &Value) -> String {
+    let minimum = if row["events_minimum"] == true { "+" } else { "" };
+    format!("{}{minimum}", number(&row["events"]))
+}
+
+fn ioc_type(name: &Value) -> &'static str {
+    match name.as_str().unwrap_or_default() {
+        "ip" => "IP",
+        "cidr" => "IP range",
+        "domain+exact" => "Exact domain",
+        "domain+subdomains" => "Domain and subdomains",
+        "md5" => "MD5",
+        "sha1" => "SHA-1",
+        "sha256" => "SHA-256",
+        _ => "",
+    }
+}
+
+fn filter(filter: &Value) -> String {
+    let values: Vec<String> = list(&filter["values"]).map(text).collect();
+    let operator = match filter["operator"].as_str().unwrap_or_default() {
+        "is" => "is",
+        "is_not" => "is not",
+        "exists" => "exists",
+        _ => "does not exist",
+    };
+    format!("{} {operator} {}", text(&filter["field"]), values.join(" or ")).trim_end().into()
+}
+
+fn table(out: &mut String, headings: &[&str], rows: impl Iterator<Item = Vec<String>>) {
+    let headings: String = headings.iter().map(|heading| format!("<th>{heading}</th>")).collect();
+    let _ = write!(out, "<table><thead><tr>{headings}</tr></thead><tbody>");
+    for row in rows {
+        let cells: String = row.iter().map(|cell| format!("<td>{cell}</td>")).collect();
+        let _ = write!(out, "<tr>{cells}</tr>");
+    }
+    out.push_str("</tbody></table>");
+}
+
+/// The first thing to read: how far "no match" can be trusted
+fn verdict(report: &Value) -> String {
+    let [matches, none, partial, hidden] =
+        ["matches", "no_matches", "partial", "hidden_searches"].map(|name| number(&report[name]));
+    let mut out = format!(
+        "<p><strong>{} matched, {none} had no match, and {partial} can't be ruled out.</strong></p>",
+        count(matches, "IOC", "IOCs")
+    );
+    let complete = report["coverage"] == "complete";
+    out.push_str(if complete {
+        "<p>Coverage is complete: all the data below was searched for every IOC.</p>"
+    } else {
+        "<p>Coverage is partial: not all of the data was searched for every IOC. Where it says \"partial\", an IOC may still be there.</p>"
+    });
+    if hidden > 0 {
+        let _ = write!(
+            out,
+            "<p>{} left out, because whoever made this report has no access to the data. What {} found is not in here, \
+             and someone with more access can see more.</p>",
+            count(hidden, "search is", "searches are"),
+            if hidden == 1 { "it" } else { "they" }
+        );
+    }
+    if !report["filters"].as_array().is_none_or(Vec::is_empty) {
+        let filters: Vec<String> = list(&report["filters"]).map(filter).collect();
+        let _ = write!(out, "<p>Only events where {}. This says nothing about others.</p>", filters.join(" and "));
+    }
+    if !report["left_out"].as_array().is_none_or(Vec::is_empty) {
+        let fields: Vec<String> = list(&report["left_out"]).map(text).collect();
+        let _ = write!(out, "<p>These fields were not searched: {}.</p>", fields.join(", "));
+    }
+    if report["no_data_before"].is_string() {
+        let _ = write!(out, "<p>At least one search found no data before {}.</p>", time(&report["no_data_before"]));
+    }
+    format!("<div class=\"box {}\">{out}</div>", if complete { "good" } else { "warn" })
+}
+
+fn results(out: &mut String, report: &Value) {
+    let of = |result: &'static str| list(&report["results"]).filter(move |row| row["result"] == result);
+    let ioc = |row: &Value| format!("<span class=\"mono long\">{}</span>", text(&row["ioc"]));
+    let searched = |row: &Value| {
+        let indices = &row["indices"];
+        format!("{} of {}", number(&indices["searched"]), number(&indices["total"]) - number(&indices["unmapped"]))
+    };
+    let fields = |row: &Value| {
+        let only = list(&row["fields"]).map(text).collect::<Vec<_>>().join(", ");
+        if list(&row["fields"]).any(|field| field == "*") { String::new() } else { format!("Only searched in {only}") }
+    };
+    if number(&report["matches"]) > 0 {
+        out.push_str("<h2>Matches</h2>");
+        table(
+            out,
+            &["IOC", "Type", "Comment", "Events", "First match", "Last match", "Found in", "Assessment"],
+            of("match").map(|row| {
+                let mark = &row["mark"];
+                let mark = match mark["mark"].as_str() {
+                    Some(name @ ("expected" | "suspicious")) => {
+                        let by =
+                            if mark["by"].is_string() { format!(" ({})", text(&mark["by"])) } else { String::new() };
+                        format!("<strong>{name}</strong>: {}{by}", text(&mark["reason"]))
+                    }
+                    _ => "not assessed".into(),
+                };
+                let found =
+                    row["matched_fields"].as_array().map(|all| all.iter().map(text).collect::<Vec<_>>().join(", "));
+                vec![
+                    ioc(row),
+                    ioc_type(&row["ioc_type"]).into(),
+                    text(&row["comment"]),
+                    events(row),
+                    time(&row["first_match"]),
+                    time(&row["last_match"]),
+                    found.unwrap_or_default(),
+                    mark,
+                ]
+            }),
+        );
+        if of("match").any(|row| row["events_minimum"] == true) {
+            out.push_str(
+                "<p class=\"dim\">A plus sign means at least that many: not everything was searched for the IOC, or \
+                 several searches found it and may have counted the same events.</p>",
+            );
+        }
+    }
+    if number(&report["partial"]) > 0 {
+        out.push_str("<h2>Partial: can't be ruled out</h2>");
+        table(
+            out,
+            &["IOC", "Type", "Comment", "Indices searched", "Why"],
+            of("partial").map(|row| {
+                vec![
+                    ioc(row),
+                    ioc_type(&row["ioc_type"]).into(),
+                    text(&row["comment"]),
+                    searched(row),
+                    esc(&reasons(row)),
+                ]
+            }),
+        );
+    }
+    if number(&report["no_matches"]) > 0 {
+        out.push_str("<h2>No match</h2>");
+        table(
+            out,
+            &["IOC", "Type", "Comment", "Indices searched", ""],
+            of("no match").map(|row| {
+                vec![ioc(row), ioc_type(&row["ioc_type"]).into(), text(&row["comment"]), searched(row), fields(row)]
+            }),
+        );
+    }
+}
+
+/// Which data was not searched, and for how many of the IOCs
+fn gaps(out: &mut String, report: &Value) {
+    let mut all: Vec<(&Value, Vec<&Value>)> = list(&report["gaps"]).map(|gaps| (gaps, Vec::new())).collect();
+    for row in list(&report["results"]) {
+        if let Some(group) = row["gaps"].as_u64().and_then(|n| all.get_mut(n as usize)) {
+            group.1.push(row);
+        }
+    }
+    all.retain(|(gaps, rows)| list(gaps).next().is_some() && !rows.is_empty());
+    if all.is_empty() {
+        return;
+    }
+    out.push_str("<h2>What was not searched</h2>");
+    for (gaps, rows) in all {
+        let names: Vec<String> = rows.iter().take(5).map(|row| text(&row["ioc"])).collect();
+        let more = if rows.len() > 5 { format!(" and {} more", rows.len() - 5) } else { String::new() };
+        let _ = write!(out, "<p>For <span class=\"mono\">{}</span>{more}:</p>", names.join(", "));
+        table(
+            out,
+            &["Data", "Indices", "From", "To", "Why"],
+            list(gaps).map(|gap| {
+                let why = esc(reason(gap["reason"].as_str().unwrap_or_default()));
+                let indices = number(&gap["indices"]).to_string();
+                vec![
+                    format!("<span class=\"long\">{}</span>", text(&gap["data"])),
+                    indices,
+                    day(&gap["from"]),
+                    day(&gap["to"]),
+                    why,
+                ]
+            }),
+        );
+    }
+}
+
+/// A web page in one file
+pub fn html(investigation: &Value, report: &Value) -> String {
+    let title = text(&investigation["title"]);
+    let mut out = format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">\
+         <title>{title}</title><style>{STYLE}</style></head><body><h1>{title}</h1>"
+    );
+    let mut facts = vec![format!("Investigation {}, {}", investigation["id"], text(&investigation["status"]))];
+    let name = |person: &Value| text(&person["name"]);
+    if investigation["owner"].is_object() {
+        facts.push(format!("led by {}", name(&investigation["owner"])));
+    }
+    let people: Vec<String> = list(&investigation["people"]).map(name).collect();
+    if !people.is_empty() {
+        facts.push(format!("with {}", people.join(", ")));
+    }
+    let tags: Vec<String> = list(&investigation["tags"]).map(text).collect();
+    if !tags.is_empty() {
+        facts.push(format!("tags: {}", tags.join(", ")));
+    }
+    let made_for = match report["made_for"].as_str() {
+        Some(name) => format!(" by {}, with their access to the data", esc(name)),
+        None => String::new(),
+    };
+    let _ = write!(
+        out,
+        "<p class=\"dim\">{}. Opened {}. All times are in UTC.</p><p class=\"dim\">Report made {}{made_for}, by lauger.</p>",
+        facts.join(", "),
+        day(&investigation["created"]),
+        time(&report["made"])
+    );
+    if investigation["link"] != "" {
+        let link = text(&investigation["link"]);
+        let _ = write!(out, "<p>See also <a href=\"{link}\" rel=\"noreferrer\">{link}</a></p>");
+    }
+    for (name, heading) in [("conclusion", "Conclusion"), ("summary", "Summary")] {
+        if investigation[name] != "" {
+            let _ = write!(out, "<h2>{heading}</h2><p class=\"text\">{}</p>", text(&investigation[name]));
+        }
+    }
+    out.push_str("<h2>Results</h2>");
+    out.push_str(&verdict(report));
+    if report["from"].is_string() {
+        let _ = write!(
+            out,
+            "<p>The data is {}, with events from {} to {}.</p>",
+            count(number(&report["indices"]), "index", "indices"),
+            time(&report["from"]),
+            time(&report["to"])
+        );
+    }
+    results(&mut out, report);
+    gaps(&mut out, report);
+
+    out.push_str("<h2>Searches</h2>");
+    let part = |id: &Value| list(&report["searches"]).find(|search| search["id"] == *id).map(|search| &search["part"]);
+    table(
+        &mut out,
+        &["Made", "Analyst", "Data", "From", "To", "Filters", "IOCs", "State"],
+        list(&investigation["searches"]).map(|search| {
+            let state = match part(&search["id"]).and_then(Value::as_str) {
+                Some("hidden") => format!("{}, results hidden", text(&search["state"])),
+                Some("lost") => "results are gone".into(),
+                _ => text(&search["state"]),
+            };
+            let filters: Vec<String> = list(&search["filters"]).map(filter).collect();
+            vec![
+                time(&search["created"]),
+                text(&search["owner"]),
+                text(&search["target"]).replace(',', ", "),
+                time(&search["from"]),
+                time(&search["to"]),
+                filters.join("; "),
+                number(&search["ioc_count"]).to_string(),
+                state,
+            ]
+        }),
+    );
+
+    let notes: Vec<&Value> = list(&investigation["notes"]).filter(|note| note["text"] != "").collect();
+    if !notes.is_empty() {
+        out.push_str("<h2>Notes</h2>");
+    }
+    for note in notes {
+        let edited = if note["edited"].is_object() {
+            format!(", edited {}", time(&note["edited"]["time"]))
+        } else {
+            String::new()
+        };
+        let author = if note["author"].is_string() { format!("{}, ", text(&note["author"])) } else { String::new() };
+        let _ = write!(
+            out,
+            "<div class=\"note\"><p class=\"dim\">{author}{}{edited}</p><p class=\"text\">{}</p></div>",
+            time(&note["time"]),
+            text(&note["text"])
+        );
+    }
+    out.push_str(
+        "<h2>How to read this</h2><ul>\
+         <li>\"No match\" means that all of the data was searched for the IOC, by one search or by several together, and that none of its events matched. It says nothing about other data, or about whether the IOC is harmless.</li>\
+         <li>\"Partial\" means that nothing has matched so far, but not everything was searched.</li>\
+         <li>Each search covers events that were in Elasticsearch when it ran, as far as its analyst could read them. Events that arrived later are not covered.</li>\
+         <li>Indices without a field for an IOC's type don't count as searched.</li></ul></body></html>",
+    );
+    out
+}
+
+/// One line for each IOC
+pub fn csv(report: &Value) -> String {
+    let mut out = String::from(
+        "ioc,ioc_type,comment,result,coverage,reasons,events,events_minimum,first_match,last_match,matched_fields,\
+         indices,indices_searched,indices_unmapped,assessment,assessment_reason,hidden_searches,made\r\n",
+    );
+    for row in list(&report["results"]) {
+        let join = |name: &str| json!(list(&row[name]).filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+        let matched = row["result"] == "match";
+        let cells = [
+            row["ioc"].clone(),
+            row["ioc_type"].clone(),
+            row["comment"].clone(),
+            row["result"].clone(),
+            row["coverage"].clone(),
+            json!(reasons(row)),
+            if row["result"] == "partial" { Value::Null } else { row["events"].clone() },
+            if matched { row["events_minimum"].clone() } else { Value::Null },
+            row["first_match"].clone(),
+            row["last_match"].clone(),
+            join("matched_fields"),
+            row["indices"]["total"].clone(),
+            row["indices"]["searched"].clone(),
+            row["indices"]["unmapped"].clone(),
+            row["mark"]["mark"].clone(),
+            row["mark"]["reason"].clone(),
+            // On every line, so that they are still there after sorting or cutting
+            report["hidden_searches"].clone(),
+            report["made"].clone(),
+        ];
+        out.push_str(&cells.iter().map(csv_cell).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}

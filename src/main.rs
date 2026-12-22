@@ -3,12 +3,14 @@ mod api;
 mod audit;
 mod auth;
 mod backup;
+mod combined;
 #[cfg(test)]
 mod fake;
 mod fields;
 mod filter;
 mod history;
 mod import;
+mod investigations;
 mod ioc;
 mod journal;
 mod links;
@@ -17,6 +19,7 @@ mod monitor;
 mod page;
 mod plan;
 mod queue;
+mod report;
 mod request;
 mod restart;
 #[cfg(test)]

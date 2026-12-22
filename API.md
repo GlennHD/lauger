@@ -577,3 +577,68 @@ The whole search as one Elasticsearch request, to check it or run it in Kibana:
 ## GET /api/searches/{id}/file
 
 The whole results file (NDJSON), which `lauger search --resume` also accepts.
+
+## Investigations
+
+Searches about one incident, with what people wrote about them. Everyone can read and
+change all of them. Results are only in the report, and only from searches that you may
+see.
+
+- `GET /api/investigations` lists them, last changed first: `{"investigations": [...],
+  "next": "...", "tags": [...], "people": [...]}`. Optional: `status` (`open`, `closed`
+  or `all`, default `open`), `text` (in the title, summary, conclusion, notes, tags or
+  IOCs), `person` (an id from `people`, or `me`), `tag`, `search` (the id of a search in it),
+  `limit`, and `before` with the `next` of the page before.
+- `POST /api/investigations` makes one: `{"title": "...", "summary": "...", "link":
+  "https://...", "tags": ["phishing"], "searches": ["<id>"]}`. Only `title` is needed.
+  Replies 201 with the investigation.
+- `GET /api/investigations/{id}` has everything but results: `version`, `title`,
+  `summary`, `link`, `status`, `conclusion`, `owner` (the lead), `people`, `tags`,
+  `searches`, `notes`, `changes` and `known_people`.
+- `POST /api/investigations/{id}` changes the parts it names: `{"version": 3, "title":
+  "...", "summary": "...", "link": "...", "tags": [...], "owner": "<person>", "people":
+  ["<person>"], "status": "closed", "conclusion": "..."}`. Closing needs a conclusion. A
+  closed one refuses all other changes with 409 until its `status` is `open` again.
+- `POST /api/investigations/{id}/searches`: `{"add": ["<id>"], "remove": ["<id>"]}`.
+- `POST /api/investigations/{id}/notes`: `{"text": "..."}`.
+- `POST /api/investigations/{id}/notes/{note}`: `{"version": 1, "text": "..."}`. An empty
+  text removes the note. `GET` lists all its `versions`.
+- `POST /api/investigations/{id}/marks` says what a match is: `{"ioc": "...", "ioc_type":
+  "ip", "mark": "expected", "reason": "...", "replaces": null}`. `mark` is `expected`,
+  `suspicious` or null, and `replaces` is the `id` of the mark you saw, if any. It needs
+  access to the match, and replies with the report.
+
+`version` is the one you started from. If someone was faster, the reply is 409 with
+`current`, and nothing is saved. Send yours again with the version in there to replace it.
+
+### GET /api/investigations/{id}/report
+
+What the searches found and covered together. `report.html` is the same as a page to
+hand on, and `report.csv` as a table of IOCs.
+
+```json
+{
+  "coverage": "partial", "matches": 1, "no_matches": 0, "partial": 1, "hidden_searches": 1,
+  "indices": 180, "from": "...", "to": "...", "no_data_before": null, "filters": [], "left_out": [],
+  "searches": [{ "id": "20261222T031500123Z", "part": "counted" }],
+  "results": [{
+    "ioc": "198.51.100.7", "ioc_type": "ip", "comment": "", "fields": ["*"], "automatic_fields": true,
+    "result": "match", "coverage": "partial", "reasons": ["hidden"], "events": 4, "events_minimum": true,
+    "first_match": "...", "last_match": "...", "matched_fields": ["dst_ip"],
+    "indices": { "total": 180, "searched": 160, "partial": 0, "unmapped": 20, "not_searched": 0 },
+    "searches": [{ "id": "20261222T031500123Z", "result": "match" }], "gaps": 0, "mark": null
+  }],
+  "gaps": [[{ "data": "logs-web", "reason": "excluded", "indices": 3, "from": "...", "to": "..." }]],
+  "made": "...", "made_for": "bob"
+}
+```
+
+- `result` is `no match` only if the searches together covered everything that any of
+  them had in scope, for this IOC. Anything else without a match is `partial`, with
+  `reasons`: `not asked`, `other times`, `filters`, `fields`, `not searched`, `timed out`,
+  `failed`, `excluded`, `not searchable`, `not checked` (events without a time), `no
+  @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
+- `events` is the most that one search saw, because searches can overlap.
+- `filters` and `left_out` (fields) are what all of the searches have in common.
+- `gaps` of a result is the place of its list in `gaps`.
+- `part` is `counted`, `running`, `nothing searched`, `hidden` or `lost`.

@@ -16,7 +16,7 @@ use crate::journal::{Scope, iso};
 use crate::links::Links;
 use crate::metrics;
 use crate::request::Slice;
-use crate::search::original_name;
+use crate::search::{Why, original_name};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveTime};
@@ -104,8 +104,13 @@ pub enum Status {
 pub struct Looked {
     /// The time it covers. Older files don't say.
     pub slice: Option<Slice>,
+    /// Whether that starts and ends with an event. If the index could not be looked
+    /// up, it is the whole range of the search.
+    pub exact: bool,
     /// For each of the groups asked for
     pub groups: Vec<Status>,
+    /// IOC types with values or fields in this index that no search can find
+    pub not_searchable: BTreeSet<Kind>,
 }
 
 /// The groups of IOCs in a search, in a fixed order
@@ -118,9 +123,10 @@ pub fn groups(scope: &Scope) -> Vec<Group> {
 /// indices were in scope. `finished` says whether it ends with a report: before
 /// that, whatever is not done was missed.
 pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<Option<BTreeMap<String, Looked>>> {
-    let mut slices: BTreeMap<String, Slice> = BTreeMap::new();
+    let mut slices: BTreeMap<String, (Slice, bool)> = BTreeMap::new();
     let mut done: HashMap<String, Vec<Group>> = HashMap::new();
     let mut gaps: HashMap<String, BTreeSet<Kind>> = HashMap::new();
+    let mut not_searchable: HashMap<String, BTreeSet<Kind>> = HashMap::new();
     let mut unmapped: HashMap<String, Vec<Group>> = HashMap::new();
     let mut begun: HashMap<String, BTreeSet<Group>> = HashMap::new();
     let mut planned = false;
@@ -145,7 +151,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
                         Some(DateTime::parse_from_rfc3339(index[field].as_str()?).ok()?.timestamp_millis())
                     };
                     let slice = Slice { from: time("from").context("no start")?, to: time("to").context("no end")? };
-                    slices.insert(index["index"].as_str().context("no index")?.into(), slice);
+                    let name = index["index"].as_str().context("no index")?;
+                    // A later plan can know of events that came after it was searched
+                    if !done.contains_key(name) {
+                        slices.insert(name.into(), (slice, !index["events"].is_null()));
+                    }
                 }
             }
             Some("index_done") => drop(done.insert(index(), named("unmapped").context("no IOC types")?)),
@@ -153,7 +163,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             Some("not_searched") => {
                 let kinds = record["ioc_types"].as_array().context("no IOC types")?.iter();
                 let kinds: Option<Vec<Kind>> = kinds.map(|name| Some(Group::from_name(name.as_str()?)?.kind)).collect();
-                gaps.entry(index()).or_default().extend(kinds.context("unknown IOC type")?);
+                let kinds = kinds.context("unknown IOC type")?;
+                if record["reason"] == Why::NotSearchable.name() {
+                    not_searchable.entry(index()).or_default().extend(&kinds);
+                }
+                gaps.entry(index()).or_default().extend(kinds);
             }
             Some("unmapped") => drop(unmapped.insert(index(), named("ioc_types").context("no IOC types")?)),
             _ => {}
@@ -184,7 +198,12 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
         }
         all.insert(
             name.clone(),
-            Looked { slice: slices.get(name).copied(), groups: groups.iter().map(status).collect() },
+            Looked {
+                slice: slices.get(name).map(|(slice, _)| *slice),
+                exact: slices.get(name).is_some_and(|(_, exact)| *exact),
+                groups: groups.iter().map(status).collect(),
+                not_searchable: not_searchable.remove(name).filter(|_| !done.contains_key(name)).unwrap_or_default(),
+            },
         );
     }
     Ok(Some(all))
@@ -843,6 +862,53 @@ impl Page {
         let lines = lines.collect::<Result<Vec<_>>>()?;
         Ok((json!({ "searches": lines, "next": self.next }), shown))
     }
+}
+
+/// What everyone may know about a search
+pub struct Brief {
+    pub id: String,
+    pub owner: Option<String>,
+    created: i64,
+    target: String,
+    range: (i64, i64),
+    filters: Value,
+    ioc_count: i64,
+    state: String,
+    coverage: Option<String>,
+}
+
+impl Brief {
+    pub fn record(&self, analyst: &Analyst, live: &Live) -> Value {
+        json!({
+            "id": self.id, "created": (self.created > 0).then(|| iso(self.created)),
+            "owner": self.owner.as_deref().and_then(api::owner_name), "yours": analyst.owns(&self.owner),
+            "target": self.target, "from": iso(self.range.0), "to": iso(self.range.1), "filters": self.filters,
+            "ioc_count": self.ioc_count, "coverage": self.coverage,
+            "state": live.get(&self.id).map_or(self.state.as_str(), |state| state.name())
+        })
+    }
+}
+
+/// None if there is no such search.
+pub fn brief(db: &Connection, id: &str) -> Result<Option<Brief>> {
+    let mut find = db.prepare_cached(
+        "SELECT owner, created, target, start, end, filters, ioc_count, state, coverage FROM past_search WHERE id = ?1",
+    )?;
+    let brief = find.query_row([id], |row| {
+        let filters: String = row.get(5)?;
+        Ok(Brief {
+            id: id.into(),
+            owner: row.get(0)?,
+            created: row.get(1)?,
+            target: row.get(2)?,
+            range: (row.get(3)?, row.get(4)?),
+            filters: serde_json::from_str(&filters).unwrap_or_default(),
+            ioc_count: row.get(6)?,
+            state: row.get(7)?,
+            coverage: row.get(8)?,
+        })
+    });
+    Ok(brief.optional()?)
 }
 
 // The list of all searches

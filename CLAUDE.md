@@ -134,6 +134,14 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `Server.searches` holds only searches that are running or planned, or were used in the last
   minutes. Call `Server::open_search` before `find`, and ask `src/history.rs` for
   anything about all searches.
+- An investigation (`src/investigations.rs`, `web/investigations.js`) only stores what people
+  write, and which searches are in it. `src/combined.rs` works out what these covered
+  together, from their results files, each time. An IOC is only "no match" if they
+  covered every index and time that any of them had for it, with the same filters and
+  fields. Any search that is hidden, running or lost makes it partial. `src/scale.rs`
+  compares this with what the simulated cluster knows. `src/report.rs` writes the report.
+- Edits in an investigation send the `version` they started from. If that is old, the
+  reply is 409 with the `current` one, and nothing is saved.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
