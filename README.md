@@ -254,6 +254,13 @@ admin can:
   `--parallel` and `--parallel-frozen`.
 - **Pause new searches,** for example during an upgrade. Those that are running go on.
 
+- **Link an old user name to a new one.** lauger names owners by realm, so someone who
+  moves to single sign-on is a new user. After the link, their old searches and templates
+  are theirs again. They can stop those searches but not start them: **Change and search
+  again** makes a new one with their present access. Make sure that both names are the
+  same person. A wrong link shows nobody any results, because results under a linked
+  name need read access from everyone, and it can be removed.
+
 Admins see no more data than other analysts: matches and events still need read access to
 all the data that a search covers. What they do is in the audit log.
 

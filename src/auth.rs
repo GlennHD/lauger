@@ -6,6 +6,7 @@
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
 use crate::audit::{Action, Audit, Outcome, Who};
+use crate::links::Links;
 use crate::queue::{Member, Queue};
 use crate::sso::{self, Auth, Kind, Realm};
 use crate::{Elastic, HttpError};
@@ -137,6 +138,7 @@ pub struct Analyst {
     pub owner: Option<String>,
     /// Checked again with the session
     admin: AtomicBool,
+    links: Arc<Links>,
     /// Searches with their access
     pub elastic: Elastic,
     /// The same access, without waiting for running searches
@@ -149,7 +151,24 @@ impl Analyst {
     pub fn new(name: Option<String>, owner: Option<String>, admin: bool, mut elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
         elastic.queue = elastic.queue.join_as(owner.as_deref().unwrap_or_default());
-        Self { name, owner, admin: admin.into(), elastic, checks, readable: Mutex::default() }
+        Self { name, owner, admin: admin.into(), links: Arc::default(), elastic, checks, readable: Mutex::default() }
+    }
+
+    fn with_links(mut self, links: &Arc<Links>) -> Self {
+        self.links = links.clone();
+        self
+    }
+
+    /// Is this theirs, under this name or an old one? This gives no access to results:
+    /// see `trusts`.
+    pub fn owns(&self, owner: &Option<String>) -> bool {
+        owner.as_deref().map(|owner| self.links.now(owner)) == self.owner
+    }
+
+    /// Can they see this owner's results without a check? Only their own, and not after
+    /// the name was linked to another.
+    pub fn trusts(&self, owner: &Option<String>) -> bool {
+        *owner == self.owner && owner.as_ref().is_none_or(|owner| !self.links.is_linked(owner))
     }
 
     /// Admins can do more with searches, but can't read more data.
@@ -235,6 +254,7 @@ pub struct SignIn {
     proxy: Option<Proxy>,
     sso: Option<Sso>,
     admin_role: Option<String>,
+    links: Arc<Links>,
     /// By the secret in the analyst's cookie
     sessions: Mutex<HashMap<String, Session>>,
     /// Recent failed sign-ins, by user name and by address
@@ -293,7 +313,17 @@ impl Access {
         };
         let (sessions, failures) = Default::default();
         let https = https || proxy.is_some();
-        Ok(Self::SignIn(Box::new(SignIn { elastic, checks, https, proxy, sso, admin_role: None, sessions, failures })))
+        Ok(Self::SignIn(Box::new(SignIn {
+            elastic,
+            checks,
+            https,
+            proxy,
+            sso,
+            admin_role: None,
+            links: Arc::default(),
+            sessions,
+            failures,
+        })))
     }
 
     /// Make users with this Elasticsearch role admins.
@@ -302,6 +332,14 @@ impl Access {
             sign_in.admin_role = role;
         }
         self
+    }
+
+    /// User names that changed, for the server to fill in
+    pub fn links(&self) -> Arc<Links> {
+        match self {
+            Self::SignIn(sign_in) => sign_in.links.clone(),
+            Self::Local(_) => Arc::default(), // nobody has a name
+        }
     }
 
     /// The queue that all searches share, if there are admins to set its limits
@@ -492,7 +530,10 @@ impl SignIn {
         if let Some(old) = cookie(headers, self.cookie_name()) {
             sessions.remove(old);
         }
-        sessions.insert(token.clone(), Session { analyst: Arc::new(analyst), began: now, used: now, checked: now });
+        sessions.insert(
+            token.clone(),
+            Session { analyst: Arc::new(analyst.with_links(&self.links)), began: now, used: now, checked: now },
+        );
         Ok(self.cookie(&token, SESSION_LIFETIME.as_secs()))
     }
 

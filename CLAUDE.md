@@ -88,6 +88,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   `admin::router`, which refuses others. Being an admin must never replace `check_access`. A
   started search is `waiting` until `admin::begin_waiting` gives it a turn, so call
   that whenever one starts or ends.
+- User names change, and admins can link old ones to new ones (`src/links.rs`). Ask
+  `Analyst::owns` whether a search is theirs, and `Analyst::trusts` whether they may see
+  results without `can_read` or start it. Never compare owners directly.
 - With `--sign-in` (`src/auth.rs`), analysts use their own Elasticsearch access and
   lauger searches as them. Credentials and sessions are only in memory: never
   write them to disk, logs or errors. Each search has an owner in its results file.

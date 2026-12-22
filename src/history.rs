@@ -573,7 +573,7 @@ impl Sources {
     /// The same rule as for the search itself: its owner, or whoever can read all of
     /// the data it touched
     fn can_read(&self, analyst: &Analyst, owner: &Option<String>, sources: Option<i64>) -> bool {
-        *owner == analyst.owner
+        analyst.trusts(owner)
             || sources.and_then(|number| self.0.get(&number)).is_some_and(|names| analyst.can_read(names))
     }
 }
@@ -587,7 +587,7 @@ pub type Shown = BTreeMap<String, Option<String>>;
 
 /// Look up who searched these. Then `Analyst::learn` the names of the data, and call
 /// `Found::record`.
-pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<String>) -> Result<Found> {
+pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, analyst: &Analyst) -> Result<Found> {
     store.read(|db| {
         let ranges = ranges(db)?;
         let mut running = Vec::new();
@@ -636,7 +636,7 @@ pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<Stri
             sort(&mut earlier.running, |line| *line);
             all.push(earlier);
         }
-        let others = searches.values().filter(|(whose, _)| whose != owner).filter_map(|(_, sources)| *sources);
+        let others = searches.values().filter(|(whose, _)| !analyst.trusts(whose)).filter_map(|(_, sources)| *sources);
         Ok(Found { sources: Sources::read(db, others)?, all })
     })
 }
@@ -742,7 +742,7 @@ impl Full {
         record["created"] = json!((self.created > 0).then(|| iso(self.created)));
         record["state"] = json!(live.get(&self.id).map_or(self.state.as_str(), |state| state.name()));
         record["owner"] = json!(self.owner.as_deref().and_then(api::owner_name));
-        record["yours"] = json!(self.owner == analyst.owner);
+        record["yours"] = json!(analyst.owns(&self.owner));
         record["can_read"] = json!(can_read);
         let results = self.results.as_object().context("no results")?.clone();
         for (name, value) in results {
@@ -767,13 +767,7 @@ pub struct Page {
 pub type Before = (i64, i64);
 
 /// `before` is the `next` of the page before.
-pub fn page(
-    store: &Store,
-    wanted: &Wanted,
-    before: Option<Before>,
-    limit: usize,
-    owner: &Option<String>,
-) -> Result<Page> {
+pub fn page(store: &Store, wanted: &Wanted, before: Option<Before>, limit: usize, analyst: &Analyst) -> Result<Page> {
     store.read(|db| {
         let before = before.unwrap_or((i64::MAX, i64::MAX));
         let mut places = Vec::new();
@@ -798,7 +792,7 @@ pub fn page(
         let next = places.last().filter(|_| more).map(|((created, search, _), _)| format!("{created}.{search}"));
         let lines =
             places.into_iter().map(|(place, relation)| read_line(db, place, relation)).collect::<Result<Vec<_>>>()?;
-        let others = lines.iter().filter(|line| line.owner != *owner).filter_map(|line| line.sources);
+        let others = lines.iter().filter(|line| !analyst.trusts(&line.owner)).filter_map(|line| line.sources);
         Ok(Page { sources: Sources::read(db, others)?, lines, next })
     })
 }
@@ -926,7 +920,7 @@ mod tests {
         /// The short history of one IOC
         fn ask(&self, ioc: &str, ioc_type: &str) -> Value {
             let wanted = vec![Wanted { ioc: ioc.into(), ioc_type: ioc_type.into() }];
-            let found = find(&self.store, wanted, &Live::new(), &None).unwrap();
+            let found = find(&self.store, wanted, &Live::new(), &analyst()).unwrap();
             found.record(&self.store, &analyst(), &Live::new()).unwrap().0["iocs"].get(0).cloned().unwrap_or_default()
         }
 
@@ -935,8 +929,11 @@ mod tests {
             let wanted = Wanted { ioc: ioc.into(), ioc_type: ioc_type.into() };
             let (mut all, mut before) = (Vec::new(), None);
             loop {
-                let record =
-                    page(&self.store, &wanted, before, 2, &None).unwrap().record(&analyst(), &Live::new()).unwrap().0;
+                let record = page(&self.store, &wanted, before, 2, &analyst())
+                    .unwrap()
+                    .record(&analyst(), &Live::new())
+                    .unwrap()
+                    .0;
                 let text = |line: &Value, name: &str| line[name].as_str().unwrap().to_string();
                 all.extend(
                     record["searches"]
