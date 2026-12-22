@@ -28,6 +28,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- search logs-lauger.fake-default --iocs iocs.txt --last 365d
+    cargo run --bin lauger -- import report.json --out iocs.txt
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
 
@@ -102,6 +103,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   recorded in its report under "work", and never asks Elasticsearch. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that
   was too large. Leave out what was not recorded, and never count work twice.
+- `src/import.rs` reads CSV, MISP and STIX files. Everything that could be an IOC ends
+  up in its list or in its problems. Files are untrusted: nothing they point to is fetched.
 - Raw message text is only searched with `--search-message`, because it is heavy.
 
 - `src/sim.rs` is a simulated large cluster that knows what each search really

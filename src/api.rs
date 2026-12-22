@@ -48,6 +48,8 @@ use tokio::sync::{mpsc, oneshot};
 const PLAN_LIFETIME: Duration = Duration::from_secs(600);
 /// Where to look for the report at the end of a results file
 const MAX_REPORT: u64 = 16 * 1024 * 1024;
+/// Room for a table of every IOC in an imported file, with comments
+const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
 
@@ -195,8 +197,8 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/templates/{id}/delete", post(delete_template))
         .route("/api/fields", post(fields))
         .route("/api/metrics", get(show_metrics).post(change_metrics))
-        .route("/api/iocs", post(check_iocs))
-        .route("/api/searches", get(list).post(create))
+        .route("/api/iocs", post(check_iocs).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
+        .route("/api/searches", get(list).post(create).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
         .route("/api/searches/{id}", get(show))
         .route("/api/searches/{id}/start", post(start))
         .route("/api/searches/{id}/stop", post(stop))
@@ -206,6 +208,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}/events.csv", get(events_csv))
         .route("/api/searches/{id}/file", get(results_file))
         .with_state(server)
+        .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
         .merge(sign_in)

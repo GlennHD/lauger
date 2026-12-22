@@ -14,7 +14,6 @@ everything works without internet access or paid services.
 | 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
 | 3 | [Audit log](#3-audit-log) | M | | now |
-| 4 | [IOC import](#4-ioc-import) | M | | now |
 | 5 | [Searched before](#5-searched-before) | L | 1 | after 1 |
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | 3 | after 3 |
 | 7 | [Investigations](#7-investigations) | L | 1 | after 1 |
@@ -25,7 +24,7 @@ everything works without internet access or paid services.
 | 12 | [API for automation](#12-api-for-automation) | S | 3 | after 3 |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 1, 2, 3, 4 and 9 barely touch each other. After that,
+**Building at the same time.** 1, 2, 3 and 9 barely touch each other. After that,
 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -87,31 +86,6 @@ incident, someone will ask who read or exported what. Today only sign-ins are pr
 
 **Test.** A list of every route and the line it must write, so a new route without one
 fails. A full disk must block exports.
-
-### 4. IOC import
-
-**Problem.** IOCs arrive as MISP, STIX or CSV files. Copying values out by hand loses
-the source and the expiry date, and invites mistakes.
-
-**What the analyst sees.** Drop a file on the IOC table. A preview shows what was
-understood, what was not and why, and which rows are expired. Nothing is left out
-without saying so.
-
-**Design.** Files only. lauger does not fetch feeds.
-
-- **CSV:** choose which column is what. lauger guesses first.
-- **MISP JSON and CSV:** [`to_ids`](https://circl.lu/doc/misp/automation) marks attributes meant for detection. Others are
-  shown, but not selected. The event becomes the comment.
-- **STIX 2.1:** read patterns that compare one value, or several with OR. Refuse the
-  rest by name, because half of an AND is a different IOC. Show revoked and expired
-  indicators, not selected.
-- Limit the size of a file, and how deep it nests.
-
-**Files.** New `src/import.rs` and `web/import.js`. One route, and the types
-in `src/ioc.rs`.
-
-**Test.** Sample files for each format, made by hand. Every IOC in a file must end up
-in the table or in the list of problems.
 
 ### 5. Searched before
 

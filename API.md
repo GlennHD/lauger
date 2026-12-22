@@ -159,6 +159,32 @@ optional. It looks up mappings only, and replies with:
 - `used`: the ones a search looks in, in any index that has them.
 - `suggested`: not searched, but their names or types suggest that they hold IOCs.
 
+## POST /api/import
+
+Read IOCs from a CSV, MISP or STIX 2 file, without searching. `text` is the content
+of the file, up to 10 MB. `columns` is optional, for CSV: what each column is
+(`ioc`, `type`, `comment` or `ignore`), if the guess was wrong.
+
+```json
+{ "text": "ioc,note\n203.0.113.7,C2\nnonsense,x\n", "columns": ["ioc", "comment"] }
+```
+
+The reply:
+
+```json
+{
+  "format": "CSV",
+  "iocs": [{ "ioc": "203.0.113.7", "ioc_type": "ip", "comment": "note: C2", "mark": "", "selected": true }],
+  "problems": [{ "at": "line 3", "text": "nonsense", "reason": "..." }],
+  "notes": ["The first line was read as headings: ioc, note."],
+  "columns": [{ "name": "ioc", "used_as": "ioc", "example": "203.0.113.7" }]
+}
+```
+
+`mark` says why to think twice, such as `revoked`. `selected` is false if it should
+only be searched if the analyst asks. `columns` is empty except for plain CSV.
+Everything in the file that could be an IOC is in `iocs` or in `problems`.
+
 ## POST /api/iocs
 
 Check an IOC list without searching. The list is either text or rows.

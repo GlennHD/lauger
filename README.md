@@ -74,6 +74,25 @@ lauger works out each type. A type and a comment can follow the IOC, after comma
 refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
+### Import from MISP, STIX or CSV
+
+```
+lauger import report.json --out iocs.txt
+```
+
+This reads a MISP export (JSON or CSV), a STIX 2 bundle or a CSV file, and writes an
+IOC list to check and then search. On the web page, select **Import file** or drop
+the file on the table. Files are read, never fetched.
+
+- Indicators that are revoked, expired, deleted or not marked for detection
+  (`to_ids`) are shown but not selected. So are observables that are not indicators,
+  and URLs, because only their host can be searched. In the list they are commented out.
+- Whatever can't be searched is listed with the reason, such as email addresses, and
+  STIX patterns that join conditions with AND.
+- For CSV, lauger guesses what each column is. Change that on the page, or with
+  `--columns ioc,type,comment,ignore`.
+- A file can be up to 10 MB and hold 10,000 IOCs.
+
 ## Use it from the command line
 
 See what a search would cover, without searching for any IOCs:
