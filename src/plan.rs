@@ -2,7 +2,7 @@
 
 use crate::request::{self, Slice, is_timeout};
 use crate::reuse::Version;
-use crate::time::Time;
+use crate::time::{Time, last_days};
 use crate::{Elastic, is_busy, is_one_index};
 use anyhow::{Context, Error, Result, bail, ensure};
 use futures::{StreamExt, stream};
@@ -111,8 +111,7 @@ pub struct Failed {
 
 pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) -> Result<()> {
     // Fixed once, so a retry covers exactly the same range
-    let end = Time::now();
-    let start = end.minus_days(days);
+    let (start, end) = last_days(days, Time::now());
 
     check_patterns(elastic, target, limits).await?;
     let plan = fetch(elastic, target, start, end, limits).await?;

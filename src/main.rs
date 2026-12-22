@@ -71,7 +71,7 @@ enum Command {
         /// Data stream or index pattern (quote patterns: "logs-*")
         #[arg(value_parser = parse_target)]
         target: String,
-        /// How far back to look, in days, such as 365d
+        /// How far back to look, in days, such as 365d. Starts at midnight UTC
         #[arg(long, value_name = "DAYS", value_parser = parse_days)]
         last: i64,
         #[command(flatten)]
@@ -85,7 +85,7 @@ enum Command {
         /// File of IPs, IP ranges, domains and file hashes, one per line
         #[arg(long, value_name = "FILE", required_unless_present_any = ["resume", "again"])]
         iocs: Option<PathBuf>,
-        /// How far back to look, in days, such as 180d
+        /// How far back to look, in days, such as 180d. Starts at midnight UTC
         #[arg(long, value_name = "DAYS", value_parser = parse_days, required_unless_present_any = ["resume", "again"])]
         last: Option<i64>,
         /// Carry on with a stopped or partial search, using its results file

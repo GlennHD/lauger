@@ -30,7 +30,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
-use crate::time::Time;
+use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
@@ -1492,8 +1492,7 @@ impl NewSearch {
         match (&self.last, &self.from) {
             (Some(last), None) => {
                 ensure!(self.to.is_none(), "use either \"last\", or \"from\" and \"to\"");
-                let end = Time::now();
-                Ok((end.minus_days(parse_days(last).map_err(anyhow::Error::msg)?), end))
+                Ok(last_days(parse_days(last).map_err(anyhow::Error::msg)?, Time::now()))
             }
             (None, Some(from)) => {
                 let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Time::now()), time)?);

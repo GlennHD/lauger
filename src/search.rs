@@ -17,7 +17,7 @@ use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
 use crate::reuse::{self, Mark, Reuse, SEARCHES_LIKE, missed_by};
-use crate::time::Time;
+use crate::time::{Time, last_days};
 use crate::unseen;
 use crate::{Elastic, HttpError, is_too_heavy, store};
 use anyhow::{Context, Result, bail, ensure};
@@ -923,10 +923,10 @@ fn without_fields<W>(results: &Results<W>) -> BTreeMap<Group, usize> {
 fn new_search(options: &Options) -> Result<(Scope, Journal)> {
     let path = options.iocs.as_ref().context("no IOC list given")?;
     let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
-    let end = Time::now();
+    let (start, end) = last_days(options.days.context("no time range given")?, Time::now());
     let scope = Scope {
         target: options.target.clone().context("no target given")?,
-        start: end.minus_days(options.days.context("no time range given")?),
+        start,
         end,
         iocs: ioc::parse_list(&text)?,
         rules: options.rules.clone(),

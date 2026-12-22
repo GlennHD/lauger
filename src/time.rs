@@ -103,6 +103,13 @@ fn since_midnight(clock: Clock) -> i64 {
     ((hour * 60 + minute) * 60 + second) * 1000 + i64::from(clock.millisecond())
 }
 
+/// The range of "last N days". It starts at midnight UTC, so that searches made on the
+/// same day start at the same moment and add up in an investigation.
+pub fn last_days(days: i64, now: Time) -> (Time, Time) {
+    let start = now.minus_days(days);
+    (Time::from_millis(start_of(start.date())).unwrap_or(start), now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +165,16 @@ mod tests {
         let old = Time::from_millis(-1).unwrap();
         assert_eq!((old.date().to_string().as_str(), old.hour()), ("1969-12-31", 23));
         assert_eq!(start_of(old.date()), -DAY);
+    }
+
+    #[test]
+    fn last_days_start_at_midnight() {
+        let range = |now: &str| last_days(180, Time::parse(now).unwrap());
+        let (start, end) = range("2026-12-22T10:44:54.123Z");
+        assert_eq!(start, Time::parse("2026-06-25T00:00:00Z").unwrap());
+        assert_eq!(end, Time::parse("2026-12-22T10:44:54.123Z").unwrap());
+        assert_eq!(range("2026-12-22T00:00:00Z").0, start);
+        assert_eq!(range("2026-12-22T23:59:59.999Z").0, start);
+        assert_ne!(range("2026-12-23T00:00:00Z").0, start);
     }
 }

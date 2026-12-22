@@ -1033,6 +1033,9 @@ $("filters").append(searchFilterBar);
 function drawRange() {
   $("days").hidden = $("range").value !== "days";
   $("dates").hidden = $("range").value !== "dates";
+  const days = Number($("range").value === "days" ? $("days").value : $("range").value);
+  const start = new Date(Date.now() - days * 86_400_000);
+  $("range-hint").textContent = days >= 1 && !isNaN(start) ? `From ${day(start)} 00:00 UTC until now.` : "";
 }
 
 function readRange() {
@@ -1975,6 +1978,7 @@ $("find").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); if ($("find").value.trim()) addTyped(); }
 });
 $("range").addEventListener("change", drawRange);
+$("days").addEventListener("input", drawRange);
 $("message").addEventListener("change", iocsChanged);
 window.addEventListener("hashchange", () => { if ($("sign-in").hidden) route(); });
 $("sign-in-form").addEventListener("submit", (event) => {

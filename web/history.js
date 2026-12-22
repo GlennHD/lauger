@@ -79,7 +79,7 @@ function pastResult(look) {
   return look.result === "no match" ? ["r-none", "no match"] : ["r-partial", "no match so far, partial"];
 }
 
-const daysOf = ({ from, to }) => Math.max(1, Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000));
+const daysOf = ({ from, to }) => Math.max(1, Math.floor((Date.parse(to) - Date.parse(from)) / 86_400_000));
 
 /// A line under an IOC in the table, short enough that a long list stays readable
 function pastNote({ ioc, ioc_type, searches, related_searches, running, latest, latest_match }) {
