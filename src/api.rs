@@ -373,7 +373,12 @@ async fn targets(Shared(server): Shared<Arc<Server>>) -> Reply<Json<Value>> {
 /// Data streams, and the standalone indices grouped into patterns.
 fn group_targets(reply: &Value) -> Value {
     let list = |name: &str| reply[name].as_array().cloned().unwrap_or_default();
-    let streams: Vec<Value> = list("data_streams").iter().map(|stream| stream["name"].clone()).collect();
+    // Names that start with a dot are Elastic's own
+    let streams: Vec<Value> = list("data_streams")
+        .iter()
+        .map(|stream| stream["name"].clone())
+        .filter(|name| name.as_str().is_some_and(|name| !name.starts_with('.')))
+        .collect();
     let mut patterns: BTreeMap<String, usize> = BTreeMap::new();
     for index in list("indices") {
         if let (Some(name), None) = (index["name"].as_str(), index["data_stream"].as_str()) {
@@ -1019,7 +1024,7 @@ mod tests {
     #[test]
     fn standalone_indices_are_grouped() {
         let reply = json!({
-            "data_streams": [{ "name": "logs-a" }],
+            "data_streams": [{ "name": "logs-a" }, { "name": ".monitoring" }],
             "indices": [
                 { "name": ".ds-logs-a-000001", "data_stream": "logs-a" },
                 { "name": "web-2026.07.01" }, { "name": "partial-web-2026.06.01" }, { "name": "plain" }
