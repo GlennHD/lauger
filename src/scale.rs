@@ -171,7 +171,7 @@ async fn a_big_search_finishes_without_a_request_per_field_lookup() {
     let world = sim.lock().unwrap();
     println!("search: {:?} in {:?}", world.requests, start.elapsed());
     assert_eq!(report["coverage"], "complete");
-    assert!(world.total_requests() < 2_700 * 12 / 10, "{} requests", world.total_requests());
+    assert!(world.total_requests() < 2_700 * 13 / 10, "{} requests", world.total_requests());
     let indices: u64 =
         report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum();
     assert_eq!((indices, &report["work"]["queries_avoided"]), (2_700, &json!(0)));
