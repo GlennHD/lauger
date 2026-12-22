@@ -71,8 +71,6 @@ Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 - **Carry on for someone else** makes a new search for what is missing, with the new
   analyst's access, linked to the old one. Until then, **Change and search again** starts
   from the beginning.
-- **A page to read the audit log.** Decide first whether every admin should see what
-  their colleagues did.
 
 ### 7. Investigations
 

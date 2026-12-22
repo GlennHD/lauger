@@ -1068,7 +1068,7 @@ fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
 // Earlier searches of an IOC
 
 /// Do something with files or the database where waiting is allowed.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
     tokio::task::spawn_blocking(work).await.map_err(broken)?.map_err(broken)
 }
 
@@ -2603,7 +2603,7 @@ mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 34] = [
+    const AUDITED: [(&str, &str); 35] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -2642,6 +2642,7 @@ mod tests {
         ("GET /api/searches/{id}/file", "export-file"),
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
+        ("GET /api/admin/audit", "open-audit-log"),
         ("POST /api/admin/limits", "change-limits"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
@@ -2833,7 +2834,20 @@ mod tests {
             }
             called.insert(request);
         }
-        let line = test.audited().pop().unwrap();
+        // Reading the log is in the log too, once for each filter
+        let request = "admin/audit?user=ann&before=5";
+        assert_eq!((ann.status(request).await, eve.status(request).await), (403, 200));
+        assert_eq!(eve.status("admin/audit?user=ann").await, 200);
+        assert_eq!(test.new_actions(&mut seen), ["ann open-audit-log failure", "eve open-audit-log success"]);
+        assert_eq!(eve.status("admin/audit?to=2026-13-01").await, 400);
+        assert_eq!(eve.status("admin/audit?usr=ann").await, 400);
+        let log = eve.get("admin/audit?user=ann&action=start-search").await;
+        assert_eq!(log["entries"][0]["user"], "native1/ann");
+        assert_eq!(log["entries"][0]["details"]["search"]["owner"], "native1/ann");
+        assert_eq!((&log["next"], &log["damaged"], log.to_string().contains("hash")), (&Value::Null, &json!(0), false));
+        test.new_actions(&mut seen);
+        called.insert("GET /api/admin/audit");
+        let line = test.audited().into_iter().rfind(|line| line["event"]["action"] == "admin-stop-search").unwrap();
         assert_eq!(
             (&line["lauger"]["reason"], &line["lauger"]["search"]["owner"]),
             (&json!("upgrade"), &json!("native1/ann"))
