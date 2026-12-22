@@ -430,7 +430,7 @@ function drawInvReport() {
   const again = open && partial.length > 0 && el("button", { type: "button", onclick: () => searchFor(partial) }, icon("repeat"), `Search again for the ${count(partial.length)} partial`);
   out.push(el("div", { className: "tools-row" }, el("div", { className: "segments" }, pick(null, `All ${report.results.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))), findIoc, again));
   out.push(rows.length ? table(
-    ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), el("th", {}, el("span", { className: "unseen" }, "Tools"))],
+    ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices", "th"), el("th", {}, el("span", { className: "unseen" }, "Tools"))],
     rows.map((row) => invRow(row, matches, open))) : el("p", { className: "sub" }, "No results fit this view."));
   out.push(...invGaps(report));
   invParts.report.replaceChildren(...out.filter(Boolean));

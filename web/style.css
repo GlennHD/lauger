@@ -294,5 +294,5 @@ details[open] > summary { margin-bottom: 10px; }
 fieldset.choices { min-width: 0; margin: 0; max-height: 180px; }
 button.choice { display: flex; justify-content: space-between; width: 100%; margin-bottom: 6px; text-align: left; }
 #investigation th { position: relative; } /* keeps the hidden heading inside the table */
-.inv-ioc { min-width: 180px; }
-.inv-by { min-width: 130px; }
+.inv-ioc { min-width: 150px; }
+.inv-by { min-width: 110px; }
