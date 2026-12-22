@@ -2488,7 +2488,7 @@ pub mod tests {
     #[tokio::test]
     async fn after_a_crash_only_your_own_files_are_read() {
         let access = with_admins(elastic_with_users(Arc::default()).await);
-        let (test, server) = Test::and_server("cut-off", access, |_| {}).await;
+        let (test, server) = Test::and_server("cut-off-access", access, |_| {}).await;
         let (ann, bob) = (test.browser("ann").await, test.browser("bob").await);
         let search = bob.create().await;
         bob.wait(&search, "ready").await;
