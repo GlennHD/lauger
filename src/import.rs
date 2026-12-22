@@ -94,6 +94,7 @@ pub fn read(text: &str, columns: Option<&[Use]>, now: DateTime<Utc>) -> Result<I
     // A CSV file can start with "[", as in "[.]" or a heading, so it must look like JSON
     let json_like = start.starts_with('{') || (start.starts_with('[') && start[1..].trim_start().starts_with(['{', ']']));
     if json_like {
+        ensure!(columns.is_none(), "columns can only be chosen for CSV files");
         let value: Value = serde_json::from_str(text).context("the file is not valid JSON, or is nested too deeply")?;
         import.json(&value, now)?;
     } else {
@@ -584,7 +585,7 @@ impl Import {
     pub fn summary(&self) -> String {
         let off = self.iocs.iter().filter(|found| !found.selected).count();
         let mut summary = format!(
-            "{}: {} IOCs, {off} of them not selected, and {} problems\n",
+            "{}. IOCs: {}. Not selected: {off}. Not imported: {}.\n",
             self.format,
             self.iocs.len(),
             self.problems.len()

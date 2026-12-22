@@ -1,12 +1,12 @@
 //! Reading an IOC list, and turning each IOC into an Elasticsearch query.
 
-use crate::filter::check_field;
+use crate::fields::{AUTOMATIC, Field, How, check_pattern};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -24,7 +24,8 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Group {
     pub kind: Kind,
-    /// The standard fields of this kind, unless the analyst changed them
+    /// `*` for the ones lauger finds in each index, and any names or patterns
+    /// that the analyst chose for this IOC
     pub fields: Vec<String>,
 }
 
@@ -37,17 +38,16 @@ pub struct Ioc {
 }
 
 impl Group {
-    pub fn standard(kind: Kind) -> Self {
-        Self { kind, fields: kind.fields().iter().map(|field| field.to_string()).collect() }
+    /// Searched by the fields that each index has
+    pub fn automatic(kind: Kind) -> Self {
+        Self { kind, fields: vec![AUTOMATIC.into()] }
     }
 
-    pub fn is_standard(&self) -> bool {
-        self.fields == self.kind.fields()
+    pub fn is_automatic(&self) -> bool {
+        self.fields == [AUTOMATIC]
     }
 
-    /// The name used in results files, such as `ip:source.ip,client.ip`. It has
-    /// the fields, so that a resumed search uses the same ones even if the
-    /// standard fields have changed since.
+    /// The name used in results files, such as `ip:*` or `ip:source.ip,client.ip`
     pub fn name(&self) -> String {
         format!("{}:{}", self.kind.name(), self.fields.join(","))
     }
@@ -70,8 +70,9 @@ impl Group {
 
     /// What to call the fields in a report
     pub fn label(&self) -> String {
-        let standard = self.fields.len() >= self.kind.fields().len() && self.fields.iter().all(|field| self.kind.is_ours(field));
-        if standard { self.kind.label().into() } else { self.fields.join("/") }
+        let is_wide = self.fields.len() >= self.kind.fields().len() && self.fields.iter().all(|field| self.kind.is_ours(field));
+        let automatic = self.fields.iter().any(|field| field == AUTOMATIC);
+        if automatic || is_wide { self.kind.label().into() } else { self.fields.join("/") }
     }
 }
 
@@ -178,13 +179,6 @@ impl Kind {
         }
     }
 
-    /// The Elasticsearch field type these IOCs can be matched against.
-    pub fn field_type(self) -> &'static str {
-        match self {
-            Kind::Ip | Kind::Cidr => "ip",
-            _ => "keyword",
-        }
-    }
 
     /// Free text is split into words, so only whole values can be found in it.
     pub fn in_text(self) -> bool {
@@ -268,21 +262,19 @@ fn check_row(row: &Row) -> Result<Ioc> {
         }
     };
 
-    let mut group = Group::standard(kind);
+    let mut group = Group::automatic(kind);
     if !row.fields.is_empty() {
-        for field in &row.fields {
-            check_field(field)?;
-            ensure!(field != "message", "use the raw message text option to search message");
-        }
+        row.fields.iter().filter(|field| *field != AUTOMATIC).try_for_each(|field| check_pattern(field))?;
         group.fields = in_order(kind, row.fields.iter().cloned().collect());
     }
     Ok(Ioc { group, value, comment })
 }
 
-/// Standard fields first, so that the same fields always make the same group
+/// ECS fields first, so that the same fields always make the same group
 fn in_order(kind: Kind, mut fields: BTreeSet<String>) -> Vec<String> {
+    let known = std::iter::once(&AUTOMATIC).chain(kind.fields());
     let mut ordered: Vec<String> =
-        kind.fields().iter().filter(|field| fields.remove(**field)).map(|field| field.to_string()).collect();
+        known.filter(|field| fields.remove(**field)).map(|field| field.to_string()).collect();
     ordered.extend(fields);
     ordered
 }
@@ -420,23 +412,75 @@ fn is_domain(text: &str) -> bool {
 }
 
 impl Ioc {
-    /// Matches events holding this IOC in any of the given fields.
-    pub fn query(&self, fields: &[&str]) -> Value {
+    /// Matches events holding this IOC in any of the given fields. None if none of
+    /// them can match it, because an empty query would match every event.
+    pub fn query(&self, fields: &[Field]) -> Option<Value> {
         let any: Vec<Value> = fields
             .iter()
-            .flat_map(|&field| match self.group.kind {
-                _ if field == "message" => vec![json!({ "match_phrase": { field: self.value } })],
-                Kind::Ip | Kind::Cidr => vec![json!({ "term": { field: self.value } })],
-                Kind::Subdomains => vec![
-                    json!({ "term": { field: { "value": &self.value[2..], "case_insensitive": true } } }),
-                    json!({ "wildcard": { field: { "value": self.value, "case_insensitive": true } } }),
-                ],
-                // Some tools log hashes and domains in upper or mixed case
-                _ => vec![json!({ "term": { field: { "value": self.value, "case_insensitive": true } } })],
+            .flat_map(|field| {
+                self.clauses(field).into_iter().map(|clause| match &field.nested {
+                    Some(path) => json!({ "nested": { "path": path, "query": clause, "ignore_unmapped": true } }),
+                    None => clause,
+                })
             })
             .collect();
-        json!({ "bool": { "should": any, "minimum_should_match": 1 } })
+        (!any.is_empty()).then(|| json!({ "bool": { "should": any, "minimum_should_match": 1 } }))
     }
+
+    fn clauses(&self, field: &Field) -> Vec<Value> {
+        let name = &field.name;
+        // Some tools log hashes and domains in upper or mixed case
+        let term = |value: &str| json!({ "term": { name: { "value": value, "case_insensitive": true } } });
+        match (self.group.kind, field.how) {
+            (kind, How::Text) if !kind.in_text() => Vec::new(),
+            (_, How::Text) => {
+                self.spellings().iter().map(|value| json!({ "match_phrase": { name: value } })).collect()
+            }
+            (Kind::Ip | Kind::Cidr, How::Ip) => vec![json!({ "term": { name: self.value } })],
+            (Kind::Ip, How::Keyword) if !self.value.contains(':') => vec![json!({ "term": { name: self.value } })],
+            (Kind::Cidr, How::Keyword) => {
+                range_pattern(&self.value).map(|pattern| json!({ "regexp": { name: { "value": pattern } } })).into_iter().collect()
+            }
+            (_, How::Ip) => Vec::new(),
+            (Kind::Subdomains, How::Keyword) => {
+                vec![term(&self.value[2..]), json!({ "wildcard": { name: { "value": self.value, "case_insensitive": true } } })]
+            }
+            (_, How::Keyword) => self.spellings().iter().map(|value| term(value)).collect(),
+        }
+    }
+
+    /// The ways this IOC can be written as text. Only an IPv6 address has more than
+    /// one: 2001:db8::1, 2001:db8:0:0:0:0:0:1 and 2001:0db8:0000:0000:0000:0000:0000:0001.
+    fn spellings(&self) -> BTreeSet<String> {
+        let mut all = BTreeSet::from([self.value.clone()]);
+        if let Ok(ip) = self.value.parse::<Ipv6Addr>() {
+            let parts = |write: fn(&u16) -> String| ip.segments().iter().map(write).collect::<Vec<_>>().join(":");
+            all.extend([parts(|part| format!("{part:x}")), parts(|part| format!("{part:04x}"))]);
+        }
+        all
+    }
+}
+
+/// Matches the IPv4 addresses in a range that are stored as text. An IPv6 address
+/// can be written in too many ways for this.
+fn range_pattern(range: &str) -> Option<String> {
+    let (ip, bits) = range.split_once('/')?;
+    let (ip, bits) = (ip.parse::<Ipv4Addr>().ok()?, bits.parse::<usize>().ok()?);
+    let parts: Vec<String> = ip
+        .octets()
+        .iter()
+        .enumerate()
+        .map(|(i, &octet)| match bits.saturating_sub(i * 8) {
+            0 => "[0-9]{1,3}".into(),
+            fixed if fixed >= 8 => octet.to_string(),
+            fixed => {
+                let size = 1_u16 << (8 - fixed);
+                let first = u16::from(octet) / size * size;
+                format!("({})", (first..first + size).map(|n| n.to_string()).collect::<Vec<_>>().join("|"))
+            }
+        })
+        .collect();
+    Some(parts.join("\\."))
 }
 
 #[cfg(test)]
@@ -503,20 +547,48 @@ mod tests {
     #[test]
     fn exact_domains_leave_out_registered_domain_fields() {
         let registered = |group: &Group| group.fields.iter().any(|field| field.ends_with("registered_domain"));
-        assert!(!registered(&one("bad.example,domain+exact").group));
-        assert!(registered(&one("bad.example").group));
         // Searches from before this carry on with the fields they started with
         assert!(registered(&Group::from_name("domain").unwrap()));
         assert_eq!(Group::from_name("domain:url.domain").unwrap().kind, Kind::Domain);
-        let group = one("bad.example,domain+exact").group;
-        assert_eq!(Group::from_name(&group.name()), Some(group));
+        for group in [one("bad.example,domain+exact").group, one("203.0.113.0/24").group] {
+            assert!(group.is_automatic());
+            assert_eq!(Group::from_name(&group.name()), Some(group));
+        }
+    }
+
+    fn field(name: &str, how: How) -> Field {
+        Field { name: name.into(), how, nested: None }
+    }
+
+    #[test]
+    fn ips_stored_as_text_are_matched() {
+        let query = |list: &str, how| one(list).query(&[field("dst_ip", how)]);
+        assert_eq!(query("203.0.113.7", How::Keyword).unwrap()["bool"]["should"][0]["term"]["dst_ip"], json!("203.0.113.7"));
+        let v6 = query("2001:db8::1", How::Keyword).unwrap()["bool"]["should"].as_array().unwrap().len();
+        assert_eq!(v6, 3);
+        for (range, pattern) in [
+            ("203.0.113.0/24", "203\\.0\\.113\\.[0-9]{1,3}"),
+            ("203.0.113.7/32", "203\\.0\\.113\\.7"),
+            ("203.0.114.9/23", "203\\.0\\.(114|115)\\.[0-9]{1,3}"),
+            ("10.0.0.0/8", "10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}"),
+            ("10.0.0.130/30", "10\\.0\\.0\\.(128|129|130|131)"),
+        ] {
+            assert_eq!(range_pattern(range).unwrap(), pattern);
+        }
+        assert!(range_pattern("0.0.0.0/1").unwrap().len() < 1_000);
+        // Nothing to look for is not the same as looking for everything
+        assert_eq!(query("2001:db8::/32", How::Keyword), None);
+        assert_eq!(query("203.0.113.0/24", How::Text), None);
+        let nested = Field { nested: Some("net".into()), ..field("net.ip", How::Ip) };
+        assert_eq!(one("203.0.113.7").query(&[nested]).unwrap()["bool"]["should"][0]["nested"]["path"], json!("net"));
     }
 
     #[test]
     fn subdomains_are_searched_unless_exact_is_asked_for() {
         assert_eq!(one("*.bad.example").value, one("bad.example").value);
-        assert!(!one("bad.example,domain+exact").query(&["url.domain"]).to_string().contains("wildcard"));
-        let query = one("*[.]Bad.example").query(&["url.domain"]);
+        let fields = [field("url.domain", How::Keyword)];
+        assert!(!one("bad.example,domain+exact").query(&fields).unwrap().to_string().contains("wildcard"));
+        let query = one("*[.]Bad.example").query(&fields).unwrap();
         let any = &query["bool"]["should"];
         assert_eq!(any[0]["term"]["url.domain"]["value"], json!("bad.example"));
         assert_eq!(any[1]["wildcard"]["url.domain"]["value"], json!("*.bad.example"));
@@ -553,7 +625,8 @@ mod tests {
         let group = read(&["custom.ip", "source.ip", "custom.ip"]).unwrap().group;
         assert_eq!(group.name(), "ip:source.ip,custom.ip");
         assert_eq!(Group::from_name(&group.name()), Some(group));
-        assert!(read(Kind::Ip.fields()).unwrap().group.is_standard());
+        assert!(read(&["*"]).unwrap().group.is_automatic());
+        assert_eq!(read(&["dst_ip", "*"]).unwrap().group.name(), "ip:*,dst_ip");
         for bad in ["", "a b", "a,b", "a*", "message"] {
             assert!(read(&[bad]).is_err(), "{bad:?} should be rejected");
         }
@@ -568,11 +641,12 @@ mod tests {
 
     #[test]
     fn hashes_and_domains_ignore_case() {
-        let query = one("bad.example,domain+exact").query(&["url.domain", "message"]);
+        let fields = [field("url.domain", How::Keyword), field("message", How::Text)];
+        let query = one("bad.example,domain+exact").query(&fields).unwrap();
         let any = &query["bool"]["should"];
         assert_eq!(any[0]["term"]["url.domain"]["case_insensitive"], json!(true));
         assert_eq!(any[1]["match_phrase"]["message"], json!("bad.example"));
-        let query = one("203.0.113.0/24").query(&["source.ip"]);
+        let query = one("203.0.113.0/24").query(&[field("source.ip", How::Ip)]).unwrap();
         assert_eq!(query["bool"]["should"][0]["term"]["source.ip"], json!("203.0.113.0/24"));
     }
 }

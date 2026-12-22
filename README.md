@@ -74,6 +74,25 @@ lauger works out each type. A type and a comment can follow the IOC, after comma
 refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
+### Import from MISP, STIX or CSV
+
+```
+lauger import report.json --out iocs.txt
+```
+
+This reads a MISP export (JSON or CSV), a STIX 2 bundle or a CSV file, and writes an
+IOC list to check and then search. On the web page, select **Import file** or drop
+the file on the table. Files are read, never fetched.
+
+- Indicators that are revoked, expired, deleted or not marked for detection
+  (`to_ids`) are shown but not selected. So are observables that are not indicators,
+  and URLs, because only their host can be searched. In the list they are commented out.
+- Whatever can't be searched is listed with the reason, such as email addresses, and
+  STIX patterns that join conditions with AND.
+- For CSV, lauger guesses what each column is. Change that on the page, or with
+  `--columns ioc,type,comment,ignore`.
+- A file can be up to 10 MB and hold 10,000 IOCs.
+
 ## Use it from the command line
 
 See what a search would cover, without searching for any IOCs:
@@ -99,6 +118,9 @@ lauger search "logs-*" --iocs iocs.txt --last 180d
   cluster. At most half of the requests use frozen data at the same time, unless
   `--parallel-frozen` says otherwise.
 - `--search-message` also searches raw message text. This is very heavy.
+- `--fields ip=station,*_peer` adds fields to search for IPs, and `--leave-out
+  ip=nat.*` leaves some out. They also take `domain=` and `hash=`. See
+  [Which fields are searched](#which-fields-are-searched).
 
 Results are saved in `lauger-search-<time>.ndjson`, or in the file given with
 `--out`. If a search is cut off, or something was missed, carry on from that file.
@@ -110,6 +132,27 @@ lauger search --resume lauger-search-20260102T030405Z.ndjson
 
 The exit code is 0 only if everything in scope was searched. It does not say
 whether anything matched.
+
+### Which fields are searched
+
+Field names differ between sources, so lauger reads the mapping of each index and
+searches it by the fields it has:
+
+- **IPs**: every field of type `ip`, and names such as `dst_ip` that are stored as text.
+- **Domains and hashes**: by name. lauger knows the
+  [ECS](https://www.elastic.co/docs/reference/ecs) names and common ones from other
+  sources, such as `url_domain` and `file_sha256`.
+- **What you add**, as names or as patterns such as `*_ip`.
+
+To see the fields in your data, and others that may hold IOCs:
+
+```
+lauger fields "logs-*"
+```
+
+This only reads mappings. Three kinds of field are left out unless you add them:
+`host.ip` and `observer.ip`, because a machine's own address is in all of its events,
+and `threat.*`, because it holds known IOCs and not what happened.
 
 ## Use it from the browser
 
@@ -129,6 +172,9 @@ Point at an icon, or move to it with the Tab key, to see what it does.
 **Select all** picks everything you can search, or only what is shown while the list
 is filtered. **Save as template** keeps the selection under a name for later searches.
 Patterns in a template are matched again for each search, so they include new data.
+
+**Fields** shows where lauger will look for IPs, domains and hashes in the chosen data.
+Change it to add fields or patterns, or to leave some out. A template keeps this too.
 
 Searches run on the server, so you can close the tab and come back. If the server
 stops, unfinished searches can be carried on after it restarts. Results are saved in
@@ -268,15 +314,17 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   complete. It does not look for gaps in the middle of the range.
 - **Data the key can't read.** Elasticsearch leaves out indices that a pattern
   matches but the key has no access to, and lauger can't see that they exist.
-- **Other fields.** lauger searches standard
-  [ECS](https://www.elastic.co/docs/reference/ecs) fields, such as `source.ip`,
-  `dns.question.name` and `file.hash.sha256`. The full list is in
-  [src/ioc.rs](src/ioc.rs). An IOC that is only in a custom field or in raw text
-  is not found. `--search-message` adds the `message` field. It does not apply to
-  IP ranges or domains with subdomains, which can't be looked up in text. Domains
-  with the type `domain+exact` are looked up there.
+- **Other fields.** lauger shows which fields it searches, and suggests others that
+  may hold IOCs, but it can't recognize every name. An IOC that is only in another
+  field or in raw text is not found. `--search-message` adds the `message` field. It
+  does not apply to IP ranges or domains with subdomains, which can't be looked up in
+  text. Domains with the type `domain+exact` are looked up there.
+- **IPs stored as text.** They only match if the field holds nothing but the address,
+  so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
+  spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
+  there is none.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
-  counts them but still says "no match". If no index has one, the result is
+  counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
   `is` or `exists`.
 - **Subdomains of exact domains.** With the type `domain+exact`, only that exact

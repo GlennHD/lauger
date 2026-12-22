@@ -48,7 +48,7 @@ function showImport(file, { format, iocs, problems, notes, columns }) {
     importFile(file, choices.map((choice) => choice.value)).catch((error) => { $("dialog").close(); showError(error); })));
 
   const text = (value, className = "text") => el("td", { className }, value);
-  openDialog(`Import ${file.name}`,
+  openDialog(`Import ${file.name}`, ...[
     el("p", { role: "status" }, `Read as ${format}: ${plural(iocs.length, "IOC")}`,
       off ? `, ${count(off)} of them not selected` : "",
       problems.length ? `. ${plural(problems.length, "entry", "entries")} could not be imported.` : "."),
@@ -61,7 +61,8 @@ function showImport(file, { format, iocs, problems, notes, columns }) {
         problems.map(({ at, text: what, reason }) => [text(at), text(what, "mono"), text(reason)])))),
     iocs.length > 0 && el("div", { className: "preview" }, table([el("th", {}, all), "IOC", "Type", "Note", "Comment"],
       iocs.map((found, i) => [boxes[i], text(bare(found.ioc), "mono"), TYPES[found.ioc_type], text(found.mark, "mark text"), text(found.comment)]))),
-    el("p", { className: "buttons" }, add, el("button", { type: "button", onclick: () => $("dialog").close() }, "Cancel")));
+    el("p", { className: "buttons" }, add, el("button", { type: "button", onclick: () => $("dialog").close() }, "Cancel")),
+  ].filter(Boolean));
   // A change of columns draws the dialog again while it is open
   $("dialog").classList.add("wide");
   counted();

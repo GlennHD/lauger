@@ -11,6 +11,7 @@
 //! Each run also adds a "plan" record with the indices in scope. If one is
 //! deleted before it was searched, a resumed search can then say so.
 
+use crate::fields::Rules;
 use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
 use crate::metrics::{Size, Work};
@@ -30,6 +31,8 @@ pub struct Scope {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub iocs: Vec<Ioc>,
+    /// Which fields count as an IP, a domain or a hash, besides lauger's own
+    pub rules: Rules,
     /// Only events that pass all of these are searched
     pub filters: Vec<Filter>,
     pub search_message: bool,
@@ -43,6 +46,8 @@ pub struct Found {
     pub first: i64,
     pub last: i64,
     pub saved: u64,
+    /// The fields that matched, and in how many of the saved events
+    pub fields: BTreeMap<String, u64>,
 }
 
 impl Found {
@@ -51,6 +56,9 @@ impl Found {
         self.last = self.last.max(new.last);
         self.count += new.count;
         self.saved += new.saved;
+        for (field, count) in &new.fields {
+            *self.fields.entry(field.clone()).or_default() += count;
+        }
     }
 }
 
@@ -91,7 +99,7 @@ impl Scope {
         json!({
             "type": "search", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
-            "search_message": self.search_message, "owner": self.owner, "filters": self.filters,
+            "search_message": self.search_message, "owner": self.owner, "filters": self.filters, "fields": self.rules,
             "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
         })
     }
@@ -117,6 +125,11 @@ impl Scope {
             filters: match record.get("filters") {
                 Some(filters) => serde_json::from_value(filters.clone()).context("bad filters")?,
                 None => Vec::new(), // an older file
+            },
+            // An older file names the fields of every IOC instead
+            rules: match record.get("fields") {
+                Some(rules) => serde_json::from_value(rules.clone()).context("bad fields")?,
+                None => Rules::default(),
             },
             search_message: record["search_message"].as_bool().context("a setting is missing")?,
             owner: record["owner"].as_str().map(String::from),
@@ -179,6 +192,7 @@ impl Journal {
                         first: millis(&new["first_match"])?,
                         last: millis(&new["last_match"])?,
                         saved: number("events_saved")?,
+                        fields: serde_json::from_value(new["fields"].clone()).unwrap_or_default(),
                     });
                 }
                 Ok(true)
@@ -265,6 +279,7 @@ fn group(value: &Value) -> Result<Group> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::Rule;
 
     fn scope() -> Scope {
         Scope {
@@ -276,6 +291,7 @@ mod tests {
                 value: "198.51.100.1".into(),
                 comment: "C2, from a report".into(),
             }],
+            rules: Rules { ip: Rule { add: vec!["*_ip".into()], leave_out: Vec::new() }, ..Rules::default() },
             filters: vec![Filter {
                 field: "host.name".into(),
                 operator: crate::filter::Operator::Is,
@@ -290,7 +306,7 @@ mod tests {
         json!({
             "type": "searched", "index": "a", "batch": 0, "shard": null, "ioc_types": ["ip"],
             "from": iso(0), "to": iso(5_000),
-            "matches": [{ "ioc": 0, "events": 2, "events_saved": 1, "first_match": iso(1), "last_match": iso(9) }]
+            "matches": [{ "ioc": 0, "events": 2, "events_saved": 1, "fields": { "a_ip": 1 }, "first_match": iso(1), "last_match": iso(9) }]
         })
         .to_string()
     }
@@ -312,7 +328,7 @@ mod tests {
             let (read_scope, journal) = read(format!("{good}{tail}").as_bytes()).unwrap();
             assert_eq!(read_scope, scope());
             assert_eq!(journal.length, good.len() as u64);
-            assert_eq!(journal.found, [Found { count: 2, first: 1, last: 9, saved: 1 }]);
+            assert_eq!(journal.found, [Found { count: 2, first: 1, last: 9, saved: 1, fields: BTreeMap::from([("a_ip".into(), 1)]) }]);
         }
     }
 
