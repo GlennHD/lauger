@@ -1863,6 +1863,10 @@ impl<'a, W: Write> Search<'a, W> {
     }
 }
 
+/// What patterns must share to be put together: path, field, how they start and end,
+/// and whether Elasticsearch must ignore case
+type Shape<'a> = (Option<&'a str>, &'a str, &'a str, &'a str, bool);
+
 /// Events with any of these IOCs. With many IOCs and many fields, one clause for
 /// each pair could be more than Elasticsearch accepts, so those on the same field
 /// are put together. It also saves time: for a domain and what is below it,
@@ -1871,8 +1875,7 @@ impl<'a, W: Write> Search<'a, W> {
 fn any_of(batch: &[(usize, Value)]) -> Value {
     let mut any = Vec::new();
     let mut exact: BTreeMap<(Option<&str>, &str), BTreeSet<&str>> = BTreeMap::new();
-    // How the pattern starts and ends, and whether Elasticsearch must ignore case
-    let mut patterns: BTreeMap<(Option<&str>, &str, &str, &str, bool), Vec<String>> = BTreeMap::new();
+    let mut patterns: BTreeMap<Shape, Vec<String>> = BTreeMap::new();
     for clause in batch.iter().filter_map(|(_, query)| query["bool"]["should"].as_array()).flatten() {
         let (path, inner) = unwrap_nested(clause);
         // The values only hold letters, digits, "-", "_", ":" and dots

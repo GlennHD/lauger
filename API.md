@@ -1,5 +1,7 @@
 # Web API
 
+To use it from a script, start with [Scripts](#scripts).
+
 `lauger serve` runs searches on the server, so they carry on when a browser closes.
 It listens on `http://127.0.0.1:8080` by default, and refuses requests that come
 from other websites. Listening beyond this computer needs sign-in and HTTPS.
@@ -39,6 +41,102 @@ If not, `matches`, `plan` and `message` are null, `report` has only `coverage`,
 
 If Elasticsearch stops accepting the credentials of a running search, the search
 becomes `failed`. After signing in again, `start` searches what is missing.
+
+## Scripts
+
+Scripts and SOAR tools send an [Elasticsearch API key](https://www.elastic.co/docs/deploy-manage/api-keys/elasticsearch-api-keys)
+with each request, and need no session or cookie:
+
+```
+Authorization: ApiKey <the "encoded" form of the key, or id:key>
+```
+
+This needs `--sign-in`. Without it, everyone uses the key in `.env`, and a request with a key
+of its own is refused with 400, so leave the header out.
+
+### What a script can do
+
+- **It searches with the access of its key,** and needs the index privileges listed in the
+  [README](README.md#set-up). Make a key for each script, limited to the data it searches.
+- **The key is an analyst of its own.** Its searches belong to the key, not to the user who
+  made it. That user sees their results if they can read all the data. Only the key can start
+  them, and only the key or an admin can stop them.
+- **A key that was given fewer privileges than its user sees only its own results,** never those of
+  others, because Elasticsearch doesn't tell lauger what such a key can read.
+- **It counts towards its user's limits.** More keys give nobody more searches or requests
+  at once.
+- **It is in the [audit log](AUDIT.md),** as the key and its user. Keys are never admins.
+- **A revoked key stops working within 5 minutes,** and a search that it runs fails at its next
+  request to Elasticsearch. If Elasticsearch can't check a key, the reply is 502. A refused key is
+  not tried again for 5 minutes either.
+
+lauger keeps the key in memory only, and never in a file or a log. A new key is a new analyst.
+It can't start the searches of the old one, but `again` carries on from them, if it can read
+their results.
+
+### What stays the same
+
+The requests below work under `/api/v1/`, and scripts should use only those. They keep working
+in the same way: fields keep their names and meaning, and none are taken away. New
+fields and new optional settings can come at any time, so ignore what you don't know.
+A change that could break a script gets a new `/api/v2/`, next to the old one.
+
+`session`, `targets`, `fields`, `iocs`, `import`, `history`, and `searches` with everything under it.
+
+Everything else in this document is made for the page. It accepts keys too, but can change
+with any version. That includes the same requests without `v1`.
+
+### Sending a request twice
+
+If a reply gets lost, a script can't know whether its search was made. Send
+`Idempotency-Key` with `POST /searches` or `.../again`, with 1 to 200 characters that belong to
+this one search, such as the number of an alert. The same request with the same key then
+replies 200 with the search that is already there, as it is now, instead of 201 with a second one. For another
+request it replies 409. lauger remembers a key for 7 days, separately for each analyst.
+
+### An example
+
+This Python script searches 180 days for two IOCs, and leaves frozen data out. It needs only
+Python, `LAUGER_URL` (such as `https://lauger.example.com`) and `LAUGER_KEY`.
+
+```python
+import json, os, sys, time, urllib.request
+
+def call(path, body=None, **headers):
+    request = urllib.request.Request(
+        os.environ["LAUGER_URL"] + "/api/v1/" + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "ApiKey " + os.environ["LAUGER_KEY"],
+                 "Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(request, timeout=60) as reply:
+        return json.load(reply)
+
+def wait(search, states):
+    while search["state"] in states:
+        time.sleep(5)
+        search = call("searches/" + search["id"])
+    return search
+
+search = call("searches", {
+    "target": "logs-*", "last": "180d", "iocs": "198.51.100.7\nbad.example",
+}, **{"Idempotency-Key": "alert-4711"})
+search = wait(search, ["planning"])
+
+if search["state"] == "ready":
+    # Frozen data is slow and expensive, so lauger never searches it without being told
+    choices = {tier: "exclude" for tier in search["plan"]["needs_choice"]}
+    search = call(f"searches/{search['id']}/start", {"tiers": choices})
+search = wait(search, ["planning", "waiting", "searching"])
+
+for result in (search["report"] or {}).get("results", []):
+    print(result["ioc"], result["result"], result["events"])
+if search["state"] != "complete":
+    sys.exit(f"Not everything was searched: {search['state']}. {search['message'] or ''}")
+```
+
+**Only `complete` means that everything was searched.** An IOC that is `partial` has no match
+so far, which is not the same as "no match". With frozen data left out, this script always
+ends like that if there is any.
 
 ## States
 
@@ -92,10 +190,16 @@ matches or events that they have no access to.
 - `GET /api/admin/audit?user=bob&action=export-events&outcome=failure&search=<id>&to=2026-12-31&before=<number>`
   reads the audit log, newest first. All of these are optional, and `user` can be a part
   of the name. Replies `{"entries": [{"number": 42, "time": "...", "user": "native1/bob",
-  "address": "...", "action": "export-events", "refused": false, "details": {...}}],
+  "user_name": "bob", "address": "...", "action": "export-events", "refused": false, "details": {...}}],
   "next": 17, "back_to": "...", "damaged": 0}`. With a `next`, there is more to look at:
   pass it as `before`, even if there are no entries. `back_to` is how far it looked,
   and `damaged` counts lines that could not be read. AUDIT.md explains the actions.
+- `POST /api/admin/webhook` takes `{"address": "https://chat.example.com/hooks/..."}`, or
+  null to turn messages off. The address must be on a site given with `--webhook-site`. It
+  is saved only if a test message gets there, or else the reply is 502. The request needs
+  an `Origin` header, which is used for the links in the messages. `GET /api/admin` has
+  `webhook`: the allowed `sites`, `set` (null, or the `site`, `by` and `time`, never the
+  address) and `last` (the `time` of the last message, and the `problem` or null).
 - `POST /api/admin/names` takes `{"old": "native1/bob", "new": "saml1/bob", "reason": "..."}`
   and links a user name that changed. `yours` is then true for the new one. Results under
   a linked name need read access from everyone, and its searches can't be started:
