@@ -146,7 +146,7 @@ pub struct Analyst {
 }
 
 impl Analyst {
-    fn new(name: Option<String>, owner: Option<String>, admin: bool, mut elastic: Elastic) -> Self {
+    pub fn new(name: Option<String>, owner: Option<String>, admin: bool, mut elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
         elastic.queue = elastic.queue.join_as(owner.as_deref().unwrap_or_default());
         Self { name, owner, admin: admin.into(), elastic, checks, readable: Mutex::default() }

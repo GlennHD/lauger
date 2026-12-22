@@ -11,6 +11,7 @@ mod scale;
 mod sim;
 mod fields;
 mod filter;
+mod history;
 mod import;
 mod search;
 mod ioc;

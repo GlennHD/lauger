@@ -1,6 +1,7 @@
 //! Searches at the size of a real cluster, against the simulated one in sim.rs.
 
 use crate::filter::{Filter, Operator};
+use crate::history::{self, Status};
 use crate::Elastic;
 use crate::search::{self, Ready, Tiers};
 use crate::ioc::{self, Ioc};
@@ -10,6 +11,7 @@ use crate::sim::{self, DAY, HOUR, Hit, Index, Move, Trouble, World};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -88,6 +90,46 @@ impl Case {
         let covered: u64 = report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["events"].as_u64().unwrap()).sum();
         let there: u64 = all.iter().filter(|index| index.last >= start && index.first <= end).map(|index| index.events).sum();
         assert!(covered <= there, "{covered} events covered of {there}");
+        self.check_history(world, report, all);
+    }
+
+    /// What `history` reads from the results file must not claim more either, even if
+    /// the file had been cut off anywhere.
+    fn check_history(&self, world: &World, report: &Value, all: &[Index]) {
+        let (start, end) = (self.scope.start.timestamp_millis(), self.scope.end.timestamp_millis());
+        let groups = history::groups(&self.scope);
+        let file = std::fs::read(&self.path).unwrap();
+        let by_name: HashMap<&str, &Index> = all.iter().map(|index| (index.original.as_str(), index)).collect();
+        for part in [1, 2, 3, 4] {
+            let finished = part == 4;
+            let Some(looked) = history::indices(&file[..file.len() * part / 4], &groups, finished).unwrap() else {
+                continue;
+            };
+            for (name, looked) in &looked {
+                let Some(index) = by_name.get(name.as_str()) else {
+                    // Deleted while it was being planned
+                    assert!(looked.groups.iter().all(|status| *status == Status::Missed), "{name} was deleted");
+                    continue;
+                };
+                for (group, status) in groups.iter().zip(&looked.groups) {
+                    let mut iocs = self.scope.iocs.iter().filter(|ioc| ioc.group == *group);
+                    let fits = match status {
+                        Status::Searched => iocs.all(|ioc| world.was_covered(index, ioc, start, end)),
+                        Status::Unmapped => iocs.all(|ioc| index.fields_for(ioc).is_empty()),
+                        Status::Partial | Status::Missed => true,
+                    };
+                    assert!(fits, "{name} is not {status:?} for {}", group.name());
+                }
+            }
+            for (ioc, result) in self.scope.iocs.iter().zip(report["results"].as_array().unwrap()).filter(|_| finished) {
+                let place = groups.binary_search(&ioc.group).unwrap();
+                let missed = looked.values().any(|looked| matches!(looked.groups[place], Status::Partial | Status::Missed));
+                assert!(!missed || result["coverage"] == "partial", "{}: {}, but the index says more was missed", ioc.value, result["coverage"]);
+                let reasons = result["reasons"].as_array().into_iter().flatten();
+                let gaps = reasons.filter(|reason| !["unmapped", "not checked", "no @timestamp"].contains(&reason.as_str().unwrap())).count();
+                assert!(missed || gaps == 0, "{}: the index does not say what was missed", ioc.value);
+            }
+        }
     }
 }
 

@@ -10,6 +10,7 @@
 <script src="/admin.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/import.js" defer></script>
+<script src="/history.js" defer></script>
 </head>
 <body>
 <header class="top">
@@ -54,6 +55,7 @@
           <tbody id="iocs"></tbody>
         </table>
       </div>
+      <p id="past-summary" class="hint" aria-live="polite" hidden></p>
       <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. You can also drop a CSV, MISP or STIX file here.</p>
       <p class="buttons sheet-buttons">
         <button id="import-iocs" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#file-up"/></svg> Import file</button>
@@ -115,6 +117,7 @@
 <div id="tip" class="tip" popover="manual" aria-hidden="true"></div>
 <main id="searches" hidden></main>
 <main id="search" hidden></main>
+<main id="ioc" hidden></main>
 <main id="metrics" hidden></main>
 <main id="admin" hidden></main>
 </body>

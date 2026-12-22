@@ -11,7 +11,7 @@
 //! store.write(|db| ...)   // a Transaction: an error undoes all of it
 //! ```
 
-use crate::{admin, metrics, templates};
+use crate::{admin, history, metrics, templates};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -35,7 +35,12 @@ type Change = fn(&Transaction, &Path) -> Result<()>;
 
 /// Every change since the first version, in order. The version of a database is
 /// how many of these it has had.
-const STEPS: &[(&str, Change)] = &[("settings", make_settings), ("templates", templates::make_table), ("admin notices", admin::make_table)];
+const STEPS: &[(&str, Change)] = &[
+    ("settings", make_settings),
+    ("templates", templates::make_table),
+    ("history", history::make_table),
+    ("admin notices", admin::make_table),
+];
 
 pub struct Store {
     db: Mutex<Connection>,
