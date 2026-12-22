@@ -15,7 +15,7 @@ Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
 With it, everything except these requests replies 401 until the analyst has
 signed in.
 
-- `GET /api/session` replies `{"sign_in": true, "user": "bob", "sso": [{"name":
+- `GET /api/session` replies `{"sign_in": true, "user": "bob", "admin": false, "sso": [{"name":
   "lauger-saml", "label": "Company account"}]}`. `sign_in` says whether the server
   uses sign-in. `user` is null if nobody is signed in. `sso` lists the realms for
   single sign-on.
@@ -45,6 +45,7 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 |---|---|---|---|
 | `planning` | Looking up indices, tiers and sizes. | | yes |
 | `ready` | Planned. Waiting for `start`. | yes | |
+| `waiting` | Started, but over a limit or paused by an admin. Begins by itself. `message` says why. | | yes |
 | `searching` | Searching. Results so far are shown. | | yes |
 | `stopped` | Stopped by `stop` or a server restart, maybe before it searched anything. | yes | |
 | `partial` | Finished, but something in scope was not searched. | yes | |
@@ -54,8 +55,8 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 `start` on a stopped, partial or failed search covers only what is missing.
 
 There are no queue positions. All running searches share one limit on requests
-(`--parallel`, 8 unless changed). The search with the fewest requests running goes
-next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
+(`--parallel`, 8 unless changed). The analyst with the fewest requests running goes next,
+and then the search of theirs with the fewest. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
 
 ## Audit log
@@ -63,6 +64,28 @@ half unless changed), so those for faster data don't wait behind them.
 Requests that show results or change something are written to the [audit
 log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
 No request reads the log.
+
+## Admins
+
+With `--admin-role`, analysts with that Elasticsearch role are admins, and `session` says
+`"admin": true`. For everyone else these requests reply 403. Admins still can't see
+matches or events that they have no access to.
+
+- `GET /api/admin` replies with `requests` (`running`, `frozen` for how many of them, and
+  `waiting`), `most` (what the server was started with), `limits`, `set_by`, `set_at`, and
+  `searches`: all that are planning, waiting or searching. Each is as in
+  `GET /api/searches`, with `progress` and `load` (`running` and `waiting` requests, and
+  the `seconds` its finished ones took).
+- `POST /api/admin/limits` replaces all limits: `{"searches_each": 3, "requests_each": null,
+  "searches": null, "requests": 6, "frozen_requests": 2, "paused": null}`. `_each` ones
+  are for each analyst. Null or left out means no other limit. A text in `paused` keeps
+  new searches waiting, and is shown as the reason.
+- `POST /api/admin/searches/{id}/stop` takes `{"reason": "..."}`. Replies 202.
+- `POST /api/admin/searches/{id}/priority` takes `{"low": true, "reason": "..."}`, or
+  `{"low": false}`.
+
+Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each null or
+`{"by": "grace", "reason": "...", "time": "..."}`.
 
 ## Health checks
 

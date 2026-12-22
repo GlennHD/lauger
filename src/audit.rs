@@ -45,6 +45,10 @@ pub enum Action {
     ChangeTemplate,
     DeleteTemplate,
     ChangeSetting,
+    /// By an admin, unlike the others
+    StopOther,
+    ChangePriority,
+    ChangeLimits,
 }
 
 impl Action {
@@ -66,6 +70,9 @@ impl Action {
             Action::ChangeTemplate => ("change-template", "configuration", "change"),
             Action::DeleteTemplate => ("delete-template", "configuration", "deletion"),
             Action::ChangeSetting => ("change-setting", "configuration", "change"),
+            Action::StopOther => ("admin-stop-search", "database", "info"),
+            Action::ChangePriority => ("change-priority", "database", "info"),
+            Action::ChangeLimits => ("change-limits", "configuration", "change"),
         }
     }
 

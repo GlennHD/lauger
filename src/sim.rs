@@ -15,6 +15,7 @@ use axum::http::{StatusCode, Uri};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,7 +65,15 @@ pub struct Index {
     pub fields: Vec<&'static str>,
     pub hits: Vec<Hit>,
     pub trouble: Vec<Trouble>,
+    /// Different for every index ever made
+    id: usize,
+    /// The shards that got an event after the index was filled
+    writes: Vec<usize>,
+    /// ILM copies it before mounting it, so its creation date is lost
+    pub copied: bool,
 }
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 impl Index {
     pub fn new(original: &str, tier: &'static str, first: i64, last: i64) -> Self {
@@ -78,7 +87,39 @@ impl Index {
             fields: vec!["source.ip", "destination.ip", "url.domain", "file.hash.sha256"],
             hits: Vec::new(),
             trouble: Vec::new(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            writes: Vec::new(),
+            copied: false,
         }
+    }
+
+    fn settings(&self) -> Value {
+        let mounted = ["cold", "frozen"].contains(&self.tier);
+        let created = if mounted && self.copied { self.id + 1_000_000 } else { self.id };
+        let mut settings = json!({
+            "index.number_of_shards": self.shards.to_string(), "index.creation_date": created.to_string(),
+            "index.uuid": if mounted { format!("{}-{}", self.tier, self.id) } else { self.id.to_string() }
+        });
+        if mounted {
+            settings["index.store.snapshot.snapshot_uuid"] = json!(format!("snapshot-{}", self.id));
+        }
+        settings
+    }
+
+    fn stats(&self) -> Value {
+        let shards: Map<String, Value> = (0..self.shards)
+            .map(|shard| {
+                let last = 1_000 + self.writes.iter().filter(|written| **written == shard).count();
+                let numbers = json!({ "max_seq_no": last, "local_checkpoint": last, "global_checkpoint": last });
+                (shard.to_string(), json!([{ "routing": { "primary": true }, "seq_no": numbers }]))
+            })
+            .collect();
+        json!({
+            "primaries": {
+                "store": { "total_data_set_size_in_bytes": 50_u64 << 30 }, "docs": { "count": self.events }
+            },
+            "shards": shards
+        })
     }
 
     /// ILM adds a prefix on the cold and frozen tiers.
@@ -142,6 +183,8 @@ pub struct World {
     pub frozen_delay: Duration,
     /// Bytes of filler in each event
     pub event_size: usize,
+    /// The roles of whoever searches
+    pub roles: Vec<&'static str>,
     /// Don't write down what was covered, to save memory
     pub forget: bool,
     pub requests: BTreeMap<&'static str, usize>,
@@ -204,8 +247,27 @@ impl World {
         self.names.clear();
     }
 
+    /// An event arrives, however old it is. What was searched before says nothing about it.
+    pub fn arrive(&mut self, original: &str, hit: Hit) {
+        let index = self.indices.iter_mut().find(|index| index.original == original).unwrap();
+        index.writes.push(hit.shard);
+        self.appear(original, hit);
+    }
+
+    /// An event that was already written can be found from now on.
+    pub fn appear(&mut self, original: &str, hit: Hit) {
+        let index = self.indices.iter_mut().find(|index| index.original == original).unwrap();
+        index.events += 1;
+        index.hits.push(hit);
+        self.covered.remove(original);
+    }
+
     fn answer(&mut self, path: &str, query: &str, body: &[u8]) -> Answer {
         let (target, api) = path[1..].split_once('/').unwrap_or(("", &path[1..]));
+        if path == "/_security/_authenticate" {
+            let realm = json!({ "name": "native1" });
+            return (200, json!({ "username": "ann", "roles": self.roles, "authentication_realm": realm }));
+        }
         let api = ["_settings", "_search_shards", "_stats", "_field_caps", "_msearch", "_search", "_resolve"]
             .into_iter()
             .find(|name| api.starts_with(name) || target == *name)
@@ -256,25 +318,15 @@ impl World {
         };
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
         match api {
-            "_settings" => (
-                200,
-                found
-                    .iter()
-                    .map(|&i| {
-                        let index = &self.indices[i];
-                        (index.name(), json!({ "settings": { "index.number_of_shards": index.shards.to_string() } }))
-                    })
-                    .collect(),
-            ),
+            "_settings" => {
+                let one = |&i: &usize| (self.indices[i].name(), json!({ "settings": self.indices[i].settings() }));
+                (200, found.iter().map(one).collect())
+            }
             "_search_shards" => self.search_shards(&found),
             "_stats" => {
                 let red = found.iter().filter(|&&i| self.indices[i].is(Trouble::Red)).count();
-                let indices: Map<String, Value> = found.iter().map(|&i| (
-                    self.indices[i].name(),
-                    json!({ "primaries": {
-                        "store": { "total_data_set_size_in_bytes": 50_u64 << 30 }, "docs": { "count": self.indices[i].events }
-                    } }),
-                )).collect();
+                let indices: Map<String, Value> =
+                    found.iter().map(|&i| (self.indices[i].name(), self.indices[i].stats())).collect();
                 (200, json!({ "_shards": { "failed": red }, "indices": indices }))
             }
             "_field_caps" => self.field_caps(&found, query, &body),

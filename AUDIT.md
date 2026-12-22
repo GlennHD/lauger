@@ -31,6 +31,9 @@ never deletes it.
 | `create-search` | A search was made, with its data, range, and number of IOCs and filters |
 | `start-search` | A search was started or carried on, with the tiers left out |
 | `stop-search` | A search was stopped by its owner |
+| `admin-stop-search` | An admin stopped a search, with the reason |
+| `change-priority` | An admin gave a search low or normal priority, with the reason |
+| `change-limits` | An admin changed the limits, or paused new searches |
 | `open-results` | Someone opened a search with results that they may see |
 | `open-history` | Someone was shown what a search found for an IOC, while entering it or on its page |
 | `open-events` | Someone looked at saved events, or at the chart of them |

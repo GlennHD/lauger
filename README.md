@@ -216,8 +216,8 @@ name that analysts type in the browser, and any chain certificates.
 - **Everyone sees every search:** who ran it, its IOCs, filters, range, status and
   coverage. Matches and events also need read access to all the data streams and
   indices that the search covers, without document or field level security. An analyst
-  without that can run the same search as themselves. Only the owner can start or
-  stop a search. An API key that was given fewer privileges than its user counts as an
+  without that can run the same search as themselves. Only the owner can start a
+  search, and only the owner or an [admin](#admins-and-limits) can stop it. An API key that was given fewer privileges than its user counts as an
   analyst of its own.
 - **An audit log says who did what:** signed in, searched, opened or exported results.
   [AUDIT.md](AUDIT.md) says what is in it, who can read it, and how to send it to
@@ -227,6 +227,35 @@ name that analysts type in the browser, and any chain certificates.
   in again and carry on with their searches themselves.
 - Sessions end after 12 hours, or 1 hour without use. Failed sign-ins are limited
   to 4 per user name and 20 per address in 15 minutes.
+
+#### Admins and limits
+
+Analysts take turns: each gets an equal share of the requests to Elasticsearch, however
+many searches they run. For the rest there are admins:
+
+```
+lauger serve --sign-in --admin-role lauger_admin ...
+```
+
+Everyone with that Elasticsearch role is an admin. The role can be empty, because
+lauger only looks at its name, and Elasticsearch stays the place where you give and take
+rights. Taking the role away works within about 5 minutes. Without `--admin-role` there
+are no admins, and none of the limits below apply. API keys are never admins.
+
+The **Admin** page shows what is running and how busy it keeps the cluster. There an
+admin can:
+
+- **Stop anyone's search,** with a reason. Its owner sees who did it and why, keeps
+  what was found, and can carry on.
+- **Give a search low priority,** with a reason. All other searches then go first, until
+  an admin takes it back.
+- **Limit searches and requests at once,** for each analyst and for the whole team.
+  Searches above a limit wait and begin by themselves. Requests can't go above
+  `--parallel` and `--parallel-frozen`.
+- **Pause new searches,** for example during an upgrade. Those that are running go on.
+
+Admins see no more data than other analysts: matches and events still need read access to
+all the data that a search covers. What they do is in the audit log.
 
 #### Behind a load balancer
 
