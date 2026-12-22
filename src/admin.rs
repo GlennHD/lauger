@@ -6,14 +6,15 @@
 //! role there are no admins and no limits but `--parallel`.
 
 use crate::api::{Entry, Failure, Reply, Server, State, bad, broken, failure};
-use crate::auth::Analyst;
+use crate::audit::{Action, Outcome};
+use crate::auth::Caller;
 use crate::journal::iso;
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use anyhow::Result;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as UrlPath, Request, State as Shared};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -65,16 +66,16 @@ pub struct Notice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Action {
+pub enum Kind {
     Stopped,
     LowPriority,
 }
 
-impl Action {
+impl Kind {
     fn name(self) -> &'static str {
         match self {
-            Action::Stopped => "stopped",
-            Action::LowPriority => "low priority",
+            Kind::Stopped => "stopped",
+            Kind::LowPriority => "low priority",
         }
     }
 }
@@ -83,21 +84,21 @@ impl Action {
 pub fn make_table(db: &Transaction, _: &Path) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE admin_notice
-         (search TEXT NOT NULL, action TEXT NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, time TEXT NOT NULL,
-          PRIMARY KEY (search, action)) STRICT",
+         (search TEXT NOT NULL, kind TEXT NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, time TEXT NOT NULL,
+          PRIMARY KEY (search, kind)) STRICT",
     )?;
     Ok(())
 }
 
 /// Keep a notice about a search, or remove it.
-pub fn save(store: &Store, search: &str, action: Action, notice: Option<&Notice>) -> rusqlite::Result<()> {
+pub fn save(store: &Store, search: &str, kind: Kind, notice: Option<&Notice>) -> rusqlite::Result<()> {
     store.write(|db| {
         match notice {
             Some(Notice { by, reason, time }) => db.execute(
-                "INSERT OR REPLACE INTO admin_notice (search, action, by, reason, time) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![search, action.name(), by, reason, time],
+                "INSERT OR REPLACE INTO admin_notice (search, kind, by, reason, time) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![search, kind.name(), by, reason, time],
             )?,
-            None => db.execute("DELETE FROM admin_notice WHERE search = ?1 AND action = ?2", [search, action.name()])?,
+            None => db.execute("DELETE FROM admin_notice WHERE search = ?1 AND kind = ?2", [search, kind.name()])?,
         };
         Ok(())
     })
@@ -106,14 +107,14 @@ pub fn save(store: &Store, search: &str, action: Action, notice: Option<&Notice>
 /// Give the searches of an earlier run their notices back.
 pub fn load(store: &Store, searches: &mut BTreeMap<String, Entry>) -> rusqlite::Result<()> {
     store.read(|db| {
-        let mut query = db.prepare("SELECT search, action, by, reason, time FROM admin_notice")?;
+        let mut query = db.prepare("SELECT search, kind, by, reason, time FROM admin_notice")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let Some(entry) = searches.get_mut(&row.get::<_, String>(0)?) else {
                 continue; // its file was taken away
             };
             let notice = Notice { by: row.get(2)?, reason: row.get(3)?, time: row.get(4)? };
-            if row.get::<_, String>(1)? == Action::Stopped.name() {
+            if row.get::<_, String>(1)? == Kind::Stopped.name() {
                 entry.stopped_by = Some(notice);
             } else {
                 entry.low_priority = Some(notice);
@@ -164,33 +165,43 @@ pub fn begin_waiting(limits: &Limits, searches: &mut BTreeMap<String, Entry>) {
 
 // Request handlers
 
-pub fn router() -> Router<Arc<Server>> {
+pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
-        .route_layer(middleware::from_fn(require))
+        .route_layer(middleware::from_fn_with_state(server.clone(), require))
+        .with_state(server)
 }
 
 /// Everything here is only for admins.
-async fn require(request: Request, next: Next) -> Response {
-    let admin = request.extensions().get::<Arc<Analyst>>().is_some_and(|analyst| analyst.is_admin());
-    if !admin {
-        return failure(StatusCode::FORBIDDEN, "only admins can do this").into_response();
+async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Next) -> Response {
+    let caller = request.extensions().get::<Caller>().filter(|caller| !caller.is_admin());
+    let action = match request.uri().path().rsplit('/').next() {
+        Some("stop") => Action::StopOther,
+        Some("priority") => Action::ChangePriority,
+        _ => Action::ChangeLimits,
+    };
+    let Some(caller) = caller else {
+        return next.run(request).await;
+    };
+    if request.method() == Method::POST {
+        let details = json!({ "request": request.uri().path() });
+        server.audit.try_write(&caller.who, action, Outcome::Failure, details);
     }
-    next.run(request).await
+    failure(StatusCode::FORBIDDEN, "only admins can do this").into_response()
 }
 
-async fn show(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Value>> {
-    server.learn(None, &analyst).await;
+async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
+    server.learn(None, &caller).await;
     let setting: Setting = server.store.setting(SETTING).map_err(broken)?;
     let (load, frozen) = server.load();
     let searches = server.searches();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
     let active: Vec<Value> = active
         .map(|(id, entry)| {
-            let mut record = entry.summary(id, &analyst);
+            let mut record = entry.summary(id, &caller);
             record["progress"] = entry.progress();
             record["load"] = json!(entry.watch.as_ref().map(|watch| watch.load()).unwrap_or_else(Load::default));
             record
@@ -213,14 +224,14 @@ fn check_reason(text: &str) -> Reply<String> {
     Ok(text.into())
 }
 
-fn notice(analyst: &Analyst, reason: &str) -> Reply<Notice> {
-    let by = analyst.name.clone().unwrap_or_default();
+fn notice(caller: &Caller, reason: &str) -> Reply<Notice> {
+    let by = caller.name.clone().unwrap_or_default();
     Ok(Notice { by, reason: check_reason(reason)?, time: iso(Utc::now().timestamp_millis()) })
 }
 
 async fn change_limits(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     body: Result<Json<Limits>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(mut limits) = body?;
@@ -237,9 +248,9 @@ async fn change_limits(
         }
     }
     limits.paused = limits.paused.as_deref().map(check_reason).transpose()?;
-    let setting = Setting { limits, by: analyst.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
+    let setting = Setting { limits, by: caller.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
+    server.record(&caller, Action::ChangeLimits, json!({ "limits": setting.limits }))?;
     server.change_limits(&setting).map_err(|error| broken(error.context("could not save the limits")))?;
-    println!("{:?} changed the limits: {}", analyst.name(), json!(setting.limits));
     Ok(Json(json!({ "limits": setting.limits, "set_by": setting.by, "set_at": setting.time })))
 }
 
@@ -256,19 +267,22 @@ fn not_saved(error: rusqlite::Error) -> Failure {
 /// Stop anyone's search. Its owner sees why, and can carry on with it.
 async fn stop(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Stop>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
-    let notice = notice(&analyst, &body?.0.reason)?;
+    let notice = notice(&caller, &body?.0.reason)?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
-    entry.stop()?;
-    println!("{:?} stopped search {id}: {:?}", analyst.name(), notice.reason);
-    // Even if this can't be saved, because a full disk is a reason to stop one
+    entry.check_active()?;
+    // Even if none of this can be written, because a full disk is a reason to stop one
+    let mut details = entry.audit_details(&id);
+    details["reason"] = json!(notice.reason);
+    server.audit.try_write(&caller.who, Action::StopOther, Outcome::Success, details);
+    entry.stop();
     entry.stopped_by = Some(notice);
-    save(&server.store, &id, Action::Stopped, entry.stopped_by.as_ref()).map_err(not_saved)?;
-    Ok((StatusCode::ACCEPTED, Json(entry.summary(&id, &analyst))))
+    save(&server.store, &id, Kind::Stopped, entry.stopped_by.as_ref()).map_err(not_saved)?;
+    Ok((StatusCode::ACCEPTED, Json(entry.summary(&id, &caller))))
 }
 
 #[derive(Deserialize)]
@@ -283,22 +297,25 @@ struct Priority {
 /// Low priority lets all other searches go first, until an admin takes it back.
 async fn change_priority(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Priority>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(Priority { low, reason }) = body?;
-    let notice = if low { Some(notice(&analyst, &reason)?) } else { None };
+    let notice = if low { Some(notice(&caller, &reason)?) } else { None };
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     if low && entry.state == State::Complete {
         return Err(failure(StatusCode::CONFLICT, "the search is complete"));
     }
-    println!("{:?} gave search {id} {} priority: {reason:?}", analyst.name(), if low { "low" } else { "normal" });
+    let mut details = entry.audit_details(&id);
+    details["priority"] = json!(if low { "low" } else { "normal" });
+    details["reason"] = json!(notice.as_ref().map(|notice| &notice.reason));
+    server.record(&caller, Action::ChangePriority, details)?;
     entry.low_priority = notice;
     if let Some(watch) = &entry.watch {
         watch.set_low(low);
     }
-    save(&server.store, &id, Action::LowPriority, entry.low_priority.as_ref()).map_err(not_saved)?;
-    Ok(Json(entry.summary(&id, &analyst)))
+    save(&server.store, &id, Kind::LowPriority, entry.low_priority.as_ref()).map_err(not_saved)?;
+    Ok(Json(entry.summary(&id, &caller)))
 }

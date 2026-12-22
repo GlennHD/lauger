@@ -82,12 +82,21 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `search` covers events that were indexed when it started.
 - `serve` runs the web page and the API in `API.md`. It refuses to listen beyond
   this computer without `--sign-in` and HTTPS, its own or a proxy's. Each search is a task (`src/api.rs`) around the same code
-  as `search`, and all of them share one limit on requests (`src/queue.rs`).
+  as `search`, and all of them share one limit on requests (`src/queue.rs`),
+  by analyst first, then by search.
+- Admins (`src/admin.rs`) have the Elasticsearch role in `--admin-role`. Their requests go in
+  `admin::router`, which refuses others. Being an admin must never replace `check_access`. A
+  started search is `waiting` until `admin::begin_waiting` gives it a turn, so call
+  that whenever one starts or ends.
 - With `--sign-in` (`src/auth.rs`), analysts use their own Elasticsearch access and
   lauger searches as them. Credentials and sessions are only in memory: never
   write them to disk, logs or errors. Each search has an owner in its results file.
 - Everyone sees every search, but anything that returns matches or events must call
   `Server::check_access` first, and anything that changes a search `Server::find_own`.
+- Whatever returns results or changes something is written to the audit log first
+  (`src/audit.rs`, `AUDIT.md`), and must not happen if that fails. Never put
+  credentials or anything from an event in it. A test lists every request and what
+  it writes, so a new request needs a line there.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
 - Results files in `searches/` are the only truth about what was searched and found. A
@@ -99,6 +108,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   main. Don't keep anything there about coverage that the results files can't confirm.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
+- `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
+  it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
   recorded in its report under "work", and never asks Elasticsearch. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that

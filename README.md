@@ -216,14 +216,46 @@ name that analysts type in the browser, and any chain certificates.
 - **Everyone sees every search:** who ran it, its IOCs, filters, range, status and
   coverage. Matches and events also need read access to all the data streams and
   indices that the search covers, without document or field level security. An analyst
-  without that can run the same search as themselves. Only the owner can start or
-  stop a search. An API key that was given fewer privileges than its user counts as an
+  without that can run the same search as themselves. Only the owner can start a
+  search, and only the owner or an [admin](#admins-and-limits) can stop it. An API key that was given fewer privileges than its user counts as an
   analyst of its own.
+- **An audit log says who did what:** signed in, searched, opened or exported results.
+  [AUDIT.md](AUDIT.md) says what is in it, who can read it, and how to send it to
+  another system.
 - **Running searches carry on** after the tab closes or the analyst signs out.
   Credentials are only kept in the server's memory. After a restart, analysts sign
   in again and carry on with their searches themselves.
 - Sessions end after 12 hours, or 1 hour without use. Failed sign-ins are limited
   to 4 per user name and 20 per address in 15 minutes.
+
+#### Admins and limits
+
+Analysts take turns: each gets an equal share of the requests to Elasticsearch, however
+many searches they run. For the rest there are admins:
+
+```
+lauger serve --sign-in --admin-role lauger_admin ...
+```
+
+Everyone with that Elasticsearch role is an admin. The role can be empty, because
+lauger only looks at its name, and Elasticsearch stays the place where you give and take
+rights. Taking the role away works within about 5 minutes. Without `--admin-role` there
+are no admins, and none of the limits below apply. API keys are never admins.
+
+The **Admin** page shows what is running and how busy it keeps the cluster. There an
+admin can:
+
+- **Stop anyone's search,** with a reason. Its owner sees who did it and why, keeps
+  what was found, and can carry on.
+- **Give a search low priority,** with a reason. All other searches then go first, until
+  an admin takes it back.
+- **Limit searches and requests at once,** for each analyst and for the whole team.
+  Searches above a limit wait and begin by themselves. Requests can't go above
+  `--parallel` and `--parallel-frozen`.
+- **Pause new searches,** for example during an upgrade. Those that are running go on.
+
+Admins see no more data than other analysts: matches and events still need read access to
+all the data that a search covers. What they do is in the audit log.
 
 #### Behind a load balancer
 
@@ -307,6 +339,29 @@ saves, such as templates and settings.
   after the upgrade is lost, but not searches.
 - **From versions before the database,** `templates.json` and `metrics.json` are taken
   over once and then no longer used.
+
+### Back up and restore
+
+```
+lauger backup /backups/lauger-2026-12-22
+```
+
+This copies everything to a new folder, and the server can keep running. A search that
+is running is saved as it is at that moment, and can be carried on after a restore. Run
+it every night, for example with cron, on the computer that runs lauger and as the same
+user. Use `--dir` if the server has one. Then copy the result to another disk. The exit
+code is 0 only if the backup is complete. lauger never deletes old backups.
+
+To go back to one, stop the server, move the old results folder away, and run:
+
+```
+lauger restore /backups/lauger-2026-12-22
+```
+
+This first checks that nothing in the backup is missing or damaged. It never overwrites
+anything, so the results folder (or `--dir`) must be new or empty. Backups hold the same
+log data as the results folder, so protect them like it. Certificates, `.env` and
+service settings are not in them.
 
 ## What the results mean
 

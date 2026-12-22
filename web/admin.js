@@ -1,0 +1,149 @@
+// The page for admins: what is running, and the limits. It uses the helpers in app.js,
+// once both have loaded.
+"use strict";
+
+let adminState = null;
+let adminParts = {};
+
+/// Ask why before changing someone's search, because its owner is told.
+function askReason(title, text, button, work) {
+  const reason = el("input", { type: "text", id: "reason", maxLength: 300, autocomplete: "off", required: true });
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const go = el("button", { className: "primary" }, button);
+  openDialog(title, el("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    go.disabled = true;
+    try {
+      await work(reason.value);
+      $("dialog").close();
+    } catch (error) {
+      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.hidden = false;
+    }
+    go.disabled = false;
+  } },
+  el("p", { className: "sub" }, text),
+  el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: reason.id }, "Reason")), reason),
+  problem,
+  el("p", { className: "buttons" }, go)));
+  reason.focus();
+}
+
+/// `after` draws the page again.
+const askToStop = ({ id, owner }, after) =>
+  askReason("Stop this search", `${owner ?? "Its owner"} will see your name and the reason, and can carry on later. What was found so far is kept.`,
+    "Stop search", async (reason) => {
+      await api(`admin/searches/${id}/stop`, { reason });
+      await after();
+    });
+
+async function openAdmin() {
+  adminState = null;
+  adminParts = { load: el("div"), limits: el("div") };
+  $("admin").replaceChildren(el("h1", {}, "Admin"), adminParts.load, adminParts.limits);
+  await refreshAdmin();
+}
+
+/// Keep the load up to date. The form for the limits stays as it is, so that it can be
+/// filled in.
+async function refreshAdmin() {
+  clearTimeout(pollTimer);
+  const mine = ++visit;
+  try {
+    const latest = await api("admin");
+    if (mine !== visit) return;
+    if (lost) { lost = false; showError(null); }
+    const newLimits = adminState?.set_at !== latest.set_at;
+    const first = !adminState;
+    adminState = latest;
+    drawLoad();
+    if (first || newLimits) drawLimits();
+  } catch (error) {
+    if (mine !== visit) return;
+    lost = true;
+    showError(error);
+  }
+  pollTimer = setTimeout(refreshAdmin, 3000);
+}
+
+function drawLoad() {
+  const { requests, most, limits, searches } = adminState;
+  const waiting = searches.filter(({ state }) => state === "waiting").length;
+  const atOnce = limits.requests ?? most.requests;
+  const focus = adminParts.load.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  if (tipFor) setTimeout(() => { if (tipFor && !tipFor.isConnected) hideTip(); });
+
+  const rows = searches.map((search) => {
+    const { id, load, progress, low_priority: low } = search;
+    const normal = iconButton("arrow-up", "Give it normal priority again", () => act(normal, async () => {
+      await api(`admin/searches/${id}/priority`, { low: false });
+      await refreshAdmin();
+    }), { data: { key: `priority ${id}` } });
+    const lower = iconButton("arrow-down", "Lower its priority", () =>
+      askReason("Lower the priority of this search", "It goes on only when no other search has a request waiting. Its owner sees your name and the reason.",
+        "Lower priority", async (reason) => {
+          await api(`admin/searches/${id}/priority`, { low: true, reason });
+          await refreshAdmin();
+        }), { data: { key: `priority ${id}` } });
+    return [
+      search.yours ? "You" : search.owner ?? "",
+      el("td", {}, el("a", { href: `#/search/${id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
+      el("td", {}, search.state,
+        low && el("span", { className: "why" }, `Low priority, by ${low.by}: ${low.reason}`)),
+      num(progress?.total ? `${count(progress.done)} of ${count(progress.total)}` : ""),
+      num(count(load.running)),
+      num(count(load.waiting)),
+      num(load.seconds < 60 ? `${load.seconds} s` : duration(Math.round(load.seconds / 60)).join(" ")),
+      el("td", {}, el("div", { className: "row" }, low ? normal : lower,
+        iconButton("square", "Stop", () => askToStop(search, refreshAdmin), { data: { key: `stop ${id}` } }))),
+    ];
+  });
+  adminParts.load.replaceChildren(
+    el("div", { className: "stats" },
+      stat(`${count(requests.running)} of ${count(atOnce)}`, "Requests running", `${count(requests.frozen)} on frozen data`),
+      stat(count(requests.waiting), "Requests waiting", "for one of those to finish"),
+      stat(count(searches.length - waiting), "Searches running", waiting ? `${count(waiting)} waiting for a turn` : "none waiting for a turn")),
+    el("h2", {}, "Running and waiting searches"),
+    rows.length
+      ? table(["Analyst", "Searched", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), el("th", { ariaLabel: "Actions" })], rows)
+      : el("p", { className: "sub" }, "Nothing is running."));
+  if (focus) [...adminParts.load.querySelectorAll("button")].find((button) => button.dataset.key === focus)?.focus();
+}
+
+async function saveLimits(change) {
+  await api("admin/limits", { ...adminState.limits, ...change });
+  await refreshAdmin();
+}
+
+function drawLimits() {
+  const { limits, most, set_by, set_at } = adminState;
+  const inputs = {};
+  const field = (name, label, highest, hint) => {
+    inputs[name] = el("input", { type: "number", id: `limit-${name}`, min: 1, max: highest, value: limits[name] ?? "", placeholder: "No limit" });
+    if (["requests", "frozen_requests"].includes(name)) inputs[name].placeholder = String(highest);
+    inputs[name].setAttribute("aria-describedby", `hint-${name}`);
+    return el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: `limit-${name}` }, label)), inputs[name],
+      el("p", { className: "hint", id: `hint-${name}` }, hint));
+  };
+  const save = el("button", { className: "primary" }, icon("check"), "Save limits");
+  const resume = el("button", { type: "button", onclick: () => act(resume, () => saveLimits({ paused: null })) }, icon("play"), "Let searches begin again");
+  const pause = el("button", { type: "button", onclick: () =>
+    askReason("Pause new searches", "Searches that are running go on. New ones wait, and begin by themselves once you end the pause. Analysts see the reason.",
+      "Pause new searches", (paused) => saveLimits({ paused })) }, icon("pause"), "Pause new searches");
+  adminParts.limits.replaceChildren(
+    el("h2", {}, "Limits"),
+    ...(limits.paused ? [el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "New searches are paused. "), limits.paused), el("p", {}, resume))] : []),
+    el("form", { className: "limits", onsubmit: (event) => {
+      event.preventDefault();
+      act(save, () => saveLimits(Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.value ? Number(input.value) : null]))));
+    } },
+    el("fieldset", {}, el("legend", {}, "Each analyst"),
+      field("searches_each", "Searches at once", 1000, "More than this wait, and begin by themselves."),
+      field("requests_each", "Requests at once", most.requests, "Analysts already take turns. This keeps some requests free for others.")),
+    el("fieldset", {}, el("legend", {}, "The whole team"),
+      field("searches", "Searches at once", 1000, "Whoever has the fewest running goes next."),
+      field("requests", "Requests at once", most.requests, `At most ${count(most.requests)}, which is what the server was started with.`),
+      field("frozen_requests", "Of those, for frozen data", most.frozen_requests, `At most ${count(most.frozen_requests)}. Frozen data is slow, so the rest stays free for faster data.`)),
+    el("p", { className: "actions" }, save, !limits.paused && pause,
+      set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
+}

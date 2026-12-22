@@ -7,13 +7,14 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/style.css">
 <script src="/metrics.js" defer></script>
+<script src="/admin.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/import.js" defer></script>
 </head>
 <body>
 <header class="top">
   <a class="brand" href="#/">lauger</a>
-  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a></nav>
+  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a><a id="admin-link" href="#/admin" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a></nav>
   <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
 </header>
 <p id="error" class="error" role="alert" hidden></p>
@@ -115,5 +116,6 @@
 <main id="searches" hidden></main>
 <main id="search" hidden></main>
 <main id="metrics" hidden></main>
+<main id="admin" hidden></main>
 </body>
 </html>

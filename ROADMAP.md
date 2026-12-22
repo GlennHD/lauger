@@ -11,20 +11,18 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
-| 3 | [Audit log](#3-audit-log) | M | | now |
-| 5 | [Searched before](#5-searched-before) | L | 1 | after 1 |
-| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | M | 3 | after 3 |
-| 7 | [Investigations](#7-investigations) | L | 1 | after 1 |
+| 5 | [Searched before](#5-searched-before) | L | | now |
+| 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
+| 7 | [Investigations](#7-investigations) | L | | now |
 | 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
-| 10 | [Backup and expiry](#10-backup-and-expiry) | M | 1, 3, 6 | after 6 |
-| 11 | [Notifications](#11-notifications) | M | 1 | after 1 |
-| 12 | [API for automation](#12-api-for-automation) | S | 3 | after 3 |
+| 10 | [Expiry](#10-expiry) | M | | now |
+| 11 | [Notifications](#11-notifications) | M | | now |
+| 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 1, 2, 3 and 9 barely touch each other. After that,
+**Building at the same time.** 2 and 9 barely touch each other. After that,
 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -37,15 +35,6 @@ memory. The list was one 2.5 MB reply without pages. It works, but memory grows 
 every search ever made.
 
 ## The pieces
-
-### 1. Safe storage
-
-The database (`src/store.rs`) is done. Left to do: `lauger backup <folder>`, which makes
-a consistent copy while the server runs, and `lauger restore`, which checks one before
-using it.
-
-An index of the results files belongs to piece 5, which knows what it has to hold. It
-must be possible to delete it and build it again from the files.
 
 ### 2. Tests on every change
 
@@ -63,30 +52,6 @@ failures (`LAUGER_SEEDS`) and `lab/check.py` on a real Elasticsearch.
 
 **Test.** A branch that breaks a test, and one that breaks a label, must both fail.
 
-### 3. Audit log
-
-**Problem.** Results hold sensitive log data, and everyone sees every search. After an
-incident, someone will ask who read or exported what. Today only sign-ins are printed.
-
-**What the analyst sees.** Nothing. Admins get a file, and later a page.
-
-**Design.** One JSON line per action in `audit/<month>.ndjson`, with
-[ECS](https://www.elastic.co/docs/reference/ecs) field names, like
-[Kibana's audit events](https://www.elastic.co/docs/reference/kibana/kibana-audit-events).
-
-- Covers sign-in and sign-out, refusals, making, starting and stopping searches,
-  opening results, exports, and later admin changes.
-- Has the user, address, action, search and outcome. Never credentials or events.
-- The line is written before results are sent. If it can't be written, results are
-  not sent.
-- Polling a page counts as opening it once.
-- Elastic Agent can collect the file. lauger never writes to Elasticsearch.
-
-**Files.** New `src/audit.rs`. Short calls in `src/api.rs` and `src/auth.rs`.
-
-**Test.** A list of every route and the line it must write, so a new route without one
-fails. A full disk must block exports.
-
 ### 5. Searched before
 
 **Problem.** Forty analysts get the same report and search for the same IOCs, over the
@@ -97,7 +62,8 @@ same frozen data. This is the most expensive waste left, and nobody can answer
 1 Jan to 1 May, 12 of 40 data streams, complete". A page for each IOC lists every
 search of it. The list of searches comes in pages.
 
-**Design.** Index each IOC with its search, target, range, fields, filters and coverage.
+**Design.** Index the results files in the database. It must be possible to delete the
+index and build it again from the files. It has each IOC with its search, target, range, fields, filters and coverage.
 TheHive shows where else an [observable was seen](https://docs.strangebee.com/thehive/user-guides/analyst-corner/cases/observables/about-observables/)
 in a similar way, but does not track coverage, which matters most here.
 
@@ -118,30 +84,20 @@ users with different access. 50,000 searches in under a second.
 
 ### 6. Admins and fair limits
 
-**Problem.** Only the owner can stop a search. If they are on holiday, a heavy one can
-only be stopped by restarting the server for everyone. The queue is fair to each
-search, not each analyst, so ten searches get ten shares. And owners are named by realm,
-so moving to single sign-on cuts people off from their own searches.
+Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 
-**What the analyst sees.** "3 of your 5 searches are running, 2 are waiting." Admins get
-a page with running searches, their load, and settings.
-
-**Design.**
-
-- An admin is whoever has a chosen Elasticsearch role (`--admin-role`). lauger
-  still keeps no user list. API keys are never admins, because Elasticsearch doesn't
-  list their roles.
-- Admins can stop any search, pause new ones, set limits and link an old user name to a
-  new one. **They can't see results they have no access to.**
-- Share the queue by analyst first, then by search. Limit searches running for each
-  analyst, and allow frozen data only at set hours if wanted.
+- **Link an old user name to a new one.** Owners are named by realm, so moving to single
+  sign-on cuts people off from their own searches. An owner sees results without a check
+  of their access, so a link must not skip `check_access`, or an admin could link
+  themselves to anyone.
 - **Carry on for someone else** makes a new search for what is missing, with the new
-  analyst's access, linked to the old one.
+  analyst's access, linked to the old one. Until then, **Change and search again** starts
+  from the beginning.
+- **Frozen data only at set hours,** if the Elastic admins want that.
+- **A page to read the audit log.** Decide first whether every admin should see what
+  their colleagues did.
 
-**Files.** `src/queue.rs`, `src/auth.rs`, new `src/admin.rs` and `web/admin.js`.
-
-**Test.** One analyst with 20 searches and one with a single search get equal turns. An
-admin without access to the data is refused its events.
+**Test.** An admin without access to the data is refused its events after linking a name.
 
 ### 7. Investigations
 
@@ -218,18 +174,16 @@ searches with one button to carry on with all of them.
 **Test.** Build the image and run a search in it. Stop it during one, upgrade, carry on,
 and compare with a search that was never stopped. Fill the disk.
 
-### 10. Backup and expiry
+### 10. Expiry
 
 **Problem.** Results files hold copies of log data and grow forever. Some of it may
-have to be deleted by a certain date, and none of it is backed up.
+have to be deleted by a certain date.
 
 **What the analyst sees.** "Events are deleted on 3 May 2027" on a search, and a way to
 keep one longer with a reason.
 
 **Design.**
 
-- `lauger backup <folder>` makes a consistent copy while the server runs, and
-  `lauger restore` checks one before using it. Snapshots of the disk also work.
 - Delete events first, and keep the record of what was searched. Otherwise
   "searched before" forgets. Whether matches and counts stay is a setting.
 - Off until an admin turns it on, and only after a preview of what it would delete.
@@ -237,10 +191,10 @@ keep one longer with a reason.
 - Investigations that are open, or marked to keep, are never touched. Each deletion
   goes in the audit log.
 
-**Files.** New `src/retention.rs` and `src/backup.rs`. `src/journal.rs` and
+**Files.** New `src/retention.rs`. `src/journal.rs` and
 `src/search.rs`, which must know that events were deleted, `src/main.rs`.
 
-**Test.** Restore a backup taken during heavy use. After expiry, coverage is unchanged,
+**Test.** After expiry, coverage is unchanged,
 and the page says that events were deleted, never that there were none.
 
 ### 11. Notifications
@@ -295,7 +249,7 @@ Each has a default, so nothing waits for an answer.
 | Decision | Who | Until then |
 |---|---|---|
 | How long to keep events, results and the audit log | Team lead, legal | Keep everything |
-| Which Elasticsearch role makes someone a lauger admin | Elastic admins | No admins |
+| Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour |
 | Whether lauger may hold a key for scheduled searches | Team lead, Elastic admins | No: the page shows what is due, and an analyst starts it |
