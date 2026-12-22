@@ -1,0 +1,40 @@
+{
+  "realm": "lab",
+  "enabled": true,
+  "sslRequired": "none",
+  "users": [
+    { "username": "alice", "enabled": true, "email": "alice@example.com", "emailVerified": true, "firstName": "Alice", "lastName": "Lab",
+      "credentials": [{ "type": "password", "value": "lauger-lab", "temporary": false }] },
+    { "username": "bob", "enabled": true, "email": "bob@example.com", "emailVerified": true, "firstName": "Bob", "lastName": "Lab",
+      "credentials": [{ "type": "password", "value": "lauger-lab", "temporary": false }] },
+    { "username": "mallory", "enabled": true, "email": "mallory@example.com", "emailVerified": true, "firstName": "Mallory", "lastName": "Lab",
+      "credentials": [{ "type": "password", "value": "lauger-lab", "temporary": false }] }
+  ],
+  "clients": [
+    {
+      "clientId": "lauger-saml",
+      "protocol": "saml",
+      "enabled": true,
+      "redirectUris": ["https://localhost:8443/sso/saml"],
+      "attributes": {
+        "saml_assertion_consumer_url_post": "https://localhost:8443/sso/saml",
+        "saml.client.signature": "false",
+        "saml.server.signature": "true",
+        "saml.assertion.signature": "true",
+        "saml.force.post.binding": "true",
+        "saml.authnstatement": "true",
+        "saml_force_name_id_format": "true",
+        "saml_name_id_format": "username"
+      }
+    },
+    {
+      "clientId": "lauger-oidc",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "lauger-lab-secret",
+      "standardFlowEnabled": true,
+      "redirectUris": ["https://localhost:8443/sso/oidc"]
+    }
+  ]
+}

@@ -1,16 +1,19 @@
 """Run lauger against the lab and compare it with what was planted.
 
-    python3 check.py            all checks
-    python3 check.py NAME...    only some of them
+    python3 check.py            all checks except sso
+    python3 check.py NAME...    only some of them, such as sso
 
 Build lauger first (cargo build --release), and fill the lab (lab.py seed).
 """
 
+import html
 import http.client
+import http.cookiejar
 import http.server
 import json
 import os
 import pathlib
+import re
 import socket
 import ssl
 import subprocess
@@ -18,6 +21,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 import lab
 
@@ -410,6 +415,79 @@ def users():
         lab.call("PUT", f"_security/user/{name}", {"password": lab.PASSWORD, "roles": [f"lab-{name}"]})
 
 
+def allow_sso():
+    """alice and bob have the same access as with a password. mallory has none.
+    lauger's own account has only the privileges that the README lists."""
+    realms = ["lauger-saml", "lauger-oidc"]
+    for name in ("alice", "bob"):
+        rules = {"all": [{"field": {"realm.name": realms}}, {"field": {"username": name}}]}
+        lab.call("PUT", f"_security/role_mapping/lab-{name}", {"enabled": True, "roles": [f"lab-{name}"], "rules": rules})
+    lab.call("PUT", "_security/role/lab-sso", {"cluster": ["manage_saml", "manage_oidc", "manage_token"]})
+    lab.call("PUT", "_security/user/lauger-sso", {"password": lab.PASSWORD, "roles": ["lab-sso"]})
+
+
+class SsoHunter(Hunter):
+    """Signs in at Keycloak, doing what a browser would do"""
+
+    def __init__(self, server, name, realm):
+        self.server, self.cookie = server, ""
+        # Like browsers, trust plain HTTP on this computer with secure cookies
+        jar = http.cookiejar.CookieJar(http.cookiejar.DefaultCookiePolicy(secure_protocols=("http", "https")))
+        browser = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar), urllib.request.HTTPSHandler(context=server.trust))
+        site = f"https://localhost:{server.port}"
+        start = urllib.request.Request(f"{site}/api/sso", json.dumps({"name": realm}).encode(), {"Content-Type": "application/json"})
+        page = browser.open(json.loads(browser.open(start).read())["redirect"]).read().decode()
+        page = self.submit(browser, page, username=name, password=lab.PASSWORD)
+        if "SAMLResponse" in page.read_text:
+            page = self.submit(browser, page.read_text)
+        self.landed = page.url
+        self.cookie = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar if cookie.name == "__Host-lauger")
+
+    @staticmethod
+    def submit(browser, page, **fields):
+        """Fill in the form on a page and send it."""
+        action = html.unescape(re.search(r'<form[^>]*action="([^"]+)"', page, re.I)[1])
+        for tag in re.findall(r"<input[^>]*hidden[^>]*>", page, re.I):
+            field = {name.lower(): html.unescape(value) for name, value in re.findall(r'(\w+)="([^"]*)"', tag)}
+            fields.setdefault(field.get("name", ""), field.get("value", ""))
+        reply = browser.open(action, urllib.parse.urlencode(fields).encode())
+        reply.read_text = reply.read().decode()
+        return reply
+
+
+def check_sso():
+    """Needs the lab with compose.sso.yaml. Access tokens there last 40 seconds."""
+    users()
+    allow_sso()
+    account = {"ELASTIC_SSO_USER": "lauger-sso", "ELASTIC_SSO_PASSWORD": lab.PASSWORD}
+    delay = Proxy(lambda path, body: time.sleep(1.5) if "/_search" in path and "partial-" in path else None)
+    with Server("--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
+        running = {}
+        for realm in ("lauger-saml", "lauger-oidc"):
+            alice = SsoHunter(server, "alice", realm)
+            session = alice.json("GET", "/api/session")
+            assert session["user"] == "alice", session
+            id, hunt = alice.plan()
+            alice.json("POST", f"/api/hunts/{id}/start", {"tiers": {"frozen": "search"}}, 202)
+            running[id] = alice, time.time()
+            # Access comes from the role mapping
+            bob = SsoHunter(server, "bob", realm)
+            seen = {hunt["id"]: hunt for hunt in bob.json("GET", "/api/hunts")["hunts"]}[id]
+            assert seen["can_read"] is False and seen["owner"] == "alice", seen
+            bob.json("GET", f"/api/hunts/{id}/events", status=403)
+            assert bob.plan()[1]["plan"]["total"]["indices"] == 7
+            print(f"  signed in with {realm}")
+            mallory = SsoHunter(server, "mallory", realm)
+            assert "sso=failed" in mallory.landed and not mallory.cookie, "someone without a role got in"
+        for id, (alice, began) in running.items():
+            hunt = alice.wait(id, "complete")
+            assert counts(hunt["report"]) == expected()
+            print(f"  a hunt with single sign-on took {time.time() - began:.0f}s, with tokens that last 40s")
+            alice.json("POST", "/api/sign-out")
+            alice.json("GET", "/api/hunts", status=401)
+
+
 def check_web():
     users()
     with Server() as server:
@@ -467,11 +545,14 @@ def check_web():
 CHECKS = [check_plan, check_asks_first, check_hunt, check_decline_then_add, check_kill_and_resume,
           check_web, check_timeouts, check_node_stopped, check_renamed_during_hunt]
 
+EVERY_LAB = [check.__name__.removeprefix("check_") for check in CHECKS]
+CHECKS.append(check_sso)
+
 if __name__ == "__main__":
     failed = 0
     for check in CHECKS:
         name = check.__name__.removeprefix("check_")
-        if sys.argv[1:] and name not in sys.argv[1:]:
+        if name not in (sys.argv[1:] or EVERY_LAB):
             continue
         print(name, flush=True)
         began = time.time()
