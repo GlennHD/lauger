@@ -315,7 +315,7 @@ function drawRow(row, line, reason, earlier) {
   ioc.title = line?.ioc.length > 40 ? line.ioc : "";
   row.querySelector(".note").textContent =
     reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
-      : line && findsMore(line) ? `Not exact: ${findsMore(line)} also finds subdomains.`
+      : line && findsMore(line) ? "Not exact: registered domain fields also find subdomains."
       : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched."
       : line && $("message").checked && !inText(line) ? `Not searched in raw message text${bareType(line) === "domain" ? ". Choose Exact for that" : ""}.` : "");
   row.classList.toggle("unmapped", Boolean(line && (findsMore(line) || isUnmapped(line))));
@@ -350,7 +350,7 @@ function fieldsText({ fields, standard_fields, ioc_type }) {
 }
 /// A registered domain field holds the parent of the name that was seen
 const findsMore = ({ ioc_type, fields }) =>
-  (ioc_type === "domain+exact" ? fields.filter((name) => name.endsWith("registered_domain")).join(" and ") : "");
+  ioc_type === "domain+exact" && fields.some((name) => name.endsWith("registered_domain"));
 /// Nothing can be found in fields the data does not have, so warn before the hunt.
 const isUnmapped = (line) =>
   known.fields && !($("message").checked && inText(line)) && !line.fields.some((name) => known.fields[name]);
@@ -715,7 +715,7 @@ async function drawHunts() {
   findHunt.oninput = onlyMine.onchange = draw;
   $("hunts").replaceChildren(el("h1", {}, "Hunts"), ...(hunts.length
     ? [el("div", { className: "tools-row" }, findHunt, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
-    : [el("p", {}, "No hunts yet. ", el("a", { href: "#/" }, "Start one."))]));
+    : [el("p", {}, "No hunts yet."), el("a", { href: "#/", className: "button primary" }, "New hunt")]));
   draw();
 }
 
@@ -745,7 +745,7 @@ function drawHunt(latest) {
 const startable = () => hunt.yours !== false && ["ready", "stopped", "partial", "failed"].includes(hunt.state);
 
 function drawHead() {
-  const link = (path, text) => el("a", { href: `/api/hunts/${hunt.id}/${path}`, download: "" }, text);
+  const link = (path, text) => el("a", { href: `/api/hunts/${hunt.id}/${path}`, download: "", className: "button" }, text);
   const stop = el("button", {
     onclick: () => act(stop, async () => {
       await api(`hunts/${hunt.id}/stop`, {});
@@ -764,8 +764,8 @@ function drawHead() {
       el("div", { className: "buttons" },
         el("button", { type: "button", onclick: () => huntAgain() }, "Change and hunt again"),
         query,
-        hunt.report?.results && link("events.csv", "Matching events (CSV)"),
-        hunt.report?.results && link("file", "Results file"),
+        hunt.report?.results && link("events.csv", "Download events (CSV)"),
+        hunt.report?.results && link("file", "Download results file"),
         hunt.yours !== false && ["planning", "searching"].includes(hunt.state) && stop)));
 }
 
@@ -773,14 +773,39 @@ function drawHead() {
 async function openQuery() {
   const { request, body } = await api(`hunts/${hunt.id}/query`);
   const text = `${request}\n${JSON.stringify(body, null, 2)}`;
-  const copy = el("button", { type: "button", onclick: () => act(copy, async () => {
-    await navigator.clipboard.writeText(text);
-    copy.textContent = "Copied";
-  }) }, "Copy");
   openDialog("Elasticsearch query",
     el("p", { className: "sub" }, "This whole hunt as one search, to paste into Dev Tools in Kibana. lauger runs it in pieces, one index and slice of time at a time, so that nothing times out unnoticed."),
-    el("p", { className: "buttons" }, copy), el("pre", {}, text));
+    codeBlock(text));
 }
+
+/// Code with a copy button in its corner
+function codeBlock(text) {
+  const code = el("pre", { tabIndex: 0 }, text);
+  const status = el("span", { role: "status" });
+  const block = el("div", { className: "code" }, code,
+    el("div", { className: "copy" }, status, el("button", {
+      type: "button", title: "Copy", ariaLabel: "Copy", innerHTML: COPY_ICON,
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          status.textContent = "Copied";
+        } catch {
+          getSelection().selectAllChildren(code);
+          // The older way works where a browser refuses the first one
+          const copied = document.execCommand("copy");
+          if (copied) getSelection().removeAllRanges();
+          status.textContent = copied ? "Copied" : "Press Ctrl+C to copy";
+        }
+        block.classList.add("copied");
+        clearTimeout(timer);
+        timer = setTimeout(() => { status.textContent = ""; block.classList.remove("copied"); }, 2500);
+      },
+    })));
+  let timer;
+  return block;
+}
+const COPY_ICON = `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>`;
 
 /// The tiers in this hunt. An index can be spread over two, such as cold+frozen.
 function planTiers() {
@@ -812,10 +837,18 @@ function core(tiers, split) {
   }));
 }
 
+/// A hunt can be partial with everything searched, for example when the data has
+/// no fields for an IOC. Searching again would not change that.
+function nothingLeft() {
+  const { state, report } = hunt;
+  return state === "partial" && report && !report.not_searched_count && report.undated_events != null
+    && report.progress.done === report.progress.total;
+}
+
 function drawChoices() {
   const { plan, state } = hunt;
   parts.choose.replaceChildren();
-  if (!startable()) return;
+  if (!startable() || nothingLeft()) return;
   const before = hunt.report?.tiers ?? [];
   const asked = new Set(before.flatMap((t) => t.tier.split("+")));
   const excluded = new Set(before.filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
@@ -1000,7 +1033,7 @@ function coverage(report) {
   const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
   for (const [indices, group] of missing) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
-    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
+    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields${hunt.filters.length ? ", or lack a field that the filters need" : ""}.`));
   }
   if (hunt.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${hunt.owner} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
@@ -1010,7 +1043,8 @@ function coverage(report) {
     const left = [domains && `${plural(domains, "domain")} with subdomains`, ranges && plural(ranges, "IP range")].filter(Boolean);
     if (left.length) out.push(el("p", { className: "sub" }, `Raw message text was not searched for ${left.join(" and ")}.`));
   }
-  if (report.undated_events) {
+  // The problem above says so too, except in older hunts
+  if (report.undated_events && !report.problem?.includes("@timestamp")) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }
   if (report.not_searched_count && !report.not_searched) {
@@ -1053,7 +1087,7 @@ function openEvents(row) {
   const headings = el("tr");
   const list = el("tbody");
   const chart = el("div");
-  const csv = el("a", { download: "" }, "Download as CSV");
+  const csv = el("a", { download: "", className: "button" }, "Download CSV");
   const again = el("button", { type: "button", onclick: () => huntAgain(filters) }, "New hunt with these filters");
   const more = el("button", { type: "button", onclick: () => act(more, load) }, "Load more");
   let events = [];
@@ -1172,6 +1206,8 @@ async function refresh() {
   let wait = 5000;
   try {
     const latest = await api(`hunts/${id}`);
+    // Needed to say how an IOC's fields differ from the standard ones
+    if (!Object.keys(standardFields).length) standardFields = (await api("iocs", { iocs: [] })).standard_fields;
     if (mine !== visit) return; // the hunter moved on
     if (lost) { lost = false; showError(null); }
     drawHunt(latest);
