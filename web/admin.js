@@ -39,11 +39,12 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), names: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), expiry: el("div"), names: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("list"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.names);
+    adminParts.load, adminParts.limits, adminParts.expiry, adminParts.names);
+  drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
 

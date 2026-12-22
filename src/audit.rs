@@ -61,6 +61,10 @@ pub enum Action {
     LinkName,
     UnlinkName,
     OpenAudit,
+    ChangeExpiry,
+    KeepEvents,
+    /// By the server itself
+    RemoveEvents,
 }
 
 impl Action {
@@ -94,6 +98,9 @@ impl Action {
             Action::LinkName => ("link-user-name", "configuration", "creation"),
             Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
             Action::OpenAudit => ("open-audit-log", "database", "access"),
+            Action::ChangeExpiry => ("change-expiry", "configuration", "change"),
+            Action::KeepEvents => ("keep-events", "database", "change"),
+            Action::RemoveEvents => ("remove-events", "database", "deletion"),
         }
     }
 

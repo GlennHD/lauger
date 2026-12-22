@@ -4,6 +4,7 @@ mod audit;
 mod auth;
 mod backup;
 mod combined;
+mod expiry;
 #[cfg(test)]
 mod fake;
 mod fields;

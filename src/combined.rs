@@ -48,6 +48,8 @@ pub struct Evidence {
     groups: Vec<Group>,
     indices: Option<BTreeMap<String, Looked>>,
     no_data_before: Option<String>,
+    /// Saved events that have expired, and when
+    removed: (u64, Option<String>),
 }
 
 impl Evidence {
@@ -60,6 +62,8 @@ impl Evidence {
             Value::Array(results) if results.len() == scope.iocs.len() => results,
             _ => Vec::new(),
         };
+        let removed = results.iter().filter_map(|result| result["events_removed"].as_u64()).sum();
+        let removed = (removed, report["events_removed_at"].as_str().map(String::from));
         let sources = report["sources"].as_array().into_iter().flatten();
         Ok(Self {
             state,
@@ -69,6 +73,7 @@ impl Evidence {
             groups,
             indices,
             no_data_before: report["no_data_before"].as_str().map(String::from),
+            removed,
             scope,
         })
     }
@@ -258,6 +263,9 @@ pub struct Combined {
     /// Fields that every search left out
     left_out: BTreeSet<String>,
     no_data_before: Option<String>,
+    /// Whether saved events of some searches have expired, and when that last happened.
+    /// Counts don't change with that.
+    removed_at: Option<String>,
     parts: Vec<(String, Part)>,
     /// The searches whose results are in here. This goes in the audit log.
     pub shown: Vec<String>,
@@ -536,7 +544,9 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
     let shown = inputs.iter().zip(&readable).filter(|(_, evidence)| evidence.is_some_and(Evidence::has_results));
     let shown = shown.map(|(input, _)| input.id.clone()).collect();
     let parts = inputs.iter().map(|input| (input.id.clone(), input.part)).collect();
-    Combined { scope, rows, outcomes, filters, left_out, no_data_before, parts, shown }
+    let removed = counted().filter(|evidence| evidence.removed.0 > 0);
+    let removed_at = removed.filter_map(|evidence| evidence.removed.1.clone()).max();
+    Combined { scope, rows, outcomes, filters, left_out, no_data_before, removed_at, parts, shown }
 }
 
 impl Combined {
@@ -569,7 +579,7 @@ impl Combined {
             "hidden_searches": self.parts.iter().filter(|(_, part)| *part == Part::Hidden).count(),
             "indices": self.scope.len(),
             "from": pieces().map(|piece| piece.from).min().map(iso), "to": pieces().map(|piece| piece.to - 1).max().map(iso),
-            "no_data_before": self.no_data_before,
+            "no_data_before": self.no_data_before, "events_removed_at": self.removed_at,
             "filters": self.filters, "left_out": self.left_out,
             "searches": self.parts.iter().map(|(id, part)| json!({ "id": id, "part": part.name() })).collect::<Vec<_>>(),
             "results": rows, "gaps": gaps
@@ -658,6 +668,7 @@ mod tests {
             indices: Some(indices.collect()),
             groups,
             no_data_before: None,
+            removed: (0, None),
             scope,
         }
     }

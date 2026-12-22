@@ -27,6 +27,9 @@ const ACTIONS = {
   "export-report": "Downloaded an investigation's report",
   "link-user-name": "Linked a user name",
   "unlink-user-name": "Removed a linked name",
+  "change-expiry": "Changed when events expire",
+  "keep-events": "Kept events longer, or stopped that",
+  "remove-events": "Expired events were removed",
   "open-audit-log": "Read the audit log",
   "start-server": "The server started",
 };

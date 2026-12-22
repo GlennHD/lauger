@@ -25,6 +25,7 @@
 //! All of this is in the "plan" record of a results file, as a "mark" on each index.
 
 use crate::api::owner_name;
+use crate::expiry::Runs;
 use crate::journal::{Journal, Scope, iso};
 use crate::plan::{Plan, Row};
 use crate::search::original_name;
@@ -325,6 +326,7 @@ impl Reuse {
             return Ok(());
         };
         let mut left: BTreeSet<&str> = self.indices.iter().map(String::as_str).collect();
+        let mut runs = Runs::new(&earlier.name, &earlier.path)?;
         // Events come before the record that says they count
         let mut events: Vec<u8> = Vec::new();
         for line in BufReader::new(File::open(&earlier.path)?).split(b'\n') {
@@ -339,6 +341,7 @@ impl Reuse {
             };
             let index = record["index"].as_str().unwrap_or_default();
             let is_done = record["type"] == "index_done";
+            runs.follow(&record);
             if (is_done || record["type"] == "searched") && (left.contains(index) || self.partly.contains(index)) {
                 if is_done {
                     left.remove(index);
@@ -347,8 +350,11 @@ impl Reuse {
                 let key = if self.partly.contains(index) { "partly_reused" } else { "reused" };
                 let old = record["reused"].as_str().or(record["partly_reused"].as_str());
                 let search = old.unwrap_or(&earlier.name).to_string();
+                // Copying events doesn't make them younger, or they would never expire
+                let read = iso(runs.of(&record));
                 record.as_object_mut().context("not a record")?.retain(|key, _| !key.ends_with("reused"));
                 record[key] = json!(search);
+                record["read"] = json!(read);
                 events.extend(format!("{record}\n").into_bytes());
                 file.write_all(&events).context("could not save results")?;
                 journal.add(&record)?;
@@ -433,7 +439,7 @@ impl Reuse {
 }
 
 /// Nearly all of a file is these, and their type comes last.
-fn is_event(line: &[u8]) -> bool {
+pub fn is_event(line: &[u8]) -> bool {
     line.ends_with(b"\"type\":\"event\"}")
 }
 

@@ -220,6 +220,8 @@ pub struct Results<W> {
     reused: BTreeMap<String, String>,
     /// How this search compares with the one it follows
     reuse: Option<Reuse>,
+    /// When events of earlier runs, or of an earlier search, expired
+    removed_at: Option<i64>,
 }
 
 struct Search<'a, W> {
@@ -463,7 +465,7 @@ fn save_plan(
             record
         })
         .collect();
-    writeln!(file, "{}", json!({ "type": "plan", "indices": indices }))?;
+    writeln!(file, "{}", json!({ "type": "plan", "time": iso(Utc::now().timestamp_millis()), "indices": indices }))?;
 
     let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
     let mut gone = journal.planned.clone();
@@ -697,6 +699,7 @@ fn report<W>(
         "work": results.work.record(&searched, &nothing_to_search),
         // Who may see the results depends on these
         "sources": sources,
+        "events_removed_at": results.removed_at.map(iso),
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
     })
 }
@@ -716,7 +719,7 @@ fn result_record<W>(
         "matched_fields": found.fields, "indices_without_fields": without.get(&ioc.group).unwrap_or(&0),
         "result": verdict.name(), "coverage": if covered { "complete" } else { "partial" },
         "events": found.count, "events_minimum": verdict == Verdict::Match && !covered,
-        "events_saved": found.saved
+        "events_saved": found.saved, "events_removed": found.removed
     });
     if finished && !covered {
         record["reasons"] = json!(reasons(ioc, results));
@@ -856,7 +859,7 @@ type Earlier = HashMap<(String, usize), Searched>;
 impl<W> Results<W> {
     /// Start from what an earlier run found.
     fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
-        let Journal { done: finished, searched: earlier, found, work, matches, reused, .. } = journal;
+        let Journal { done: finished, searched: earlier, found, work, matches, reused, removed_at, .. } = journal;
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
@@ -884,6 +887,7 @@ impl<W> Results<W> {
             matches,
             reused,
             reuse: None,
+            removed_at,
         };
         (results, earlier)
     }
@@ -1606,7 +1610,7 @@ impl<'a, W: Write> Search<'a, W> {
                 "ioc": new.ioc, "events": new.count, "events_saved": saved, "fields": fields,
                 "first_match": iso(new.first), "last_match": iso(new.last)
             }));
-            found.add(&Found { count: new.count, first: new.first, last: new.last, saved, fields });
+            found.add(&Found { count: new.count, first: new.first, last: new.last, saved, removed: 0, fields });
             let index = results.matches.entry(original_name(&piece.index).into()).or_default();
             *index.entry(new.ioc).or_default() += new.count;
         }
@@ -2057,11 +2061,13 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
             Verdict::Match => (show(found.first), show(found.last)),
             _ => Default::default(),
         };
-        let capped = if found.count > found.saved {
-            format!("  (capped: saved {} of {})", found.saved, found.count)
-        } else {
-            String::new()
-        };
+        let mut capped = String::new();
+        if found.count > found.saved + found.removed {
+            capped = format!("  (capped: saved {} of {})", found.saved + found.removed, found.count);
+        }
+        if found.removed > 0 {
+            capped += &format!("  ({} saved events have expired and were removed)", found.removed);
+        }
         let mut count = found.count.to_string();
         if verdict == Verdict::Match && !covered(ioc, results) {
             count.push('+');
@@ -2270,6 +2276,7 @@ mod tests {
                 first: HOUR,
                 last: HOUR,
                 saved: 1,
+                removed: 0,
                 fields: BTreeMap::from([("destination.ip".into(), 1)])
             }
         );
@@ -2456,7 +2463,14 @@ mod tests {
         assert!(results.gaps.is_empty());
         assert_eq!(
             results.found[0],
-            Found { count: 2, first: HOUR, last: 2 * HOUR, saved: 2, fields: results.found[0].fields.clone() }
+            Found {
+                count: 2,
+                first: HOUR,
+                last: 2 * HOUR,
+                saved: 2,
+                removed: 0,
+                fields: results.found[0].fields.clone()
+            }
         );
         let (_, journal) = journal::read(results.out.as_slice()).unwrap();
         assert!(journal.done.contains_key("day"));

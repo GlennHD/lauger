@@ -12,6 +12,7 @@ use crate::api::{Failure, Reply, Server, State, bad, blocking, broken, failure, 
 use crate::audit::Action;
 use crate::auth::Caller;
 use crate::combined::{self, Combined, Input};
+use crate::expiry;
 use crate::history::{self, Live};
 use crate::ioc::{self, Kind};
 use crate::journal::iso;
@@ -167,7 +168,7 @@ fn searches_of(db: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
     texts(db, "SELECT search FROM investigation_search WHERE investigation = ?1 ORDER BY added, search", id)
 }
 
-fn is_there(db: &Connection, id: i64) -> Reply<()> {
+pub fn is_there(db: &Connection, id: i64) -> Reply<()> {
     let there = db.prepare_cached("SELECT 1 FROM investigation WHERE id = ?1")?.exists([id])?;
     if there { Ok(()) } else { Err(failure(StatusCode::NOT_FOUND, "no such investigation")) }
 }
@@ -250,6 +251,7 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
     }
     record["searches"] = json!(searches);
     record["notes"] = json!(notes(db, id)?);
+    record["expiry"] = expiry::of_investigation(db, id).map_err(broken)?;
     let mut find = db.prepare_cached(
         "SELECT time, person, what FROM investigation_change WHERE investigation = ?1 ORDER BY id DESC LIMIT ?2",
     )?;
