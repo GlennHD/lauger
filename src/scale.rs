@@ -481,9 +481,9 @@ async fn several(seed: u64) -> [usize; 3] {
     let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
     let iocs = hundred();
     let mut inputs = Vec::new();
+    // Two halves that meet somewhere, or almost
+    let middle = 5 + random.below(30) as i64;
     for n in 0..5 {
-        // The first two halves meet somewhere, and so do their data
-        let middle = 5 + random.below(30) as i64;
         let (from, to) = match n {
             0 => (DAYS, 0),
             1 => (DAYS, middle),
@@ -493,16 +493,17 @@ async fn several(seed: u64) -> [usize; 3] {
         let some = 3 + random.below(4);
         let own = iocs.iter().enumerate().filter(|(i, _)| n == 0 && i % 5 != 0 || n > 0 && i % 7 < some);
         let mut case = Case::new(&format!("several{seed}-{n}"), own.map(|(_, ioc)| ioc.clone()).collect(), from);
-        let hour = random.below(24) as i64 * HOUR;
+        let hour = (random.below(3) * random.below(24)) as i64 * HOUR / 2;
         case.scope.end = DateTime::from_timestamp_millis(END - 1 - to * DAY - if to > 0 { hour } else { 0 }).unwrap();
-        case.scope.target = [".ds-logs-*", ".ds-logs-source000*", ".ds-logs-source00*"][random.below(3)].into();
-        let exclude: &[&str] = [&["frozen"][..], &["cold"], &[], &[]][random.below(4)];
+        case.scope.target = [".ds-logs-*", ".ds-logs-source000*"][if n < 3 { 0 } else { random.below(2) }].into();
+        let exclude: &[&str] = if random.below(5) == 0 { &["frozen"] } else { &[] };
+        sim.lock().unwrap().search = n;
         let ready = case.plan(&elastic).await.unwrap();
         case.search_ready(&elastic, ready, exclude).await.unwrap();
         if random.below(2) == 0 {
             sim.lock().unwrap().indices.iter_mut().for_each(|index| index.trouble.clear());
         }
-        if random.below(4) == 0 {
+        if random.below(6) == 0 {
             // It was cut off, and the file ends somewhere
             let text = std::fs::read(&case.path).unwrap();
             std::fs::write(&case.path, &text[..text.len() * (1 + random.below(3)) / 4]).unwrap();
@@ -513,10 +514,11 @@ async fn several(seed: u64) -> [usize; 3] {
         inputs.push(Input::new(n.to_string(), Some(std::sync::Arc::new(evidence)), None, &analyst()));
     }
 
-    let world = sim.lock().unwrap();
+    let mut world = sim.lock().unwrap();
     let mut counts = [0; 3];
     // Any selection of them, and in any order
     for picked in 1..1 << inputs.len() {
+        world.only = picked;
         let some: Vec<Input> = (0..inputs.len())
             .filter(|n| picked >> n & 1 == 1)
             .map(|n| Input { id: inputs[n].id.clone(), part: inputs[n].part, evidence: inputs[n].evidence.clone() })

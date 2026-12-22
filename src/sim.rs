@@ -123,6 +123,7 @@ pub enum Move {
 
 /// A stretch of time that a search really covered
 pub struct Covered {
+    search: usize,
     shard: Option<usize>,
     from: i64,
     to: i64,
@@ -153,6 +154,10 @@ pub struct World {
     pub events_read: BTreeMap<&'static str, u64>,
     /// Searches of frozen data for IOCs, by name
     pub frozen_searches: usize,
+    /// The number of the search that is running, for tests with several
+    pub search: usize,
+    /// Ask `was_covered` about these searches only, as bits. 0 means all.
+    pub only: usize,
     /// By original index name
     pub covered: HashMap<String, Vec<Covered>>,
     /// Where each index is, by every name that finds it
@@ -472,6 +477,7 @@ impl World {
                 );
                 if !broken && !timed_out && !self.forget {
                     self.covered.entry(index.original.clone()).or_default().push(Covered {
+                        search: self.search,
                         shard,
                         from,
                         to,
@@ -549,6 +555,7 @@ impl World {
                 .flatten()
                 .filter(|part| part.shard.is_none_or(|n| n == shard))
                 .filter(|part| part.terms.contains(&term))
+                .filter(|part| self.only == 0 || self.only >> part.search & 1 == 1)
                 .map(|part| (part.from, part.to))
                 .collect();
             parts.sort();
