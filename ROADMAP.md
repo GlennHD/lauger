@@ -12,8 +12,9 @@ everything works without internet access or paid services.
 Plan, search and resume. The web page and its API, sign-in and single sign-on. Different
 fields in each index, checks on real hot to frozen data. The audit log, the database and
 backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
-new data, carrying on a colleague's search, investigations, notifications in the page. Admins, fair limits and
-metrics. Automated checks, a container image and a guide for AWS.
+new data, carrying on a colleague's search, investigations, notifications in the page. An API
+for scripts. Admins, fair limits and metrics. Automated checks, a container image and a guide
+for AWS.
 
 ## Order
 
@@ -22,13 +23,12 @@ Most useful first. A team can start using lauger before any of these are built.
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
 | 10 | [Expiry](#10-expiry) | M | | now |
-| 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 14 | [A simpler search page](#14-a-simpler-search-page) | S | | now |
 | 11 | [Notifications by webhook](#11-notifications-by-webhook) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** These can all go together: 10 is in the results files, 12 in
-`src/auth.rs`, 14 in the page and 11 in `src/notify.rs`.
+**Building at the same time.** These can all go together: 10 is in the results files, 14
+in the page and 11 in `src/notify.rs`.
 
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -80,22 +80,6 @@ reads the channel may not have access to the data. Partial is never worded as do
 **Test.** A webhook that hangs must not slow a search. Someone without access gets no
 message about a match.
 
-### 12. API for automation
-
-**Problem.** Scripts and SOAR tools have to sign in like a browser and keep a cookie.
-
-**What the analyst sees.** An example in `API.md` that runs a search from a script.
-
-**Design.** Accept `Authorization: ApiKey ...` on each request, checked with
-Elasticsearch and remembered for a few minutes. Add `/api/v1/`, and promise not to
-break it. An optional key on `POST /searches` keeps a repeated request from making two.
-Automated searches still need a choice for frozen data.
-
-**Files.** `src/auth.rs`, `src/api.rs`, `API.md`.
-
-**Test.** A revoked key stops working within the time promised. Requests from other
-websites are still refused.
-
 ### 14. A simpler search page
 
 **Problem.** The page grew quickly, and using it for a day as an analyst, a team lead and an
@@ -133,6 +117,8 @@ list is still searched and reported like any other.
   one more in the list, only that one would have to be searched in old data.
 - **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
   answer. Elasticsearch can leave one out without an error.
+- **Whose key it is:** in lists, a search made by a script has the owner "API key" and the key's
+  id. The audit log also has its user and name.
 - **Accessibility:** beyond the automated check, try each new page with only a
   keyboard and with a screen reader, and offer local time next to UTC.
 

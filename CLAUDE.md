@@ -120,6 +120,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   (`src/audit.rs`, `AUDIT.md`), and must not happen if that fails. Never put
   credentials or anything from an event in it. A test lists every request and what
   it writes, so a new request needs a line there.
+- Scripts send an API key with each request (`src/keys.rs`), and each key is an owner of its
+  own. Limits count by `Analyst::user`, so more keys give nobody a larger share. What is in
+  `api::stable` is also `/api/v1/`, which API.md promises to keep: never rename or remove
+  a field there. `src/repeats.rs` keeps a repeated request from making a second search.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never

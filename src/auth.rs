@@ -6,6 +6,7 @@
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
 use crate::audit::{Action, Audit, Outcome, Who};
+use crate::keys::{self, Keys};
 use crate::links::Links;
 use crate::queue::{Member, Queue};
 use crate::sso::{self, Auth, Kind, Realm};
@@ -188,6 +189,9 @@ pub struct Analyst {
     pub name: Option<String>,
     /// Who their searches belong to. None without sign-in.
     pub owner: Option<String>,
+    /// The user name in Elasticsearch, also behind an API key. Limits for each analyst count
+    /// by it, or everyone could get around them with more keys. Empty without sign-in.
+    pub user: String,
     /// Checked again with the session
     admin: AtomicBool,
     links: Arc<Links>,
@@ -202,8 +206,16 @@ pub struct Analyst {
 impl Analyst {
     pub fn new(name: Option<String>, owner: Option<String>, admin: bool, mut elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
-        elastic.queue = elastic.queue.join_as(owner.as_deref().unwrap_or_default());
-        Self { name, owner, admin: admin.into(), links: Arc::default(), elastic, checks, readable: Mutex::default() }
+        let user = owner.as_deref().and_then(|owner| owner.split_once('/')).map_or("", |(_, user)| user).to_string();
+        elastic.queue = elastic.queue.join_as(&user);
+        let (links, readable) = Default::default();
+        Self { name, owner, user, admin: admin.into(), links, elastic, checks, readable }
+    }
+
+    fn with_user(mut self, user: String) -> Self {
+        self.elastic.queue = self.elastic.queue.join_as(&user);
+        self.user = user;
+        self
     }
 
     fn with_links(mut self, links: &Arc<Links>) -> Self {
@@ -327,6 +339,8 @@ pub struct SignIn {
     links: Arc<Links>,
     /// By the secret in the analyst's cookie
     sessions: Mutex<HashMap<String, Session>>,
+    /// Sent with requests, instead of a cookie
+    keys: Keys,
     /// Recent failed sign-ins, by user name and by address
     failures: Mutex<HashMap<String, Vec<Instant>>>,
 }
@@ -381,7 +395,7 @@ impl Access {
             }
             None => None,
         };
-        let (sessions, failures) = Default::default();
+        let (sessions, keys, failures) = Default::default();
         let https = https || proxy.is_some();
         Ok(Self::SignIn(Box::new(SignIn {
             elastic,
@@ -392,6 +406,7 @@ impl Access {
             admin_role: None,
             links: Arc::default(),
             sessions,
+            keys,
             failures,
         })))
     }
@@ -420,11 +435,21 @@ impl Access {
         }
     }
 
-    async fn analyst(&self, headers: &HeaderMap) -> Option<Arc<Analyst>> {
-        match self {
-            Self::Local(analyst) => Some(analyst.clone()),
-            Self::SignIn(sign_in) => sign_in.analyst(headers).await,
-        }
+    /// Who is making this request. None if nobody is signed in. An API key goes before a
+    /// session, and one that can't be used is an error, never someone else's access.
+    async fn caller(&self, headers: &HeaderMap, peer: SocketAddr, audit: &Audit) -> Result<Option<Caller>, Response> {
+        let client = self.client(peer, headers);
+        let analyst = match (self, keys::sent(headers)) {
+            (Self::Local(analyst), None) => Some(analyst.clone()),
+            (Self::Local(_), Some(_)) => {
+                let why =
+                    "this server runs without sign-in and has a key of its own: leave out the Authorization header";
+                return Err(error(StatusCode::BAD_REQUEST, why));
+            }
+            (Self::SignIn(sign_in), None) => sign_in.analyst(headers).await,
+            (Self::SignIn(sign_in), Some(key)) => Some(sign_in.key_analyst(key, client, audit).await?),
+        };
+        Ok(analyst.map(|analyst| Caller { who: analyst.who(client), analyst }))
     }
 
     fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
@@ -451,6 +476,8 @@ impl Access {
 struct Identity {
     name: String,
     owner: String,
+    /// The user name alone, also for an API key
+    user: String,
     admin: bool,
 }
 
@@ -492,8 +519,61 @@ impl SignIn {
         Some(analyst)
     }
 
+    /// Who an API key that came with a request stands for.
+    async fn key_analyst(&self, key: &str, client: IpAddr, audit: &Audit) -> Result<Arc<Analyst>, Response> {
+        let header = Credentials::ApiKey { api_key: key.into() }.header();
+        let header = header.map_err(|text| error(StatusCode::UNAUTHORIZED, text))?;
+        let ask = async || {
+            // Not counted with sign-ins, or a script with an old key could lock out the
+            // people who share its address
+            let limit = [(format!("keys from {}", address_key(client)), FAILURES_PER_ADDRESS)];
+            self.begin_attempt(&limit).map_err(too_many)?;
+            let auth = Auth::Fixed(header.clone());
+            let identity = match self.identify_as(&auth, true).await {
+                Ok(identity) => identity,
+                Err(problem) if is_refusal(&problem) => {
+                    println!("API key from {client} refused: {problem:#}");
+                    return Ok(None);
+                }
+                // Saved results don't come from Elasticsearch, so a key that can't be
+                // checked is not used
+                Err(problem) => {
+                    self.forgive(&limit);
+                    eprintln!("Could not check an API key from {client}: {problem:#}");
+                    let why = "Elasticsearch could not check the API key. The server's output says why.";
+                    return Err(error(StatusCode::BAD_GATEWAY, why));
+                }
+            };
+            self.forgive(&limit);
+            Ok(Some(Arc::new(self.new_analyst(identity, auth))))
+        };
+        let Some(analyst) = self.keys.find(&header, ask).await? else {
+            let who = Who { address: Some(client), ..Default::default() };
+            audit.try_write(&who, Action::UseKey, Outcome::Failure, json!({}));
+            return Err(error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept this API key"));
+        };
+        // Once an hour for each address
+        audit.write(&analyst.who(client), Action::UseKey, Outcome::Success, json!({})).map_err(|problem| {
+            eprintln!("Could not write to the audit log: {problem}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "could not write the audit log, so API keys can't be used")
+        })?;
+        Ok(analyst)
+    }
+
+    fn new_analyst(&self, identity: Identity, auth: Auth) -> Analyst {
+        let Identity { name, owner, user, admin } = identity;
+        let analyst = Analyst::new(Some(name), Some(owner), admin, self.elastic.with_auth(auth));
+        analyst.with_user(user).with_links(&self.links)
+    }
+
     /// Ask Elasticsearch who these credentials belong to.
     async fn identify(&self, auth: &Auth) -> Result<Identity> {
+        self.identify_as(auth, false).await
+    }
+
+    /// The same. With `apart`, an API key is never the same as its user: it keeps the
+    /// privileges that they had when it was made, so they may see more by now.
+    async fn identify_as(&self, auth: &Auth, apart: bool) -> Result<Identity> {
         let elastic = self.checks.with_auth(auth.clone());
         let ask =
             async {
@@ -513,26 +593,41 @@ impl SignIn {
                     // Only tokens that lauger was given itself
                     Some(kind) if kind == "realm" || (kind == "token" && auth.can_renew()) => {
                         let realm = user["authentication_realm"]["name"].as_str().context("no realm in the reply")?;
-                        Ok(Identity { name: username.into(), owner: format!("{realm}/{username}"), admin })
+                        Ok(Identity {
+                            name: username.into(),
+                            owner: format!("{realm}/{username}"),
+                            user: username.into(),
+                            admin,
+                        })
                     }
                     Some("api_key") => {
                         let id = user["api_key"]["id"].as_str().context("no API key id in the reply")?;
-                        let key = match elastic.get_once(&format!("_security/api_key?id={id}&owner=true")).await {
-                            Ok(reply) => reply["api_keys"][0].clone(),
-                            // Not allowed to look itself up
-                            Err(error) if error.is::<HttpError>() => Value::Null,
-                            Err(error) => return Err(error),
+                        let key = if apart {
+                            Value::Null
+                        } else {
+                            match elastic.get_once(&format!("_security/api_key?id={id}&owner=true")).await {
+                                Ok(reply) => reply["api_keys"][0].clone(),
+                                // Not allowed to look itself up
+                                Err(error) if error.is::<HttpError>() => Value::Null,
+                                Err(error) => return Err(error),
+                            }
                         };
                         // A key without limits of its own stands for its user. One
                         // with limits must not show searches that saw more than it can.
                         let unlimited = key["role_descriptors"].as_object().is_some_and(|roles| roles.is_empty());
                         if let (true, Some(realm)) = (unlimited, key["realm"].as_str()) {
-                            return Ok(Identity { name: username.into(), owner: format!("{realm}/{username}"), admin });
+                            return Ok(Identity {
+                                name: username.into(),
+                                owner: format!("{realm}/{username}"),
+                                user: username.into(),
+                                admin,
+                            });
                         }
                         let label = user["api_key"]["name"].as_str().unwrap_or(id);
                         Ok(Identity {
                             name: format!("{username} (API key {label})"),
                             owner: format!("_es_api_key/{id}"),
+                            user: username.into(),
                             admin,
                         })
                     }
@@ -595,17 +690,13 @@ impl SignIn {
             .context("could not write the audit log, so nobody can sign in")?;
         println!("{:?} signed in from {client}", identity.owner);
         let now = Instant::now();
-        let analyst =
-            Analyst::new(Some(identity.name), Some(identity.owner), identity.admin, self.elastic.with_auth(auth));
+        let analyst = self.new_analyst(identity, auth);
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, session| !session.is_over());
         if let Some(old) = cookie(headers, self.cookie_name()) {
             sessions.remove(old);
         }
-        sessions.insert(
-            token.clone(),
-            Session { analyst: Arc::new(analyst.with_links(&self.links)), began: now, used: now, checked: now },
-        );
+        sessions.insert(token.clone(), Session { analyst: Arc::new(analyst), began: now, used: now, checked: now });
         Ok(self.cookie(&token, SESSION_LIFETIME.as_secs()))
     }
 
@@ -703,8 +794,13 @@ fn error(status: StatusCode, text: impl std::fmt::Display) -> Response {
 // Request handlers
 
 /// GET /api/session
-pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -> Json<Value> {
-    let analyst = access.analyst(&headers).await;
+pub async fn session(
+    Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Response> {
+    let analyst = access.caller(&headers, peer, &audit).await?;
     let user = analyst.as_ref().and_then(|analyst| analyst.name.as_deref());
     let realms = match &*access {
         Access::SignIn(server) => server.sso.as_ref().map_or(&[][..], |sso| &sso.realms),
@@ -712,7 +808,7 @@ pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) ->
     };
     let realms: Vec<Value> = realms.iter().map(|realm| json!({ "name": realm.name, "label": realm.label })).collect();
     let admin = analyst.as_ref().is_some_and(|analyst| analyst.is_admin());
-    Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms }))
+    Ok(Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms })))
 }
 
 fn too_many(wait: Duration) -> Response {
@@ -938,19 +1034,21 @@ pub async fn sign_out(
 
 // Middleware
 
-/// Let only signed-in analysts through, and tell the handler who it is.
+/// Let only signed-in analysts and API keys through, and tell the handler who it is.
 pub async fn require(
     Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(analyst) = access.analyst(request.headers()).await else {
-        return error(StatusCode::UNAUTHORIZED, "sign in first");
+    let caller = match access.caller(request.headers(), peer, &audit).await {
+        Ok(Some(caller)) => caller,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "sign in first"),
+        Err(refused) => return refused,
     };
-    let who = analyst.who(access.client(peer, request.headers()));
-    request.extensions_mut().insert(Caller { analyst: analyst.clone(), who });
-    request.extensions_mut().insert(analyst);
+    request.extensions_mut().insert(caller.analyst.clone());
+    request.extensions_mut().insert(caller);
     next.run(request).await
 }
 
@@ -1257,6 +1355,62 @@ mod tests {
             *lock(&role) = limited;
             assert!(!can_read(&["logs"]).await);
         }
+    }
+
+    #[tokio::test]
+    async fn revoked_keys_stop_working_in_minutes() {
+        let status = Arc::new(Mutex::new(200));
+        let asked = Arc::new(Mutex::new(0));
+        let (answer, count) = (status.clone(), asked.clone());
+        let elastic = crate::fake::fake(move |path, _| {
+            assert_eq!(path, "/_security/_authenticate");
+            *lock(&count) += 1;
+            let key = json!({ "id": "k1", "name": "nightly" });
+            (*lock(&answer), json!({ "username": "bob", "authentication_type": "api_key", "api_key": key }))
+        })
+        .await;
+        let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
+        let dir = crate::store::TestDir::new("keys");
+        let audit = Audit::open(dir.0.join("audit")).unwrap();
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        let try_from = async |key: &str, address: IpAddr| match server.key_analyst(key, address, &audit).await {
+            Ok(analyst) => {
+                assert_eq!((analyst.owner.as_deref(), analyst.user.as_str()), (Some("_es_api_key/k1"), "bob"));
+                200
+            }
+            Err(reply) => reply.status().as_u16(),
+        };
+        let try_key = async |key: &str| try_from(key, address).await;
+        assert_eq!((try_key("id:key").await, try_key("aWQ6a2V5").await), (200, 200));
+        assert_eq!(*lock(&asked), 1, "both ways to write a key are the same one");
+        *lock(&status) = 401;
+        server.keys.age(4 * MINUTE);
+        assert_eq!(try_key("id:key").await, 200);
+        server.keys.age(MINUTE);
+        assert_eq!((try_key("id:key").await, try_key("id:key").await), (401, 401));
+        assert_eq!(*lock(&asked), 2);
+        // One that can't be checked is not used either
+        *lock(&status) = 200;
+        server.keys.age(5 * MINUTE);
+        assert_eq!(try_key("id:key").await, 200);
+        *lock(&status) = 500;
+        server.keys.age(5 * MINUTE);
+        assert_eq!(try_key("id:key").await, 502);
+
+        // Guessing is cut off, but not for a key that is known, or for signing in
+        *lock(&status) = 200;
+        assert_eq!(try_key("id:key").await, 200);
+        *lock(&status) = 401;
+        for n in 1..FAILURES_PER_ADDRESS {
+            assert_eq!(try_key(&format!("wrong{n}")).await, 401);
+        }
+        assert_eq!((try_key("another").await, try_key("id:key").await), (429, 200));
+        let password = Credentials::Password { username: "bob".into(), password: "x".into() };
+        assert!(server.begin_attempt(&limits(&password, address)).is_ok());
+
+        // Without the audit log, no key gets in
+        std::fs::rename(dir.0.join("audit"), dir.0.join("aside")).unwrap();
+        assert_eq!(try_from("id:key", "192.0.2.2".parse().unwrap()).await, 500);
     }
 
     #[tokio::test]
