@@ -2035,6 +2035,7 @@ pub mod tests {
             static COPIES: AtomicUsize = AtomicUsize::new(0);
             let name = format!("{}-{}", self.dir.display(), COPIES.fetch_add(1, Ordering::Relaxed));
             let dir = PathBuf::from(name);
+            let _ = std::fs::remove_dir_all(&dir); // left by an earlier run
             std::fs::create_dir(&dir).unwrap();
             for file in std::fs::read_dir(&self.dir).unwrap() {
                 let file = file.unwrap();
