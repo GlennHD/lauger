@@ -264,28 +264,35 @@ function searchFor(rows) {
   window.scrollTo(0, 0);
 }
 
-async function pickSearches() {
-  const { searches: all } = await api("searches");
+function pickSearches() {
   const there = new Set(inv.searches.map(({ id }) => id));
-  const free = all.filter(({ id }) => !there.has(id));
   const chosen = new Set();
-  const find = el("input", { type: "search", placeholder: "Find by data, analyst or date", ariaLabel: "Find a search" });
+  const find = el("input", { type: "search", placeholder: "Find by IOC, data, analyst or state", ariaLabel: "Find a search by IOC, data, analyst or state" });
   const list = el("div", { className: "choices" });
-  const draw = () => {
-    const text = find.value.trim().toLowerCase();
-    const shown = free.filter((one) => [one.target, one.owner ?? "", one.created ?? ""].some((value) => value.toLowerCase().includes(text)));
-    list.replaceChildren(...shown.slice(0, 200).map((one) => el("label", { className: "check" },
+  let next = null;
+  let number = 0; // only the newest request counts
+  const load = async (more = false) => {
+    const mine = ++number;
+    const text = find.value.trim();
+    const page = await api(`searches?${new URLSearchParams({ ...(text && { find: text }), ...(more && { before: next }) })}`);
+    if (mine !== number) return;
+    next = page.next;
+    if (!more) list.replaceChildren();
+    list.append(...page.searches.filter(({ id }) => !there.has(id)).map((one) => el("label", { className: "check" },
       el("input", { type: "checkbox", checked: chosen.has(one.id), onchange: (event) => { if (event.target.checked) chosen.add(one.id); else chosen.delete(one.id); } }),
       el("span", {}, targetName(one.target), el("span", { className: "why wide-why" },
-        [one.created && `made ${utc(one.created)}`, one.owner, plural(one.ioc_count, "IOC"), `${day(one.from)} to ${day(one.to)}`, one.state].filter(Boolean).join(", "))))));
-    if (!shown.length) list.replaceChildren(el("p", { className: "sub" }, "No other searches."));
+        [one.created && `made ${utc(one.created)}`, one.owner && `by ${one.owner}`, plural(one.ioc_count, "IOC"), `${day(one.from)} to ${day(one.to)}`, one.state].filter(Boolean).join(", "))))));
+    if (!list.children.length && !next) list.append(el("p", { className: "sub" }, "No other searches."));
+    further.hidden = !next;
   };
-  find.oninput = draw;
-  draw();
-  formDialog("Add searches", "Add", [find, list], async () => {
+  const further = iconButton("chevrons-down", "Load more searches", () => act(further, () => load(true)));
+  let timer;
+  find.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load().catch(showError), 250); };
+  formDialog("Add searches", "Add", [find, list, further], async () => {
     if (chosen.size) await api(`investigations/${inv.id}/searches`, { add: [...chosen] });
     await refreshInvestigation();
   });
+  return load();
 }
 
 // ---- The page of one investigation ----

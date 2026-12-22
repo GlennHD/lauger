@@ -165,6 +165,12 @@ impl Analyst {
         owner.as_deref().map(|owner| self.links.now(owner)) == self.owner
     }
 
+    /// All the owners that are theirs
+    pub fn names(&self) -> Vec<Option<String>> {
+        let old = self.links.old_names().into_iter().map(Some);
+        old.chain([self.owner.clone()]).filter(|owner| self.owns(owner)).collect()
+    }
+
     /// Can they see this owner's results without a check? Only their own, and not after
     /// the name was linked to another.
     pub fn trusts(&self, owner: &Option<String>) -> bool {

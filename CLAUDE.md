@@ -126,14 +126,18 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and
   `Server::remember` when a search is made or ends. Never write there what a file doesn't
-  confirm. To change its tables, add a step that drops and makes them again, because
-  they fill themselves. `history::indices` says what became of every index in a file.
+  confirm. To change its tables, add a step that also sets `modified` to -1, so that every
+  file is read again. `history::indices` says what became of every index in a file.
+- `Server.searches` holds only searches that are running or planned, or were used in the last
+  minutes. Call `Server::open_search` before `find`, and ask `src/history.rs` for
+  anything about all searches.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
   it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
-  recorded in its report under "work", and never asks Elasticsearch. The results
+  recorded in its report under "work", and only asks Elasticsearch what the
+  analyst can read. It covers all saved searches, through `src/history.rs`. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that
   was too large. Leave out what was not recorded, and never count work twice.
 - `src/import.rs` reads CSV, MISP and STIX files. Everything that could be an IOC ends
