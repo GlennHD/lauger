@@ -11,7 +11,6 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
 | 3 | [Audit log](#3-audit-log) | M | | now |
 | 4 | [IOC import](#4-ioc-import) | M | | now |
@@ -38,15 +37,6 @@ memory. The list was one 2.5 MB reply without pages. It works, but memory grows 
 every search ever made.
 
 ## The pieces
-
-### 1. Safe storage
-
-The database (`src/store.rs`) is done. Left to do: `lauger backup <folder>`, which makes
-a consistent copy while the server runs, and `lauger restore`, which checks one before
-using it.
-
-An index of the results files belongs to piece 5, which knows what it has to hold. It
-must be possible to delete it and build it again from the files.
 
 ### 2. Tests on every change
 
@@ -123,7 +113,8 @@ same frozen data. This is the most expensive waste left, and nobody can answer
 1 Jan to 1 May, 12 of 40 data streams, complete". A page for each IOC lists every
 search of it. The list of searches comes in pages.
 
-**Design.** Index each IOC with its search, target, range, fields, filters and coverage.
+**Design.** Index the results files in the database. It must be possible to delete the
+index and build it again from the files. It has each IOC with its search, target, range, fields, filters and coverage.
 TheHive shows where else an [observable was seen](https://docs.strangebee.com/thehive/user-guides/analyst-corner/cases/observables/about-observables/)
 in a similar way, but does not track coverage, which matters most here.
 
@@ -247,15 +238,13 @@ and compare with a search that was never stopped. Fill the disk.
 ### 10. Backup and expiry
 
 **Problem.** Results files hold copies of log data and grow forever. Some of it may
-have to be deleted by a certain date, and none of it is backed up.
+have to be deleted by a certain date.
 
 **What the analyst sees.** "Events are deleted on 3 May 2027" on a search, and a way to
 keep one longer with a reason.
 
 **Design.**
 
-- `lauger backup <folder>` makes a consistent copy while the server runs, and
-  `lauger restore` checks one before using it. Snapshots of the disk also work.
 - Delete events first, and keep the record of what was searched. Otherwise
   "searched before" forgets. Whether matches and counts stay is a setting.
 - Off until an admin turns it on, and only after a preview of what it would delete.
@@ -263,10 +252,10 @@ keep one longer with a reason.
 - Investigations that are open, or marked to keep, are never touched. Each deletion
   goes in the audit log.
 
-**Files.** New `src/retention.rs` and `src/backup.rs`. `src/journal.rs` and
+**Files.** New `src/retention.rs`. `src/journal.rs` and
 `src/search.rs`, which must know that events were deleted, `src/main.rs`.
 
-**Test.** Restore a backup taken during heavy use. After expiry, coverage is unchanged,
+**Test.** After expiry, coverage is unchanged,
 and the page says that events were deleted, never that there were none.
 
 ### 11. Notifications

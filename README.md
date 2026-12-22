@@ -289,6 +289,29 @@ saves, such as templates and settings.
 - **From versions before the database,** `templates.json` and `metrics.json` are taken
   over once and then no longer used.
 
+### Back up and restore
+
+```
+lauger backup /backups/lauger-2026-12-22
+```
+
+This copies everything to a new folder, and the server can keep running. A search that
+is running is saved as it is at that moment, and can be carried on after a restore. Run
+it every night, for example with cron, on the computer that runs lauger and as the same
+user. Use `--dir` if the server has one. Then copy the result to another disk. The exit
+code is 0 only if the backup is complete. lauger never deletes old backups.
+
+To go back to one, stop the server, move the old results folder away, and run:
+
+```
+lauger restore /backups/lauger-2026-12-22
+```
+
+This first checks that nothing in the backup is missing or damaged. It never overwrites
+anything, so the results folder (or `--dir`) must be new or empty. Backups hold the same
+log data as the results folder, so protect them like it. Certificates, `.env` and
+service settings are not in them.
+
 ## What the results mean
 
 | Result | Meaning |

@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod backup;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
@@ -134,6 +135,22 @@ enum Command {
         #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
               value_parser = ["hot", "warm", "cold", "frozen", "none"])]
         confirm: Vec<String>,
+    },
+    /// Copy the server's folder to a new one, with every search, template and setting. The server can keep running
+    Backup {
+        /// Folder for the copy, which must be new or empty
+        folder: PathBuf,
+        /// The server's folder for results files
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
+        dir: PathBuf,
+    },
+    /// Check a backup, and copy it to a new folder for the server
+    Restore {
+        /// Folder with the backup
+        folder: PathBuf,
+        /// The server's folder for results files, which must be new or empty
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
+        dir: PathBuf,
     },
 }
 
@@ -526,6 +543,8 @@ async fn main() -> Result<()> {
                 .await
                 .context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
         }
+        Command::Backup { folder, dir } => backup::backup(&dir, &folder),
+        Command::Restore { folder, dir } => backup::restore(&folder, &dir),
         Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
             let limits = limits.limits(8);
             let web = auth::Web {

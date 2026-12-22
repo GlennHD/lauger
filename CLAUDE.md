@@ -98,6 +98,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   main. Don't keep anything there about coverage that the results files can't confirm.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
+- `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
+  it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
   recorded in its report under "work", and never asks Elasticsearch. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that

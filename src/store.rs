@@ -147,7 +147,7 @@ fn warn_about_old_files(db: &Connection, dir: &Path) -> Result<()> {
         };
         let changed = changed.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         if changed as i64 > upgraded {
-            eprintln!("WARNING: an older lauger changed {name} after its contents moved to {DATABASE}. Those changes are not used.");
+            eprintln!("WARNING: {name} is newer than its copy in {DATABASE}. If an older lauger changed it, those changes are not used.");
         }
     }
     Ok(())
@@ -175,6 +175,26 @@ fn check_steps(db: &Connection, steps: &[(&str, Change)]) -> Result<usize> {
         ensure!(done == name, "it is from a different version of lauger: it has {done:?} where this one has {name:?}");
     }
     Ok(done.len())
+}
+
+/// Is this a sound database that this version can use? For backups.
+pub fn check(path: &Path) -> Result<()> {
+    let db = open_to_read(path)?;
+    let result: String = db.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+    ensure!(result == "ok", "the database is damaged: {result}");
+    check_steps(&db, STEPS)?;
+    Ok(())
+}
+
+/// Copy a database, which can be in use. The copy is as of one moment.
+pub fn copy(from: &Path, to: &Path) -> Result<()> {
+    copy_from(&open_to_read(from)?, to)
+}
+
+fn open_to_read(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    Ok(db)
 }
 
 fn copy_from(db: &Connection, to: &Path) -> Result<()> {
