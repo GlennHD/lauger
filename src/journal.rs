@@ -8,6 +8,8 @@
 //! Each slice of time that had to be cut in half adds a "cut" record, for the
 //! metrics.
 //!
+//! If a search on a server fails, a "failed" record at the end says why.
+//!
 //! Each run also adds a "plan" record with the indices in scope. If one is
 //! deleted before it was searched, a resumed search can then say so.
 
@@ -19,7 +21,9 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::BufRead;
+use std::fs::File;
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 const VERSION: u64 = 1;
 
@@ -152,6 +156,20 @@ pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
             journal.length = position;
         }
     }
+}
+
+/// Write down why a search failed, so that it is still known after a restart.
+/// Resuming cuts this off again.
+pub fn save_failure(path: &Path, message: &str) -> Result<()> {
+    let mut file = File::options().read(true).append(true).open(path)?;
+    // Behind a record that was cut short, this would make the file look damaged
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    ensure!(last == *b"\n", "its last record was cut short");
+    let record = json!({ "type": "failed", "message": message });
+    file.write_all(format!("{record}\n").as_bytes())?;
+    Ok(())
 }
 
 impl Journal {

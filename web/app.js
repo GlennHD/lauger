@@ -868,36 +868,64 @@ async function createSearch() {
 
 // ---- List of searches ----
 
-const findSearch = el("input", { type: "search", placeholder: "Find a search", ariaLabel: "Find a search" });
+const findSearch = el("input", { type: "search", placeholder: "Find by IOC, data or analyst", ariaLabel: "Find a search by IOC, data, analyst or state" });
 const onlyMine = el("input", { type: "checkbox" });
+
+/// The number of IOCs that matched. Never a plain 0 unless everything was searched.
+function matchedCell({ matches, coverage }) {
+  if (coverage === null) return num("");
+  if (matches === null) return num("hidden");
+  const more = coverage !== "complete";
+  return el("td", {
+    className: matches ? "num r-match" : more ? "num r-partial" : "num",
+    data: more ? { tip: "Not everything was searched, so there may be more" } : {},
+  }, count(matches) + (more ? "+" : ""));
+}
 
 async function drawSearches() {
   const { searches } = await api("searches");
   // On a server with sign-in, searches have owners
   const shared = searches.some((search) => search.owner);
   const list = el("div");
+  let holdsIoc = new Set(); // searches where the text is in an IOC, which only the server knows
+  let findTimer;
   const draw = () => {
     const text = findSearch.value.trim().toLowerCase();
     const shown = searches.filter((search) => (!shared || !onlyMine.checked || search.yours)
-      && [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
+      && (holdsIoc.has(search.id) || [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text))));
     const rows = shown.map((search) => [
+      time(search.created),
       el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
       el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
       search.filters.map(filterText).join("; "),
       num(count(search.ioc_count)),
-      search.matches === null ? num("hidden") : el("td", { className: search.matches ? "num r-match" : "num" }, count(search.matches)),
+      matchedCell(search),
       el("td", { className: STATES[search.state] ?? "" }, search.state),
     ]);
     list.replaceChildren(rows.length
-      ? table(["Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+      ? table(["Made (UTC)", "Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
       : el("p", { className: "sub" }, "No searches fit this view."));
   };
-  findSearch.oninput = onlyMine.onchange = draw;
+  const findIoc = async () => {
+    const text = findSearch.value.trim();
+    const found = text ? (await api(`searches?ioc=${encodeURIComponent(text)}`)).searches : [];
+    if (text !== findSearch.value.trim()) return; // typed on since
+    holdsIoc = new Set(found.map(({ id }) => id));
+    draw();
+  };
+  onlyMine.onchange = draw;
+  findSearch.oninput = () => {
+    holdsIoc = new Set();
+    draw();
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => findIoc().catch(showError), 250);
+  };
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
     ? [el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
     : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
   draw();
+  if (findSearch.value.trim()) await findIoc();
 }
 
 // ---- One search ----
@@ -1140,6 +1168,11 @@ function drawReport() {
       add(el("progress", { max: total || 1, value: done }),
         el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the search carries on.`));
     }
+    if (["stopped", "failed"].includes(state)) {
+      const { done, total } = report.progress;
+      add(el("p", { className: "sub" }, total === null ? `${plural(done, "index", "indices")} done before it stopped.`
+        : `${count(done)} of ${plural(total, "index", "indices")} done before it stopped.`));
+    }
     if (report.results) add(...results(report));
     else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this search's data, so its results are hidden. You can still run it as yourself with Change and search again.")));
     add(...coverage(report));
@@ -1207,7 +1240,7 @@ function results(report) {
     el("div", { className: "tools-row" },
       el("div", { className: "segments" }, pick(null, `All ${all.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))),
       find, saved && iconButton("list", "Show all matching events", () => openEvents(null), { data: { ioc: "all events" } })),
-    rows.length ? table([...headings, ""], rows.map((row) => {
+    rows.length ? table([...headings, el("th", {}, el("span", { className: "unseen" }, "Events"))], rows.map((row) => {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
         el("td", {}, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }))];

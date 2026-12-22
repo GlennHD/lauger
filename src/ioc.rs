@@ -332,7 +332,7 @@ const FILE_ENDINGS: &[&str] = &[
 ];
 
 /// Reports often write IOCs as 203[.]0[.]113[.]7 so they can't be clicked
-fn refang(text: &str) -> String {
+pub fn refang(text: &str) -> String {
     let mut value = text.to_lowercase();
     for dot in ["[.]", "(.)", "[dot]", "(dot)"] {
         value = value.replace(dot, ".");
@@ -420,6 +420,11 @@ fn is_domain(text: &str) -> bool {
 }
 
 impl Ioc {
+    /// Is this text part of the IOC or its comment? Expects lower case.
+    pub fn mentions(&self, text: &str) -> bool {
+        self.value.contains(text) || self.comment.to_lowercase().contains(text)
+    }
+
     /// Matches events holding this IOC in any of the given fields.
     pub fn query(&self, fields: &[&str]) -> Value {
         let any: Vec<Value> = fields

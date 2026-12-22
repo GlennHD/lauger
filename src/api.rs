@@ -11,7 +11,7 @@ use crate::auth::{self, Access, Credentials, Analyst, Web};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
-use crate::journal::{Journal, Scope, iso};
+use crate::journal::{self, Scope, iso};
 use crate::metrics::{self, Past, Setting, SettingFile, Totals};
 use crate::page;
 use crate::sso::Realm;
@@ -95,6 +95,8 @@ struct Server {
     templates: Templates,
     /// How the metrics estimate time saved
     setting: SettingFile,
+    /// Held while checking that the folder can be written
+    checking: tokio::sync::Mutex<()>,
 }
 
 /// An error reply
@@ -172,6 +174,7 @@ pub async fn serve(
 }
 
 fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
+    let ready = get(ready).with_state(server.clone());
     let sign_in = Router::new()
         .route("/api/session", get(auth::session))
         .route("/api/sign-in", post(auth::sign_in).layer(DefaultBodyLimit::max(16 * 1024)))
@@ -205,6 +208,20 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .layer(middleware::from_fn_with_state(access, auth::guard))
         // For load balancers, which ask without the right host name
         .route("/health", get(|| async { "ok" }))
+        .route("/ready", ready)
+}
+
+/// Whether searches can be saved. If only Elasticsearch is down, the page is
+/// still useful, so that doesn't count.
+async fn ready(Shared(server): Shared<Arc<Server>>) -> (StatusCode, &'static str) {
+    let path = server.dir.join("ready.tmp");
+    // A full disk can still have room for a few bytes
+    let check = move || std::fs::write(&path, [0; CHUNK]).and_then(|()| std::fs::remove_file(&path));
+    let _one_at_a_time = server.checking.lock().await;
+    match tokio::task::spawn_blocking(check).await {
+        Ok(Ok(())) => (StatusCode::OK, "ok"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "the results folder can't be written"),
+    }
 }
 
 // Planning and searching
@@ -231,7 +248,7 @@ impl Server {
         }
         let templates = Templates::open(dir.join("templates.json"))?;
         let setting = SettingFile::open(dir.join("metrics.json"))?;
-        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), templates, setting })
+        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), templates, setting, checking: Default::default() })
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -322,6 +339,11 @@ impl Server {
                 },
                 Ok(()) = stopped => (State::Stopped, None),
             };
+            if let (State::Failed, Some(message)) = (state, &message)
+                && let Err(error) = journal::save_failure(&server.path(&id), message)
+            {
+                eprintln!("Could not save why {id} failed: {error:#}");
+            }
             if let Some(entry) = server.searches().get_mut(&id) {
                 entry.state = state;
                 entry.message = message;
@@ -341,15 +363,9 @@ impl Server {
         let ready = match ready {
             Some(ready) => ready,
             None => {
-                let (scope, journal) = if path.exists() {
-                    let path = path.clone();
-                    // Files can be large, so read them where waiting is allowed
-                    tokio::task::spawn_blocking(move || search::read_results(&path)).await??
-                } else {
-                    let scope = self.searches().get(id).context("the search is gone")?.scope.clone();
-                    let journal = Journal::new(&scope);
-                    (scope, journal)
-                };
+                let path = path.clone();
+                // Files can be large, so read them where waiting is allowed
+                let (scope, journal) = tokio::task::spawn_blocking(move || search::read_results(&path)).await??;
                 search::prepare(elastic, scope, journal, &self.limits).await?
             }
         };
@@ -410,9 +426,11 @@ fn load(path: &Path) -> Result<Entry> {
     let (state, report) = if last["type"] == "report" {
         (state_of(&last["report"]), last["report"].clone())
     } else {
-        (State::Stopped, search::cut_off_report(&scope, search::read_results(path)?.1))
+        let state = if last["type"] == "failed" { State::Failed } else { State::Stopped };
+        (state, search::cut_off_report(&scope, search::read_results(path)?.1))
     };
-    Ok(Entry { state, report: Arc::new(Mutex::new(report)), ..Entry::new(scope) })
+    let message = last["message"].as_str().map(String::from);
+    Ok(Entry { state, message, report: Arc::new(Mutex::new(report)), ..Entry::new(scope) })
 }
 
 impl Entry {
@@ -448,9 +466,11 @@ impl Entry {
         let can_read = self.can_read(analyst);
         let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         let count = |results: &Vec<Value>| results.iter().filter(|record| record["result"] == "match").count();
-        let matches = can_read.then(|| report["results"].as_array().map_or(0, count));
+        // None if nothing was searched, because 0 would look like nothing was found
+        let matches = report["results"].as_array().filter(|_| can_read).map(count);
         json!({
-            "id": id, "state": self.state.name(),
+            "id": id, "created": metrics::created(id).map(|time| iso(time.and_utc().timestamp_millis())),
+            "state": self.state.name(), "coverage": report["coverage"],
             "owner": self.owner_name(), "yours": self.scope.owner == analyst.owner, "can_read": can_read,
             // Can hold names of data
             "message": self.message.as_ref().filter(|_| can_read),
@@ -598,7 +618,7 @@ async fn show_metrics(
         let can_read = entry.can_read(&analyst);
         let report = entry.report.lock().unwrap_or_else(PoisonError::into_inner);
         totals.add(Past {
-            created: metrics::created(id),
+            created: metrics::created(id).map(|time| time.date()),
             owner: entry.scope.owner.as_deref(),
             iocs: &entry.scope.iocs,
             filtered: !entry.scope.filters.is_empty(),
@@ -827,18 +847,34 @@ async fn create(
         }
         time += TimeDelta::milliseconds(1);
     };
+    // From here on, a restart can't make it disappear
+    search::create_results(&server.path(&id), &scope)
+        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}")))?;
     let entry = searches.entry(id.clone()).or_insert(Entry::new(scope));
     server.run(&analyst, &id, entry, None);
     Ok((StatusCode::CREATED, Json(entry.record(&id, &analyst))))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listed {
+    /// Only searches with this in one of their IOCs or comments
+    ioc: Option<String>,
+}
+
 async fn list(
     Shared(server): Shared<Arc<Server>>,
     Extension(analyst): Extension<Arc<Analyst>>,
-) -> Json<Value> {
+    listed: Result<Query<Listed>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let wanted = listed?.0.ioc.map(|text| ioc::refang(text.trim()).to_lowercase());
     server.learn(None, &analyst).await;
-    let searches: Vec<Value> = server.searches().iter().rev().map(|(id, entry)| entry.summary(id, &analyst)).collect();
-    Json(json!({ "searches": searches }))
+    let searches = server.searches();
+    let shown = searches.iter().rev().filter(|(_, entry)| {
+        wanted.as_ref().is_none_or(|text| entry.scope.iocs.iter().any(|ioc| ioc.mentions(text)))
+    });
+    let shown: Vec<Value> = shown.map(|(id, entry)| entry.summary(id, &analyst)).collect();
+    Ok(Json(json!({ "searches": shown })))
 }
 
 async fn show(
@@ -1420,6 +1456,7 @@ mod tests {
         let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
         let stopped = again.get(&search).await;
         assert_eq!((&stopped["state"], &stopped["matches"]), (&json!("stopped"), &json!(1)));
+        assert_eq!(stopped["report"]["progress"], json!({ "done": 1, "total": 2 }));
 
         // It has no plan yet, so it asks about frozen before going on
         assert_eq!(again.post(&format!("{search}/start"), json!({})).await.0, 202);
@@ -1428,6 +1465,58 @@ mod tests {
         let done = again.wait(&search, "complete").await;
         assert_eq!(done["report"]["results"][0]["events"], 2);
         assert_eq!(calls.load(Ordering::Relaxed), 0, "finished work was searched again");
+    }
+
+    #[tokio::test]
+    async fn searches_that_found_out_nothing_stay_listed_and_never_show_0() {
+        let working = Arc::new(AtomicBool::new(false));
+        let flag = working.clone();
+        let elastic = fake(move |path, body| {
+            if flag.load(Ordering::Relaxed) { (200, answer(path, body)) } else { (400, Value::Null) }
+        })
+        .await;
+        let test = Test::new("unsearched", elastic.share()).await;
+        let failed = test.create().await;
+        let message = test.wait(&failed, "failed").await["message"].clone();
+        working.store(true, Ordering::Relaxed);
+        let planned = test.create().await;
+        test.wait(&planned, "ready").await;
+
+        // After a restart they are still there
+        let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
+        for server in [&test, &again] {
+            let list = server.get("searches").await;
+            assert_eq!(list["searches"].as_array().unwrap().len(), 2);
+            for search in list["searches"].as_array().unwrap() {
+                assert_eq!((&search["matches"], &search["coverage"]), (&Value::Null, &Value::Null));
+                assert!(search["created"].as_str().unwrap().starts_with("20"));
+            }
+        }
+        let read = again.get(&failed).await;
+        assert_eq!((&read["state"], &read["message"], &read["report"]), (&json!("failed"), &message, &Value::Null));
+        assert_eq!(again.get(&planned).await["state"], "stopped");
+
+        // They can still be started
+        for search in [&failed, &planned] {
+            again.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+            let done = again.wait(search, "complete").await;
+            assert_eq!((&done["matches"], &done["message"]), (&json!(1), &Value::Null));
+        }
+        let found = async |text: &str| again.get(&format!("searches?ioc={text}")).await["searches"].as_array().unwrap().len();
+        assert_eq!((found("198.51.100%5B.%5D2").await, found("192.0.2.1").await), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_written_is_not_ready() {
+        let test = Test::new("ready", fake(|_, _| (500, Value::Null)).await).await;
+        let url = test.url.replace("/api", "/ready");
+        let status = async || test.client.get(&url).send().await.unwrap().status().as_u16();
+        assert_eq!(status().await, 200);
+        std::fs::remove_dir_all(&test.dir).unwrap();
+        assert_eq!(status().await, 503);
+        let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
+        assert_eq!(test.post("searches", body).await.0, 500);
+        assert_eq!(test.get("searches").await["searches"], json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
