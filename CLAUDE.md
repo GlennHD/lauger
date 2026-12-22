@@ -17,7 +17,6 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 - Do not run `src/bin/generate.rs` or `src/bin/generate_ds.rs`: they write the
   lab test data.
 - Keep code simple.
-- Commit and push to a branch without asking while the repository is private.
 
 ## Build and run
 

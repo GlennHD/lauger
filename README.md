@@ -1,0 +1,176 @@
+# lauger
+
+lauger ("log auger") searches Elasticsearch for indicators of compromise (IOCs)
+over long time ranges, and reports exactly what was and wasn't searched.
+
+It sits beside Kibana. Searching months of logs there often means splitting the
+range into many separate queries and keeping track of them by hand. With lauger
+you give it one IOC list and one range. It splits the work up, retries what
+fails, and tells you if any of the data was missed.
+
+lauger only reads from Elasticsearch. It does not enrich or score IOCs.
+
+> **Status:** early. It has been tried on one small Elasticsearch 9.5 cluster,
+> not yet at production scale. See [Limits](#limits).
+
+## Set up
+
+You need [Rust](https://rustup.rs) 1.88 or later, and an Elasticsearch API key.
+The key needs these index privileges on the data you want to search:
+
+| Privilege | Used for |
+|---|---|
+| `read` | Searching |
+| `view_index_metadata` | Listing indices, their fields and their shards |
+| `monitor` | Index sizes |
+
+Give the key nothing that can write.
+
+Create a file named `.env` in the project folder. Git ignores it.
+
+```
+ELASTIC_URL=https://elasticsearch.example.com:9200
+ELASTIC_API_KEY=your-encoded-api-key
+```
+
+`ELASTIC_API_KEY` is the "encoded" form that Kibana shows when you create a key.
+Then build:
+
+```
+cargo build --release
+```
+
+The program is `target/release/lauger` (`lauger.exe` on Windows). The examples
+below call it `lauger`. Run it from the project folder, so that it finds `.env`.
+
+Don't run the programs in `src/bin`. They write test data to the cluster.
+
+## IOC lists
+
+One IOC per line. Blank lines and lines starting with `#` are ignored.
+
+```
+# From a report
+203.0.113.7
+198.51.100.0/24
+bad[.]example[.]com
+44d88612fea8a8f36de82e1278abb02f
+```
+
+IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. If any line is not
+understood, the whole list is refused, so no IOC is silently dropped.
+
+## Use it from the command line
+
+See what a hunt would cover, without searching for any IOCs:
+
+```
+lauger plan "logs-*" --last 180d
+```
+
+This lists each index with its data tier, time range, event count and size.
+
+Then hunt:
+
+```
+lauger hunt "logs-*" --iocs iocs.txt --last 180d
+```
+
+- Data streams, single indices and patterns all work, separated by commas. Quote
+  patterns.
+- Faster tiers are searched first. lauger asks before searching the frozen tier.
+  Use `--yes` to search it without asking, or `--no` to leave it out.
+- `--confirm cold,frozen` changes which tiers it asks about.
+- One search runs at a time. `--parallel 4` is faster, but puts more load on the
+  cluster.
+- `--search-message` also searches raw message text. This is very heavy.
+
+Results are saved in `lauger-hunt-<time>.ndjson`, or in the file given with
+`--out`. If a hunt is cut off, or something was missed, carry on from that file.
+Only what is missing gets searched:
+
+```
+lauger hunt --resume lauger-hunt-20260102T030405Z.ndjson
+```
+
+The exit code is 0 only if everything in scope was searched. It does not say
+whether anything matched.
+
+## Use it from the browser
+
+```
+lauger serve
+```
+
+Open <http://127.0.0.1:8080>. Paste the IOCs, choose the data and the time range,
+and select **Check coverage** to see what would be searched. If the range
+includes frozen data, choose whether to search it. Then select **Start hunt**.
+
+Hunts run on the server, so you can close the tab and come back. If the server
+stops, unfinished hunts can be carried on after it restarts. Results are saved in
+the `hunts` folder.
+
+The page uses a JSON API, described in [API.md](API.md).
+
+## What the results mean
+
+| Result | Meaning |
+|---|---|
+| **match** | At least one event matched. |
+| **no match** | No events matched, and everything in scope was searched. |
+| **partial** | No events have matched so far, but not everything in scope was searched. The IOC could still be there. |
+
+A match can also have partial coverage. Its event count is then a minimum, such
+as `4+`.
+
+Anything that was not searched is listed with the index, the time range and the
+reason: it timed out, failed, was excluded, or has a field that can't be searched.
+[GLOSSARY.md](GLOSSARY.md) defines all the terms.
+
+### What "no match" does not tell you
+
+"No match" covers the fields that lauger searches, in the data that exists and
+that the API key can see. Check these before relying on it:
+
+- **Data that is gone or never arrived.** If the data starts well after the start
+  of your range, lauger says so ("NO DATA before"), but the hunt can still be
+  complete. It does not look for gaps in the middle of the range.
+- **Data the key can't read.** Elasticsearch leaves out indices that a pattern
+  matches but the key has no access to, and lauger can't see that they exist.
+- **Other fields.** lauger searches standard
+  [ECS](https://www.elastic.co/docs/reference/ecs) fields, such as `source.ip`,
+  `dns.question.name` and `file.hash.sha256`. The full list is in
+  [src/ioc.rs](src/ioc.rs). An IOC that is only in a custom field or in raw text
+  is not found. `--search-message` adds the `message` field. It does not apply to
+  IP ranges, which can't be looked up in text.
+- **Unmapped fields.** If some indices have no field for a type of IOC, lauger
+  counts them but still says "no match". If no index has one, the result is
+  "partial".
+- **Subdomains.** Domains are matched exactly. `example.com` finds a subdomain
+  only where a registered domain field was filled in.
+- **Events without an `@timestamp`.** They can't match a time range. lauger warns
+  if any of them match an IOC, but leaves them out of the results.
+- **New events.** A hunt covers what was indexed when it started.
+
+## Limits
+
+- **Not proven at scale.** Large clusters, and hunts over real cold and frozen
+  data, have not been tried yet.
+- **One user, one computer.** There is no sign-in. The page listens on
+  `127.0.0.1` only, and everyone who can open it shares one API key and sees every
+  hunt. Do not put it on a network through a proxy or tunnel.
+- **No remote clusters.** Cross-cluster search targets such as `other:logs-*` are
+  refused.
+- **Saved events are capped** at 10,000 per IOC. Counts still include them all.
+- **Results files hold real log data**, and are not encrypted. Protect them like
+  the logs themselves.
+- **URLs, email addresses and file names** are not supported as IOCs.
+
+## Development
+
+```
+cargo test
+cargo clippy --all-targets
+```
+
+The tests use a fake Elasticsearch, so they need no cluster.
