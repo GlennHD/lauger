@@ -615,7 +615,9 @@ async fn noisy_iocs_are_cut_to_fit_in_memory() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn big_cluster_server() {
-    let mut indices = sim::big_cluster(200, 90, Utc::now().timestamp_millis());
+    // LAUGER_STREAMS=3 makes a small one, as the browser test does
+    let streams = std::env::var("LAUGER_STREAMS").map_or(200, |text| text.parse().unwrap());
+    let mut indices = sim::big_cluster(streams, 90, Utc::now().timestamp_millis());
     for (n, index) in indices.iter_mut().enumerate() {
         // Products that name their fields in their own way
         let (field, fields) = match n / 90 % 5 {

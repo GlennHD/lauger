@@ -24,13 +24,18 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 
     cargo build
     cargo test
-    cargo clippy --all-targets
+    cargo clippy --all-targets -- -D warnings
+    cargo fmt
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- search logs-lauger.fake-default --iocs iocs.txt --last 365d
     cargo run --bin lauger -- import report.json --out iocs.txt
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
+
+Each push runs `.github/workflows/checks.yml`: formatting, clippy without warnings, the
+tests, the browser test in `tests/browser/` and a check of dependencies for known holes.
+Fix a test that fails now and then; don't retry it or give it more time.
 
 Each target holds 36,000 test events, in 26 and 180 indices.
 `lauger-planted-iocs` holds a few planted domains and hashes.
@@ -88,6 +93,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   `admin::router`, which refuses others. Being an admin must never replace `check_access`. A
   started search is `waiting` until `admin::begin_waiting` gives it a turn, so call
   that whenever one starts or ends.
+- User names change, and admins can link old ones to new ones (`src/links.rs`). Ask
+  `Analyst::owns` whether a search is theirs, and `Analyst::trusts` whether they may see
+  results without `can_read` or start it. Never compare owners directly.
 - With `--sign-in` (`src/auth.rs`), analysts use their own Elasticsearch access and
   lauger searches as them. Credentials and sessions are only in memory: never
   write them to disk, logs or errors. Each search has an owner in its results file.

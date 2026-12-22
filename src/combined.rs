@@ -74,7 +74,7 @@ impl Evidence {
     }
 
     pub fn can_read(&self, analyst: &Analyst) -> bool {
-        self.scope.owner == analyst.owner || analyst.can_read(&self.sources)
+        analyst.trusts(&self.scope.owner) || analyst.can_read(&self.sources)
     }
 
     fn has_results(&self) -> bool {

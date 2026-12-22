@@ -13,6 +13,7 @@ mod import;
 mod investigations;
 mod ioc;
 mod journal;
+mod links;
 mod metrics;
 mod page;
 mod plan;

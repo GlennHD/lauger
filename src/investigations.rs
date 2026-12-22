@@ -206,7 +206,7 @@ fn brief(db: &Connection, id: i64, caller: &Caller) -> Reply<Value> {
         })?;
     record["tags"] = json!(texts(db, "SELECT tag FROM investigation_tag WHERE investigation = ?1 ORDER BY tag", id)?);
     let people = texts(db, "SELECT person FROM investigation_person WHERE investigation = ?1 ORDER BY person", id)?;
-    record["joined"] = json!(caller.owner.as_ref().is_some_and(|me| people.contains(me)));
+    record["joined"] = json!(people.iter().any(|id| caller.owns(&Some(id.clone()))));
     record["people"] = people.iter().map(|id| person(id)).collect();
     Ok(record)
 }
@@ -791,10 +791,22 @@ fn find(db: &Connection, wanted: &Wanted, caller: &Caller) -> Reply<Value> {
         values.extend((0..6).map(|_| Sql::from(like(text))));
         values.push(like(&ioc::refang(text)).into());
     }
+    let all = |query: &str| -> rusqlite::Result<Vec<String>> {
+        db.prepare(query)?.query_map([], |row| row.get(0))?.collect()
+    };
+    let people =
+        all("SELECT owner FROM investigation WHERE owner IS NOT NULL UNION SELECT person FROM investigation_person")?;
+    let theirs;
     if let Some(person) = &wanted.person {
-        let person = if person == "me" { caller.owner.clone() } else { Some(person.clone()) };
-        conditions.push("(owner IS ? OR id IN (SELECT investigation FROM investigation_person WHERE person IS ?))");
-        values.extend([Sql::from(person.clone()), person.into()]);
+        // Someone can have had other names before
+        let is_wanted = |id: &&String| if person == "me" { caller.owns(&Some(id.to_string())) } else { *id == person };
+        let names: Vec<Sql> = people.iter().filter(is_wanted).map(|name| Sql::from(name.clone())).collect();
+        let marks = vec!["?"; names.len()].join(", ");
+        theirs = format!(
+            "(owner IN ({marks}) OR id IN (SELECT investigation FROM investigation_person WHERE person IN ({marks})))"
+        );
+        conditions.push(&theirs);
+        values.extend(names.iter().cloned().chain(names.clone()));
     }
     if let Some(tag) = &wanted.tag {
         conditions.push("id IN (SELECT investigation FROM investigation_tag WHERE tag = ?)");
@@ -829,12 +841,7 @@ fn find(db: &Connection, wanted: &Wanted, caller: &Caller) -> Reply<Value> {
     let found = found.iter().map(|(id, _)| brief(db, *id, caller)).collect::<Reply<Vec<_>>>()?;
 
     // What there is to choose from
-    let all = |query: &str| -> rusqlite::Result<Vec<String>> {
-        db.prepare(query)?.query_map([], |row| row.get(0))?.collect()
-    };
     let tags = all("SELECT tag FROM investigation_tag GROUP BY tag ORDER BY count(*) DESC, tag LIMIT 200")?;
-    let people =
-        all("SELECT owner FROM investigation WHERE owner IS NOT NULL UNION SELECT person FROM investigation_person")?;
     let people: Vec<Value> = people.iter().map(|id| person(id)).collect();
     Ok(json!({ "investigations": found, "next": next, "tags": tags, "people": people }))
 }
@@ -879,7 +886,7 @@ async fn put_together(server: &Arc<Server>, caller: &Caller, id: i64) -> Reply<C
     });
     let read = read.await??;
     let others = read.iter().filter_map(|(_, evidence, _)| evidence.as_ref());
-    let others = others.filter(|evidence| evidence.scope.owner != caller.owner);
+    let others = others.filter(|evidence| !caller.trusts(&evidence.scope.owner));
     caller.learn(others.flat_map(|evidence| evidence.sources.iter().cloned()).collect()).await;
     let who = caller.clone();
     blocking(move || {
@@ -1040,7 +1047,8 @@ mod tests {
         assert_eq!(csv.lines().count(), 4);
 
         // A search that never ran leaves everything open again
-        let (_, planned) = bob.post("searches", json!({ "target": "logs", "iocs": CLEAN, "last": "7d" })).await;
+        let (_, planned) =
+            bob.post("searches", json!({ "target": "logs", "iocs": CLEAN, "from": "1970-01-01T00:00:00Z" })).await;
         let id = planned["id"].as_str().unwrap();
         ann.post("investigations/1/searches", json!({ "add": [id] })).await;
         bob.wait(&format!("searches/{id}"), "ready").await;

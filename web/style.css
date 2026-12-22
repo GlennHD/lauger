@@ -272,3 +272,4 @@ details[open] > summary { margin-bottom: 10px; }
 .limits input[type=number] { max-width: 160px; }
 #admin th { position: relative; } /* keeps the hidden heading inside the table */
 #admin .why { width: 34ch; }
+#admin * + form.limits, #admin .sub + * { margin-top: 16px; }

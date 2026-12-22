@@ -54,6 +54,8 @@ pub enum Action {
     OpenInvestigation,
     OpenReport,
     ExportReport,
+    LinkName,
+    UnlinkName,
 }
 
 impl Action {
@@ -83,6 +85,8 @@ impl Action {
             Action::OpenInvestigation => ("open-investigation", "database", "access"),
             Action::OpenReport => ("open-report", "database", "access"),
             Action::ExportReport => ("export-report", "database", "access"),
+            Action::LinkName => ("link-user-name", "configuration", "creation"),
+            Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
         }
     }
 
