@@ -126,7 +126,12 @@ struct Block {
 }
 
 /// Go through a results file, block by block.
-fn blocks(name: &str, path: &Path, mut each: impl FnMut(Block) -> Result<()>) -> Result<()> {
+fn blocks(
+    name: &str,
+    path: &Path,
+    parse: impl Fn(&[u8]) -> serde_json::Result<Value>,
+    mut each: impl FnMut(Block) -> Result<()>,
+) -> Result<()> {
     let mut runs = Runs::new(name, path)?;
     let mut file = BufReader::new(File::open(path)?);
     let (mut events, mut count) = (Vec::new(), 0);
@@ -141,7 +146,7 @@ fn blocks(name: &str, path: &Path, mut each: impl FnMut(Block) -> Result<()>) ->
             }
             return Ok(());
         };
-        let record = if is_event(text) { None } else { Some(serde_json::from_slice::<Value>(text)?) };
+        let record = if is_event(text) { None } else { Some(parse(text)?) };
         let Some(record) = record.filter(|record| record["type"] != "event") else {
             events.extend(line);
             count += 1;
@@ -152,6 +157,21 @@ fn blocks(name: &str, path: &Path, mut each: impl FnMut(Block) -> Result<()>) ->
         let events = std::mem::take(&mut events);
         each(Block { read, events, count: std::mem::take(&mut count), record: Some((line, record)) })?;
     }
+}
+
+/// What `Runs` and `blocks` need of a record
+#[derive(Serialize, Deserialize)]
+struct Dated {
+    #[serde(default)]
+    r#type: Value,
+    #[serde(default)]
+    time: Value,
+    #[serde(default)]
+    read: Value,
+    #[serde(default)]
+    reused: Value,
+    #[serde(default)]
+    partly_reused: Value,
 }
 
 /// The saved events that were read at the same time. There can be none.
@@ -165,7 +185,9 @@ pub struct Run {
 /// What a results file holds, oldest first. Empty if nothing was searched.
 pub fn runs(name: &str, path: &Path) -> Result<Vec<Run>> {
     let mut all: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
-    blocks(name, path, |block| {
+    // With all of its indices, a "plan" record can take megabytes. This leaves them out.
+    let parse = |text: &[u8]| Ok(json!(serde_json::from_slice::<Dated>(text)?));
+    blocks(name, path, parse, |block| {
         let searched = block.record.as_ref().is_some_and(|(_, record)| record["type"] == "searched");
         if searched || !block.events.is_empty() {
             let run = all.entry(block.read).or_default();
@@ -194,60 +216,65 @@ fn copy_without(name: &str, path: &Path, upto: i64, now: i64, out: &mut impl Wri
     let mut removed = vec![0; scope.iocs.len()];
     let mut results = 0;
     let mut any = false;
-    blocks(name, path, |Block { read, events, record, .. }| {
-        let expired = read <= upto && !events.is_empty();
-        any |= expired;
-        if !expired {
-            out.write_all(&events)?;
-        }
-        let Some((mut line, mut record)) = record else {
-            return Ok(());
-        };
-        let mut changed = false;
-        match record["type"].as_str() {
-            Some("searched") if expired => {
-                for found in record["matches"].as_array_mut().context("no matches")? {
-                    let saved = found["events_saved"].as_u64().context("a number is missing")?;
-                    let ioc = found["ioc"].as_u64().context("no IOC")? as usize;
-                    *removed.get_mut(ioc).context("unknown IOC")? += saved;
-                    count_removed(found, saved);
+    blocks(
+        name,
+        path,
+        |text| serde_json::from_slice(text),
+        |Block { read, events, record, .. }| {
+            let expired = read <= upto && !events.is_empty();
+            any |= expired;
+            if !expired {
+                out.write_all(&events)?;
+            }
+            let Some((mut line, mut record)) = record else {
+                return Ok(());
+            };
+            let mut changed = false;
+            match record["type"].as_str() {
+                Some("searched") if expired => {
+                    for found in record["matches"].as_array_mut().context("no matches")? {
+                        let saved = found["events_saved"].as_u64().context("a number is missing")?;
+                        let ioc = found["ioc"].as_u64().context("no IOC")? as usize;
+                        *removed.get_mut(ioc).context("unknown IOC")? += saved;
+                        count_removed(found, saved);
+                    }
+                    record["events_removed_at"] = json!(iso(now));
+                    changed = true;
                 }
-                record["events_removed_at"] = json!(iso(now));
-                changed = true;
-            }
-            // Events from requests that timed out are at the end, without a record that
-            // counts them
-            _ if expired => {
-                for line in events.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
-                    let event: Value = serde_json::from_slice(line)?;
-                    let ioc =
-                        (event["ioc"].as_str().unwrap_or_default(), event["ioc_type"].as_str().unwrap_or_default());
-                    removed[*place.get(&ioc).context("an event of an unknown IOC")?] += 1;
+                // Events from requests that timed out are at the end, without a record that
+                // counts them
+                _ if expired => {
+                    for line in events.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+                        let event: Value = serde_json::from_slice(line)?;
+                        let ioc =
+                            (event["ioc"].as_str().unwrap_or_default(), event["ioc_type"].as_str().unwrap_or_default());
+                        removed[*place.get(&ioc).context("an event of an unknown IOC")?] += 1;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        // These have the totals, in the order of the IOCs
-        match record["type"].as_str() {
-            Some("result") if any => {
-                count_removed(&mut record, *removed.get(results).context("too many results")?);
-                results += 1;
-                changed = true;
+            // These have the totals, in the order of the IOCs
+            match record["type"].as_str() {
+                Some("result") if any => {
+                    count_removed(&mut record, *removed.get(results).context("too many results")?);
+                    results += 1;
+                    changed = true;
+                }
+                Some("report") if any => {
+                    let report = &mut record["report"];
+                    let all = report["results"].as_array_mut().filter(|all| all.len() == removed.len());
+                    all.context("no results")?.iter_mut().zip(&removed).for_each(|(one, n)| count_removed(one, *n));
+                    report["events_removed_at"] = json!(iso(now));
+                    changed = true;
+                }
+                _ => {}
             }
-            Some("report") if any => {
-                let report = &mut record["report"];
-                let all = report["results"].as_array_mut().filter(|all| all.len() == removed.len());
-                all.context("no results")?.iter_mut().zip(&removed).for_each(|(one, n)| count_removed(one, *n));
-                report["events_removed_at"] = json!(iso(now));
-                changed = true;
+            if changed {
+                line = format!("{record}\n").into_bytes();
             }
-            _ => {}
-        }
-        if changed {
-            line = format!("{record}\n").into_bytes();
-        }
-        Ok(out.write_all(&line)?)
-    })
+            Ok(out.write_all(&line)?)
+        },
+    )
 }
 
 // What expires when

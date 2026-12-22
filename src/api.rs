@@ -888,11 +888,18 @@ pub fn read_end(path: &Path) -> Result<(Scope, State, Option<String>, Value)> {
     BufReader::new(&file).read_until(b'\n', &mut line)?;
     let scope = Scope::read(&serde_json::from_slice(&line).context("no search in its first line")?)?;
 
-    // A finished search has its report on the last line
+    // A finished search has its report on the last line. Most are short, and files are not.
     let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(MAX_REPORT)))?;
-    let mut end = Vec::new();
-    file.read_to_end(&mut end)?;
+    let (mut size, mut end) = (CHUNK as u64, Vec::new());
+    loop {
+        file.seek(SeekFrom::Start(length.saturating_sub(size)))?;
+        end.clear();
+        (&file).take(size).read_to_end(&mut end)?;
+        if end.iter().rev().skip(1).any(|&byte| byte == b'\n') || size >= length.min(MAX_REPORT) {
+            break;
+        }
+        size *= 4;
+    }
     let last = end.strip_suffix(b"\n").and_then(|end| end.rsplit(|&byte| byte == b'\n').next());
     let last: Value = last.and_then(|line| serde_json::from_slice(line).ok()).unwrap_or_default();
     let (state, report) = if last["type"] == "report" {

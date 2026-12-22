@@ -175,7 +175,8 @@ def set_expiry(folder, days):
 
 
 def size(folder):
-    files = [file.stat().st_size for file in os.scandir(folder) if file.is_file()]
+    # Expiry makes *.tmp files and removes them at any time
+    files = [file.stat().st_size for file in os.scandir(folder) if not file.name.endswith(".tmp") and file.is_file()]
     return len(files), sum(files) / 1e6
 
 
