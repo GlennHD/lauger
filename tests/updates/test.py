@@ -169,8 +169,8 @@ def set_up():
     for name, value in {"STEADY": 2, "START_TIME": 40, "SPARE": 1}.items():
         updater, count = re.subn(rf"(?m)^{name} = [^#\n]*", f"{name} = {value}  ", updater)
         assert count == 1, name
-    Path("/usr/local/sbin/lauger-update").write_text(updater)
-    os.chmod("/usr/local/sbin/lauger-update", 0o755)
+    Path("/usr/local/bin/lauger-update").write_text(updater)
+    os.chmod("/usr/local/bin/lauger-update", 0o755)
     for file in ("lauger.service", "lauger-update.service"):
         shutil.copy(DEPLOY / file, "/etc/systemd/system")
     Path("/etc/lauger").mkdir(exist_ok=True)

@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/lauger-update check
+ExecStart=/usr/local/bin/lauger-update check
 # Below what people use on a small server
 Nice=10
 ProtectHome=yes

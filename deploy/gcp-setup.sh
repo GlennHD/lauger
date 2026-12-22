@@ -121,7 +121,8 @@ fi
 echo "lauger is running."
 
 step "Turning on automatic updates"
-install -m 755 "$here/lauger-update" /usr/local/sbin/lauger-update
+install -m 755 "$here/lauger-update" /usr/local/bin/lauger-update
+rm -f /usr/local/sbin/lauger-update # where it was at first, which not everyone's PATH has
 install -m 644 "$here/lauger-update.service" "$here/lauger-update.timer" /etc/systemd/system/
 install -d -m 700 /etc/lauger-update
 install -d -m 755 /var/lib/lauger-update

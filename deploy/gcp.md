@@ -116,7 +116,7 @@ was, and the VM waits for the next build.
 
 | To | Run on the VM |
 |---|---|
-| See which version runs, the last news and when the token ends | `lauger-update status` |
+| See which version runs, the last news and when the token ends | `sudo lauger-update status` |
 | Install the newest build now, even if people are using lauger | `sudo lauger-update now` |
 | Stop and start updates | `sudo lauger-update pause` and `sudo lauger-update resume` |
 | Go back to the version before the last update, and pause | `sudo lauger-update back` |
