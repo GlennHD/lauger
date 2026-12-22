@@ -1,0 +1,42 @@
+# Lab
+
+A throwaway Elasticsearch for testing lauger, with one small node each for hot,
+warm, cold and frozen data. Everything in it is made up. ILM really moves the
+indices, so cold ones are mounted from a snapshot and frozen ones only partially.
+
+You need Docker with Compose, 6 GB of free memory, and Python 3.10 or later. The
+checks also need `openssl`. Elastic's trial license starts by itself and covers
+frozen data and single sign-on for 30 days.
+
+    cargo build --release
+    cd lab
+    docker compose up -d
+    python3 lab.py seed      # about 2 minutes
+    python3 check.py         # about 7 minutes
+    docker compose down -v   # deletes everything
+
+`check.py` runs lauger and compares it with what was planted. It covers the plan,
+declining frozen data and adding it later, a killed hunt, real timeouts, a stopped
+node, indices that ILM renames during a hunt, and the web API with users who have
+different access. The scripts only ever talk to this computer. `renamed_during_hunt`
+moves a few indices for good, so after some runs it needs a new lab.
+
+## Single sign-on
+
+This adds Keycloak, and SAML and OpenID Connect realms that use it:
+
+    docker compose -f compose.yaml -f compose.sso.yaml up -d
+    python3 lab.py seed      # if this is a new lab
+    python3 check.py sso
+
+Elasticsearch reads Keycloak's keys when it starts. If sign-ins fail because of a
+signature, Keycloak was made again since: use `down -v` and start over.
+To try it in a browser, let `check.py sso` set up the users first. Then run this in
+the project folder, with a certificate for `localhost`:
+
+    ELASTIC_URL=http://127.0.0.1:9200 ELASTIC_SSO_USER=lauger-sso ELASTIC_SSO_PASSWORD=lauger-lab \
+      target/release/lauger serve --sign-in --port 8443 --tls-cert cert.pem --tls-key key.pem \
+      --sso saml:lauger-saml --sso oidc:lauger-oidc
+
+The users are `alice` (reads everything), `bob` (one data stream) and `mallory` (no
+role, so refused). The password is `lauger-lab`.

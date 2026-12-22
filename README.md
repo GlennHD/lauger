@@ -10,8 +10,9 @@ fails, and tells you if any of the data was missed.
 
 lauger only reads from Elasticsearch. It does not enrich or score IOCs.
 
-> **Status:** early. It has been tried on one small Elasticsearch 9.5 cluster and
-> on a simulated large one, not yet on a real cluster at production scale. Sign-in for teams is new, and has not had an
+> **Status:** early. It has been tried on small Elasticsearch 9.5 clusters, with real
+> cold and frozen data, and on a simulated large one. It has not been tried on a real
+> cluster at production scale. Sign-in for teams is new, and has not had an
 > independent security review. See [Limits](#limits).
 
 ## Set up
@@ -26,6 +27,11 @@ The key needs these index privileges on the data you want to search:
 | `monitor` | Index sizes |
 
 Give the key nothing that can write.
+
+Data streams need nothing more. Standalone indices get a new name when they reach
+cold or frozen, and access goes by name. So a key for `firewall-*` also needs
+`restored-firewall-*` and `partial-*firewall-*`. Without those, lauger reports the
+renamed indices as not searched.
 
 Create a file named `.env` in the project folder. Git ignores it.
 
@@ -146,7 +152,7 @@ name that hunters type in the browser, and any chain certificates.
   password, an API key, or [single sign-on](#single-sign-on).
 - **Elasticsearch decides what each hunter can see.** lauger searches as the
   hunter and has no user list. Everyone needs the index privileges listed in
-  [Set up](#set-up). The server needs `ELASTIC_URL`, but no `ELASTIC_API_KEY`.
+  [Set up](#set-up). Users without any role in Elasticsearch can't sign in. The server needs `ELASTIC_URL`, but no `ELASTIC_API_KEY`.
 - **Everyone sees every hunt:** who ran it, its IOCs, filters, range, status and
   coverage. Matches and events also need read access to all the data streams and
   indices that the hunt covers, without document or field level security. A hunter
@@ -270,8 +276,9 @@ that the API key or signed-in hunter can see. Check these before relying on it:
 - **Not proven on a large cluster.** lauger is tested against a simulated one: 200
   data streams, 18,000 indices in four tiers, 100 IOCs and 40 hunts at once, with
   timeouts, failed shards, and indices that move or disappear. That checks its
-  bookkeeping, not the speed of Elasticsearch. Real cold and frozen data, and the
-  load on a busy cluster, have not been tried. Start with a short range and the
+  bookkeeping, not the speed of Elasticsearch. Real cold and frozen data has been
+  tried, but only on the small cluster in [lab](lab/README.md), with snapshots on a
+  local disk instead of cloud storage. The load on a busy cluster has not been tried. Start with a short range and the
   default limits.
 - **Without `--sign-in`, one user on one computer.** Everyone who can open the
   page shares one API key and sees every hunt made that way. Do not put it on a
@@ -282,8 +289,12 @@ that the API key or signed-in hunter can see. Check these before relying on it:
   still sign in.
 - **IOCs are shared.** Everyone who can sign in sees the IOCs, comments and filters
   of every hunt, so keep secrets out of them.
-- **Single sign-on is only tested on a simulated Elasticsearch,** not yet with a real
-  identity provider.
+- **Single sign-on is only tested with Keycloak,** through a real Elasticsearch. Okta,
+  Entra ID and others have not been tried.
+- **Domains can be slow on huge indices.** To find subdomains, Elasticsearch goes
+  through every distinct host name in an index, even for a short range. lauger looks
+  for many domains at once, but if one pass takes longer than `--timeout`, that index
+  is reported as timed out. A higher `--timeout` or `domain+exact` helps.
 - **No remote clusters.** Cross-cluster search targets such as `other:logs-*` are
   refused.
 - **Saved events are capped** at 10,000 per IOC. Counts still include them all.
@@ -298,4 +309,5 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The tests use a fake Elasticsearch, so they need no cluster.
+The tests use a fake Elasticsearch, so they need no cluster. [lab](lab/README.md) has
+a real one to run on your computer, with all four data tiers and single sign-on.

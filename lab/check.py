@@ -461,7 +461,7 @@ def check_sso():
     users()
     allow_sso()
     account = {"ELASTIC_SSO_USER": "lauger-sso", "ELASTIC_SSO_PASSWORD": lab.PASSWORD}
-    delay = Proxy(lambda path, body: time.sleep(1.5) if "/_search" in path and "partial-" in path else None)
+    delay = Proxy(lambda path, body: time.sleep(0.8) if "/_search" in path and "partial-" in path else None)
     with Server("--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
         running = {}
         for realm in ("lauger-saml", "lauger-oidc"):

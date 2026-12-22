@@ -43,7 +43,7 @@ def call(method, path, body=None, auth=None, ok=(200, 201)):
     except urllib.error.HTTPError as error:
         if error.code in ok:
             return json.loads(error.read() or "{}")
-        raise SystemExit(f"{method} {path}: {error.code} {error.read().decode()[:600]}")
+        raise OSError(f"{method} {path}: {error.code} {error.read().decode()[:600]}") from None
 
 
 def wait_for(what, check, seconds=300):
@@ -53,7 +53,7 @@ def wait_for(what, check, seconds=300):
             if check():
                 return
         except OSError:
-            pass  # not up yet
+            pass  # not ready yet
         time.sleep(1)
     raise SystemExit(f"gave up waiting for {what}")
 
