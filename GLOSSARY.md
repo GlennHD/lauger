@@ -46,6 +46,18 @@ minimum, shown with a plus sign, such as `4+`.
 lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
 out without searching, which is not a gap.
 
+## Investigations
+
+| Term | Meaning |
+|---|---|
+| investigation * | Searches about one incident, with notes, people and one report. |
+| lead * | Who is responsible for an investigation. Handing over makes someone else the lead. |
+| combined scope * | The data, times and fields that any search in an investigation covered. |
+| no match * | In the report of an investigation: its searches together covered all of the combined scope for this IOC. An IOC that only one of them looked for is partial, unless that one covered everything. |
+| hidden * | A search in it whose results you may not see. It makes every IOC without a match partial for you. |
+| expected, suspicious * | What an analyst says a match is, with a reason. |
+| closed * | Ended, with a conclusion. Nothing in it can change until it is opened again. |
+
 ## Metrics
 
 | Term | Meaning |

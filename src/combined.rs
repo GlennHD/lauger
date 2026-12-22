@@ -550,10 +550,17 @@ impl Combined {
 
     /// See "Investigations" in API.md
     pub fn record(&self) -> Value {
-        // Many IOCs share one outcome, so its gaps are written once
-        let gaps: Vec<Vec<Value>> =
-            self.outcomes.iter().map(|outcome| outcome.gaps.iter().map(Gap::record).collect()).collect();
-        let rows: Vec<Value> = self.rows.iter().map(|row| self.row_record(row)).collect();
+        // Many IOCs share the same gaps, so these are written once
+        let mut gaps: Vec<Vec<Value>> = Vec::new();
+        let mut places = Vec::new(); // of the gaps of each outcome
+        for outcome in &self.outcomes {
+            let own = outcome.gaps.iter().map(Gap::record).collect();
+            places.push(gaps.iter().position(|known| *known == own).unwrap_or(gaps.len()));
+            if places.last() == Some(&gaps.len()) {
+                gaps.push(own);
+            }
+        }
+        let rows: Vec<Value> = self.rows.iter().map(|row| self.row_record(row, places[row.outcome])).collect();
         let count = |result: &str| self.rows.iter().filter(|row| row.result == result).count();
         let pieces = || self.scope.values().flatten();
         json!({
@@ -569,7 +576,7 @@ impl Combined {
         })
     }
 
-    fn row_record(&self, row: &Row) -> Value {
+    fn row_record(&self, row: &Row, gaps: usize) -> Value {
         let Outcome { total, searched, unmapped, partial, missed, .. } = self.outcomes[row.outcome];
         let searches = row.searches.iter().map(|(n, result)| json!({ "id": self.parts[*n].0, "result": result }));
         json!({
@@ -581,7 +588,7 @@ impl Combined {
             "indices": {
                 "total": total, "searched": searched, "partial": partial, "unmapped": unmapped, "not_searched": missed
             },
-            "searches": searches.collect::<Vec<_>>(), "gaps": row.outcome
+            "searches": searches.collect::<Vec<_>>(), "gaps": gaps
         })
     }
 }

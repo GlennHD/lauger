@@ -279,6 +279,8 @@ details[open] > summary { margin-bottom: 10px; }
 .in-text { text-decoration: underline; }
 
 /* Investigations */
+#investigations .tools-row, #investigation .sub + .tools-row { margin-top: 14px; }
+#dialog form > input[type=search] { width: 100%; max-width: none; margin-bottom: 10px; }
 .inv-tools select { width: auto; max-width: 220px; padding: 7px 10px; }
 .inv-tags { margin: 8px 0; }
 .tag { padding: 1px 10px; border-radius: 99px; font-size: 13.5px; }
@@ -292,3 +294,5 @@ details[open] > summary { margin-bottom: 10px; }
 fieldset.choices { min-width: 0; margin: 0; max-height: 180px; }
 button.choice { display: flex; justify-content: space-between; width: 100%; margin-bottom: 6px; text-align: left; }
 #investigation th { position: relative; } /* keeps the hidden heading inside the table */
+.inv-ioc { min-width: 180px; }
+.inv-by { min-width: 130px; }

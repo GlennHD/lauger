@@ -13,6 +13,11 @@ const WHY = {
   hidden: "some searches are hidden from you", running: "a search is still running",
   "nothing searched": "a search did not search anything", lost: "the results of a search are gone",
 };
+/// The reasons as text. The more exact ones make "not searched" needless.
+function whyText({ reasons }) {
+  const exact = reasons.some((reason) => ["timed out", "failed", "excluded", "not searchable"].includes(reason));
+  return reasons.filter((reason) => !(exact && reason === "not searched")).map((reason) => WHY[reason] ?? reason).join("; ");
+}
 const ACTIVE = ["planning", "waiting", "searching"];
 const upper = (text) => text && text[0].toUpperCase() + text.slice(1);
 const names = (people) => people.map(({ name }) => name).join(", ");
@@ -246,6 +251,8 @@ function searchFor(rows) {
       match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
     })));
     const known = inv.searches.filter(({ target }) => target);
+    // Without it, this would cover less than a search that had it
+    $("message").checked = rows.some(({ fields }) => fields.includes("message"));
     picked.clear();
     known.flatMap(({ target }) => target.split(",")).forEach((name) => picked.add(name));
     const minute = 60_000;
@@ -400,7 +407,7 @@ function drawInvReport() {
   const partial = report.results.filter(({ result }) => result === "partial");
   const notes = [
     report.hidden_searches > 0 && el("p", {}, el("strong", {}, `${plural(report.hidden_searches, "search is", "searches are")} hidden. `),
-      "Your Elasticsearch access does not cover their data. What they found or covered is left out here and in the files you download, so a colleague can see more."),
+      "Your Elasticsearch access does not cover the data. What was found or covered there is left out here and in the files you download, so a colleague may see more."),
     report.coverage === "complete" ? el("p", {}, "Together, these searches covered all of their data for every IOC.")
       : el("p", {}, `Not everything was searched for every IOC, so ${plural(partial.length, "IOC")} can't be ruled out${report.matches ? " and there may be more events than shown" : ""}.`),
     report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}. This says nothing about others.`),
@@ -418,21 +425,20 @@ function drawInvReport() {
   const rows = report.results.filter((row) => (!invFilter.result || row.result === invFilter.result)
     && [row.ioc, row.comment, TYPES[row.ioc_type], row.mark?.mark ?? "", row.mark?.reason ?? ""].some((value) => value.toLowerCase().includes(text)))
     .sort((a, b) => ORDER[a.result] - ORDER[b.result]);
-  const noted = report.results.some(({ comment }) => comment);
   const matches = report.matches > 0;
   const open = inv.status === "open";
   const again = open && partial.length > 0 && el("button", { type: "button", onclick: () => searchFor(partial) }, icon("repeat"), `Search again for the ${count(partial.length)} partial`);
   out.push(el("div", { className: "tools-row" }, el("div", { className: "segments" }, pick(null, `All ${report.results.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))), findIoc, again));
   out.push(rows.length ? table(
-    ["Result", "IOC", "Type", ...(noted ? ["Comment"] : []), num("Indices searched", "th"), ...(matches ? [num("Events", "th"), "First match (UTC)", "Last match (UTC)", "Found by", "Assessment"] : []), el("th", {}, el("span", { className: "unseen" }, "Tools"))],
-    rows.map((row) => invRow(row, noted, matches, open))) : el("p", { className: "sub" }, "No results fit this view."));
+    ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), el("th", {}, el("span", { className: "unseen" }, "Tools"))],
+    rows.map((row) => invRow(row, matches, open))) : el("p", { className: "sub" }, "No results fit this view."));
   out.push(...invGaps(report));
   invParts.report.replaceChildren(...out.filter(Boolean));
   if (focus) findIoc.focus();
 }
 
-function invRow(row, noted, matches, open) {
-  const why = row.reasons.map((reason) => WHY[reason] ?? reason).join("; ");
+function invRow(row, matches, open) {
+  const why = whyText(row);
   const { total, searched, unmapped } = row.indices;
   const found = row.searches.filter(({ result }) => result === "match").map(({ id }) => inv.searches.find((one) => one.id === id) ?? { id });
   const marked = row.mark?.mark;
@@ -441,16 +447,16 @@ function invRow(row, noted, matches, open) {
     el("td", { className: { match: "r-match", "no match": "r-none" }[row.result] ?? "r-partial" }, row.result,
       why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : upper(why)),
       chosen && el("span", { className: "why" }, chosen)),
-    mono(row.ioc), TYPES[row.ioc_type],
-    ...(noted ? [el("td", { className: "comment" }, row.comment)] : []),
-    el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, `${count(searched)} of ${count(total - unmapped)}`),
+    el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, row.ioc), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
     ...(matches ? [
-      num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""), time(row.first_match), time(row.last_match),
-      el("td", {}, found.map((one, i) => [i > 0 && ", ", el("a", { href: `#/search/${one.id}` }, [one.owner, one.created && day(one.created)].filter(Boolean).join(" on ") || "a search")]).flat()),
       el("td", { className: "comment" }, row.result !== "match" ? "" : marked
         ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, upper(marked)), el("span", { className: "why wide-why" }, `${row.mark.reason}${row.mark.by ? ` (${row.mark.by}, ${day(row.mark.time)})` : ""}`)]
-        : el("span", { className: "sub" }, "not assessed")),
+        : el("span", { className: "sub" }, "Not assessed")),
+      num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
+      el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
+      el("td", { className: "inv-by" }, found.map((one, i) => [i > 0 && ", ", el("a", { href: `#/search/${one.id}` }, [one.owner, one.created && day(one.created)].filter(Boolean).join(" on ") || "a search")]).flat()),
     ] : []),
+    el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, `${count(searched)} of ${count(total - unmapped)}`),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
       el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history"))),
   ];

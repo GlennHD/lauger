@@ -12,8 +12,9 @@ body { font: 14px/1.5 'Segoe UI', system-ui, sans-serif; color: #182126; max-wid
 h1 { font-size: 24px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 28px 0 8px; }
 p { margin: 6px 0; } .dim { color: #586670; } .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: collapse; margin: 8px 0; }
-th, td { text-align: left; vertical-align: top; padding: 5px 10px 5px 0; border-bottom: 1px solid #d3dade; overflow-wrap: anywhere; }
+th, td { text-align: left; vertical-align: top; padding: 5px 10px 5px 0; border-bottom: 1px solid #d3dade; overflow-wrap: break-word; }
 th { color: #586670; font-size: 13px; } .num { text-align: right; white-space: nowrap; } .mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+.long { display: inline-block; min-width: 9em; overflow-wrap: anywhere; }
 .match { color: #1f7a3d; font-weight: 600; } .partial { color: #8a5300; font-weight: 600; }
 .box { padding: 10px 14px; border: 1px solid #d3dade; border-left-width: 5px; margin: 14px 0; } .box.warn { border-color: #8a5300; } .box.good { border-color: #1f7a3d; }
 .note { border-top: 1px solid #d3dade; padding: 8px 0; }
@@ -76,8 +77,12 @@ fn reason(name: &str) -> &str {
 }
 
 fn reasons(row: &Value) -> String {
-    let reasons: Vec<&str> = list(&row["reasons"]).filter_map(Value::as_str).map(reason).collect();
-    reasons.join("; ")
+    let mut names: Vec<&str> = list(&row["reasons"]).filter_map(Value::as_str).collect();
+    // The others say more exactly why
+    if names.iter().any(|name| ["timed out", "failed", "excluded", "not searchable"].contains(name)) {
+        names.retain(|name| *name != "not searched");
+    }
+    names.into_iter().map(reason).collect::<Vec<_>>().join("; ")
 }
 
 fn events(row: &Value) -> String {
@@ -158,7 +163,7 @@ fn verdict(report: &Value) -> String {
 
 fn results(out: &mut String, report: &Value) {
     let of = |result: &'static str| list(&report["results"]).filter(move |row| row["result"] == result);
-    let ioc = |row: &Value| format!("<span class=\"mono\">{}</span>", text(&row["ioc"]));
+    let ioc = |row: &Value| format!("<span class=\"mono long\">{}</span>", text(&row["ioc"]));
     let searched = |row: &Value| {
         let indices = &row["indices"];
         format!("{} of {}", number(&indices["searched"]), number(&indices["total"]) - number(&indices["unmapped"]))
@@ -254,7 +259,13 @@ fn gaps(out: &mut String, report: &Value) {
             list(gaps).map(|gap| {
                 let why = esc(reason(gap["reason"].as_str().unwrap_or_default()));
                 let indices = number(&gap["indices"]).to_string();
-                vec![text(&gap["data"]), indices, day(&gap["from"]), day(&gap["to"]), why]
+                vec![
+                    format!("<span class=\"long\">{}</span>", text(&gap["data"])),
+                    indices,
+                    day(&gap["from"]),
+                    day(&gap["to"]),
+                    why,
+                ]
             }),
         );
     }
