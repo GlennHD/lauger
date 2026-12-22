@@ -121,6 +121,8 @@ pub struct Results<W> {
     /// Events saved from searches that timed out. They are written last, so
     /// that a resumed hunt drops them and finds them again.
     late_events: String,
+    /// When the data starts, if that is well after the start of the range
+    no_data_before: Option<DateTime<Utc>>,
     out: W,
     /// Original names of the indices gone through so far
     done: BTreeSet<String>,
@@ -242,6 +244,7 @@ pub async fn search(
     // Indices finished earlier may have been deleted since
     let tiers = &hunt.tiers;
     hunt.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
+    hunt.results.get_mut().expect("a search panicked").no_data_before = no_data_before(&plan.rows, scope.start);
     hunt.exclude(&excluded);
     hunt.publish(&hunt.results.lock().expect("a search panicked"));
     hunt.search_all(first).await?;
@@ -411,6 +414,7 @@ fn report<W>(
         "progress": { "done": results.done.len(), "total": total },
         "results": found,
         "tiers": tiers,
+        "no_data_before": results.no_data_before.map(|time| iso(time.timestamp_millis())),
         "not_searched": results.gaps.iter().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
@@ -536,6 +540,7 @@ impl<W> Results<W> {
             failed_rows: Vec::new(),
             failed_pieces: Vec::new(),
             late_events: String::new(),
+            no_data_before: None,
             out,
             done,
         };

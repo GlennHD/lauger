@@ -124,6 +124,7 @@ Poll this while the hunt is `planning` or `searching`.
       }
     ],
     "tiers": [{ "tier": "frozen", "indices": 90, "searched": 0, "partial": 0, "excluded": 0 }],
+    "no_data_before": null,
     "not_searched": [
       {
         "index": "lauger-fakedata-2026.07.01", "reason": "timed out", "detail": "the search timed out",
@@ -152,6 +153,7 @@ Poll this while the hunt is `planning` or `searching`.
 - `report.tiers`: indices `searched` completely, `partial` (some of it was not
   searched) and `excluded`. While searching, the rest are still to do. Empty for
   a stopped hunt after a server restart.
+- `report.no_data_before`: the same as in `plan`, but kept after a server restart.
 - `reason` is `timed out`, `failed`, `excluded` or `not searchable`.
 - `not_searched` holds the first 1,000. `not_searched_count` counts all of them.
 - `undated_events`: matching events without an `@timestamp`, which are not in the

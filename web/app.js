@@ -256,7 +256,8 @@ function tierClass(tier) {
 }
 const tierName = (tier) => el("span", { className: `tier ${tierClass(tier)}` }, tier);
 
-/// One band per tier, as wide as its share of the data. Each band is split into
+/// One band per tier, as wide as its share of the data (or of the indices, if
+/// sizes are not known any more). Each band is split into
 /// what was searched, what was not, and what is still to do.
 function core(tiers, split) {
   const all = tiers.reduce((sum, tier) => sum + tier.bytes, 0) || 1;
@@ -336,6 +337,7 @@ function resultCell({ result }) {
 function drawReport() {
   const { plan, report, state, message } = hunt;
   const focus = parts.report.contains(document.activeElement) ? document.activeElement.dataset.ioc : null;
+  const noDataBefore = plan?.no_data_before ?? report?.no_data_before;
   const out = [];
   const add = (...nodes) => out.push(...nodes);
 
@@ -343,9 +345,9 @@ function drawReport() {
   if (state === "planning") add(el("p", {}, "Looking up indices, tiers and sizes."), el("progress"));
   if (plan && plan.total.indices === 0) {
     add(el("div", { className: "notice warn" }, el("p", {}, "No data in this time range, so there is nothing to search.")));
-  } else if (plan?.no_data_before) {
+  } else if (noDataBefore) {
     add(el("div", { className: "notice warn" },
-      el("p", {}, `No data before ${utc(plan.no_data_before)} UTC. This hunt says nothing about earlier times.`)));
+      el("p", {}, `No data before ${utc(noDataBefore)} UTC. This hunt says nothing about earlier times.`)));
   }
   parts.notes.replaceChildren(...out.splice(0));
   if (report) {
@@ -383,7 +385,7 @@ function coverage(report) {
   if (report.tiers.length) {
     const bytes = Object.fromEntries((hunt.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
     const tiers = report.tiers.map((t) => ({
-      ...t, bytes: bytes[t.tier] ?? 0, left: Math.max(0, t.indices - t.searched - t.partial - t.excluded),
+      ...t, bytes: hunt.plan ? bytes[t.tier] ?? 0 : t.indices, left: Math.max(0, t.indices - t.searched - t.partial - t.excluded),
     }));
     out.push(
       core(tiers, (t) => [["", t.searched], ["out", t.partial + t.excluded], ["todo", t.left]].filter(([, n]) => n)),
