@@ -1245,6 +1245,9 @@ function core(tiers, split) {
   }));
 }
 
+/// An hour in UTC
+const hour = (n) => `${String(n).padStart(2, "0")}:00`;
+
 /// A search can be partial with everything searched, for example when the data has
 /// no fields for an IOC. Searching again would not change that.
 function nothingLeft() {
@@ -1283,6 +1286,8 @@ function drawChoices() {
     warning.textContent = out.length
       ? `${sum(out)} on ${out.map(({ tier }) => tier).join(", ")} will be excluded. IOCs without matches will show as partial.`
       : "Everything in scope will be searched.";
+    const { frozen_hours: hours } = search;
+    if (hours && choices.frozen) warning.textContent += ` Frozen data is only searched from ${hour(hours.from)} to ${hour(hours.to)} UTC, so that part waits until then.`;
     start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length;
   };
   const box = (tier) => el("label", { className: "check" },
@@ -1391,6 +1396,9 @@ function drawReport() {
   if (low_priority && state !== "complete") {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
       el("p", {}, "Other searches go first, so this one takes longer.")));
+  }
+  if (search.rests_until != null) {
+    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Waiting until ${hour(search.rests_until)} UTC. `), "Only frozen data is left, and an admin set hours for that. The search goes on by itself, and you can close this page.")));
   }
   if (message) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, el("p", {}, message)));
   if (plan?.failed_indices) {

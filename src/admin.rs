@@ -48,8 +48,29 @@ pub struct Limits {
     pub searches: Option<usize>,
     /// Searches at once for each analyst
     pub searches_each: Option<usize>,
+    /// When frozen data may be searched
+    pub frozen_hours: Option<Hours>,
     /// Why no waiting search may begin
     pub paused: Option<String>,
+}
+
+/// Whole hours in UTC. From 20 to 6 is overnight.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hours {
+    from: u32,
+    /// The hour at which it ends
+    to: u32,
+}
+
+impl Hours {
+    fn are_valid(self) -> bool {
+        self.from < 24 && self.to < 24 && self.from != self.to
+    }
+
+    fn include(self, hour: u32) -> bool {
+        if self.from < self.to { (self.from..self.to).contains(&hour) } else { hour >= self.from || hour < self.to }
+    }
 }
 
 /// The limits, and who set them
@@ -122,17 +143,21 @@ pub fn notices(store: &Store, search: &str) -> rusqlite::Result<(Option<Notice>,
 
 /// How many requests may run at once. Admins can't go above what the server was
 /// started with, which whoever runs the cluster agreed to.
-pub fn slots(limits: &Limits, most: &crate::plan::Limits) -> Slots {
+pub fn slots(limits: &Limits, most: &crate::plan::Limits, hour: u32) -> Slots {
     let all = limits.requests.unwrap_or(most.parallel).min(most.parallel);
     let frozen = limits.frozen_requests.unwrap_or(most.frozen).min(most.frozen).min(all);
-    Slots { all, frozen, each: limits.requests_each.unwrap_or(all) }
+    let frozen_from = limits.frozen_hours.filter(|hours| !hours.include(hour)).map(|hours| hours.from);
+    Slots { all, frozen, frozen_from, each: limits.requests_each.unwrap_or(all) }
 }
 
 /// Let waiting searches begin, as far as the limits allow. Analysts with the fewest
-/// running go first. Called whenever a search starts or ends, or the limits change.
+/// running go first. Called whenever a search starts or ends, or the limits change, and
+/// every minute. Searches that can do nothing but wait for the hours of frozen data
+/// don't count, or they would block all others. So when those hours begin, more
+/// searches than the limit can be running for a while.
 pub fn begin_waiting(limits: &Limits, searches: &mut BTreeMap<String, Entry>) {
     let mut running: HashMap<Option<String>, usize> = HashMap::new();
-    for entry in searches.values().filter(|entry| entry.has_turn) {
+    for entry in searches.values().filter(|entry| entry.has_turn && entry.rests_until().is_none()) {
         *running.entry(entry.scope.owner.clone()).or_default() += 1;
     }
     let each = limits.searches_each.unwrap_or(usize::MAX);
@@ -251,6 +276,9 @@ async fn change_limits(
             return Err(bad(format!("{name} must be from 1 to {most}, or null for no other limit")));
         }
     }
+    if limits.frozen_hours.is_some_and(|hours| !hours.are_valid()) {
+        return Err(bad("frozen_hours must be two different hours from 0 to 23, or null for any hour"));
+    }
     limits.paused = limits.paused.as_deref().map(check_reason).transpose()?;
     let setting = Setting { limits, by: caller.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
     server.record(&caller, Action::ChangeLimits, json!({ "limits": setting.limits }))?;
@@ -368,4 +396,18 @@ async fn change_priority(
     }
     save(&server.store, &id, Kind::LowPriority, entry.low_priority.as_ref()).map_err(not_saved)?;
     Ok(Json(entry.summary(&id, &caller)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_can_go_past_midnight() {
+        let open = |from, to| (0..24).filter(|hour| Hours { from, to }.include(*hour)).collect::<Vec<_>>();
+        assert_eq!(open(9, 12), [9, 10, 11]);
+        assert_eq!(open(22, 2), [0, 1, 22, 23]);
+        assert_eq!(open(22, 0), [22, 23]);
+        assert!(!Hours { from: 5, to: 5 }.are_valid() && !Hours { from: 5, to: 24 }.are_valid());
+    }
 }
