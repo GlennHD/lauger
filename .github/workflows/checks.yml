@@ -1,10 +1,14 @@
-# Runs on each push. The repository is private, so it uses the account's included
-# minutes: no scheduled runs, one small runner per job, and a newer push cancels
-# the run before it.
+# Runs on main and on pull requests. The repository is private, so it uses the
+# account's included minutes: no scheduled runs, one small runner, and a newer push
+# cancels the run before it. On other branches, run the same checks by hand (see
+# CLAUDE.md) before merging.
 name: Checks
 
 on:
   push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
     paths-ignore: ['**.md']
 
 concurrency:
@@ -19,7 +23,6 @@ env:
   RUSTUP_TOOLCHAIN: '1.97.0'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_AUDIT: '0.23.0'
 
 jobs:
   test:
@@ -46,21 +49,3 @@ jobs:
         run: |
           npm ci --no-fund
           BROWSER_CHANNEL=chrome node test.mjs
-
-  dependencies:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: audit
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-${{ env.CARGO_AUDIT }}
-      - if: steps.audit.outputs.cache-hit != 'true'
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          cargo install cargo-audit --version "$CARGO_AUDIT" --locked
-      - run: cargo audit

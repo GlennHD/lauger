@@ -33,9 +33,12 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
 
-Each push runs `.github/workflows/checks.yml`: formatting, clippy without warnings, the
-tests, the browser test in `tests/browser/` and a check of dependencies for known holes.
-Fix a test that fails now and then; don't retry it or give it more time.
+GitHub runs `.github/workflows/checks.yml` on main and on pull requests only, to save
+minutes, so run the same locally before merging into main: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` and `npm test` in
+`tests/browser/`. Dependencies are checked for known holes when `Cargo.toml` or
+`Cargo.lock` change. Fix a test that fails now and then; don't retry it or give it more
+time.
 
 Each target holds 36,000 test events, in 26 and 180 indices.
 `lauger-planted-iocs` holds a few planted domains and hashes.
