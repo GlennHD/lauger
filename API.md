@@ -71,6 +71,20 @@ Elastic itself and are left out, but can still be typed as a target.
 }
 ```
 
+## Templates
+
+A template is a named selection of data, kept in `templates.json` in the results
+folder. Everyone sees all of them, but only the owner can change or delete one. It
+holds names only: hunts still run with the hunter's own access.
+
+- `GET /api/templates` replies `{"templates": [{"id": 1, "name": "Web", "target":
+  "logs-web-*,logs-dns", "owner": "bob", "yours": true}]}`. `owner` is null if it
+  was made without sign-in.
+- `POST /api/templates` takes `{"name": "Web", "target": "logs-web-*,logs-dns"}` and
+  replies with the new template. 409 means that the name is taken.
+- `POST /api/templates/{id}` takes the same, and changes a template.
+- `POST /api/templates/{id}/delete` takes `{}`.
+
 ## GET /api/fields?target=logs-*
 
 The fields that can be searched in a target, with their types, for suggestions:
@@ -206,6 +220,10 @@ Poll this while the hunt is `planning` or `searching`.
   `cold+frozen`. Sizes and shard counts are for primary shards.
 - `plan.failed_indices`: indices that could not be looked up, for example because
   they are closed. The hunt goes on without them and reports them as not searched.
+- `reasons`: only on results that were not searched for everywhere, once the hunt is
+  finished. `timed out`, `failed`, `not searchable`, `excluded`, `unmapped` (no
+  index has the fields), `no @timestamp` (a match has no time) or `not checked`
+  (events without a time were not looked for).
 - `plan.no_data_before`: set if the data starts more than a day after `from`. The
   hunt says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.

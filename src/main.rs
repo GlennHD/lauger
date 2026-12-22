@@ -15,6 +15,7 @@ mod plan;
 mod queue;
 mod search;
 mod sso;
+mod templates;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};

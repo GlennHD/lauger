@@ -599,6 +599,9 @@ fn result_record<W>(ioc: &Ioc, found: &Found, results: &Results<W>, finished: bo
         "events": found.count, "events_minimum": verdict == Verdict::Match && !covered,
         "events_saved": found.saved
     });
+    if finished && !covered {
+        record["reasons"] = json!(reasons(ioc, results));
+    }
     if verdict == Verdict::Match {
         record["first_match"] = json!(iso(found.first));
         record["last_match"] = json!(iso(found.last));
@@ -1677,6 +1680,21 @@ fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
     results.searched.contains(&ioc.group)
         && !results.gaps.iter().any(|gap| gap.groups.contains(&ioc.group))
         && results.undated.as_ref().is_some_and(|undated| !undated.contains_key(&undated_key(ioc)))
+}
+
+/// Why not everything was searched for this IOC. The opposite of `covered`.
+fn reasons<W>(ioc: &Ioc, results: &Results<W>) -> BTreeSet<&'static str> {
+    let gaps = results.gaps.iter().filter(|gap| gap.groups.contains(&ioc.group));
+    let mut reasons: BTreeSet<_> = gaps.map(|gap| gap.why.name()).collect();
+    if reasons.is_empty() && !results.searched.contains(&ioc.group) {
+        reasons.insert("unmapped");
+    }
+    match &results.undated {
+        None => drop(reasons.insert("not checked")),
+        Some(undated) if undated.contains_key(&undated_key(ioc)) => drop(reasons.insert("no @timestamp")),
+        Some(_) => {}
+    }
+    reasons
 }
 
 /// Until the hunt is finished, there is always more to search.

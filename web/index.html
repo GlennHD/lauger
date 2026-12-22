@@ -60,8 +60,19 @@
     </section>
     <section class="field">
         <div class="label"><label for="find">Data streams and indices</label><span id="target-count"></span></div>
+        <div class="template-row">
+          <select id="template" aria-label="Template"></select>
+          <button id="save-template" type="button">Save as template</button>
+          <button id="edit-template" type="button" hidden>Edit template</button>
+        </div>
         <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
         <div id="picked" class="chips"></div>
+        <p id="not-listed" class="hint warn" hidden></p>
+        <div class="select-row">
+          <button id="select-all" type="button"></button>
+          <button id="select-none" type="button">Clear</button>
+          <span class="hint">System indices are left out. To add one, type its name.</span>
+        </div>
         <div id="targets" class="targets"></div>
     </section>
     <div>

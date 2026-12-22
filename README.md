@@ -118,6 +118,10 @@ the fields to search and a comment. Change any of it, and add filters such as
 and select **Check coverage** to see what would be searched. If the range
 includes frozen data, choose whether to search it. Then select **Start hunt**.
 
+**Select all** picks everything you can search, or only what is shown while the list
+is filtered. **Save as template** keeps the selection under a name for later hunts.
+Patterns in a template are matched again for each hunt, so they include new data.
+
 Hunts run on the server, so you can close the tab and come back. If the server
 stops, unfinished hunts can be carried on after it restarts. Results are saved in
 the `hunts` folder.
@@ -147,6 +151,8 @@ name that hunters type in the browser, and any chain certificates.
 - **Elasticsearch decides what each hunter can see.** lauger searches as the
   hunter and has no user list. Everyone needs the index privileges listed in
   [Set up](#set-up). The server needs `ELASTIC_URL`, but no `ELASTIC_API_KEY`.
+- **Everyone can use every template,** and sees the names in it. Only its owner can
+  change it. A template gives nobody access to more data.
 - **Everyone sees every hunt:** who ran it, its IOCs, filters, range, status and
   coverage. Matches and events also need read access to all the data streams and
   indices that the hunt covers, without document or field level security. A hunter

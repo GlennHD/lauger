@@ -15,6 +15,7 @@ use crate::journal::{Journal, Scope, iso};
 use crate::page;
 use crate::sso::Realm;
 use crate::plan::{self, Limits};
+use crate::templates::{Refusal, Template, Templates};
 use crate::{Elastic, parse_days, parse_target};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
@@ -90,6 +91,7 @@ struct Server {
     confirm: Vec<String>,
     dir: PathBuf,
     hunts: Mutex<BTreeMap<String, Entry>>,
+    templates: Templates,
 }
 
 /// An error reply
@@ -122,6 +124,12 @@ fn bad(error: impl std::fmt::Display) -> Failure {
 }
 
 type Reply<T> = Result<T, Failure>;
+
+/// Owners are "<realm>/<user name>".
+fn owner_name(owner: &str) -> Option<String> {
+    let (realm, name) = owner.split_once('/')?;
+    Some(if realm == "_es_api_key" { format!("API key {name}") } else { name.into() })
+}
 
 pub async fn serve(
     elastic: Elastic,
@@ -171,6 +179,9 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
+        .route("/api/templates", get(templates).post(add_template))
+        .route("/api/templates/{id}", post(change_template))
+        .route("/api/templates/{id}/delete", post(delete_template))
         .route("/api/fields", get(fields))
         .route("/api/iocs", post(check_iocs))
         .route("/api/hunts", get(list).post(create))
@@ -214,7 +225,8 @@ impl Server {
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
-        Ok(Self { limits, confirm, dir, hunts: Mutex::new(hunts) })
+        let templates = Templates::open(dir.join("templates.json"))?;
+        Ok(Self { limits, confirm, dir, hunts: Mutex::new(hunts), templates })
     }
 
     fn hunts(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -423,10 +435,8 @@ impl Entry {
         self.scope.owner == hunter.owner || hunter.can_read(&self.sources())
     }
 
-    /// Owners are "<realm>/<user name>".
     fn owner_name(&self) -> Option<String> {
-        let (realm, name) = self.scope.owner.as_deref()?.split_once('/')?;
-        Some(if realm == "_es_api_key" { format!("API key {name}") } else { name.into() })
+        owner_name(self.scope.owner.as_deref()?)
     }
 
     fn summary(&self, id: &str, hunter: &Hunter) -> Value {
@@ -488,6 +498,75 @@ async fn targets(Extension(hunter): Extension<Arc<Hunter>>) -> Reply<Json<Value>
         .await
         .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
     Ok(Json(group_targets(&reply)))
+}
+
+// Templates
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewTemplate {
+    name: String,
+    target: String,
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::BadName => bad("a template needs a name of up to 80 characters"),
+            Refusal::NameTaken => failure(StatusCode::CONFLICT, "there is already a template with this name"),
+            Refusal::NotFound => failure(StatusCode::NOT_FOUND, "no such template"),
+            Refusal::NotYours => failure(StatusCode::FORBIDDEN, "only its owner can change this template"),
+            Refusal::NotSaved(error) => {
+                failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the template: {error}"))
+            }
+        }
+    }
+}
+
+fn template_record(template: &Template, hunter: &Hunter) -> Value {
+    json!({
+        "id": template.id, "name": template.name, "target": template.target,
+        "owner": template.owner.as_deref().and_then(owner_name), "yours": template.owner == hunter.owner
+    })
+}
+
+async fn templates(Shared(server): Shared<Arc<Server>>, Extension(hunter): Extension<Arc<Hunter>>) -> Json<Value> {
+    let mut all = server.templates.all();
+    all.sort_by_key(|template| template.name.to_lowercase());
+    let all: Vec<Value> = all.iter().map(|template| template_record(template, &hunter)).collect();
+    Json(json!({ "templates": all }))
+}
+
+async fn add_template(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    body: Result<Json<NewTemplate>, JsonRejection>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    let Json(new) = body?;
+    let target = parse_target(&new.target).map_err(bad)?;
+    let template = server.templates.save(None, &new.name, target, &hunter.owner)?;
+    Ok((StatusCode::CREATED, Json(template_record(&template, &hunter))))
+}
+
+async fn change_template(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<u64>,
+    body: Result<Json<NewTemplate>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(new) = body?;
+    let target = parse_target(&new.target).map_err(bad)?;
+    let template = server.templates.save(Some(id), &new.name, target, &hunter.owner)?;
+    Ok(Json(template_record(&template, &hunter)))
+}
+
+async fn delete_template(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<u64>,
+) -> Reply<Json<Value>> {
+    server.templates.delete(id, &hunter.owner)?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -1425,6 +1504,36 @@ mod tests {
         async fn status(&self, path: &str) -> u16 {
             self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().status().as_u16()
         }
+    }
+
+    #[tokio::test]
+    async fn templates_are_shared_but_only_their_owner_changes_them() {
+        let test = Test::with_sign_in("templates", elastic_with_users(Arc::default()).await).await;
+        assert_eq!(test.status("templates").await, 401);
+        assert_eq!(test.post("templates", json!({})).await.0, 401);
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        let new = |name: &str, target: &str| json!({ "name": name, "target": target });
+
+        let (status, made) = bob.post("templates", new(" Web ", "logs-web-*,logs-dns")).await;
+        assert_eq!((status, &made["name"], &made["yours"]), (201, &json!("Web"), &json!(true)));
+        let seen = &eve.get("templates").await["templates"][0];
+        assert_eq!((&seen["owner"], &seen["yours"], &seen["target"]), (&json!("bob"), &json!(false), &json!("logs-web-*,logs-dns")));
+
+        for (name, target, status) in [("", "logs", 400), ("web", "logs", 409), ("bad", "a/_doc", 400), ("bad", "", 400)] {
+            assert_eq!(bob.post("templates", new(name, target)).await.0, status, "{name:?} {target:?}");
+        }
+        assert_eq!(eve.post("templates/1", new("Mine", "logs")).await.0, 403);
+        assert_eq!(eve.post("templates/1/delete", json!({})).await.0, 403);
+        assert_eq!(bob.post("templates/9", new("Other", "logs")).await.0, 404);
+        assert_eq!(bob.post("templates/1", new("web", "logs-*")).await.1["target"], "logs-*");
+
+        // They are still there after a restart
+        let path = test.dir.join("templates.json");
+        assert_eq!(Templates::open(path.clone()).unwrap().all()[0].target, "logs-*");
+        assert_eq!(bob.post("templates/1/delete", json!({})).await.0, 200);
+        assert_eq!(eve.get("templates").await, json!({ "templates": [] }));
+        std::fs::write(&path, "[{").unwrap();
+        assert!(Templates::open(path).is_err());
     }
 
     #[tokio::test]
