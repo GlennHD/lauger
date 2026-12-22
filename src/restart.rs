@@ -8,6 +8,7 @@
 use crate::api::{Choices, Reply, Server, State, broken};
 use crate::audit::Action;
 use crate::auth::Caller;
+use crate::history;
 use axum::extract::State as Shared;
 use axum::extract::rejection::JsonRejection;
 use axum::routing::get;
@@ -53,18 +54,24 @@ pub fn note(server: &Server, id: &str, running: Option<&Option<Choices>>) {
 /// The caller's searches that a restart cut off. This also reads them from their
 /// files, so that they are in memory afterwards.
 async fn interrupted(server: &Server, caller: &Caller) -> Reply<Unfinished> {
-    let mut list: Unfinished = server.store.setting(UNFINISHED).map_err(broken)?;
-    for id in list.keys() {
-        // One whose file is gone is left out below
-        let _ = server.open_search(id).await;
+    let list: Unfinished = server.store.setting(UNFINISHED).map_err(broken)?;
+    let mut own = Unfinished::new();
+    for (id, choices) in list {
+        // After a crash everyone asks this, and files can be large. So read only theirs.
+        let search = server.store.read(|db| history::brief(db, &id)).map_err(broken)?;
+        if search.is_some_and(|search| caller.trusts(&search.owner)) {
+            // One whose file is gone is left out below
+            let _ = server.open_search(&id).await;
+            own.insert(id, choices);
+        }
     }
     let searches = server.searches();
-    list.retain(|id, _| {
+    own.retain(|id, _| {
         searches.get(id).is_some_and(|entry| {
             caller.trusts(&entry.scope.owner) && matches!(entry.state, State::Stopped | State::Ready)
         })
     });
-    Ok(list)
+    Ok(own)
 }
 
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {

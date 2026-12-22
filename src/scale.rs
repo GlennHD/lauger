@@ -867,3 +867,99 @@ async fn big_cluster_server() {
     println!("{}", elastic.url);
     std::future::pending::<()>().await;
 }
+
+/// Not a test: the cluster for `lab/load.py`, which runs a real server against it. It
+/// counts requests, breaks when told, and checks results files against what it knows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn load_server() {
+    let number = |name: &str, usual: usize| std::env::var(name).map_or(usual, |text| text.parse().unwrap());
+    let end = Utc::now().timestamp_millis();
+    let mut indices = sim::big_cluster(number("LAUGER_STREAMS", 200), 90, end);
+    let mut random = Random(7);
+    for (n, index) in indices.iter_mut().enumerate() {
+        match n / 90 % 4 {
+            1 => index.fields = vec!["dst_ip:keyword", "url.domain", "file.hash.sha256"],
+            2 => index.fields = vec!["peer.ip:ip", "file.hash.sha256"],
+            _ => {}
+        }
+        // One IOC in each index, of a random analyst. load.py makes the same lists.
+        for _ in 0..number("LAUGER_HITS", 1) {
+            let (user, ioc) = (random.below(50), random.below(100));
+            let ioc = match ioc {
+                0..40 => format!("198.18.{user}.{ioc}"),
+                40..80 => format!("*.bad{ioc}.user{user}.example"),
+                _ => format!("{:064x}", user * 1_000 + ioc),
+            };
+            let time = index.first + random.below(DAY as usize) as i64;
+            index.hits.push(Hit { time, ioc, shard: 0, field: None });
+        }
+    }
+    let world = World {
+        indices: indices.clone(),
+        frozen_delay: Duration::from_millis(number("LAUGER_FROZEN_MS", 0) as u64),
+        event_size: 2_000,
+        ..Default::default()
+    };
+    let (sim, elastic) = sim::start(world).await;
+    let control = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let (sim, indices) = (sim.clone(), indices.clone());
+        async move { control(&sim, &indices, uri.path(), &body).to_string() }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("{} http://{}", elastic.url, listener.local_addr().unwrap());
+    axum::serve(listener, control).await.unwrap();
+}
+
+fn control(sim: &sim::Sim, original: &[Index], path: &str, body: &str) -> Value {
+    let mut world = sim.lock().unwrap();
+    let mut random = Random(world.total_requests() as u64);
+    match path {
+        "/stats" => {}
+        "/down" => world.down = true,
+        "/up" => world.down = false,
+        // Some of everything that can go wrong, and ILM moving data
+        "/trouble" => {
+            world.busy_every = 53;
+            for index in &mut world.indices {
+                match random.below(600) {
+                    0 => index.trouble.push(Trouble::Slow(HOUR * 5)),
+                    1 => index.trouble.push(Trouble::Stuck(index.first, index.first + HOUR)),
+                    2 => index.trouble.push(Trouble::BadShard(0, 12)),
+                    3 => index.trouble.push(Trouble::Red),
+                    4 => index.trouble.push(Trouble::Closed),
+                    _ => {}
+                }
+            }
+            let now = world.total_requests();
+            for _ in 0..150 {
+                let index = &world.indices[random.below(original.len())];
+                let next = match index.tier {
+                    "hot" => "warm",
+                    "warm" => "cold",
+                    _ => "frozen",
+                };
+                let step = (now + random.below(100_000), index.original.clone(), Move::Tier(next));
+                world.moves.push(step);
+            }
+        }
+        "/recover" => {
+            world.busy_every = 0;
+            world.indices.iter_mut().for_each(|index| index.trouble.clear());
+        }
+        // The lines of a results file that say what was asked for and found, and by whom
+        "/check" => {
+            let [scope, report, users] = serde_json::from_str::<[Value; 3]>(body).unwrap();
+            let scope = Scope::read(&scope).unwrap();
+            let users = users.as_array().unwrap().iter();
+            let places = users.map(|user| world.users.iter().position(|known| user == known).unwrap());
+            world.only = places.fold(0, |all, place| all | 1 << place);
+            let (start, end) = (scope.start.timestamp_millis(), scope.end.timestamp_millis());
+            // Hits as they are now, because some arrived since the server began
+            return json!(world.false_claims(&report, &world.indices, &scope.iocs, start, end));
+        }
+        "/end" => std::process::exit(0),
+        _ => panic!("unknown: {path}"),
+    }
+    json!({ "requests": world.requests, "total": world.total_requests(), "timeouts": world.timeouts, "users": world.users })
+}

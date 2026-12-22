@@ -57,8 +57,9 @@ const GAPS_SHOWN: usize = 20;
 const GAPS_REPORTED: usize = 200;
 /// Sharing a report may take one part in this many of the time
 const PUBLISH_SHARE: u32 = 20;
-/// A report made this quickly is always shared
-const QUICK: Duration = Duration::from_millis(3);
+/// The least time between two reports. The page asks every 1.5 seconds. With 40 searches
+/// running, a report for each reply from Elasticsearch took all of the server's time.
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How often to look for results that were not shared yet
 const LATE: Duration = Duration::from_millis(250);
 
@@ -1058,7 +1059,7 @@ impl<'a, W: Write> Search<'a, W> {
             return;
         };
         let mut published = self.published.lock().expect("a report panicked");
-        if !must && published.is_some_and(|(when, took)| took > QUICK && when.elapsed() < took * PUBLISH_SHARE) {
+        if !must && published.is_some_and(|(when, took)| when.elapsed() < PUBLISH_EVERY.max(took * PUBLISH_SHARE)) {
             self.unshared.store(true, Ordering::Relaxed);
             return;
         }
@@ -1330,7 +1331,10 @@ impl<'a, W: Write> Search<'a, W> {
     fn finish_index(&self, index: &str) {
         let mut results = self.results.lock().expect("a search panicked");
         results.done.insert(original_name(index).to_string());
-        eprintln!("[{}/{}] {index}", results.done.len(), self.total);
+        if self.progress.is_none() {
+            // On a server, millions of these would fill its log
+            eprintln!("[{}/{}] {index}", results.done.len(), self.total);
+        }
         self.publish(&results, false);
     }
 
@@ -1729,7 +1733,7 @@ impl<'a, W: Write> Search<'a, W> {
             results.late_events.push_str(&events);
             return Ok(());
         }
-        let summary_is_empty = summary.is_empty();
+        let found_some = !summary.is_empty();
         let groups = groups_of(piece.batch.iter().map(|(i, _)| &self.iocs[*i]));
         let record = json!({
             "type": "searched", "index": original_name(&piece.index), "batch": piece.batch_number,
@@ -1738,8 +1742,8 @@ impl<'a, W: Write> Search<'a, W> {
         });
         events.push_str(&format!("{record}\n"));
         results.out.write_all(events.as_bytes()).context("could not save results")?;
-        if !summary_is_empty {
-            self.publish(&results, true);
+        if found_some {
+            self.publish(&results, false);
         }
         Ok(())
     }
@@ -2957,8 +2961,8 @@ mod tests {
         let mut search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
         let progress = Progress::default();
         search.progress = Some(progress.clone());
-        // The last report was slow to make and only just shared
-        *search.published.lock().unwrap() = Some((Instant::now(), Duration::from_millis(10)));
+        // The last report was quick to make, but only just shared
+        *search.published.lock().unwrap() = Some((Instant::now(), Duration::ZERO));
         search.publish(&search.results.lock().unwrap(), false);
         assert!(progress.lock().unwrap().is_null());
 
