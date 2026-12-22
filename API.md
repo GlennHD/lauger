@@ -77,9 +77,13 @@ matches or events that they have no access to.
   `GET /api/searches`, with `progress` and `load` (`running` and `waiting` requests, and
   the `seconds` its finished ones took).
 - `POST /api/admin/limits` replaces all limits: `{"searches_each": 3, "requests_each": null,
-  "searches": null, "requests": 6, "frozen_requests": 2, "paused": null}`. `_each` ones
+  "searches": null, "requests": 6, "frozen_requests": 2, "frozen_hours": {"from": 20, "to": 6},
+  "paused": null}`. `_each` ones
   are for each analyst. Null or left out means no other limit. A text in `paused` keeps
   new searches waiting, and is shown as the reason.
+  Outside the `frozen_hours` (UTC) no request for frozen data begins. A search with nothing
+  else left has that hour in `rests_until`, and `GET /api/searches/{id}` has the
+  `frozen_hours`.
 - `POST /api/admin/searches/{id}/stop` takes `{"reason": "..."}`. Replies 202.
 - `POST /api/admin/searches/{id}/priority` takes `{"low": true, "reason": "..."}`, or
   `{"low": false}`.

@@ -36,7 +36,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use futures::{FutureExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -215,6 +215,13 @@ pub async fn serve(
         Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
     server.min_free = watching.min_free;
     let server = Arc::new(server);
+    let clock = server.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            clock.check_hours();
+        }
+    });
     if let Some(address) = watching.monitor {
         let listener = tokio::net::TcpListener::bind(address)
             .await
@@ -379,7 +386,7 @@ impl Server {
 
     fn use_limits(&self, limits: admin::Limits) {
         if let Some(queue) = &self.queue {
-            queue.set_slots(admin::slots(&limits, &self.limits));
+            queue.set_slots(admin::slots(&limits, &self.limits, Utc::now().hour()));
             *self.team_limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
         }
     }
@@ -390,6 +397,14 @@ impl Server {
         self.use_limits(setting.limits.clone());
         self.begin_waiting(&mut searches);
         Ok(())
+    }
+
+    /// Follow the hours for frozen data. Called every minute.
+    fn check_hours(&self) {
+        let mut searches = self.searches(); // one change at a time
+        let limits = self.team_limits.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        self.use_limits(limits);
+        self.begin_waiting(&mut searches);
     }
 
     pub fn begin_waiting(&self, searches: &mut BTreeMap<String, Entry>) {
@@ -744,6 +759,11 @@ impl Entry {
         }
     }
 
+    /// If it can do nothing until frozen data may be searched again, the hour of that
+    pub fn rests_until(&self) -> Option<u32> {
+        self.watch.as_ref()?.rests_until()
+    }
+
     pub fn progress(&self) -> Value {
         self.report.lock().unwrap_or_else(PoisonError::into_inner)["progress"].clone()
     }
@@ -791,7 +811,7 @@ impl Entry {
             // Can hold names of data
             "message": self.message.as_ref().filter(|_| can_read),
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
-            "low_priority": self.low_priority,
+            "low_priority": self.low_priority, "rests_until": self.rests_until(),
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
             "search_message": self.scope.search_message, "filters": self.scope.filters, "fields": self.scope.rules,
@@ -1335,7 +1355,9 @@ async fn show(
     server.learn(Some(&id), &caller).await;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
-    let record = entry.record(&id, &caller);
+    let mut record = entry.record(&id, &caller);
+    let limits = server.team_limits.lock().unwrap_or_else(PoisonError::into_inner);
+    record["frozen_hours"] = json!(limits.frozen_hours);
     if !record["report"]["results"].is_null() {
         server.record(&caller, Action::OpenResults, entry.audit_details(&id))?;
     }
@@ -2536,9 +2558,13 @@ mod tests {
         let busy = Arc::new(AtomicBool::new(true));
         let test = Test::with_sign_in("limits", elastic_with(Arc::default(), busy.clone()).await).await;
         let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
-        for bad in
-            [json!({ "requests": 5 }), json!({ "searches": 0 }), json!({ "paused": "" }), json!({ "sarches": 1 })]
-        {
+        for bad in [
+            json!({ "requests": 5 }),
+            json!({ "searches": 0 }),
+            json!({ "frozen_hours": { "from": 6, "to": 6 } }),
+            json!({ "paused": "" }),
+            json!({ "sarches": 1 }),
+        ] {
             assert_eq!(eve.post("admin/limits", bad.clone()).await.0, 400, "{bad}");
         }
         assert_eq!(eve.post("admin/limits", json!({ "searches_each": 1, "searches": 2 })).await.0, 200);
@@ -2600,6 +2626,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         bob.post(&format!("{second}/stop"), json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn frozen_data_waits_for_its_hours() {
+        let test = Test::with_sign_in("hours", elastic_with_users(Arc::default()).await).await;
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        let from = (Utc::now().hour() + 2) % 24;
+        let hours = json!({ "from": from, "to": (from + 1) % 24 });
+        let limits = json!({ "frozen_hours": hours, "searches_each": 1 });
+        assert_eq!(eve.post("admin/limits", limits).await.0, 200);
+
+        // Everything but frozen data is searched
+        let first = bob.begin().await;
+        while bob.get(&first).await["rests_until"] != from {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let rests = bob.get(&first).await;
+        assert_eq!((&rests["state"], &rests["matches"]), (&json!("searching"), &json!(1)));
+        assert_eq!((&rests["report"]["progress"]["done"], &rests["frozen_hours"]), (&json!(1), &hours));
+        assert_eq!(rests["report"]["results"][1]["result"], "partial", "never no match");
+        // It does not keep others from running, and can be stopped
+        let second = bob.begin().await;
+        while bob.get(&second).await["rests_until"] != from {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bob.post(&format!("{second}/stop"), json!({})).await.0, 202);
+        bob.wait(&second, "stopped").await;
+
+        assert_eq!(eve.post("admin/limits", json!({})).await.0, 200);
+        let done = bob.wait(&first, "complete").await;
+        assert_eq!((&done["rests_until"], &done["frozen_hours"]), (&Value::Null, &Value::Null));
     }
 
     #[tokio::test]
