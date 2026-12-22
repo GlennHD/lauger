@@ -14,6 +14,7 @@ use axum::http::{StatusCode, Uri};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 pub const HOUR: i64 = 3_600_000;
@@ -102,6 +103,8 @@ pub struct World {
     pub moves: Vec<(usize, String, Move)>,
     /// Every so many requests, reply that the cluster is busy
     pub busy_every: usize,
+    /// How often in a row each request has been told that
+    pub refused: HashMap<u64, u32>,
     /// Real time taken by searches of frozen data
     pub frozen_delay: Duration,
     /// Bytes of filler in each event
@@ -196,7 +199,16 @@ impl World {
             }
         }
         if self.busy_every > 0 && clock.is_multiple_of(self.busy_every) {
-            return error(429, "es_rejected_execution_exception", "busy".into());
+            // The count is shared by requests that arrive in any order, so retries of
+            // one can keep landing on it. Let it through before lauger gives up.
+            let mut request = DefaultHasher::new();
+            (path, query, body).hash(&mut request);
+            let refused = self.refused.entry(request.finish()).or_default();
+            if *refused < 3 {
+                *refused += 1;
+                return error(429, "es_rejected_execution_exception", "busy".into());
+            }
+            *refused = 0;
         }
         if api == "_msearch" {
             return self.msearch(body);

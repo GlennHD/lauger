@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const END: i64 = 200 * DAY;
 
@@ -328,7 +328,9 @@ async fn chaos(seed: u64) {
 /// with slow frozen data.
 #[tokio::test(flavor = "multi_thread")]
 async fn quick_searches_do_not_wait_for_frozen_ones() {
-    let frozen_delay = Duration::from_millis(100);
+    // Frozen data never answers here, so a quick search that waits for any of it
+    // never ends. That makes this a matter of order, not of how fast the computer is.
+    let frozen_delay = Duration::from_secs(24 * 60 * 60);
     let mut indices = sim::big_cluster(4, 90, END);
     indices[90].hits.push(Hit { time: END - HOUR, ioc: ip(3), shard: 0 });
     let (_sim, elastic) = sim::start(World { indices, frozen_delay, ..Default::default() }).await;
@@ -341,16 +343,21 @@ async fn quick_searches_do_not_wait_for_frozen_ones() {
             case.search(&elastic, &[]).await
         }));
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let start = Instant::now();
+    // Start the quick one only when the others are all held up: 4 of them in the
+    // frozen slots, and the rest waiting for one.
+    let held_up = async {
+        while elastic.queue.members_waiting() < 35 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let hang = Duration::from_secs(300); // only so that a failure ends
+    tokio::time::timeout(hang, held_up).await.expect("the frozen searches never queued up");
     let case = Case::new("quick", hundred(), 7);
-    let report = case.search(&elastic.share(), &[]).await.unwrap();
-    println!("quick search took {:?}", start.elapsed());
+    let quick = elastic.share();
+    let report = tokio::time::timeout(hang, case.search(&quick, &[])).await;
+    let report = report.expect("the quick search waited for frozen data").unwrap();
     assert_eq!(result(&report, &ip(3))["result"], "match");
-    assert!(others.iter().all(|other| !other.is_finished()), "the others were not slow enough for this test");
     others.iter().for_each(|other| other.abort());
-    // Its 34 requests would take 17 seconds or more if they took turns with frozen searches
-    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
 }
 
 /// Events of a noisy IOC are saved without holding them all in memory.
