@@ -1,0 +1,552 @@
+#!/usr/bin/python3 -I
+"""Keeps lauger on this server up to date. See "Automatic updates" in gcp.md.
+
+Every few minutes this asks GitHub for the newest build. GitHub only makes one from the
+main branch, after all checks passed. When nobody uses lauger, it makes a backup and
+installs the build. If that does not start, the version before comes back.
+
+It only ever replaces the program /usr/local/bin/lauger, which runs as the user "lauger".
+Nothing that it downloads runs as root, and it never changes itself or the service.
+"""
+
+import argparse
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3  # noqa: F401 (so that a server without it fails here, and not halfway)
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROGRAM = Path("/usr/local/bin/lauger")
+DATA = Path("/var/lib/lauger/searches")
+BACKUPS = Path("/var/backups/lauger")
+WORK = Path("/var/lib/lauger-update")
+STATE = WORK / "state.json"
+NEW = WORK / "new"
+PREVIOUS = WORK / "previous"
+CONFIG = Path("/etc/lauger-update/config.json")
+TOKEN = Path("/etc/lauger-update/token")
+LOCK = Path("/run/lauger-update.lock")
+
+BY_HAND = "the version installed by hand"
+QUIET = 10 * 60  # nobody may have used lauger for this long, in seconds
+START_TIME = 15 * 60  # the first start of a new version can read every saved search again
+STEADY = 30  # and then it must keep running for this long
+MOST_RESTARTS = 3
+KEEP_DAYS = 30
+SPARE = 2 << 30  # bytes that stay free on the disk
+NEW_TOKEN = (
+    "https://github.com/settings/personal-access-tokens/new"
+    "?name=lauger-updates&contents=read&expires_in=366&target_name={owner}"
+)
+
+
+class Problem(Exception):
+    """Something to tell whoever runs this server"""
+
+
+# ---- What is saved between runs ----
+
+
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save(state, **changes):
+    """Write the state so that a power cut leaves either the old or the new one."""
+    state.update(changes)
+    draft = STATE.with_suffix(".tmp")
+    with open(draft, "w") as file:
+        json.dump(state, file, indent=1)
+        file.flush()
+        os.fsync(file.fileno())
+    draft.chmod(0o644)  # holds no secrets, so that "status" works for everyone
+    draft.rename(STATE)
+    sync(WORK)
+
+
+def sync(folder):
+    place = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(place)
+    finally:
+        os.close(place)
+
+
+def say(state, news):
+    if state.get("news") != news:
+        print(news, flush=True)
+    save(state, news=news)
+
+
+# ---- GitHub ----
+
+
+def ask_github(path, token, accept="application/vnd.github+json", body=None):
+    config = json.loads(CONFIG.read_text())
+    api = config.get("api", "https://api.github.com")
+    request = urllib.request.Request(f"{api}{path}", data=body)
+    request.add_header("Accept", accept)
+    request.add_header("User-Agent", "lauger-update")
+    if body:
+        request.add_header("Content-Type", "application/json")
+    # Not sent along to the storage that a download is redirected to
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    return urllib.request.urlopen(request, timeout=60)
+
+
+def repository():
+    return json.loads(CONFIG.read_text())["repository"]
+
+
+def newest(state):
+    """The newest build, as (name, asset), or None if there is none yet"""
+    try:
+        token = TOKEN.read_text().strip()
+    except FileNotFoundError:
+        raise Problem("there is no GitHub token: run sudo lauger-update token") from None
+    try:
+        with ask_github(f"/repos/{repository()}/releases/latest", token) as reply:
+            release = json.load(reply)
+            state["token_ends"] = reply.headers.get("github-authentication-token-expiration")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        if error.code == 401:
+            raise Problem("GitHub no longer accepts the token: make a new one, and run sudo lauger-update token") from None
+        raise Problem(f"GitHub answered with an error ({error.code})") from None
+    except OSError as error:
+        raise Problem(f"could not reach GitHub: {error}") from None
+    name = release["tag_name"]
+    asset = next((asset for asset in release["assets"] if asset["name"] == "lauger"), None)
+    if not number(name) or not asset or not re.fullmatch("sha256:[0-9a-f]{64}", asset.get("digest") or ""):
+        raise Problem(f"the release {name} is not a build of lauger")
+    return name, asset
+
+
+def number(name):
+    found = re.fullmatch(r"build-([0-9]{1,9})", name)
+    return int(found[1]) if found else 0
+
+
+def digest(path):
+    with open(path, "rb") as file:
+        return "sha256:" + hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def download(name, asset):
+    """Fetch a build, unless it is here already, and make sure that it is the right one."""
+    if not (NEW.exists() and digest(NEW) == asset["digest"]):
+        draft = NEW.with_suffix(".tmp")
+        path = f"/repos/{repository()}/releases/assets/{int(asset['id'])}"
+        try:
+            with ask_github(path, TOKEN.read_text().strip(), "application/octet-stream") as reply:
+                with open(draft, "wb") as file:
+                    shutil.copyfileobj(reply, file)
+        except OSError as error:
+            raise Problem(f"could not download {name}: {error}") from None
+        if digest(draft) != asset["digest"]:
+            draft.unlink()
+            raise Problem(f"the download of {name} is damaged")
+        draft.chmod(0o755)
+        draft.rename(NEW)
+    if version_of(NEW) != name:
+        raise Problem(f"{name} does not run on this server")
+
+
+# ---- lauger ----
+
+
+def run(*command, check=True):
+    done = subprocess.run(command, cwd="/", capture_output=True, text=True)
+    if check and done.returncode:
+        raise Problem(f"{' '.join(map(str, command))} failed: {(done.stderr or done.stdout).strip()[-500:]}")
+    return done.stdout.strip()
+
+
+def as_lauger(*command, check=True):
+    """lauger could write anything into its own folder, so root must not work there."""
+    return run("runuser", "-u", "lauger", "--", *command, check=check)
+
+
+def version_of(program):
+    words = as_lauger(program, "--version", check=False).split()
+    return words[1] if len(words) == 2 and words[0] == "lauger" else BY_HAND
+
+
+def local(address):
+    # Never through a proxy
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(address, timeout=10) as reply:
+        return reply.read().decode()
+
+
+def counters():
+    """What lauger says about itself, or None if it does not answer"""
+    try:
+        text = local("http://127.0.0.1:9100/metrics")
+        local("http://127.0.0.1:9100/ready")
+    except (OSError, ValueError):
+        return None
+    lines = (line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
+    return {name: float(value) for name, value in lines}
+
+
+def page_answers():
+    try:
+        local("http://127.0.0.1:8080/health")
+    except urllib.error.HTTPError as error:
+        return error.code < 500  # it only takes requests for its public name
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def unit(name):
+    return run("systemctl", "show", "lauger", "--property", name, "--value")
+
+
+def why_wait():
+    """Why this is not a good moment for a restart, or None if it is"""
+    for _ in range(4):
+        if now := counters():
+            break
+        time.sleep(10)
+    else:
+        return None  # it does not work anyway, and a newer build may
+    searches = int(sum(value for name, value in now.items() if name.startswith("lauger_active_searches")))
+    if searches:
+        return f"{searches} search{'es are' if searches > 1 else ' is'} running"
+    if now.get("lauger_unused_seconds", QUIET) < QUIET:
+        return f"someone used lauger in the last {QUIET // 60} minutes"
+    return None
+
+
+def starts(name):
+    """Start lauger and watch it. Returns what is wrong, or None."""
+    run("systemctl", "reset-failed", "lauger", check=False)
+    run("systemctl", "start", "lauger", check=False)
+    restarts = int(unit("NRestarts") or 0)
+    until = time.monotonic() + START_TIME
+    good_since = None
+    while time.monotonic() < until:
+        if unit("ActiveState") == "failed" or int(unit("NRestarts") or 0) >= restarts + MOST_RESTARTS:
+            return "it stopped by itself"
+        now = counters()
+        # The one installed by hand may not say which it is
+        right = now and (name == BY_HAND or f'lauger_build_info{{version="{name}"}}' in now)
+        if not (right and page_answers()):
+            good_since = None
+        elif good_since is None:
+            good_since = time.monotonic()
+        elif time.monotonic() - good_since >= STEADY:
+            return None
+        time.sleep(2)
+    return "it was not ready in time"
+
+
+# ---- The database ----
+
+COPY = 'cd "$1" && mkdir -m 700 "$2" && for f in lauger.db lauger.db-wal; do [ ! -e $f ] || cp -p $f "$2/"; done && sync -f "$2"'
+PUT_BACK = (
+    'cd "$1" && cp -p "$2/lauger.db" lauger.db.tmp && rm -f lauger.db-wal lauger.db-shm'
+    ' && mv lauger.db.tmp lauger.db && { [ ! -e "$2/lauger.db-wal" ] || cp -p "$2/lauger.db-wal" .; } && sync -f .'
+)
+COUNT = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+print(db.execute("SELECT count(*) FROM step").fetchone()[0])
+"""
+
+
+def steps(folder):
+    """How many changes a database has had. Each version of lauger only knows its own."""
+    return int(as_lauger("/usr/bin/python3", "-Ic", COUNT, folder / "lauger.db"))
+
+
+# ---- Installing and going back ----
+
+
+def put(program, place):
+    draft = place.with_name(f".{place.name}.tmp")
+    shutil.copyfile(program, draft)
+    draft.chmod(0o755)
+    with open(draft, "rb") as file:
+        os.fsync(file.fileno())
+    draft.rename(place)
+    sync(place.parent)
+
+
+def back_up(name):
+    run("install", "-d", "-o", "lauger", "-g", "lauger", "-m", "700", BACKUPS)
+    size = int(as_lauger("du", "-sb", DATA).split()[0])
+    free = shutil.disk_usage(BACKUPS).free
+    if free < size + SPARE:
+        raise Problem(f"the disk has no room for a backup before {name}: free {(size + SPARE - free) >> 20} MB")
+    folder = BACKUPS / f"update-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    as_lauger("mkdir", "-m", "700", folder)
+    try:
+        as_lauger(PROGRAM, "backup", folder / "all", "--dir", DATA)
+    except Problem:
+        as_lauger("rm", "-rf", folder)
+        raise
+    return folder
+
+
+def install(state, name, hurry):
+    if not hurry and (reason := why_wait()):
+        return say(state, f"{name} waits, because {reason}")
+    say(state, f"making a backup before {name}")
+    folder = back_up(name)
+    if not hurry and (reason := why_wait()):
+        as_lauger("rm", "-rf", folder)
+        return say(state, f"{name} waits, because {reason}")
+    old = version_of(PROGRAM)
+    put(PROGRAM, PREVIOUS)
+    # From here on, the next run finishes this if the server is switched off
+    save(state, previous=None, changing={"from": old, "to": name, "backup": str(folder)})
+    say(state, f"installing {name}")
+    run("systemctl", "stop", "lauger")
+    as_lauger("sh", "-c", COPY, "sh", DATA, folder / "db")
+    put(NEW, PROGRAM)
+    finish(state)
+
+
+def finish(state):
+    """Start what was installed, and go back if it does not work."""
+    change = state["changing"]
+    if version_of(PROGRAM) != change["to"]:
+        # Cut off before it was installed
+        run("systemctl", "start", "lauger")
+        save(state, changing=None)
+        return
+    wrong = starts(change["to"])
+    if not wrong:
+        save(state, changing=None, failed=None, previous={"name": change["from"], "backup": change["backup"]})
+        NEW.unlink(missing_ok=True)
+        say(state, f"{change['to']} is installed")
+        return
+    save(state, failed={"name": change["to"], "why": wrong})
+    go_back(change["from"], Path(change["backup"]))
+    save(state, changing=None)
+    still_wrong = starts(change["from"])
+    if still_wrong:
+        say(state, f"{change['to']} did not work, and neither does {change['from']} now: {still_wrong}. See journalctl -u lauger")
+        raise SystemExit(1)
+    say(state, f"{change['to']} did not work: {wrong}. {change['from']} is back. See journalctl -u lauger")
+
+
+def go_back(name, backup):
+    """Put the program back, and the database if the newer version changed its format."""
+    run("systemctl", "stop", "lauger")
+    before, after = backup / "db", backup / "replaced-db"
+    # A second try after a power cut must not overwrite this copy
+    if not run("runuser", "-u", "lauger", "--", "sh", "-c", '[ ! -e "$1/lauger.db" ] || echo yes', "sh", after):
+        as_lauger("rm", "-rf", after)
+        as_lauger("sh", "-c", COPY, "sh", DATA, after)
+    if steps(before) != steps(after):
+        as_lauger("sh", "-c", PUT_BACK, "sh", DATA, before)
+        print(f"The database from before the update is back. The replaced one is in {after}", flush=True)
+    put(PREVIOUS, PROGRAM)
+
+
+def tidy(state):
+    """Backups hold events from the logs, so they must not stay forever."""
+    if not BACKUPS.is_dir():
+        return
+    folders = sorted(folder for folder in BACKUPS.iterdir() if re.fullmatch(r"update-\d{8}T\d{6}Z", folder.name))
+    previous = (state.get("previous") or {}).get("backup")
+    for folder in folders:
+        made = datetime.strptime(folder.name, "update-%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        old = (datetime.now(timezone.utc) - made).days >= KEEP_DAYS
+        if old or (folder != folders[-1] and str(folder) != previous):
+            as_lauger("rm", "-rf", folder)
+            if str(folder) == previous:
+                save(state, previous=None)
+                PREVIOUS.unlink(missing_ok=True)
+
+
+# ---- Commands ----
+
+
+def check(state, hurry=False):
+    if state.get("changing"):
+        finish(state)
+    tidy(state)
+    if state.get("paused") and not hurry:
+        return
+    if unit("ActiveState") == "inactive" and not hurry:
+        return say(state, "lauger was stopped by hand, so it is left alone")
+    found = newest(state)
+    save(state, checked=time.time())
+    if not found:
+        return say(state, "GitHub has no build yet")
+    name, asset = found
+    installed = version_of(PROGRAM)
+    failed = state.get("failed") or {}
+    if number(name) <= number(installed):
+        return say(state, f"{installed} is the newest")
+    if failed.get("name") == name and not hurry:
+        return say(state, f"{installed} stays until there is a build after {name}, because {failed['why']}")
+    download(name, asset)
+    install(state, name, hurry)
+
+
+def back(state):
+    previous = state.get("previous")
+    if not previous or not PREVIOUS.exists():
+        raise Problem("there is no version to go back to")
+    backup = Path(previous["backup"])
+    installed = version_of(PROGRAM)
+    print(f"This goes back from {installed} to {previous['name']}, and pauses updates.")
+    print("Searches are kept. Running ones stop, and can be carried on with. People have to sign in again.")
+    if steps(backup / "db") != steps(DATA):
+        print("The database's format has changed since, so it goes back as well. What people")
+        print("wrote or set after the update is set aside: notes, templates and settings.")
+    if input("Go back? [y/N] ").strip().lower() != "y":
+        return
+    save(state, paused=True)
+    go_back(previous["name"], backup)
+    save(state, previous=None, failed={"name": installed, "why": "you went back from it"})
+    if wrong := starts(previous["name"]):
+        raise Problem(f"{previous['name']} does not work: {wrong}. See journalctl -u lauger")
+    say(state, f"{previous['name']} is back, and updates are paused")
+
+
+def read_token():
+    owner = repository().split("/")[0]
+    print("Paste the GitHub token for updates. It does not appear while you paste. Press Enter to stop.")
+    print(f"To make one: {NEW_TOKEN.format(owner=owner)}")
+    token = getpass.getpass("Token: ").strip()
+    if not token:
+        raise Problem("no token was entered, so there are no automatic updates")
+    check_token(token)
+    draft = TOKEN.with_suffix(".tmp")
+    with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+        file.write(token)
+    draft.rename(TOKEN)
+    print("The token works, and only root on this server can read it.")
+
+
+def allowed(path, token, body=None):
+    """The status of a request"""
+    try:
+        with ask_github(path, token, body=body) as reply:
+            return reply.status, reply.read()
+    except urllib.error.HTTPError as error:
+        return error.code, b""
+    except OSError as error:
+        raise Problem(f"could not reach GitHub: {error}") from None
+
+
+def check_token(token):
+    """It must read this repository, and be able to do nothing else."""
+    if not re.fullmatch("github_pat_[A-Za-z0-9_]+", token):
+        raise Problem("that is not a fine-grained token, which starts with github_pat_. Other kinds can do too much")
+    ours = repository()
+    status, _ = allowed(f"/repos/{ours}/releases", token)
+    if status == 401:
+        raise Problem("GitHub does not know this token")
+    if status != 200:
+        raise Problem(f"this token can't read {ours}: select that repository, and Contents: Read-only")
+    # Without a name for the new branch this does nothing. Only a token that may write gets
+    # as far as being told so.
+    status, _ = allowed(f"/repos/{ours}/git/refs", token, body=b"{}")
+    if status not in (403, 404):
+        raise Problem("this token can change the repository: set Contents to Read-only")
+    status, others = allowed("/user/repos?visibility=private&per_page=100", token)
+    for other in json.loads(others) if status == 200 else []:
+        name = other["full_name"]
+        if name.lower() != ours.lower() and allowed(f"/repos/{name}/contents/", token)[0] == 200:
+            raise Problem(f"this token can also read {name}: under Repository access, select only {ours}")
+
+
+def ago(seconds):
+    for size, name in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = int(seconds // size)
+            return f"{count} {name}{'s' * (count > 1)} ago"
+    return "just now"
+
+
+def status(state):
+    now = counters()
+    running = "does not answer"
+    if now:
+        running = next((name.split('"')[1] for name in now if name.startswith("lauger_build_info")), "running")
+    print(f"lauger:         {running}")
+    print(f"Updates:        {'PAUSED' if state.get('paused') else 'on'}")
+    print(f"Last check:     {ago(time.time() - state['checked']) if state.get('checked') else 'never'}")
+    print(f"Last news:      {state.get('news', 'none')}")
+    if previous := state.get("previous"):
+        print(f"Can go back to: {previous['name']}")
+    if ends := state.get("token_ends"):
+        print(f"GitHub token:   ends {ends}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="lauger-update", description="Keeps lauger up to date.")
+    commands = {
+        "status": "show which version runs, and what updates do",
+        "now": "install the newest build now, without waiting for a quiet moment",
+        "pause": "install nothing until you resume",
+        "resume": "install new builds again",
+        "back": "go back to the version before the last update",
+        "token": "enter a new GitHub token",
+        "check": "what the server runs every few minutes",
+    }
+    choices = parser.add_subparsers(dest="command", required=True, metavar="command")
+    for name, text in commands.items():
+        choices.add_parser(name, help=text)
+    command = parser.parse_args().command
+    if command == "status":
+        return status(load())
+    if os.geteuid() != 0:
+        raise Problem(f"use sudo lauger-update {command}")
+    os.umask(0o022)
+    WORK.mkdir(mode=0o755, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Waiting for an update that is going on", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load()
+        if command in ("check", "now"):
+            try:
+                check(state, hurry=command == "now")
+            except Problem as problem:
+                save(state, news=f"PROBLEM: {problem}")
+                raise
+            if command == "now":
+                print(state.get("news"))
+        elif command == "pause":
+            save(state, paused=True)
+            print("Updates are paused.")
+        elif command == "resume":
+            save(state, paused=False)
+            print("Updates are on.")
+        elif command == "back":
+            back(state)
+        elif command == "token":
+            read_token()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Problem as problem:
+        sys.exit(f"ERROR: {problem}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Stopped")

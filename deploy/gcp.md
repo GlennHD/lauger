@@ -32,7 +32,7 @@ disks are not free. Leave **Allow HTTP traffic** and **Allow HTTPS traffic** off
 
    ```
    cargo build --release
-   tar czf lauger-vm.tar.gz --transform 's|.*/|lauger-vm/|' target/release/lauger deploy/lauger.service deploy/gcp-setup.sh
+   tar czf lauger-vm.tar.gz --transform 's|.*/|lauger-vm/|' target/release/lauger deploy/lauger.service deploy/gcp-setup.sh deploy/lauger-update*
    ```
 
    Don't build on the VM, which has too little memory.
@@ -47,9 +47,11 @@ disks are not free. Leave **Allow HTTP traffic** and **Allow HTTPS traffic** off
 
 4. Open the links it shows, to sign in to Tailscale and to turn on HTTPS. The name of the server, such as
    `lauger.tail1234.ts.net`, then appears in the public list of certificates. The server itself stays private.
-5. It ends with the address of lauger. Install [Tailscale](https://tailscale.com/download) on your own computer
+5. For [automatic updates](#automatic-updates), it asks for a GitHub token and says how to make one. To do without,
+   press Enter and answer `n`.
+6. It ends with the address of lauger. Install [Tailscale](https://tailscale.com/download) on your own computer
    to open it. The first visit takes a few seconds longer, while the certificate is made.
-6. In Tailscale's [list of machines](https://login.tailscale.com/admin/machines), open the menu of `lauger` and
+7. In Tailscale's [list of machines](https://login.tailscale.com/admin/machines), open the menu of `lauger` and
    select **Disable key expiry**. Otherwise the server drops out of the VPN after 180 days.
 
 Tailscale renews the certificate by itself.
@@ -104,9 +106,45 @@ For whoever manages users in the lab's Kibana:
 
 lauger needs no user or key of its own.
 
+## Automatic updates
+
+After a change reaches `main` and passes the checks, GitHub builds lauger. The VM asks for a new build every 10 minutes and
+installs it once no search is running and nobody has used lauger for 10 minutes. People then have to sign in again.
+
+It makes a backup first. If the new build doesn't keep running, the version before comes back, with the database as it
+was, and the VM waits for the next build.
+
+| To | Run on the VM |
+|---|---|
+| See which version runs, the last news and when the token ends | `lauger-update status` |
+| Install the newest build now, even if people are using lauger | `sudo lauger-update now` |
+| Stop and start updates | `sudo lauger-update pause` and `sudo lauger-update resume` |
+| Go back to the version before the last update, and pause | `sudo lauger-update back` |
+| Enter a new GitHub token | `sudo lauger-update token` |
+| See everything it did | `journalctl -u lauger-update` |
+
+The version is also at the bottom of every page in lauger. You can go back for 30 days, or until the next update. If the
+update changed the format of the database, notes, templates and settings that people saved after it are set aside, in
+the update's folder in `/var/backups/lauger`. Searches stay.
+
+**The token** is a [fine-grained one](https://github.com/settings/personal-access-tokens/new?name=lauger-updates&contents=read&expires_in=366&target_name=GlennHD)
+with access to only the `lauger` repository and only the permission **Contents: Read-only**. It can read the code and the
+builds, and change nothing. Only root on the VM can read it. It ends after a year at most, and updates then stop until you enter
+a new one. If the VM is ever lost, delete the token on GitHub.
+
+**What an update can change** is only the program `/usr/local/bin/lauger`, which has its own account without other rights. The
+updater, the service and its options change only when you run the setup again with a new package. But the program
+handles passwords, so whoever can push to `main` must be trusted with them.
+
+**Backups** hold events from the logs. At most two of these stay, for 30 days at most. They are on the same disk, so they
+don't replace [a copy elsewhere](../docs/server.md#back-up-and-restore).
+
+A second program on this VM must leave ports 8080 and 9100 to lauger.
+
 ## Later
 
-- **Upgrade, or change the address of Elasticsearch:** run step 2.3 again with the new file or address. Searches are kept.
+- **Change the address of Elasticsearch, or the setup itself:** run step 2.3 again with the new address or package. Searches
+  are kept. A package without the program `lauger` leaves the one on the VM as it is.
 - **Look at the log:** `journalctl -u lauger -n 50`. See also [When something breaks](../docs/server.md#when-something-breaks).
 - **Back up:** see [Back up and restore](../docs/server.md#back-up-and-restore). Nothing is copied off this VM by itself.
 - **New events to search:** [`lab/live/`](../lab/live/README.md) keeps adding made-up ones to the lab, from this same VM.

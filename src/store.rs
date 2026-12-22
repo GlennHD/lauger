@@ -260,7 +260,7 @@ fn upgrade(db: &mut Connection, dir: &Path, steps: &[(&str, Change)]) -> Result<
         let time = Time::now().format("%Y-%m-%dT%H:%M:%SZ");
         transaction.execute(
             "INSERT INTO step (number, name, time, lauger) VALUES (?1, ?2, ?3, ?4)",
-            (number as i64 + 1, name, time, env!("CARGO_PKG_VERSION")),
+            (number as i64 + 1, name, time, crate::VERSION),
         )?;
     }
     transaction.commit()?;

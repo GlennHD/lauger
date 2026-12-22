@@ -135,6 +135,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
   name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
   restart cut off.
+- After a push to main passes, `checks.yml` publishes a build, and Glenn's Google Cloud VM installs it by
+  itself (`deploy/lauger-update`, `deploy/gcp.md`). So whatever reaches main reaches people. The updater needs
+  `--version`, `backup`, `/ready` and these counters: `build_info`, `active_searches` and `unused_seconds`. It
+  never updates itself or `lauger.service`, so a build must work with the old ones. `tests/updates/test.py` tries it.
 - Results files in `searches/` are the only truth about what was searched and found. A
   finished one ends with a "report" record; one without it was cut off and can be
   resumed. The file exists from the moment a search is made, and a "failed" record

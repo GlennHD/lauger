@@ -2,6 +2,9 @@
 # account's included minutes: no scheduled runs, one small runner, and a newer push
 # cancels the run before it. On other branches, run the same checks by hand (see
 # CLAUDE.md) before merging.
+#
+# After a push to main passed, `release` builds lauger, and servers that update
+# themselves (deploy/lauger-update) install that within minutes.
 name: Checks
 
 on:
@@ -49,3 +52,62 @@ jobs:
         run: |
           npm ci --no-fund
           BROWSER_CHANNEL=chrome node test.mjs
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # only to publish the build
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # Servers only install a higher number than they have. It starts again at 1 if this
+      # file gets another name, so don't rename it.
+      LAUGER_VERSION: build-${{ github.run_number }}
+      CARGO_AUDIT: '0.23.0' # as in dependencies.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Is there anything new for servers?
+        id: program
+        run: |
+          last=$(gh release list --limit 1 --exclude-drafts --json tagName --jq '.[].tagName')
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- Cargo.toml Cargo.lock src web; then
+            echo "The program is the same as in $last"
+          else
+            echo "changed=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.program.outputs.changed
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - if: steps.program.outputs.changed
+        id: audit
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ env.CARGO_AUDIT }}
+      - if: steps.program.outputs.changed
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - if: steps.program.outputs.changed && steps.audit.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version "$CARGO_AUDIT" --locked
+      - if: steps.program.outputs.changed
+        run: cargo audit
+      - if: steps.program.outputs.changed
+        run: cargo build --release --locked --bin lauger
+      # It stays a draft, which servers don't see, until the program is uploaded
+      - name: Publish, and keep the last 10
+        if: steps.program.outputs.changed
+        run: |
+          gh release create "$LAUGER_VERSION" target/release/lauger --target "$GITHUB_SHA" \
+            --latest --title "$LAUGER_VERSION" --notes "$(git log -1 --format=%s)"
+          gh release list --limit 100 --exclude-drafts --json tagName --jq '.[10:][].tagName' |
+            xargs -rn1 gh release delete --yes --cleanup-tag

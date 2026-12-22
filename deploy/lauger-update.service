@@ -1,0 +1,16 @@
+# Looks for a new build of lauger and installs it. See gcp.md.
+[Unit]
+Description=Update lauger
+After=network-online.target lauger.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lauger-update check
+# Below what people use on a small server
+Nice=10
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/run /usr/local/bin /var/lib /var/backups

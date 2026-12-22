@@ -18,9 +18,9 @@ With it, everything except these requests replies 401 until the analyst has
 signed in.
 
 - `GET /api/session` replies `{"sign_in": true, "user": "bob", "admin": false, "sso": [{"name":
-  "lauger-saml", "label": "Company account"}]}`. `sign_in` says whether the server
-  uses sign-in. `user` is null if nobody is signed in. `sso` lists the realms for
-  single sign-on.
+  "lauger-saml", "label": "Company account"}], "version": "build-57"}`. `sign_in` says
+  whether the server uses sign-in. `user` and `version` are null if nobody is signed in.
+  `sso` lists the realms for single sign-on.
 - `POST /api/sign-in` takes `{"username": "...", "password": "..."}` or
   `{"api_key": "..."}` (encoded, or as `id:key`). It replies like `session` and sets
   a cookie. Refused credentials reply 401, and too many failures 429 with

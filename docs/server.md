@@ -256,6 +256,8 @@ This first checks that nothing in the backup is missing or damaged, and never ov
 
 ## Upgrade
 
+A server set up with [gcp-setup.sh](../deploy/gcp.md#automatic-updates) can do this by itself. By hand:
+
 1. Make a backup.
 2. Build the new version: `git pull`, then `cargo build --release` or `docker build`.
 3. `sudo systemctl stop lauger`. Running searches save what they have found.
@@ -288,6 +290,7 @@ monitoring system reach it. Nothing there names an IOC, an index, a search or an
 | `lauger_requests_waiting`, `lauger_queue_seconds_total` | Analysts waiting for a turn: `--parallel` may be too low. |
 | `lauger_retries_total`, `lauger_retry_wait_seconds_total` | Time lost to trouble. |
 | `lauger_active_searches{state=...}` | Searches planning, waiting and searching. |
+| `lauger_unused_seconds` | Time since someone last used the page or the API. Restart when it is high. |
 
 ## When something breaks
 

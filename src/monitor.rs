@@ -12,8 +12,8 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Router, response::Response};
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Counted for the whole program, since it started
@@ -145,6 +145,13 @@ pub fn disk(server: &Server) -> std::io::Result<(u64, u64)> {
     Ok((fs4::available_space(server.dir())?, fs4::total_space(server.dir())?))
 }
 
+/// When someone last used the page or the API. An update waits for a quiet moment.
+static USED: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn used() {
+    *USED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+}
+
 /// The pages a monitoring system reads, for a port of their own
 pub fn router(server: Arc<Server>) -> Router {
     Router::new().route("/metrics", get(metrics)).with_state(server)
@@ -237,17 +244,15 @@ fn text(server: &Server) -> String {
         .collect();
     drop(searches);
     metric("active_searches", "gauge", "Searches at work, by state", &states);
+    let used = *USED.lock().unwrap_or_else(PoisonError::into_inner);
+    let unused: Vec<_> = used.iter().map(|used| (String::new(), used.elapsed().as_secs() as f64)).collect();
+    metric("unused_seconds", "gauge", "Time since someone last used the page or the API", &unused);
     if let Ok((free, total)) = disk(server) {
         metric("disk_free_bytes", "gauge", "Free space where results are saved", &one(free));
         metric("disk_size_bytes", "gauge", "Size of that disk", &one(total));
     }
     let low = u64::from(server.disk_is_low());
     metric("disk_low", "gauge", "1 if new searches are refused to save space", &one(low));
-    metric(
-        "build_info",
-        "gauge",
-        "The version that runs",
-        &[(format!("{{version=\"{}\"}}", env!("CARGO_PKG_VERSION")), 1.0)],
-    );
+    metric("build_info", "gauge", "The version that runs", &[(format!("{{version=\"{}\"}}", crate::VERSION), 1.0)]);
     text
 }
