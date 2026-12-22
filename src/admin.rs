@@ -14,6 +14,7 @@ use crate::links::{self, Link};
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
+use crate::webhook;
 use anyhow::Result;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State as Shared};
@@ -158,14 +159,14 @@ pub fn slots(limits: &Limits, most: &crate::plan::Limits, hour: u32) -> Slots {
 /// don't count, or they would block all others. So when those hours begin, more
 /// searches than the limit can be running for a while.
 pub fn begin_waiting(limits: &Limits, searches: &mut BTreeMap<String, Entry>) {
-    let mut running: HashMap<Option<String>, usize> = HashMap::new();
+    let mut running: HashMap<String, usize> = HashMap::new();
     for entry in searches.values().filter(|entry| entry.has_turn && entry.rests_until().is_none()) {
-        *running.entry(entry.scope.owner.clone()).or_default() += 1;
+        *running.entry(entry.user.clone()).or_default() += 1;
     }
     let each = limits.searches_each.unwrap_or(usize::MAX);
     let all = limits.searches.unwrap_or(usize::MAX);
     while limits.paused.is_none() && running.values().sum::<usize>() < all {
-        let of = |entry: &Entry| running.get(&entry.scope.owner).copied().unwrap_or_default();
+        let of = |entry: &Entry| running.get(&entry.user).copied().unwrap_or_default();
         let waiting = searches.values_mut().filter(|entry| entry.waiting.is_some() && of(entry) < each);
         let rank = |entry: &&mut Entry| {
             (entry.low_priority.is_some(), of(entry), entry.waiting.as_ref().map(|(since, _)| *since))
@@ -173,7 +174,7 @@ pub fn begin_waiting(limits: &Limits, searches: &mut BTreeMap<String, Entry>) {
         let Some(entry) = waiting.min_by_key(rank) else {
             break;
         };
-        *running.entry(entry.scope.owner.clone()).or_default() += 1;
+        *running.entry(entry.user.clone()).or_default() += 1;
         entry.begin();
     }
     let full = running.values().sum::<usize>() >= all;
@@ -192,6 +193,7 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/webhook", post(webhook::change))
         .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/names", post(link_name))
         .route("/api/admin/names/remove", post(unlink_name))
@@ -220,6 +222,7 @@ async fn audit_log(
             }
             json!({
                 "number": line["event"]["sequence"], "time": line["@timestamp"], "user": line["user"]["id"],
+                "user_name": line["user"]["name"],
                 "address": line["source"]["ip"], "action": line["event"]["action"],
                 "refused": line["event"]["outcome"] == "failure", "details": line["lauger"]
             })
@@ -234,6 +237,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
     let action = match request.uri().path().rsplit('/').next() {
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
+        Some("webhook") => Action::ChangeWebhook,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
         Some("audit") => Action::OpenAudit,
@@ -256,6 +260,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
     let templates = templates::all(&server.store).map_err(broken)?;
     let mut owners = history::owners(&server.store).map_err(broken)?;
     owners.extend(templates.into_iter().filter_map(|saved| saved.owner));
+    let webhook = server.webhook.record(&server.store).map_err(broken)?;
     let (load, frozen) = server.load();
     let searches = server.searches();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
@@ -271,7 +276,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "requests": { "running": load.running, "frozen": frozen, "waiting": load.waiting },
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
-        "searches": active, "names": names, "owners": owners
+        "searches": active, "names": names, "owners": owners, "webhook": webhook
     })))
 }
 
