@@ -71,12 +71,15 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   which tiers). Tiers left out are reported as excluded.
 - `hunt` covers events that were indexed when it started.
 - `serve` runs the web page and the API in `API.md`. It refuses to listen beyond
-  this computer without `--sign-in` and HTTPS. Each hunt is a task (`src/api.rs`) around the same code
+  this computer without `--sign-in` and HTTPS, its own or a proxy's. Each hunt is a task (`src/api.rs`) around the same code
   as `hunt`, and all of them share one limit on searches (`src/queue.rs`).
 - With `--sign-in` (`src/auth.rs`), hunters use their own Elasticsearch access and
   lauger searches as them. Credentials and sessions are only in memory: never
-  write them to disk, logs or errors. Each hunt has an owner in its results file,
-  and handlers must reach hunts through `Server::find`.
+  write them to disk, logs or errors. Each hunt has an owner in its results file.
+- Everyone sees every hunt, but anything that returns matches or events must call
+  `Server::check_access` first, and anything that changes a hunt `Server::find_own`.
+- Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
+  APIs. A session and its hunts share one `Token`, because refresh tokens work once.
 - Results files in `hunts/` are the server's only storage. A finished one ends
   with a "report" record; one without it was cut off and can be resumed.
 - Raw message text is only searched with `--search-message`, because it is heavy.

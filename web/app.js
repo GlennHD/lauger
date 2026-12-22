@@ -115,6 +115,27 @@ async function signIn() {
   showUser(session.user);
 }
 
+/// Go to the company's sign-in page. It comes back to this one.
+async function singleSignOn(name) {
+  const { redirect } = await api("sso", { name });
+  location.assign(redirect);
+}
+
+function drawSso(realms) {
+  const buttons = realms.map(({ name, label }) => {
+    const button = el("button", { type: "button", className: "primary", onclick: () => act(button, () => singleSignOn(name)) },
+      `Sign in with ${label}`);
+    return button;
+  });
+  $("sso").replaceChildren(...buttons);
+  $("sso").hidden = !buttons.length;
+}
+
+const SSO_PROBLEMS = {
+  failed: "Single sign-on did not work. Your account may not have access to Elasticsearch.",
+  again: "That sign-in took too long or started somewhere else. Try again from here.",
+};
+
 async function signOut() {
   await api("sign-out", {});
   location.reload();
@@ -122,7 +143,11 @@ async function signOut() {
 
 async function begin() {
   const session = await api("session");
+  drawSso(session.sso);
   if (session.sign_in && !session.user) showSignIn(); else showUser(session.user);
+  const problem = SSO_PROBLEMS[new URLSearchParams(location.search).get("sso")];
+  if (location.search) history.replaceState(null, "", `/${location.hash}`);
+  if (problem && !session.user) showError(new Error(problem));
 }
 
 // ---- New hunt ----
@@ -977,7 +1002,7 @@ function coverage(report) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
   }
-  if (user) out.push(el("p", { className: "sub" }, `Covers only the data that ${user} can read in Elasticsearch.`));
+  if (hunt.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${hunt.owner} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
   else {
     const domains = hunt.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;

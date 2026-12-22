@@ -4,14 +4,16 @@
 //! Each running hunt is its own task. They share one limit on searches, so many
 //! hunters can't overload the cluster. The results files are the only storage:
 //! after a restart, finished hunts are read back and unfinished ones can resume.
-//! Hunters only reach their own hunts (`Server::find`).
+//! Everyone sees every hunt, but its results only if Elasticsearch lets them
+//! read the data (`Server::check_access`).
 
-use crate::auth::{self, Access, Hunter, Web};
+use crate::auth::{self, Access, Credentials, Hunter, Web};
 use crate::hunt::{self, Progress, Ready, Tiers};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope, iso};
 use crate::page;
+use crate::sso::Realm;
 use crate::plan::{self, Limits};
 use crate::{Elastic, parse_days, parse_target};
 use anyhow::{Context, Result, ensure};
@@ -121,7 +123,14 @@ fn bad(error: impl std::fmt::Display) -> Failure {
 
 type Reply<T> = Result<T, Failure>;
 
-pub async fn serve(elastic: Elastic, web: Web, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<()> {
+pub async fn serve(
+    elastic: Elastic,
+    web: Web,
+    sso: Option<(Vec<Realm>, Credentials)>,
+    dir: PathBuf,
+    limits: Limits,
+    confirm: Vec<String>,
+) -> Result<()> {
     web.check(&elastic.url)?;
     let tls = match &web.tls {
         // The error says what is wrong with the files, but never shows the key
@@ -136,10 +145,8 @@ pub async fn serve(elastic: Elastic, web: Web, dir: PathBuf, limits: Limits, con
         .with_context(|| format!("could not listen on {}", web.listen))?;
     let address = listener.local_addr()?;
     let server = Server::open(dir, limits, confirm)?;
-    let access = if web.sign_in { Access::sign_in(elastic, tls.is_some()) } else { Access::local(elastic) };
-    if web.sign_in && server.hunts().values().any(|entry| entry.scope.owner.is_none()) {
-        println!("Hunts made without sign-in are hidden. Run without --sign-in to see them.");
-    }
+    let access =
+        if web.sign_in { Access::sign_in(elastic, tls.is_some(), web.proxy, sso)? } else { Access::local(elastic) };
     let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
     println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
     match tls {
@@ -158,6 +165,9 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/session", get(auth::session))
         .route("/api/sign-in", post(auth::sign_in).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/sign-out", post(auth::sign_out))
+        .route("/api/sso", post(auth::begin_sso))
+        .route("/sso/oidc", get(auth::finish_oidc))
+        .route("/sso/saml", post(auth::finish_saml))
         .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
@@ -178,6 +188,8 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(sign_in)
         .merge(page::router())
         .layer(middleware::from_fn_with_state(access, auth::guard))
+        // For load balancers, which ask without the right host name
+        .route("/health", get(|| async { "ok" }))
 }
 
 // Planning and searching
@@ -209,10 +221,38 @@ impl Server {
         self.hunts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A hunt, if it is this hunter's. Others look as if they don't exist.
-    fn find<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str, hunter: &Hunter) -> Reply<&'a mut Entry> {
-        let entry = hunts.get_mut(id).filter(|entry| entry.scope.owner == hunter.owner);
-        entry.ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such hunt"))
+    fn find<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
+        hunts.get_mut(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such hunt"))
+    }
+
+    /// Find a hunt to change it, which only its owner may do. It runs with their
+    /// access, so someone else's could add results they aren't allowed to see.
+    fn find_own<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str, hunter: &Hunter) -> Reply<&'a mut Entry> {
+        let entry = self.find(hunts, id)?;
+        if entry.scope.owner != hunter.owner {
+            let owner = entry.owner_name().unwrap_or("someone without sign-in".into());
+            return Err(failure(StatusCode::FORBIDDEN, format!("this hunt belongs to {owner}: hunt again to run it yourself")));
+        }
+        Ok(entry)
+    }
+
+    /// Everything that returns matches or events must call this first.
+    async fn check_access(&self, id: &str, hunter: &Hunter) -> Reply<()> {
+        self.learn(Some(id), hunter).await;
+        if self.find(&mut self.hunts(), id)?.can_read(hunter) {
+            return Ok(());
+        }
+        Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this hunt searched"))
+    }
+
+    /// Find out what the hunter can read, for one hunt or for all of them.
+    async fn learn(&self, id: Option<&str>, hunter: &Hunter) {
+        let sources: BTreeSet<String> = {
+            let hunts = self.hunts();
+            let wanted = hunts.iter().filter(|(name, _)| id.is_none_or(|id| id == *name)).map(|(_, entry)| entry);
+            wanted.filter(|entry| entry.scope.owner != hunter.owner).flat_map(Entry::sources).collect()
+        };
+        hunter.learn(sources).await;
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -371,13 +411,34 @@ impl Entry {
         }
     }
 
-    fn summary(&self, id: &str) -> Value {
+    /// The data it has touched. Unknown before the first search, and in files
+    /// from older versions.
+    fn sources(&self) -> BTreeSet<String> {
         let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
-        let matches = report["results"]
-            .as_array()
-            .map_or(0, |results| results.iter().filter(|record| record["result"] == "match").count());
+        let names = report["sources"].as_array().into_iter().flatten();
+        names.filter_map(|name| name.as_str().map(String::from)).collect()
+    }
+
+    fn can_read(&self, hunter: &Hunter) -> bool {
+        self.scope.owner == hunter.owner || hunter.can_read(&self.sources())
+    }
+
+    /// Owners are "<realm>/<user name>".
+    fn owner_name(&self) -> Option<String> {
+        let (realm, name) = self.scope.owner.as_deref()?.split_once('/')?;
+        Some(if realm == "_es_api_key" { format!("API key {name}") } else { name.into() })
+    }
+
+    fn summary(&self, id: &str, hunter: &Hunter) -> Value {
+        let can_read = self.can_read(hunter);
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = |results: &Vec<Value>| results.iter().filter(|record| record["result"] == "match").count();
+        let matches = can_read.then(|| report["results"].as_array().map_or(0, count));
         json!({
-            "id": id, "state": self.state.name(), "message": self.message,
+            "id": id, "state": self.state.name(),
+            "owner": self.owner_name(), "yours": self.scope.owner == hunter.owner, "can_read": can_read,
+            // Can hold names of data
+            "message": self.message.as_ref().filter(|_| can_read),
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
             "search_message": self.scope.search_message, "filters": self.scope.filters,
@@ -385,11 +446,23 @@ impl Entry {
         })
     }
 
-    fn record(&self, id: &str) -> Value {
-        let mut record = self.summary(id);
+    fn record(&self, id: &str, hunter: &Hunter) -> Value {
+        let mut record = self.summary(id, hunter);
         record["iocs"] = ioc_records(&self.scope.iocs);
-        record["plan"] = self.plan.clone();
-        record["report"] = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if record["can_read"] == json!(true) {
+            record["plan"] = self.plan.clone();
+            if let Some(report) = report.as_object_mut() {
+                report.remove("sources"); // long, and only for the check above
+            }
+        } else {
+            record["plan"] = Value::Null;
+            if let Some(report) = report.as_object_mut() {
+                let shown = ["coverage", "progress", "tiers", "not_searched_count"];
+                report.retain(|name, _| shown.contains(&name.as_str()));
+            }
+        }
+        record["report"] = report;
         record
     }
 }
@@ -614,17 +687,16 @@ async fn create(
     };
     let entry = hunts.entry(id.clone()).or_insert(Entry::new(scope));
     server.run(&hunter, &id, entry, None);
-    Ok((StatusCode::CREATED, Json(entry.record(&id))))
+    Ok((StatusCode::CREATED, Json(entry.record(&id, &hunter))))
 }
 
 async fn list(
     Shared(server): Shared<Arc<Server>>,
     Extension(hunter): Extension<Arc<Hunter>>,
 ) -> Json<Value> {
-    let hunts = server.hunts();
-    let own = hunts.iter().rev().filter(|(_, entry)| entry.scope.owner == hunter.owner);
-    let own: Vec<Value> = own.map(|(id, entry)| entry.summary(id)).collect();
-    Json(json!({ "hunts": own }))
+    server.learn(None, &hunter).await;
+    let hunts: Vec<Value> = server.hunts().iter().rev().map(|(id, entry)| entry.summary(id, &hunter)).collect();
+    Json(json!({ "hunts": hunts }))
 }
 
 async fn show(
@@ -632,7 +704,8 @@ async fn show(
     Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
-    Ok(Json(server.find(&mut server.hunts(), &id, &hunter)?.record(&id)))
+    server.learn(Some(&id), &hunter).await;
+    Ok(Json(server.find(&mut server.hunts(), &id)?.record(&id, &hunter)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -663,7 +736,7 @@ async fn start(
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
     let mut hunts = server.hunts();
-    let entry = server.find(&mut hunts, &id, &hunter)?;
+    let entry = server.find_own(&mut hunts, &id, &hunter)?;
     if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
         return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
     }
@@ -672,7 +745,7 @@ async fn start(
         return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
     }
     server.run(&hunter, &id, entry, Some(choices));
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &hunter))))
 }
 
 async fn stop(
@@ -681,14 +754,14 @@ async fn stop(
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let mut hunts = server.hunts();
-    let entry = server.find(&mut hunts, &id, &hunter)?;
+    let entry = server.find_own(&mut hunts, &id, &hunter)?;
     if !matches!(entry.state, State::Planning | State::Searching) {
         return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
     }
     if let Some(stop) = entry.stop.take() {
         let _ = stop.send(()); // an error means it has just finished
     }
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &hunter))))
 }
 
 // Saved events
@@ -727,8 +800,8 @@ impl Wanted {
 }
 
 /// The results file, or None if the hunt has not searched anything yet
-fn find_file(server: &Server, id: &str, hunter: &Hunter) -> Reply<Option<PathBuf>> {
-    server.find(&mut server.hunts(), id, hunter)?;
+async fn find_file(server: &Server, id: &str, hunter: &Hunter) -> Reply<Option<PathBuf>> {
+    server.check_access(id, hunter).await?;
     let path = server.path(id);
     Ok(path.exists().then_some(path))
 }
@@ -744,7 +817,7 @@ async fn events(
     if !(1..=1000).contains(&limit) {
         return Err(bad("\"limit\" must be between 1 and 1000"));
     }
-    let Some(path) = find_file(&server, &id, &hunter)? else {
+    let Some(path) = find_file(&server, &id, &hunter).await? else {
         return Ok(Json(json!({ "events": [], "next": null })));
     };
     let wanted = Wanted::new(page.ioc, page.filters)?;
@@ -813,10 +886,10 @@ async fn timeline(
 ) -> Reply<Json<Value>> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &hunter)?;
+    let path = find_file(&server, &id, &hunter).await?;
     let (from, to) = {
         let mut hunts = server.hunts();
-        let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+        let scope = &server.find(&mut hunts, &id)?.scope;
         (scope.start.timestamp_millis(), scope.end.timestamp_millis())
     };
     let step = step(to - from);
@@ -864,11 +937,10 @@ fn event_time(value: &Value) -> Option<i64> {
 /// The hunt as one Elasticsearch search
 async fn whole_query(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
     let mut hunts = server.hunts();
-    let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+    let scope = &server.find(&mut hunts, &id)?.scope;
     Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": hunt::whole_query(scope) })))
 }
 
@@ -880,10 +952,10 @@ async fn events_csv(
 ) -> Reply<Response> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &hunter)?;
+    let path = find_file(&server, &id, &hunter).await?;
     let comments: HashMap<String, String> = {
         let mut hunts = server.hunts();
-        let iocs = &server.find(&mut hunts, &id, &hunter)?.scope.iocs;
+        let iocs = &server.find(&mut hunts, &id)?.scope.iocs;
         iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
@@ -933,7 +1005,7 @@ async fn results_file(
     Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Response> {
-    let path = find_file(&server, &id, &hunter)?
+    let path = find_file(&server, &id, &hunter).await?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "the hunt has not searched anything yet"))?;
     Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;
@@ -1294,13 +1366,14 @@ mod tests {
         }
     }
 
-    /// A server with sign-in, where Elasticsearch knows bob and eve. `locked`
+    /// A server with sign-in, where Elasticsearch knows ann, bob and eve. `locked`
     /// turns bob away.
     async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
         fake_with_auth(move |auth, path, body| {
             let user = match auth {
                 "Basic Ym9iOnB3" if !locked.load(Ordering::Relaxed) => "bob", // password "pw"
                 "Basic ZXZlOnB3" => "eve",
+                "Basic YW5uOnB3" => "ann",
                 _ => return (401, Value::Null),
             };
             if path == "/_security/_authenticate" {
@@ -1308,6 +1381,16 @@ mod tests {
                 return (200, json!({
                     "username": user, "authentication_type": "realm", "authentication_realm": realm
                 }));
+            }
+            // ann can read all the data, bob and eve only one index
+            if path == "/_security/user/_has_privileges" {
+                let names = body["index"][0]["names"].as_array().unwrap();
+                let can = |name: &str| json!({ "read": user == "ann" || name == "day" });
+                let index: Value = names.iter().map(|name| (name.as_str().unwrap().to_string(), can(name.as_str().unwrap()))).collect();
+                return (200, json!({ "index": index }));
+            }
+            if path == "/_security/user/_privileges" {
+                return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
             }
             (200, answer(path, body))
         })
@@ -1317,7 +1400,7 @@ mod tests {
     impl Test {
         async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
-            Self { url: listen_with(Access::sign_in(elastic, false), &dir).await, dir, client: reqwest::Client::new() }
+            Self { url: listen_with(Access::sign_in(elastic, false, None, None).unwrap(), &dir).await, dir, client: reqwest::Client::new() }
         }
 
         /// The same server in a browser of its own, signed in.
@@ -1345,9 +1428,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hunters_only_reach_their_own_hunts() {
+    async fn hunts_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
-        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null }));
+        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "sso": [] }));
         for path in ["targets", "hunts", "hunts/x", "hunts/x/events", "hunts/x/events.csv", "hunts/x/file"] {
             assert_eq!(test.status(path).await, 401, "{path}");
         }
@@ -1361,28 +1444,41 @@ mod tests {
         bob.wait(&hunt, "ready").await;
         bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         bob.wait(&hunt, "complete").await;
-        assert_eq!(eve.get("hunts").await, json!({ "hunts": [] }));
-        for path in ["", "/events", "/events.csv", "/file"] {
-            assert_eq!(bob.status(&format!("{hunt}{path}")).await, 200, "{path}");
-            assert_eq!(eve.status(&format!("{hunt}{path}")).await, 404, "{path}");
+        let ann = test.browser("ann").await;
+        for path in ["events", "timeline", "events.csv", "file"] {
+            assert_eq!(bob.status(&format!("{hunt}/{path}")).await, 200, "{path}");
+            assert_eq!(ann.status(&format!("{hunt}/{path}")).await, 200, "{path}");
+            assert_eq!(eve.status(&format!("{hunt}/{path}")).await, 403, "{path}");
         }
         for path in ["start", "stop"] {
-            assert_eq!(eve.post(&format!("{hunt}/{path}"), json!({})).await.0, 404, "{path}");
+            assert_eq!(ann.post(&format!("{hunt}/{path}"), json!({})).await.0, 403, "{path}");
         }
+        let (seen, hidden) = (ann.get(&hunt).await, eve.get(&hunt).await);
+        assert_eq!((&seen["owner"], &seen["yours"], &seen["can_read"]), (&json!("bob"), &json!(false), &json!(true)));
+        assert_eq!((&seen["matches"], &seen["report"]["results"][0]["result"]), (&json!(1), &json!("match")));
+        assert_eq!(hidden["iocs"][0]["ioc"], "198.51.100.1");
+        assert_eq!((&hidden["can_read"], &hidden["matches"], &hidden["plan"]), (&json!(false), &Value::Null, &Value::Null));
+        let shown: Vec<&String> = hidden["report"].as_object().unwrap().keys().collect();
+        assert_eq!(shown, ["coverage", "not_searched_count", "progress", "tiers"]);
+        assert_eq!(eve.get("hunts").await["hunts"][0]["matches"], Value::Null);
+        assert_eq!(ann.get("hunts").await["hunts"][0]["matches"], 1);
+        assert_eq!(bob.get(&hunt).await["yours"], true);
 
         // Nothing secret reaches the disk, and a new server knows the owner
         let file = bob.text(&format!("{hunt}/file")).await;
         assert!(file.contains("native1/bob") && !file.contains("Basic") && !file.contains("Ym9iOnB3"));
-        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false), &test.dir).await;
+        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
         let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
         let old_session = Test { url: again.url.clone(), dir: PathBuf::new(), client: bob.client.clone() };
         assert_eq!(old_session.status(&hunt).await, 401);
         assert_eq!(again.browser("bob").await.status(&hunt).await, 200);
-        assert_eq!(again.browser("eve").await.status(&hunt).await, 404);
+        assert_eq!(again.browser("ann").await.get(&hunt).await["report"], seen["report"]);
+        assert_eq!(again.browser("eve").await.get(&hunt).await["can_read"], false);
         // Without sign-in, the key in .env must not add to someone's hunt
         let local = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
         let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
-        assert_eq!(local.status(&hunt).await, 404);
+        assert_eq!(local.post(&format!("{hunt}/start"), json!({})).await.0, 403);
+        assert_eq!(local.status(&format!("{hunt}/file")).await, 403);
     }
 
     #[tokio::test]
@@ -1403,6 +1499,104 @@ mod tests {
         locked.store(false, Ordering::Relaxed);
         bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         bob.wait(&hunt, "complete").await;
+    }
+
+    #[tokio::test]
+    async fn single_sign_on_starts_a_session() {
+        let elastic = fake_with_auth(|auth, path, body| {
+            let service = "Basic bGF1Z2VyOnB3"; // lauger, "pw"
+            let tokens = json!({ "access_token": "a", "refresh_token": "r", "expires_in": 1200 });
+            match (path, auth) {
+                ("/_security/saml/prepare", a) if a == service => {
+                    (200, json!({ "redirect": "https://idp.example/saml", "id": "id1", "realm": body["realm"] }))
+                }
+                ("/_security/saml/authenticate", a) if a == service && body["content"] == "good+/=" => {
+                    assert_eq!(body["ids"], json!(["id1"]));
+                    (200, tokens)
+                }
+                ("/_security/oidc/prepare", a) if a == service => {
+                    (200, json!({ "redirect": "https://idp.example/oidc", "state": "s1", "nonce": "n1" }))
+                }
+                ("/_security/oidc/authenticate", a) if a == service => {
+                    let uri = body["redirect_uri"].as_str().unwrap();
+                    assert!(uri.starts_with("http://127.0.0.1:") && uri.ends_with("/sso/oidc?code=c&state=s1"), "{uri}");
+                    assert_eq!((&body["state"], &body["nonce"]), (&json!("s1"), &json!("n1")));
+                    (200, tokens)
+                }
+                ("/_security/_authenticate", "Bearer a") => (200, json!({
+                    "username": "bob", "authentication_type": "token", "authentication_realm": { "name": "okta" }
+                })),
+                _ => (401, Value::Null),
+            }
+        })
+        .await;
+        let realms = ["saml:okta=Company", "oidc:other"].map(|realm| crate::sso::parse_realm(realm).unwrap());
+        let account = Credentials::Password { username: "lauger".into(), password: "pw".into() };
+        let access = Access::sign_in(elastic, false, None, Some((realms.to_vec(), account))).unwrap();
+        let dir = std::env::temp_dir().join(format!("lauger-test-{}-sso", std::process::id()));
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let test = Test { url: listen_with(access, &dir).await, dir, client };
+        let site = test.url.trim_end_matches("/api").to_string();
+        assert_eq!(test.get("session").await["sso"][0], json!({ "name": "okta", "label": "Company" }));
+
+        let begin = async |realm: &str| {
+            let url = format!("{}/sso", test.url);
+            let reply = test.client.post(url).json(&json!({ "name": realm })).send().await.unwrap();
+            let cookie = reply.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert!(cookie.contains("; Secure; "), "{cookie}");
+            cookie.split(';').next().unwrap().to_string()
+        };
+        // As the identity provider's page sends it, from another website
+        let saml = async |cookie: &str, response: &str| {
+            let request = test.client.post(format!("{site}/sso/saml")).header("origin", "https://idp.example");
+            let body = format!("SAMLResponse={}", response.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D"));
+            let request = request.header("cookie", cookie).header("content-type", "application/x-www-form-urlencoded");
+            let reply = request.body(body).send().await.unwrap();
+            let cookies = reply.headers().get_all("set-cookie").iter().map(|c| c.to_str().unwrap().to_string());
+            let session = cookies.into_iter().find(|cookie| cookie.starts_with("lauger="));
+            (reply.headers()["location"].to_str().unwrap().to_string(), session)
+        };
+        let begun = begin("okta").await;
+        assert_eq!(saml("", "good+/=").await, ("/?sso=again".into(), None), "another browser");
+        let (location, session) = saml(&begun, "good+/=").await;
+        assert_eq!(location, "/");
+        let session = session.unwrap();
+        let request = test.client.get(format!("{}/session", test.url)).header("cookie", session.split(';').next().unwrap());
+        assert_eq!(request.send().await.unwrap().json::<Value>().await.unwrap()["user"], "bob");
+        assert_eq!(saml(&begun, "good+/=").await.0, "/?sso=again", "used twice");
+        assert_eq!(saml(&begin("okta").await, "bad").await, ("/?sso=failed".into(), None));
+        assert_eq!(saml(&begin("other").await, "good+/=").await.0, "/?sso=again", "the wrong kind");
+
+        // The token is for realm okta, not the one that was asked for
+        let request = test.client.get(format!("{site}/sso/oidc?code=c&state=s1"));
+        let reply = request.header("cookie", begin("other").await).send().await.unwrap();
+        assert_eq!(reply.headers()["location"], "/?sso=failed");
+    }
+
+    #[tokio::test]
+    async fn only_the_proxy_gets_in() {
+        let networks = |text: &str| vec![crate::auth::parse_network(text).unwrap()];
+        for (network, proto, host, status) in [
+            ("127.0.0.0/8", "https", "lauger.example", 200),
+            ("127.0.0.0/8", "http", "lauger.example", 403),
+            ("127.0.0.0/8", "https", "evil.example", 403),
+            ("10.0.0.0/8", "https", "lauger.example", 403),
+        ] {
+            let proxy = auth::Proxy::new("https://lauger.example", networks(network)).unwrap();
+            let elastic = elastic_with_users(Arc::default()).await;
+            let access = Access::sign_in(elastic, false, Some(proxy), None).unwrap();
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-proxy", std::process::id()));
+            let test = Test { url: listen_with(access, &dir).await, dir, client: reqwest::Client::new() };
+            let request = test.client.post(format!("{}/sign-in", test.url)).header("host", host);
+            let request = request.header("x-forwarded-proto", proto).header("origin", "https://lauger.example");
+            let reply = request.json(&json!({ "username": "bob", "password": "pw" })).send().await.unwrap();
+            assert_eq!(reply.status().as_u16(), status, "{network} {proto} {host}");
+            if status == 200 {
+                let cookie = reply.headers()["set-cookie"].to_str().unwrap();
+                assert!(cookie.starts_with("__Host-lauger=") && cookie.ends_with("; Secure"), "{cookie}");
+            }
+            assert_eq!(test.client.get(test.url.replace("/api", "/health")).send().await.unwrap().status(), 200);
+        }
     }
 
     #[tokio::test]

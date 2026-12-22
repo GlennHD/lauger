@@ -143,18 +143,81 @@ lauger refuses to listen beyond this computer without both. `cert.pem` needs the
 name that hunters type in the browser, and any chain certificates.
 
 - **Hunters sign in with their own Elasticsearch access:** a user name and
-  password, or an API key. With single sign-on (SAML or OpenID Connect) there is no
-  password that lauger can use, so an API key is the only way.
+  password, an API key, or [single sign-on](#single-sign-on).
 - **Elasticsearch decides what each hunter can see.** lauger searches as the
   hunter and has no user list. Everyone needs the index privileges listed in
   [Set up](#set-up). The server needs `ELASTIC_URL`, but no `ELASTIC_API_KEY`.
-- **Hunters see only their own hunts.** An API key that was given fewer
-  privileges than its user counts as a hunter of its own.
+- **Everyone sees every hunt:** who ran it, its IOCs, filters, range, status and
+  coverage. Matches and events also need read access to all the data streams and
+  indices that the hunt covers, without document or field level security. A hunter
+  without that can run the same hunt as themselves. Only the owner can start or
+  stop a hunt. An API key that was given fewer privileges than its user counts as a
+  hunter of its own.
 - **Running hunts carry on** after the tab closes or the hunter signs out.
   Credentials are only kept in the server's memory. After a restart, hunters sign
   in again and carry on with their hunts themselves.
 - Sessions end after 12 hours, or 1 hour without use. Failed sign-ins are limited
   to 4 per user name and 20 per address in 15 minutes.
+
+#### Behind a load balancer
+
+If HTTPS ends at a load balancer or reverse proxy, such as an AWS Application Load
+Balancer, name it instead of a certificate:
+
+```
+lauger serve --sign-in --listen 0.0.0.0 --port 8080 --public-url https://lauger.example.com --proxy 10.0.0.0/16
+```
+
+`--proxy` is where the load balancer's connections come from. Keep it as narrow as
+you can, because lauger believes what these addresses say about the hunter's address.
+Everything else is refused. The load balancer must keep the `Host` header and set
+`X-Forwarded-For` and `X-Forwarded-Proto`. AWS does this if the "preserve host
+header" setting is on. `GET /health` is for its health checks.
+
+Passwords cross the network between the load balancer and lauger. To encrypt that
+part too, add `--tls-cert` and `--tls-key`, and have the load balancer use HTTPS.
+
+#### Single sign-on
+
+lauger can use the same SAML or OpenID Connect provider as Kibana. Elasticsearch
+checks the sign-in and maps the hunter to roles, as it does for Kibana. An Elastic
+admin has to set this up:
+
+1. Check that the license includes single sign-on, and that the token service is on
+   (`xpack.security.authc.token.enabled`). It is by default when Elasticsearch uses
+   HTTPS.
+2. Register lauger with the identity provider as an application of its own, with one
+   of these addresses to return to:
+   - SAML: `https://lauger.example.com/sso/saml`
+   - OpenID Connect: `https://lauger.example.com/sso/oidc`
+3. Add a realm for lauger to Elasticsearch. Kibana's can't be shared, because each
+   realm has one address to return to. Copy the settings of Kibana's realm, and
+   change these:
+   - SAML: `sp.entity_id` and `sp.acs` (the address above).
+   - OpenID Connect: `rp.client_id`, `rp.client_secret` (in the keystore) and
+     `rp.redirect_uri` (the address above). `rp.response_type` must be `code`.
+4. Make role mappings for the new realm that give hunters the index privileges
+   listed in [Set up](#set-up). Mappings that name Kibana's realm don't apply to it.
+5. Create a user for lauger itself, with a role that has only the cluster privileges
+   `manage_saml` or `manage_oidc`, and `manage_token`. It can't read any data.
+
+Set `ELASTIC_SSO_USER` and `ELASTIC_SSO_PASSWORD` to that user, in `.env` or the
+environment. Then name the realm, and a label for its button if you like:
+
+```
+lauger serve --sign-in --sso saml:lauger-saml="Company account" ...
+```
+
+`--sso` can be repeated. Good to know:
+
+- Elasticsearch's access tokens last about 20 minutes, so lauger renews them for as
+  long as a hunt runs, up to 7 days. After that, the hunter signs in again and
+  carries on with the hunt.
+- Hunters start from lauger's page. A tile in the identity provider's portal should
+  link to that page.
+- Signing out of lauger does not sign out of the identity provider.
+
+#### Good to know
 
 To try sign-in on one computer, use `lauger serve --sign-in`. Use a separate
 `--dir` for each cluster, because user names can mean different people there. A new
@@ -215,10 +278,12 @@ that the API key or signed-in hunter can see. Check these before relying on it:
   network through a proxy or tunnel.
 - **Sign-in protects the page, not the server.** Whoever runs the server can read
   the results files, and the credentials in its memory. Saved results stay
-  readable to their hunter, even if they later lose access to that data but can
+  readable to their owner, even if they later lose access to that data but can
   still sign in.
-- **No sharing.** Hunters can't show each other a hunt, except by sending the
-  downloaded file.
+- **IOCs are shared.** Everyone who can sign in sees the IOCs, comments and filters
+  of every hunt, so keep secrets out of them.
+- **Single sign-on is only tested on a simulated Elasticsearch,** not yet with a real
+  identity provider.
 - **No remote clusters.** Cross-cluster search targets such as `other:logs-*` are
   refused.
 - **Saved events are capped** at 10,000 per IOC. Counts still include them all.

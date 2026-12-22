@@ -206,6 +206,8 @@ struct Hunt<'a, W> {
     excluded: Vec<String>,
     /// How many events one search can cover before it times out, by tier
     manageable: Mutex<HashMap<Arc<str>, f64>>,
+    /// All the data this hunt has touched, by `source_name`
+    sources: BTreeSet<String>,
     progress: Option<Progress>,
     /// When the last report was shared, and how long that took
     published: Mutex<Option<(Instant, Duration)>>,
@@ -329,7 +331,13 @@ pub async fn search(
             .map(|index| index.name.clone()),
     );
 
+    // Matches from indices that are gone by now still count
+    let mut sources = journal_sources(&journal);
+    sources.extend(plan.rows.iter().map(|row| source_name(&row.name)));
+    sources.extend(plan.empty.iter().map(|index| source_name(&index.name)));
+    sources.extend(plan.failed.iter().map(|index| source_name(&index.name)));
     let mut hunt = Hunt::new(elastic, limits, &scope, journal, file);
+    hunt.sources = sources.clone();
     hunt.progress = progress;
     hunt.excluded = exclude.to_vec();
     hunt.total = plan.rows.len() - excluded.len();
@@ -357,7 +365,7 @@ pub async fn search(
     }
     let (total, tiers) = (hunt.total, hunt.tiers.clone());
     let (results, undated) = hunt.finish(&check_undated).await?;
-    let report = report(&scope.iocs, &results, total, &tiers, Some(&undated));
+    let report = report(&scope.iocs, &results, total, &tiers, &sources, Some(&undated));
     Ok(Finished { iocs: scope.iocs, results, undated, report })
 }
 
@@ -412,8 +420,27 @@ pub fn read_results(path: &Path) -> Result<(Scope, Journal)> {
 /// The report of a hunt that was cut off, from its results file. Which tiers
 /// its indices are on is not known.
 pub fn cut_off_report(scope: &Scope, journal: Journal) -> Value {
+    let sources = journal_sources(&journal);
     let results = Results::new(scope, journal, std::io::sink()).0;
-    report(&scope.iocs, &results, results.done.len(), &BTreeMap::new(), None)
+    report(&scope.iocs, &results, results.done.len(), &BTreeMap::new(), &sources, None)
+}
+
+fn journal_sources(journal: &Journal) -> BTreeSet<String> {
+    journal.done.keys().chain(journal.searched.keys().map(|(index, _)| index)).map(|index| source_name(index)).collect()
+}
+
+/// The name that access to an index is granted by: its data stream, if it is
+/// part of one. Those are named ".ds-<data stream>-<yyyy.MM.dd>-<number>".
+fn source_name(index: &str) -> String {
+    let index = original_name(index);
+    let stream = || {
+        let (rest, number) = index.strip_prefix(".ds-")?.rsplit_once('-')?;
+        let (stream, date) = rest.rsplit_once('-')?;
+        let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let is_date = date.len() == 10 && date.split('.').count() == 3 && date.split('.').all(is_number);
+        (is_date && is_number(number) && !stream.is_empty()).then(|| stream.to_string())
+    };
+    stream().unwrap_or_else(|| index.to_string())
 }
 
 pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
@@ -499,6 +526,7 @@ fn report<W>(
     results: &Results<W>,
     total: usize,
     tiers: &BTreeMap<String, String>,
+    sources: &BTreeSet<String>,
     finished: Option<&Result<u64>>,
 ) -> Value {
     let problem = match finished {
@@ -554,6 +582,8 @@ fn report<W>(
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
+        // Who may see the results depends on these
+        "sources": sources,
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
     })
 }
@@ -760,6 +790,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             tiers: BTreeMap::new(),
             excluded: Vec::new(),
             manageable: Mutex::default(),
+            sources: BTreeSet::new(),
             progress: None,
             published: Mutex::default(),
             results: Mutex::new(results),
@@ -777,7 +808,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             return;
         }
         let start = Instant::now();
-        let report = report(self.iocs, results, self.total, &self.tiers, None);
+        let report = report(self.iocs, results, self.total, &self.tiers, &self.sources, None);
         *progress.lock().expect("a report panicked") = report;
         *published = Some((Instant::now(), start.elapsed()));
     }
@@ -879,7 +910,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             record["type"] = json!("result");
             writeln!(results.out, "{record}")?;
         }
-        let report = report(self.iocs, &results, self.total, &self.tiers, Some(&undated));
+        let report = report(self.iocs, &results, self.total, &self.tiers, &self.sources, Some(&undated));
         writeln!(results.out, "{}", json!({ "type": "report", "report": report }))?;
         results.out.flush()?;
         Ok((results, undated))
@@ -2266,6 +2297,19 @@ mod tests {
         assert_eq!(usable_fields(&caps, &Group::standard(Kind::Ip), true).0, ["source.ip", "message"]);
         assert_eq!(usable_fields(&caps, &Group::standard(Kind::Cidr), true).0, ["source.ip"]);
         assert!(usable_fields(&caps, &Group::standard(Kind::Subdomains), true).0.is_empty());
+    }
+
+    #[test]
+    fn backing_indices_go_by_their_data_stream() {
+        for (index, source) in [
+            (".ds-logs-a.b-default-2026.07.01-000001", "logs-a.b-default"),
+            ("partial-.ds-logs-a-2026.07.01-000001", "logs-a"),
+            ("restored-web-2026.07.01", "web-2026.07.01"),
+            (".ds-logs-a-000001", ".ds-logs-a-000001"),
+            ("web-2026.07.01-000001", "web-2026.07.01-000001"),
+        ] {
+            assert_eq!(source_name(index), source);
+        }
     }
 
     #[test]

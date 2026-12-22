@@ -5,20 +5,23 @@
 //! decides what they can see. lauger keeps no user list. Credentials and
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
+use crate::sso::{self, Auth, Kind, Realm};
+use crate::queue::Queue;
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
-use axum::Json;
+use axum::{Form, Json};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Request, State as Shared};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
 use base64::Engine;
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
+use ipnet::IpNet;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,8 +37,15 @@ const RECHECK: Duration = Duration::from_secs(5 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const FAILURES_PER_USER: usize = 4;
 const FAILURES_PER_ADDRESS: usize = 20;
+/// Single sign-ons that an address may begin without finishing in that window
+const UNFINISHED_PER_ADDRESS: usize = 100;
+/// How long a hunter may take at the identity provider
+const SSO_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const SSO_COOKIE: &str = "__Host-lauger-sso";
 /// How long Elasticsearch may take to check a sign-in
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to remember what data a hunter can read
+const READABLE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// Where and how to listen
 pub struct Web {
@@ -43,14 +53,62 @@ pub struct Web {
     pub sign_in: bool,
     /// Certificate and private key files
     pub tls: Option<(PathBuf, PathBuf)>,
+    pub proxy: Option<Proxy>,
+}
+
+/// A load balancer or reverse proxy that hunters connect through, using HTTPS
+pub struct Proxy {
+    /// The address hunters open, such as https://lauger.example.com
+    origin: String,
+    host: String,
+    /// Where the proxy's connections come from. Others are refused, because
+    /// they could make up the headers that a proxy sets.
+    trusted: Vec<IpNet>,
+}
+
+impl Proxy {
+    pub fn new(url: &str, trusted: Vec<IpNet>) -> Result<Self> {
+        let url = Url::parse(url).context("--public-url is not a valid address")?;
+        let origin = url.origin().ascii_serialization();
+        ensure!(url.scheme() == "https" && url.path() == "/", "--public-url must look like https://lauger.example.com");
+        let host = origin.trim_start_matches("https://").to_string();
+        Ok(Self { origin, host, trusted })
+    }
+
+    fn trusts(&self, address: IpAddr) -> bool {
+        self.trusted.iter().any(|network| network.contains(&address.to_canonical()))
+    }
+
+    /// Each proxy adds the address it was called from at the end, and anything
+    /// before the last trusted one could be made up.
+    fn client(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let lists = headers.get_all("x-forwarded-for").into_iter().filter_map(|value| value.to_str().ok());
+        let hops: Vec<&str> = lists.flat_map(|list| list.split(',')).map(str::trim).collect();
+        let mut client = peer;
+        for hop in hops.into_iter().rev() {
+            if !self.trusts(client) {
+                break;
+            }
+            let address = hop.parse().or_else(|_| hop.parse::<SocketAddr>().map(|address| address.ip()));
+            let Ok(address) = address else { break };
+            client = address;
+        }
+        client
+    }
+}
+
+/// Read an address or a network, such as 10.0.0.0/16.
+pub fn parse_network(text: &str) -> Result<IpNet, String> {
+    let address = text.parse::<IpAddr>().map(IpNet::from);
+    address.or_else(|_| text.parse()).map_err(|_| "use an address or a network such as 10.0.0.0/16".into())
 }
 
 impl Web {
     /// Refuse settings that would expose data or passwords to the network.
     pub fn check(&self, elastic_url: &str) -> Result<()> {
         ensure!(
-            self.listen.ip().is_loopback() || (self.sign_in && self.tls.is_some()),
-            "listening beyond this computer needs --sign-in, --tls-cert and --tls-key"
+            self.listen.ip().is_loopback() || (self.sign_in && (self.tls.is_some() || self.proxy.is_some())),
+            "listening beyond this computer needs --sign-in, and HTTPS: either --tls-cert and --tls-key, or --public-url and --proxy"
         );
         if self.sign_in {
             // Not shown in errors, because it can hold a password
@@ -75,6 +133,60 @@ pub struct Hunter {
     pub owner: Option<String>,
     /// Searches with their access
     pub elastic: Elastic,
+    /// The same access, without waiting for running searches
+    checks: Elastic,
+    /// Data they can or can't read, and when that was checked
+    readable: Mutex<HashMap<String, (Instant, bool)>>,
+}
+
+impl Hunter {
+    fn new(name: Option<String>, owner: Option<String>, elastic: Elastic) -> Self {
+        let checks = unlimited(&elastic);
+        Self { name, owner, elastic, checks, readable: Mutex::default() }
+    }
+
+    /// Can they read all of this data? Only `learn` finds out.
+    pub fn can_read(&self, sources: &BTreeSet<String>) -> bool {
+        let readable = lock(&self.readable);
+        !sources.is_empty() && sources.iter().all(|name| matches!(readable.get(name), Some((_, true))))
+    }
+
+    /// Ask Elasticsearch which of these data streams and indices they can read.
+    /// If it doesn't answer, the answer is no.
+    pub async fn learn(&self, sources: BTreeSet<String>) {
+        let new: Vec<String> = {
+            let mut readable = lock(&self.readable);
+            readable.retain(|_, (checked, _)| checked.elapsed() < READABLE_LIFETIME);
+            sources.into_iter().filter(|name| !readable.contains_key(name)).collect()
+        };
+        if new.is_empty() {
+            return;
+        }
+        let question = json!({ "index": [{ "names": new, "privileges": ["read"] }] });
+        let ask = async {
+            let answer = self.checks.post_once("_security/user/_has_privileges", &question).await?;
+            // A role can also hide some documents or fields. The first answer
+            // doesn't say so, and saved results can't be filtered afterwards.
+            let roles = self.checks.get_once("_security/user/_privileges").await?;
+            let roles = roles["indices"].as_array().context("no index privileges in the reply")?.clone();
+            let set = |value: &Value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty());
+            let sees_all = !roles.iter().any(|role| set(&role["query"]) || set(&role["field_security"]));
+            Ok::<_, anyhow::Error>((answer, sees_all))
+        };
+        if let Ok(Ok((answer, sees_all))) = tokio::time::timeout(CHECK_TIMEOUT, ask).await {
+            let now = Instant::now();
+            let answers = new.into_iter().map(|name| {
+                let can = sees_all && answer["index"][&name]["read"] == json!(true);
+                (name, (now, can))
+            });
+            lock(&self.readable).extend(answers);
+        }
+    }
+}
+
+/// The same access, but not waiting in line with searches
+pub fn unlimited(elastic: &Elastic) -> Elastic {
+    Elastic { queue: Queue::start(8, 8), ..elastic.share() }
 }
 
 pub enum Access {
@@ -87,11 +199,22 @@ pub struct SignIn {
     elastic: Elastic,
     /// For checking sign-ins, which must not wait for running searches
     checks: Elastic,
+    /// Hunters reach this server over HTTPS, directly or through a proxy
     https: bool,
+    proxy: Option<Proxy>,
+    sso: Option<Sso>,
     /// By the secret in the hunter's cookie
     sessions: Mutex<HashMap<String, Session>>,
     /// Recent failed sign-ins, by user name and by address
     failures: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+pub struct Sso {
+    realms: Vec<Realm>,
+    /// lauger's own account, which can only pass sign-ins on
+    service: Arc<Elastic>,
+    /// Hunters who are at the identity provider, by the secret in their cookie
+    begun: Mutex<HashMap<String, (Instant, Realm, sso::Request)>>,
 }
 
 struct Session {
@@ -113,14 +236,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Access {
     pub fn local(elastic: Elastic) -> Self {
-        Self::Local(Arc::new(Hunter { name: None, owner: None, elastic }))
+        Self::Local(Arc::new(Hunter::new(None, None, elastic)))
     }
 
-    pub fn sign_in(elastic: Elastic, https: bool) -> Self {
+    /// `https` is about this server itself. `sso` comes with the credentials of
+    /// lauger's own account.
+    pub fn sign_in(elastic: Elastic, https: bool, proxy: Option<Proxy>, sso: Option<(Vec<Realm>, Credentials)>) -> Result<Self> {
         let elastic = elastic.with_auth(String::new());
-        let checks = Elastic { queue: crate::queue::Queue::start(8, 8), ..elastic.share() };
+        let checks = unlimited(&elastic);
+        let sso = match sso {
+            Some((realms, account)) => {
+                let service = elastic.with_auth(account.header().map_err(anyhow::Error::msg)?);
+                // Requests hold their place in line while their token is renewed,
+                // so renewing must never wait in the same line
+                let service = Arc::new(unlimited(&service));
+                Some(Sso { realms, service, begun: Mutex::default() })
+            }
+            None => None,
+        };
         let (sessions, failures) = Default::default();
-        Self::SignIn(Box::new(SignIn { elastic, checks, https, sessions, failures }))
+        let https = https || proxy.is_some();
+        Ok(Self::SignIn(Box::new(SignIn { elastic, checks, https, proxy, sso, sessions, failures })))
     }
 
     async fn hunter(&self, headers: &HeaderMap) -> Option<Arc<Hunter>> {
@@ -132,6 +268,13 @@ impl Access {
 
     fn https(&self) -> bool {
         matches!(self, Self::SignIn(sign_in) if sign_in.https)
+    }
+
+    fn proxy(&self) -> Option<&Proxy> {
+        match self {
+            Self::Local(_) => None,
+            Self::SignIn(sign_in) => sign_in.proxy.as_ref(),
+        }
     }
 }
 
@@ -145,7 +288,7 @@ struct Identity {
 impl SignIn {
     /// The hunter whose session this is, if it is still good.
     async fn hunter(&self, headers: &HeaderMap) -> Option<Arc<Hunter>> {
-        let token = self.token(headers)?;
+        let token = cookie(headers, self.cookie_name())?;
         let (hunter, check) = {
             let mut sessions = lock(&self.sessions);
             let session = sessions.get_mut(token)?;
@@ -176,13 +319,14 @@ impl SignIn {
     }
 
     /// Ask Elasticsearch who these credentials belong to.
-    async fn identify(&self, auth: &str) -> Result<Identity> {
-        let elastic = self.checks.with_auth(auth.to_string());
+    async fn identify(&self, auth: &Auth) -> Result<Identity> {
+        let elastic = self.checks.with_auth(auth.clone());
         let ask = async {
             let user = elastic.get_once("_security/_authenticate").await?;
             let username = user["username"].as_str().context("Elasticsearch did not say who this is")?;
             match user["authentication_type"].as_str() {
-                Some("realm") => {
+                // Only tokens that lauger was given itself
+                Some(kind) if kind == "realm" || (kind == "token" && auth.can_renew()) => {
                     let realm = user["authentication_realm"]["name"].as_str().context("no realm in the reply")?;
                     Ok(Identity { name: username.into(), owner: format!("{realm}/{username}") })
                 }
@@ -244,18 +388,44 @@ impl SignIn {
         if self.https { "__Host-lauger" } else { "lauger" }
     }
 
+    /// Start a session, in place of any earlier one. Returns its cookie.
+    fn open_session(&self, headers: &HeaderMap, client: IpAddr, identity: Identity, auth: Auth) -> Result<String> {
+        let token = secret()?;
+        println!("{:?} signed in from {client}", identity.owner);
+        let now = Instant::now();
+        let hunter = Hunter::new(Some(identity.name), Some(identity.owner), self.elastic.with_auth(auth));
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|_, session| !session.is_over());
+        if let Some(old) = cookie(headers, self.cookie_name()) {
+            sessions.remove(old);
+        }
+        sessions.insert(token.clone(), Session { hunter: Arc::new(hunter), began: now, used: now, checked: now });
+        Ok(self.cookie(&token, SESSION_LIFETIME.as_secs()))
+    }
+
+    fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+        self.proxy.as_ref().map_or(peer.ip(), |proxy| proxy.client(peer.ip(), headers))
+    }
+
     fn cookie(&self, token: &str, seconds: u64) -> String {
         let secure = if self.https { "; Secure" } else { "" };
         format!("{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={seconds}{secure}", self.cookie_name())
     }
+}
 
-    fn token<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
-        let cookies = headers.get_all(header::COOKIE).into_iter().filter_map(|value| value.to_str().ok());
-        cookies
-            .flat_map(|cookies| cookies.split(';'))
-            .filter_map(|cookie| cookie.trim().split_once('='))
-            .find_map(|(name, value)| (name == self.cookie_name()).then_some(value))
-    }
+/// A long random text that can't be guessed
+fn secret() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).ok().context("no random numbers")?;
+    Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, wanted: &str) -> Option<&'a str> {
+    let cookies = headers.get_all(header::COOKIE).into_iter().filter_map(|value| value.to_str().ok());
+    cookies
+        .flat_map(|cookies| cookies.split(';'))
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find_map(|(name, value)| (name == wanted).then_some(value))
 }
 
 /// Did Elasticsearch turn the credentials down, rather than fail to answer?
@@ -296,14 +466,17 @@ impl Credentials {
     }
 }
 
-/// What failed sign-ins are counted by, and how many are allowed
-fn limits(credentials: &Credentials, address: IpAddr) -> Vec<(String, usize)> {
-    let address = match address.to_canonical() {
+fn address_key(address: IpAddr) -> String {
+    match address.to_canonical() {
         // One computer can have any address in its /64 network
         IpAddr::V6(ip) => format!("{:x?}", &ip.segments()[..4]),
         ip => ip.to_string(),
-    };
-    let mut limits = vec![(format!("address {address}"), FAILURES_PER_ADDRESS)];
+    }
+}
+
+/// What failed sign-ins are counted by, and how many are allowed
+fn limits(credentials: &Credentials, address: IpAddr) -> Vec<(String, usize)> {
+    let mut limits = vec![(format!("address {}", address_key(address)), FAILURES_PER_ADDRESS)];
     if let Credentials::Password { username, .. } = credentials {
         limits.push((format!("user {}", username.trim().to_lowercase()), FAILURES_PER_USER));
     }
@@ -320,13 +493,25 @@ fn error(status: StatusCode, text: impl std::fmt::Display) -> Response {
 pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -> Json<Value> {
     let hunter = access.hunter(&headers).await;
     let user = hunter.as_ref().and_then(|hunter| hunter.name.as_deref());
-    Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user }))
+    let realms = match &*access {
+        Access::SignIn(server) => server.sso.as_ref().map_or(&[][..], |sso| &sso.realms),
+        Access::Local(_) => &[],
+    };
+    let realms: Vec<Value> = realms.iter().map(|realm| json!({ "name": realm.name, "label": realm.label })).collect();
+    Json(json!({ "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "sso": realms }))
+}
+
+fn too_many(wait: Duration) -> Response {
+    let minutes = wait.as_secs().div_ceil(60).max(1);
+    let mut reply = error(StatusCode::TOO_MANY_REQUESTS, format!("too many failed sign-ins; try again in {minutes} min"));
+    reply.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
+    reply
 }
 
 /// POST /api/sign-in
 pub async fn sign_in(
     Shared(access): Shared<Arc<Access>>,
-    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<Credentials>, JsonRejection>,
 ) -> Response {
@@ -338,21 +523,18 @@ pub async fn sign_in(
         return error(StatusCode::BAD_REQUEST, "send a username and password, or an api_key");
     };
     let auth = match credentials.header() {
-        Ok(auth) => auth,
+        Ok(auth) => Auth::Fixed(auth),
         Err(text) => return error(StatusCode::BAD_REQUEST, text),
     };
-    let keys = limits(&credentials, client.ip());
+    let client = server.client(peer, &headers);
+    let keys = limits(&credentials, client);
     if let Err(wait) = server.begin_attempt(&keys) {
-        let minutes = wait.as_secs().div_ceil(60).max(1);
-        let text = format!("too many failed sign-ins; try again in {minutes} min");
-        let mut reply = error(StatusCode::TOO_MANY_REQUESTS, text);
-        reply.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
-        return reply;
+        return too_many(wait);
     }
     let identity = match server.identify(&auth).await {
         Ok(identity) => identity,
         Err(problem) if is_refusal(&problem) => {
-            println!("Sign-in from {} refused", client.ip());
+            println!("Sign-in from {client} refused");
             return error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept that sign-in");
         }
         Err(problem) => {
@@ -365,28 +547,127 @@ pub async fn sign_in(
         lock(&server.failures).remove(key);
     }
 
-    let mut secret = [0; 32];
-    if getrandom::fill(&mut secret).is_err() {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "could not make a session");
+    let user = identity.name.clone();
+    match server.open_session(&headers, client, identity, auth) {
+        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Json(json!({ "sign_in": true, "user": user }))).into_response(),
+        Err(problem) => error(StatusCode::INTERNAL_SERVER_ERROR, problem),
     }
-    let token = BASE64_URL_SAFE_NO_PAD.encode(secret);
-    println!("{:?} signed in from {}", identity.owner, client.ip());
-    let now = Instant::now();
-    let hunter = Hunter {
-        name: Some(identity.name.clone()),
-        owner: Some(identity.owner),
-        elastic: server.elastic.with_auth(auth),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealmChoice {
+    name: String,
+}
+
+/// POST /api/sso: where to send the browser to sign in
+pub async fn begin_sso(
+    Shared(access): Shared<Arc<Access>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<RealmChoice>, JsonRejection>,
+) -> Response {
+    let Access::SignIn(server) = &*access else {
+        return error(StatusCode::CONFLICT, "this server runs without sign-in");
     };
-    {
-        let mut sessions = lock(&server.sessions);
-        sessions.retain(|_, session| !session.is_over());
-        if let Some(old) = server.token(&headers) {
-            sessions.remove(old);
-        }
-        sessions.insert(token.clone(), Session { hunter: Arc::new(hunter), began: now, used: now, checked: now });
+    let (Some(sso), Ok(Json(choice))) = (&server.sso, body) else {
+        return error(StatusCode::BAD_REQUEST, "single sign-on is not set up");
+    };
+    let Some(realm) = sso.realms.iter().find(|realm| realm.name == choice.name) else {
+        return error(StatusCode::BAD_REQUEST, "no such realm");
+    };
+    let key = format!("sso {}", address_key(server.client(peer, &headers)));
+    if let Err(wait) = server.begin_attempt(&[(key, UNFINISHED_PER_ADDRESS)]) {
+        return too_many(wait);
     }
-    let cookie = server.cookie(&token, SESSION_LIFETIME.as_secs());
-    ([(header::SET_COOKIE, cookie)], Json(json!({ "sign_in": true, "user": identity.name }))).into_response()
+    let request = match tokio::time::timeout(CHECK_TIMEOUT, realm.prepare(&sso.service)).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(problem)) => {
+            eprintln!("Single sign-on with realm {} can't start: {problem:#}", realm.name);
+            return error(StatusCode::BAD_GATEWAY, "Elasticsearch could not start the sign-in. The server's output says why.");
+        }
+        Err(_) => return error(StatusCode::BAD_GATEWAY, "Elasticsearch took too long to answer"),
+    };
+    let Ok(token) = secret() else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "could not start the sign-in");
+    };
+    let reply = Json(json!({ "redirect": request.redirect }));
+    {
+        let mut begun = lock(&sso.begun);
+        begun.retain(|_, (time, _, _)| time.elapsed() < SSO_LIFETIME);
+        begun.insert(token.clone(), (Instant::now(), realm.clone(), request));
+    }
+    // SAML comes back as a form from another website, which browsers only send
+    // cookies along with if they say SameSite=None
+    let same_site = if realm.kind == Kind::Saml { "None" } else { "Lax" };
+    let cookie = format!(
+        "{SSO_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite={same_site}; Max-Age={}",
+        SSO_LIFETIME.as_secs()
+    );
+    ([(header::SET_COOKIE, cookie)], reply).into_response()
+}
+
+/// GET /sso/oidc: back from an OpenID Connect provider
+pub async fn finish_oidc(
+    Shared(access): Shared<Arc<Access>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let origin = match access.proxy() {
+        Some(proxy) => proxy.origin.clone(),
+        None => format!("{}://{}", if access.https() { "https" } else { "http" }, host(&uri, &headers)),
+    };
+    let path = uri.path_and_query().map_or("", |path| path.as_str());
+    finish_sso(&access, peer, &headers, Kind::Oidc, &format!("{origin}{path}")).await
+}
+
+#[derive(Deserialize)]
+pub struct SamlForm {
+    #[serde(rename = "SAMLResponse")]
+    response: String,
+}
+
+/// POST /sso/saml: back from a SAML provider
+pub async fn finish_saml(
+    Shared(access): Shared<Arc<Access>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<SamlForm>,
+) -> Response {
+    finish_sso(&access, peer, &headers, Kind::Saml, &form.response).await
+}
+
+/// Always ends on the page, which explains what went wrong.
+async fn finish_sso(access: &Access, peer: SocketAddr, headers: &HeaderMap, kind: Kind, answer: &str) -> Response {
+    let Access::SignIn(server) = access else { return Redirect::to("/").into_response() };
+    let Some(sso) = &server.sso else { return Redirect::to("/").into_response() };
+    // Only the browser that began this sign-in can finish it, and only once.
+    // Otherwise a link could sign a hunter in as someone else.
+    let begun = cookie(headers, SSO_COOKIE).and_then(|token| lock(&sso.begun).remove(token));
+    let begun = begun.filter(|(time, realm, _)| time.elapsed() < SSO_LIFETIME && realm.kind == kind);
+    let Some((_, realm, request)) = begun else {
+        return Redirect::to("/?sso=again").into_response();
+    };
+    let client = server.client(peer, headers);
+    let sign_in = async {
+        let token = realm.authenticate(sso.service.clone(), &request, answer).await?;
+        let auth = Auth::Token(token);
+        let identity = server.identify(&auth).await?;
+        ensure!(identity.owner.starts_with(&format!("{}/", realm.name)), "the token is from another realm");
+        server.open_session(headers, client, identity, auth)
+    };
+    let end = format!("{SSO_COOKIE}=; Path=/; HttpOnly; Secure; Max-Age=0");
+    match sign_in.await {
+        Ok(cookie) => {
+            server.forgive(&[(format!("sso {}", address_key(client)), UNFINISHED_PER_ADDRESS)]);
+            (AppendHeaders([(header::SET_COOKIE, cookie), (header::SET_COOKIE, end)]), Redirect::to("/")).into_response()
+        }
+        Err(problem) => {
+            eprintln!("Single sign-on with realm {} from {client} failed: {problem:#}", realm.name);
+            ([(header::SET_COOKIE, end)], Redirect::to("/?sso=failed")).into_response()
+        }
+    }
 }
 
 /// POST /api/sign-out. Running hunts carry on.
@@ -394,8 +675,13 @@ pub async fn sign_out(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -
     let Access::SignIn(server) = &*access else {
         return error(StatusCode::CONFLICT, "this server runs without sign-in");
     };
-    if let Some(token) = server.token(&headers) {
-        lock(&server.sessions).remove(token);
+    let session = cookie(&headers, server.cookie_name()).and_then(|token| lock(&server.sessions).remove(token));
+    if let Some(Session { hunter, .. }) = session {
+        let auth = hunter.elastic.auth.clone();
+        drop(hunter); // it holds the token too
+        if let Auth::Token(token) = auth {
+            tokio::spawn(token.end());
+        }
     }
     ([(header::SET_COOKIE, server.cookie("", 0))], Json(json!({ "sign_in": true, "user": null }))).into_response()
 }
@@ -415,8 +701,17 @@ pub async fn require(Shared(access): Shared<Arc<Access>>, mut request: Request, 
 /// either directly (wrong Origin) or by pointing its own name at this computer
 /// (wrong Host). With HTTPS the certificate already prevents the second.
 pub async fn guard(Shared(access): Shared<Arc<Access>>, request: Request, next: Next) -> Response {
-    let https = access.https();
-    if !is_same_site(request.method(), request.uri(), request.headers(), https) {
+    if let Some(proxy) = access.proxy() {
+        let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip());
+        let headers = request.headers();
+        let https = headers.get("x-forwarded-proto").is_some_and(|scheme| scheme == "https");
+        if !peer.is_some_and(|peer| proxy.trusts(peer)) || !https || host(request.uri(), headers) != proxy.host {
+            return error(StatusCode::FORBIDDEN, format!("open {} instead", proxy.origin));
+        }
+    }
+    // The identity provider's website sends this one. It has a check of its own.
+    let from_elsewhere = request.method() == Method::POST && request.uri().path() == "/sso/saml";
+    if !from_elsewhere && !is_same_site(request.method(), request.uri(), request.headers(), access.https()) {
         return error(StatusCode::FORBIDDEN, "requests from other websites are not allowed");
     }
     let mut reply = next.run(request).await;
@@ -429,10 +724,15 @@ pub async fn guard(Shared(access): Shared<Arc<Access>>, request: Request, next: 
     reply
 }
 
+/// HTTP/2 has the host in the address instead of a header.
+fn host<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> &'a str {
+    let header = headers.get(header::HOST).and_then(|host| host.to_str().ok());
+    header.or(uri.authority().map(|host| host.as_str())).unwrap_or_default()
+}
+
 fn is_same_site(method: &Method, uri: &Uri, headers: &HeaderMap, https: bool) -> bool {
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    // HTTP/2 has the host in the address instead of a header
-    let host = text("host").or(uri.authority().map(|host| host.as_str())).unwrap_or_default();
+    let host = host(uri, headers);
     let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
     if host.is_empty() || (!https && !is_this_computer(name)) {
         return false;
@@ -453,7 +753,7 @@ mod tests {
 
     fn web(listen: &str, sign_in: bool, tls: bool) -> Web {
         let tls = tls.then(|| (PathBuf::from("cert"), PathBuf::from("key")));
-        Web { listen: listen.parse().unwrap(), sign_in, tls }
+        Web { listen: listen.parse().unwrap(), sign_in, tls, proxy: None }
     }
 
     #[test]
@@ -467,6 +767,28 @@ mod tests {
         }
         assert!(web("127.0.0.1:1", false, false).check("http://es.example").is_ok());
         assert!(web("127.0.0.1:1", true, false).check(url).is_ok());
+    }
+
+    #[test]
+    fn proxies_are_trusted_only_where_they_are() {
+        let network = |text| parse_network(text).unwrap();
+        let proxy = || Proxy::new("https://lauger.example", vec![network("10.0.0.0/8"), network("192.0.2.9")]).unwrap();
+        for bad in ["http://lauger.example", "https://lauger.example/x", "lauger.example"] {
+            assert!(Proxy::new(bad, vec![]).is_err(), "{bad}");
+        }
+        let behind = Web { proxy: Some(proxy()), ..web("0.0.0.0:1", true, false) };
+        assert!(behind.check("https://es.example").is_ok());
+        assert!(Web { sign_in: false, ..behind }.check("https://es.example").is_err());
+
+        let client = |peer: &str, forwarded: &str| {
+            let headers = HeaderMap::from_iter([("x-forwarded-for".parse().unwrap(), forwarded.parse().unwrap())]);
+            proxy().client(peer.parse().unwrap(), &headers).to_string()
+        };
+        assert_eq!(client("10.0.0.1", "203.0.113.5"), "203.0.113.5");
+        assert_eq!(client("::ffff:10.0.0.1", "203.0.113.5:4711"), "203.0.113.5");
+        assert_eq!(client("10.0.0.1", "1.1.1.1, 203.0.113.5, 192.0.2.9"), "203.0.113.5");
+        assert_eq!(client("198.51.100.1", "203.0.113.5"), "198.51.100.1");
+        assert_eq!(client("10.0.0.1", "nonsense"), "10.0.0.1");
     }
 
     #[test]
@@ -510,7 +832,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_sign_ins_are_limited() {
-        let Access::SignIn(server) = Access::sign_in(crate::fake::fake(|_, _| (500, Value::Null)).await, false) else {
+        let Access::SignIn(server) = Access::sign_in(crate::fake::fake(|_, _| (500, Value::Null)).await, false, None, None).unwrap() else {
             unreachable!()
         };
         let keys = |user: &str, ip: &str| {
@@ -538,17 +860,13 @@ mod tests {
             "username": "bob", "authentication_type": "realm", "authentication_realm": { "name": "native1" }
         })))
         .await;
-        let Access::SignIn(server) = Access::sign_in(elastic, false) else { unreachable!() };
+        let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_static("other=1; lauger=token"));
         // Ages in minutes since signing in, the last request and the last check
         let hunter = async |began: u32, used: u32, checked: u32| {
             let ago = |minutes: u32| Instant::now().checked_sub(minutes * MINUTE).expect("computer started recently");
-            let hunter = Hunter {
-                name: None,
-                owner: Some("native1/bob".into()),
-                elastic: server.elastic.with_auth("x".into()),
-            };
+            let hunter = Hunter::new(None, Some("native1/bob".into()), server.elastic.with_auth("x".to_string()));
             let session =
                 Session { hunter: Arc::new(hunter), began: ago(began), used: ago(used), checked: ago(checked) };
             lock(&server.sessions).insert("token".into(), session);
@@ -567,6 +885,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_unfiltered_readers_can_read() {
+        let role = Arc::new(Mutex::new(json!({ "names": ["logs"] })));
+        let answer = role.clone();
+        let elastic = crate::fake::fake(move |path, body| {
+            let role = lock(&answer).clone();
+            if path.ends_with("_has_privileges") {
+                assert_eq!(body["index"][0]["privileges"], json!(["read"]));
+                return (200, json!({ "index": { "logs": { "read": true }, "hr": { "read": false } } }));
+            }
+            (if role.is_null() { 400 } else { 200 }, json!({ "indices": [role] }))
+        })
+        .await;
+        let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+        let can_read = async |names: &[&str]| {
+            let hunter = Hunter::new(None, None, elastic.share());
+            hunter.learn(set(names)).await;
+            hunter.can_read(&set(names))
+        };
+        assert!(can_read(&["logs"]).await);
+        assert!(!can_read(&["logs", "hr"]).await);
+        assert!(!can_read(&[]).await);
+        for limited in [json!({ "query": ["{}"] }), json!({ "field_security": [{ "grant": ["a"] }] }), Value::Null] {
+            *lock(&role) = limited;
+            assert!(!can_read(&["logs"]).await);
+        }
+    }
+
+    #[tokio::test]
     async fn api_keys_with_limits_are_kept_apart_from_their_user() {
         let roles = Arc::new(Mutex::new(json!({})));
         let answer = roles.clone();
@@ -581,11 +927,11 @@ mod tests {
             (status, json!({ "api_keys": [{ "realm": "native1", "role_descriptors": roles }] }))
         })
         .await;
-        let Access::SignIn(server) = Access::sign_in(elastic, false) else { unreachable!() };
-        assert_eq!(server.identify("x").await.unwrap().owner, "native1/bob");
+        let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
+        assert_eq!(server.identify(&"x".to_string().into()).await.unwrap().owner, "native1/bob");
         for limited in [json!({ "only": {} }), Value::Null] {
             *lock(&roles) = limited;
-            assert_eq!(server.identify("x").await.unwrap().owner, "_es_api_key/k1");
+            assert_eq!(server.identify(&"x".to_string().into()).await.unwrap().owner, "_es_api_key/k1");
         }
     }
 }

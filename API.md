@@ -5,23 +5,36 @@ It listens on `http://127.0.0.1:8080` by default, and refuses requests that come
 from other websites. Listening beyond this computer needs sign-in and HTTPS.
 
 Requests and replies are JSON. Errors look like `{"error": "..."}` with status
-400 (bad request), 401 (sign in first), 404 (no such hunt), 409 (not possible in the hunt's current
+400 (bad request), 401 (sign in first), 403 (not allowed), 404 (no such hunt), 409 (not possible in the hunt's current
 state) or 502 (Elasticsearch failed). Times are RFC 3339 in UTC. Results use the
 terms in [GLOSSARY.md](GLOSSARY.md).
 
 ## Sign-in
 
 Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
-With it, everything except these three requests replies 401 until the hunter has
-signed in. Hunts of other hunters reply 404.
+With it, everything except these requests replies 401 until the hunter has
+signed in.
 
-- `GET /api/session` replies `{"sign_in": true, "user": "bob"}`. `sign_in` says
-  whether the server uses sign-in. `user` is null if nobody is signed in.
+- `GET /api/session` replies `{"sign_in": true, "user": "bob", "sso": [{"name":
+  "lauger-saml", "label": "Company account"}]}`. `sign_in` says whether the server
+  uses sign-in. `user` is null if nobody is signed in. `sso` lists the realms for
+  single sign-on.
 - `POST /api/sign-in` takes `{"username": "...", "password": "..."}` or
   `{"api_key": "..."}` (encoded, or as `id:key`). It replies like `session` and sets
   a cookie. Refused credentials reply 401, and too many failures 429 with
   `Retry-After`.
+- `POST /api/sso` takes `{"name": "lauger-saml"}` and replies `{"redirect": "..."}`,
+  the address to send the browser to. The identity provider sends it back to
+  `POST /sso/saml` or `GET /sso/oidc`, which set the session cookie and go on to
+  the page. If that fails, the page opens with `?sso=failed` or `?sso=again`.
 - `POST /api/sign-out` ends the session. Running hunts carry on.
+
+Everyone sees every hunt. Each has `owner` (a name, or null if it was made without
+sign-in), `yours`, and `can_read`: whether you may see its results. You may see
+those of your own hunts, and of others if Elasticsearch lets you read all the data
+they covered. If not, `matches`, `plan` and `message` are null, `report` has only
+`coverage`, `progress`, `tiers` and `not_searched_count`, and `events`, `timeline`,
+`events.csv` and `file` reply 403. So do `start` and `stop` on hunts that aren't yours.
 
 If Elasticsearch stops accepting the credentials of a running hunt, the hunt
 becomes `failed`. After signing in again, `start` searches what is missing.
