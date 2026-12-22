@@ -76,8 +76,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Elasticsearch needs about 0.4 MB of memory for each domain and field, on each shard.
   `search_piece` looks for fewer IOCs at once if there are many fields, or if a search
   was too heavy. Runtime fields refuse `case_insensitive` patterns.
-- `search` remembers how large a request each tier can manage. If even the smallest
-  slice times out, it stops cutting up its neighbours, or one stuck index could
+- `search` remembers how large a request each tier can manage (`Manageable`), and tries
+  larger ones now and then, because smaller slices are not faster for domains. If even the
+  smallest slice times out, it stops cutting up its neighbours, or one stuck index could
   take days.
 - The results file lists the indices in scope ("plan" record), so a resumed search
   can tell if one was deleted before it was searched.

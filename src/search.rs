@@ -128,6 +128,55 @@ impl Piece {
     }
 }
 
+/// How large a piece one tier can manage, going by what lately worked or timed out.
+///
+/// Smaller pieces are not always faster: to find domains with their subdomains,
+/// Elasticsearch reads every distinct name, however short the slice. So larger ones are
+/// tried now and then even if small ones are slow, but less often each time that fails.
+struct Manageable {
+    /// In events
+    most: f64,
+    slow_in_a_row: u32,
+    /// Try larger pieces after this many slow ones
+    patience: u32,
+    trying_larger: bool,
+}
+
+const PATIENCE: u32 = 4;
+
+impl Default for Manageable {
+    fn default() -> Self {
+        Self { most: f64::MAX, slow_in_a_row: 0, patience: PATIENCE, trying_larger: false }
+    }
+}
+
+impl Manageable {
+    fn timed_out(&mut self, events: f64) {
+        self.most = self.most.min(events / 2.0);
+        self.slow_in_a_row = 0;
+        if self.trying_larger {
+            self.patience = self.patience.saturating_mul(2);
+            self.trying_larger = false;
+        }
+    }
+
+    fn worked(&mut self, events: f64, plenty_of_time_left: bool) {
+        if events <= self.most / 4.0 {
+            return; // says nothing about larger ones
+        }
+        if self.trying_larger && events > self.most / 2.0 {
+            self.patience = PATIENCE;
+            self.trying_larger = false;
+        }
+        self.slow_in_a_row += 1;
+        if plenty_of_time_left || self.slow_in_a_row >= self.patience {
+            self.most *= 2.0;
+            self.slow_in_a_row = 0;
+            self.trying_larger = true;
+        }
+    }
+}
+
 /// The matching events are too large to hold in memory at once
 #[derive(Debug)]
 struct TooLarge;
@@ -248,7 +297,7 @@ struct Search<'a, W> {
     /// Tiers the analyst chose not to search
     excluded: Vec<String>,
     /// How many events one search can cover before it times out, by tier
-    manageable: Mutex<HashMap<Arc<str>, f64>>,
+    manageable: Mutex<HashMap<Arc<str>, Manageable>>,
     /// How many patterns to use in one search
     most_patterns: AtomicUsize,
     /// All the data this search has touched, by `source_name`
@@ -1342,13 +1391,13 @@ impl<'a, W: Write> Search<'a, W> {
     /// Is this piece larger than what lately worked on its tier?
     fn is_unmanageable(&self, piece: &Piece) -> bool {
         let manageable = self.manageable.lock().expect("a search panicked");
-        manageable.get(&piece.tier).is_some_and(|most| piece.events() > *most)
+        manageable.get(&piece.tier).is_some_and(|lately| piece.events() > lately.most)
     }
 
     /// Is it so large that one no larger has timed out? `learn` then allows half.
     fn is_as_large_as_a_timeout(&self, piece: &Piece) -> bool {
         let manageable = self.manageable.lock().expect("a search panicked");
-        manageable.get(&piece.tier).is_some_and(|most| piece.events() >= *most * 2.0)
+        manageable.get(&piece.tier).is_some_and(|lately| piece.events() >= lately.most * 2.0)
     }
 
     /// Note that a piece was too much for one search.
@@ -1362,15 +1411,10 @@ impl<'a, W: Write> Search<'a, W> {
 
     fn learn(&self, piece: &Piece, timed_out: bool, took: Duration) {
         let mut manageable = self.manageable.lock().expect("a search panicked");
-        let events = piece.events();
         if timed_out {
-            let most = manageable.entry(piece.tier.clone()).or_insert(f64::MAX);
-            *most = most.min(events / 2.0);
-        } else if took < Duration::from_secs(self.timeout) / 4
-            && let Some(most) = manageable.get_mut(&piece.tier)
-            && events > *most / 4.0
-        {
-            *most *= 2.0; // plenty of time left, so try larger ones
+            manageable.entry(piece.tier.clone()).or_default().timed_out(piece.events());
+        } else if let Some(lately) = manageable.get_mut(&piece.tier) {
+            lately.worked(piece.events(), took < Duration::from_secs(self.timeout) / 4);
         }
     }
 
@@ -2258,6 +2302,36 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     const HOUR: i64 = 3_600_000;
+
+    /// How many requests it takes to search a million events, if pieces up to `limit`
+    /// work but are always slow, after one of 100 events was the first to work
+    fn slow_requests(limit: f64) -> (u32, u32) {
+        let mut lately = Manageable::default();
+        lately.timed_out(200.0);
+        let (mut left, mut worked, mut timed_out) = (1e6, 0, 0);
+        while left > 0.0 {
+            let events = lately.most;
+            if events > limit {
+                lately.timed_out(events);
+                timed_out += 1;
+            } else {
+                lately.worked(events, false);
+                left -= events;
+                worked += 1;
+            }
+        }
+        (worked, timed_out)
+    }
+
+    #[test]
+    fn slow_pieces_do_not_stay_small() {
+        // Where the size makes no difference, this used to take 10,000 requests
+        let (worked, timed_out) = slow_requests(f64::MAX);
+        assert!(worked < 60 && timed_out == 0, "{worked}, {timed_out}");
+        // Where it does, few requests are wasted on larger ones
+        let (worked, timed_out) = slow_requests(100.0);
+        assert!(worked == 10_000 && timed_out < 15, "{worked}, {timed_out}");
+    }
 
     fn row(name: &str) -> Row {
         let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
