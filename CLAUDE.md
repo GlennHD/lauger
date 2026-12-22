@@ -105,3 +105,4 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 ## Build order
 
 plan, search, retries and checkpoints, web API (axum), web page.
+What comes next is in `ROADMAP.md`. Remove a piece or a bug from it once it is done.

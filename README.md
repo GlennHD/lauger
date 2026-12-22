@@ -326,5 +326,7 @@ cargo clippy --all-targets
 The tests use a fake Elasticsearch, so they need no cluster. [lab](lab/README.md) has
 a real one to run on your computer, with all four data tiers and single sign-on.
 
+[ROADMAP.md](ROADMAP.md) lists what is planned, and known bugs.
+
 The icons in `web/icons.svg` are from [Lucide](https://lucide.dev), under the licenses in
 that file. They are built into the program, so the page loads nothing from outside.
