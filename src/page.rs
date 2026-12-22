@@ -12,6 +12,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/app.js", get(|| async { file("text/javascript", include_str!("../web/app.js")) }))
         .route("/metrics.js", get(|| async { file("text/javascript", include_str!("../web/metrics.js")) }))
         .route("/style.css", get(|| async { file("text/css", include_str!("../web/style.css")) }))
+        .route("/icons.svg", get(|| async { file("image/svg+xml", include_str!("../web/icons.svg")) }))
 }
 
 fn file(kind: &str, text: &'static str) -> impl IntoResponse + use<> {

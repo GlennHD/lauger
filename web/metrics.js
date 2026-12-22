@@ -36,7 +36,7 @@ async function drawMetrics() {
 /// A number to notice, and what it means
 const stat = (value, label, detail, exact) => el("div", { className: "stat" },
   el("p", { className: "stat-label" }, label),
-  el("p", { className: "stat-value", title: exact ?? "" }, value),
+  el("p", { className: "stat-value", data: exact && exact !== value ? { tip: exact } : {} }, value),
   detail && el("p", { className: "sub" }, detail));
 
 function savedPanel({ queries, minutes, timeouts, setting }) {
@@ -55,7 +55,7 @@ function savedPanel({ queries, minutes, timeouts, setting }) {
       minutes >= 16 * 60 && el("p", { className: "sub" }, `About ${count(Math.round(minutes / 480))} working days of 8 hours`)),
     el("div", {},
       el("p", { className: "formula" },
-        el("strong", { title: "Queries by hand" }, count(queries)), ` ${queries === 1 ? "query" : "queries"} nobody had to run by hand × `, input, " minutes each"),
+        el("strong", {}, count(queries)), ` ${queries === 1 ? "query" : "queries"} nobody had to run by hand × `, input, " minutes each"),
       el("p", { className: "sub" }, queries
         ? "The fewest extra queries it would take to cover the same time by hand without repeating one that was too large for lauger."
         : "No search has been too large for one query so far, so lauger claims no time saved."),

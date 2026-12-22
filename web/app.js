@@ -14,6 +14,74 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+/// An icon from icons.svg
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `/icons.svg#${name}`);
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(use);
+  return svg;
+}
+
+/// A button that is only an icon. Its name shows on hover and on keyboard
+/// focus, and screen readers read it. `label` says more, where many look alike.
+function iconButton(name, tip, onclick, { data, label = tip, ...props } = {}) {
+  return el("button", { type: "button", className: "icon-only", ariaLabel: label, onclick, ...props, data: { ...data, tip } }, icon(name));
+}
+
+function setIcon(button, name, tip) {
+  button.replaceChildren(icon(name));
+  button.dataset.tip = button.ariaLabel = tip;
+}
+
+// ---- Hover text ----
+
+let tipFor = null;
+let tipTimer;
+
+function showTip(node) {
+  tipFor = node;
+  const tip = $("tip");
+  tip.textContent = node.dataset.tip;
+  // Above everything, even an open dialog
+  if (tip.matches(":popover-open")) tip.hidePopover();
+  tip.showPopover();
+  placeTip();
+}
+
+function placeTip() {
+  const tip = $("tip");
+  const at = tipFor.getBoundingClientRect();
+  const below = at.bottom + 6 + tip.offsetHeight <= innerHeight;
+  tip.style.top = `${below ? at.bottom + 6 : Math.max(4, at.top - 6 - tip.offsetHeight)}px`;
+  tip.style.left = `${Math.max(4, Math.min(at.left + (at.width - tip.offsetWidth) / 2, document.documentElement.clientWidth - tip.offsetWidth - 4))}px`;
+}
+
+function hideTip() {
+  clearTimeout(tipTimer);
+  tipFor = null;
+  if ($("tip").matches(":popover-open")) $("tip").hidePopover();
+}
+
+document.addEventListener("pointerover", (event) => {
+  if (event.pointerType === "touch" || event.target.closest("#tip")) return;
+  const node = event.target.closest("[data-tip]");
+  if (node === tipFor) return;
+  hideTip();
+  if (node?.dataset.tip) tipTimer = setTimeout(() => { if (node.isConnected) showTip(node); }, 250);
+});
+document.addEventListener("focusin", (event) => {
+  const node = event.target.closest("[data-tip]");
+  if (node?.dataset.tip && node.matches(":focus-visible")) showTip(node); else hideTip();
+});
+document.addEventListener("focusout", hideTip);
+document.addEventListener("pointerdown", hideTip);
+document.addEventListener("scroll", () => { if (tipFor) placeTip(); }, true);
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") hideTip(); });
+document.documentElement.addEventListener("pointerleave", hideTip);
+
 function table(headings, rows) {
   const cell = (tag) => (value) => {
     if (value instanceof Node && /^T[DH]$/.test(value.nodeName)) return value;
@@ -124,7 +192,7 @@ async function singleSignOn(name) {
 function drawSso(realms) {
   const buttons = realms.map(({ name, label }) => {
     const button = el("button", { type: "button", className: "primary", onclick: () => act(button, () => singleSignOn(name)) },
-      `Sign in with ${label}`);
+      icon("log-in"), `Sign in with ${label}`);
     return button;
   });
   $("sso").replaceChildren(...buttons);
@@ -197,14 +265,14 @@ function drawTargets() {
   // Hundreds of names would push the rest of the page away
   const some = allChips || picked.size <= MAX_CHIPS + 1 ? [...picked] : [...picked].slice(0, MAX_CHIPS);
   const chips = some.map((name) => el("button", {
-    type: "button", title: "Remove", onclick: () => { picked.delete(name); drawTargets(); },
-  }, `${name} ×`));
+    type: "button", ariaLabel: `Remove ${name}`, data: { tip: "Remove" }, onclick: () => { picked.delete(name); drawTargets(); },
+  }, name, icon("x")));
   if (picked.size > MAX_CHIPS + 1) {
     chips.push(el("button", { type: "button", className: "more", onclick: () => { allChips = !allChips; drawTargets(); } },
       allChips ? "Show fewer" : `and ${count(picked.size - MAX_CHIPS)} more`));
   }
   if (find && !picked.has(find)) {
-    chips.push(el("button", { type: "button", onclick: addTyped }, `Add ${find}`));
+    chips.push(el("button", { type: "button", onclick: addTyped }, icon("plus"), `Add ${find}`));
   }
   $("picked").replaceChildren(...chips);
   const target = [...picked].join(",");
@@ -214,7 +282,7 @@ function drawTargets() {
     fieldsTimer = setTimeout(() => loadFields().then(iocsChanged).catch(() => {}), 500);
   }
   $("target-count").textContent = picked.size ? `${count(picked.size)} chosen` : "";
-  $("select-all").textContent = find ? `Select the ${count(shown.length)} shown` : `Select all ${count(shown.length)}`;
+  setIcon($("select-all"), "list-checks", find ? `Select the ${count(shown.length)} shown` : `Select all ${count(shown.length)}`);
   $("select-all").disabled = shown.every(({ name }) => picked.has(name) || pattern(name));
   $("select-none").disabled = !picked.size;
   const missing = notListed();
@@ -296,13 +364,13 @@ function editTemplate(old) {
     }
     button.disabled = false;
   };
-  const save = el("button", { className: "primary" }, "Save template");
+  const save = el("button", { className: "primary" }, icon("check"), "Save template");
   let sure = false;
   const remove = old && el("button", { type: "button", className: "danger", onclick: () => {
     if (sure) return run(remove, () => api(`templates/${old.id}/delete`, {}));
     sure = true;
-    remove.textContent = user ? "Delete for everyone?" : "Really delete?";
-  } }, "Delete");
+    remove.replaceChildren(icon("trash-2"), user ? "Delete for everyone?" : "Really delete?");
+  } }, icon("trash-2"), "Delete");
   openDialog(old ? "Edit template" : "Save as template",
     el("form", { onsubmit: (event) => {
       event.preventDefault();
@@ -359,7 +427,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
       el("span", { className: "fixed" })),
     el("td", {}, el("button", { type: "button", name: "fields", hidden: true })),
     el("td", {}, text("comment", comment, "Comment")),
-    el("td", {}, el("button", { type: "button", name: "remove", title: "Remove row", ariaLabel: "Remove row" }, "×")));
+    el("td", {}, iconButton("x", "Remove row", null, { name: "remove" })));
   cell(row, "type").value = type;
   // What the analyst chose. Empty means that lauger decides.
   row.chosen = { match, fields };
@@ -413,7 +481,8 @@ async function checkIocs() {
   const wide = reply.lines.some((line) => line.ioc_type === "domain+subdomains");
   $("match-all").hidden = !reply.lines.some((line) => bareType(line) === "domain");
   $("match-all").value = wide ? "exact" : "subdomains";
-  $("match-all").textContent = wide ? "Match all domains exactly" : "Include subdomains of all domains";
+  if (wide) setIcon($("match-all"), "equal", "Match all domains exactly");
+  else setIcon($("match-all"), "network", "Include subdomains of all domains");
   $("remove-problems").hidden = !reasons.size;
   $("clear-iocs").hidden = records.every(isBlank);
   return reasons.size;
@@ -424,7 +493,7 @@ function drawRow(row, line, reason, earlier) {
   row.className = reason ? "bad" : earlier ? "same" : "";
   const ioc = cell(row, "ioc");
   ioc.ariaInvalid = String(Boolean(reason));
-  ioc.title = line?.ioc.length > 40 ? line.ioc : "";
+  ioc.dataset.tip = line?.ioc.length > 40 ? line.ioc : "";
   row.querySelector(".note").textContent =
     reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
       : line && findsMore(line) ? "Not exact: registered domain fields also find subdomains."
@@ -441,7 +510,7 @@ function drawRow(row, line, reason, earlier) {
   fields.hidden = !line;
   if (!line) return;
   fields.textContent = fieldsText(line);
-  fields.title = line.fields.join("\n");
+  fields.dataset.tip = line.fields.join("\n");
   fields.classList.toggle("changed", !line.standard_fields);
   // Tidy up what was typed, but never under the analyst's hands
   if (!row.contains(document.activeElement)) {
@@ -620,7 +689,7 @@ function openFields(row) {
   const add = el("input", { type: "text", placeholder: "Add a field", ariaLabel: "Add a field", autocomplete: "off", spellcheck: false });
   add.setAttribute("list", "known-fields");
   const all = el("input", { type: "checkbox" });
-  const done = el("button", { type: "button", className: "primary" }, "Use these fields");
+  const done = el("button", { type: "button", className: "primary" }, icon("check"), "Use these fields");
   const draw = () => {
     list.replaceChildren(...names.map((name) => el("label", { className: "check" },
       el("input", { type: "checkbox", checked: chosen.has(name), onchange: (event) => {
@@ -652,16 +721,16 @@ function openFields(row) {
   openDialog(`Fields to search for ${bare(ioc)}`,
     el("p", { className: "sub" }, "Fewer fields can miss events. The results will show what was searched."),
     list,
-    el("p", { className: "row" }, add, el("button", { type: "button", onclick: addField }, "Add")),
+    el("p", { className: "row" }, add, iconButton("plus", "Add this field", addField)),
     el("label", { className: "check" }, all, el("span", {}, `Use for every ${type} in the table`)),
     el("p", { className: "buttons" }, done,
-      el("button", { type: "button", onclick: () => { chosen.clear(); standard.forEach((name) => chosen.add(name)); draw(); } }, "Back to standard")));
+      iconButton("rotate-ccw", "Back to the standard fields", () => { chosen.clear(); standard.forEach((name) => chosen.add(name)); draw(); })));
   loadFields().then(draw).catch(() => {});
 }
 
 function openDialog(title, ...content) {
   $("dialog").replaceChildren(el("div", { className: "head" }, el("h2", {}, title),
-    el("button", { type: "button", onclick: () => $("dialog").close() }, "Close")), ...content);
+    iconButton("x", "Close", () => $("dialog").close())), ...content);
   $("dialog").showModal();
 }
 
@@ -681,14 +750,14 @@ function filterBar(filters, changed) {
   let editing = null; // the position of the filter in the form
   const draw = () => {
     const pills = filters.map((filter, i) => el("span", { className: filter.operator.includes("not") ? "pill not" : "pill" },
-      el("button", { type: "button", title: "Change", onclick: () => { editing = i; draw(); } }, filterText(filter)),
-      el("button", { type: "button", title: "Remove", ariaLabel: `Remove ${filterText(filter)}`, onclick: () => {
+      el("button", { type: "button", data: { tip: "Change this filter" }, onclick: () => { editing = i; draw(); } }, filterText(filter)),
+      iconButton("x", "Remove this filter", () => {
         filters.splice(i, 1);
         editing = null;
         draw();
         changed();
-      } }, "×")));
-    const add = el("button", { type: "button", onclick: () => { editing = filters.length; draw(); } }, "Add filter");
+      }, { label: `Remove ${filterText(filter)}` })));
+    const add = iconButton("funnel-plus", "Add a filter", () => { editing = filters.length; draw(); });
     bar.replaceChildren(...pills, ...(editing === null ? [add] : [form(filters[editing])]));
     if (editing !== null) bar.querySelector("input").focus();
   };
@@ -718,7 +787,7 @@ function filterBar(filters, changed) {
     };
     const cancel = () => { editing = null; draw(); };
     const node = el("span", { className: "edit" }, field, operator, values,
-      el("button", { type: "button", onclick: save }, "Apply"), el("button", { type: "button", onclick: cancel }, "Cancel"), unknown);
+      iconButton("check", "Apply this filter", save), iconButton("x", "Cancel", cancel), unknown);
     node.addEventListener("input", check);
     node.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && event.target.tagName !== "BUTTON") { event.preventDefault(); save(); }
@@ -812,7 +881,7 @@ async function drawSearches() {
     const shown = searches.filter((search) => (!shared || !onlyMine.checked || search.yours)
       && [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
     const rows = shown.map((search) => [
-      el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", title: search.target }, targetName(search.target))),
+      el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
       el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
       search.filters.map(filterText).join("; "),
@@ -827,7 +896,7 @@ async function drawSearches() {
   findSearch.oninput = onlyMine.onchange = draw;
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
     ? [el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
-    : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, "New search")]));
+    : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
   draw();
 }
 
@@ -846,6 +915,7 @@ function drawSearch(latest) {
   if (text === drawn) return;
   const newState = !search || search.id !== latest.id || search.state !== latest.state || !search.plan !== !latest.plan;
   drawn = text;
+  if (tipFor) setTimeout(() => { if (tipFor && !tipFor.isConnected) hideTip(); });
   search = latest;
   const order = ({ tier }) => TIERS.indexOf(tier.split("+")[0]);
   for (const part of [search.plan, search.report]) part?.tiers?.sort((a, b) => order(a) - order(b));
@@ -858,28 +928,31 @@ function drawSearch(latest) {
 
 const startable = () => search.yours !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
 
+const downloadLink = (name, tip, href = "") =>
+  el("a", { href, download: "", className: "button icon-only", ariaLabel: tip, data: { tip } }, icon(name));
+
 function drawHead() {
-  const link = (path, text) => el("a", { href: `/api/searches/${search.id}/${path}`, download: "", className: "button" }, text);
+  const link = (path, name, tip) => downloadLink(name, tip, `/api/searches/${search.id}/${path}`);
   const stop = el("button", {
     onclick: () => act(stop, async () => {
       await api(`searches/${search.id}/stop`, {});
-      stop.textContent = "Stopping";
+      stop.replaceChildren(icon("square"), "Stopping");
       await refresh();
     }),
-  }, "Stop");
-  const query = el("button", { type: "button", onclick: () => act(query, openQuery) }, "Show query");
+  }, icon("square"), "Stop");
+  const query = iconButton("code", "Show query", () => act(query, openQuery));
   parts.head.replaceChildren(
     el("div", { className: "head" },
       el("div", {},
-        el("h1", { title: search.target }, targetName(search.target)),
+        el("h1", { data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. `,
           el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
       el("div", { className: "buttons" },
-        el("button", { type: "button", onclick: () => searchAgain() }, "Change and search again"),
+        iconButton("repeat", "Change and search again", () => searchAgain()),
         query,
-        search.report?.results && link("events.csv", "Download events (CSV)"),
-        search.report?.results && link("file", "Download results file"),
+        search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
+        search.report?.results && link("file", "file-down", "Download results file"),
         search.yours !== false && ["planning", "searching"].includes(search.state) && stop)));
 }
 
@@ -897,9 +970,7 @@ function codeBlock(text) {
   const code = el("pre", { tabIndex: 0 }, text);
   const status = el("span", { role: "status" });
   const block = el("div", { className: "code" }, code,
-    el("div", { className: "copy" }, status, el("button", {
-      type: "button", title: "Copy", ariaLabel: "Copy", innerHTML: COPY_ICON,
-      onclick: async () => {
+    el("div", { className: "copy" }, status, iconButton("copy", "Copy", async () => {
         try {
           await navigator.clipboard.writeText(text);
           status.textContent = "Copied";
@@ -913,13 +984,11 @@ function codeBlock(text) {
         block.classList.add("copied");
         clearTimeout(timer);
         timer = setTimeout(() => { status.textContent = ""; block.classList.remove("copied"); }, 2500);
-      },
-    })));
+      })));
   let timer;
   return block;
 }
-const COPY_ICON = `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>`;
+
 
 /// The tiers in this search. An index can be spread over two, such as cold+frozen.
 function planTiers() {
@@ -979,7 +1048,7 @@ function drawChoices() {
       await api(`searches/${search.id}/start`, { tiers });
       await refresh();
     }),
-  }, state === "ready" ? "Start search" : "Search what is missing");
+  }, icon("play"), state === "ready" ? "Start search" : "Search what is missing");
   const picture = el("div");
   const warning = el("p");
   const draw = () => {
@@ -1121,12 +1190,12 @@ function results(report) {
     view.down = view.sort === name && !view.down;
     view.sort = name;
     drawReport();
-  } }, label, view.sort === name && (view.down ? " ↓" : " ↑"))));
+  } }, label, view.sort === name && icon(view.down ? "arrow-down" : "arrow-up"))));
   const cells = (row) => ({
     result: resultCell(row),
     ioc: mono(row.ioc),
     type: TYPES[row.ioc_type],
-    fields: el("td", { title: row.fields.join("\n"), className: row.standard_fields ? "" : "narrowed" }, row.fields.length ? fieldsText(row) : "Standard"),
+    fields: el("td", { data: { tip: row.fields.join("\n") }, className: row.standard_fields ? "" : "narrowed" }, row.fields.length ? fieldsText(row) : "Standard"),
     comment: el("td", { className: "comment" }, row.comment),
     events: num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
     first: time(row.first_match),
@@ -1137,11 +1206,11 @@ function results(report) {
     el("h2", {}, "Results"),
     el("div", { className: "tools-row" },
       el("div", { className: "segments" }, pick(null, `All ${all.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))),
-      find, saved && el("button", { type: "button", data: { ioc: "all events" }, onclick: () => openEvents(null) }, "All matching events")),
+      find, saved && iconButton("list", "Show all matching events", () => openEvents(null), { data: { ioc: "all events" } })),
     rows.length ? table([...headings, ""], rows.map((row) => {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
-        el("td", {}, row.events_saved > 0 && el("button", { type: "button", data: { ioc: row.ioc }, onclick: () => openEvents(row) }, "Events"))];
+        el("td", {}, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }))];
     })) : el("p", { className: "sub" }, "No results fit this view."),
   ];
 }
@@ -1217,9 +1286,9 @@ function openEvents(row) {
   const headings = el("tr");
   const list = el("tbody");
   const chart = el("div");
-  const csv = el("a", { download: "", className: "button" }, "Download CSV");
-  const again = el("button", { type: "button", onclick: () => searchAgain(filters) }, "New search with these filters");
-  const more = el("button", { type: "button", onclick: () => act(more, load) }, "Load more");
+  const csv = downloadLink("file-spreadsheet", "Download these events (CSV)");
+  const again = iconButton("repeat", "Change and search again with these filters", () => searchAgain(filters));
+  const more = iconButton("chevrons-down", "Load more events", () => act(more, load));
   let events = [];
 
   const addFilter = (field, operator, value) => {
@@ -1235,9 +1304,9 @@ function openEvents(row) {
   const details = (event) => el("table", { className: "fields" }, el("tbody", {}, [...flatten(event)].flatMap(([field, values]) =>
     values.map((value) => el("tr", {},
       el("td", { className: "tools" },
-        el("button", { type: "button", title: "Filter for this value", ariaLabel: `Filter for ${field} ${value}`, onclick: () => addFilter(field, "is", value) }, "+"),
-        el("button", { type: "button", title: "Filter out this value", ariaLabel: `Filter out ${field} ${value}`, onclick: () => addFilter(field, "is_not", value) }, "−"),
-        el("button", { type: "button", title: "Show or hide as a column", ariaLabel: `Column ${field}`, onclick: () => toggleColumn(field) }, "▥")),
+        iconButton("circle-plus", "Filter for this value", () => addFilter(field, "is", value), { label: `Filter for ${field} ${value}` }),
+        iconButton("circle-minus", "Filter out this value", () => addFilter(field, "is_not", value), { label: `Filter out ${field} ${value}` }),
+        iconButton("columns-3", "Show or hide as a column", () => toggleColumn(field), { label: `Show or hide ${field} as a column` })),
       mono(field), mono(value))))));
   const eventRow = ({ ioc, index, event }) => {
     const found = flatten(event);
@@ -1245,7 +1314,7 @@ function openEvents(row) {
     const when = Number.isNaN(Date.parse(stamp)) ? stamp ?? "" : utc(stamp);
     const summary = SUMMARY.filter((path) => found.has(path)).flatMap((path) =>
       [el("span", { className: "key" }, path), ` ${found.get(path).join(", ")}  `]);
-    const open = el("button", { type: "button", className: "open", ariaExpanded: "false", ariaLabel: "Event details" }, "›");
+    const open = iconButton("chevron-right", "Event details", null, { className: "icon-only open", ariaExpanded: "false" });
     const line = el("tr", {}, el("td", {}, open), el("td", { className: "time" }, when), !row && mono(bare(ioc)),
       columns.length ? columns.map((field) => mono((found.get(field) ?? []).join(", "))) : el("td", { className: "mono" }, summary.length ? summary : JSON.stringify(event).slice(0, 200)));
     open.addEventListener("click", () => {
@@ -1258,7 +1327,7 @@ function openEvents(row) {
   };
   const draw = () => {
     headings.replaceChildren(...["", "Time (UTC)", !row && "IOC", ...(columns.length ? columns : ["Event"])].filter((text) => text !== false).map((text) =>
-      el("th", {}, text, columns.includes(text) && el("button", { type: "button", title: "Remove column", ariaLabel: `Remove column ${text}`, onclick: () => toggleColumn(text) }, "×"))));
+      el("th", {}, text, columns.includes(text) && iconButton("x", "Remove column", () => toggleColumn(text), { label: `Remove column ${text}` }))));
     list.replaceChildren(...events.map(eventRow));
     if (!events.length) list.append(el("tr", {}, el("td", { colSpan: headings.cells.length }, "No saved events pass these filters.")));
   };
@@ -1292,7 +1361,7 @@ function openEvents(row) {
   const open = ["planning", "searching"].includes(search.state) || search.report.not_searched_count > 0;
   parts.events.replaceChildren(el("div", {},
     el("div", { className: "head" }, heading, el("div", { className: "buttons" }, again, csv,
-      el("button", { type: "button", onclick: () => parts.events.replaceChildren() }, "Close"))),
+      iconButton("x", "Close", () => parts.events.replaceChildren()))),
     open && el("p", { className: "sub" }, "Not everything has been searched, so a gap in the chart does not mean that nothing happened."),
     !row && el("p", { className: "sub" }, "An event that matches several IOCs is listed once for each."),
     capped && el("p", { className: "sub" }, `${count(sum("events_saved"))} of ${count(sum("events"))} matching events were saved. The chart, the filters and this list cover only those.`),
@@ -1317,7 +1386,7 @@ function timeline({ from, step_ms, counts, events, unplaced }) {
   const bars = el("div", { className: "bars", role: "img", ariaLabel: rest }, counts.map((n, i) => {
     const bar = el("i");
     bar.style.height = n ? `${Math.max(4, (n / most) * 100)}%` : "0";
-    return el("span", { title: describe(i), onmouseenter: () => { shown.textContent = describe(i); } }, bar);
+    return el("span", { data: { tip: describe(i) }, onmouseenter: () => { shown.textContent = describe(i); } }, bar);
   }));
   bars.addEventListener("mouseleave", () => { shown.textContent = rest; });
   return [shown, bars, el("p", { className: "axis" }, el("span", {}, label(start)), el("span", {}, label(start + counts.length * step_ms)))];
