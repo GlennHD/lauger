@@ -11,7 +11,7 @@ const WHY = {
   "not checked": "events without a time were not checked", "no @timestamp": "a matching event has no time",
   unmapped: "the data has no fields for it", "no data": "there was no data to search",
   hidden: "some searches are hidden from you", running: "a search is still running",
-  "nothing searched": "a search was never started", lost: "the results of a search are gone",
+  "nothing searched": "a search did not search anything", lost: "the results of a search are gone",
 };
 const ACTIVE = ["planning", "waiting", "searching"];
 const upper = (text) => text && text[0].toUpperCase() + text.slice(1);
@@ -520,7 +520,8 @@ function drawNotes() {
         el("p", { className: "sub" }, `${note.author ? `${note.author}, ` : ""}${utc(note.time)}${note.edited ? `, edited ${note.edited.by ? `by ${note.edited.by} ` : ""}${utc(note.edited.time)}` : ""}`),
         el("div", { className: "buttons" }, earlier, open && iconButton("pencil", "Change note", () => editNote(note)))),
       el("p", { className: "note-text" }, note.text));
-  }), !notes.length && el("p", { className: "sub" }, "No notes yet."));
+  }));
+  if (!notes.length) invParts.notes.append(el("p", { className: "sub" }, "No notes yet."));
 }
 
 function editNote(note) {

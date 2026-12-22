@@ -8,14 +8,15 @@
 //! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
-use crate::fields::{self, AUTOMATIC, Blocked, Field, How, Lookup, Rules, Survey};
+use crate::fields::{self, AUTOMATIC, Blocked, Field, How, Lookup, Rules, Survey, Usable};
 use crate::filter::Filter;
 use crate::ioc::{self, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
-use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis};
-use crate::{Elastic, HttpError, store};
+use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
+use crate::unseen;
+use crate::{Elastic, HttpError, is_too_heavy, store};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -26,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +41,9 @@ const MAX_RENAMES: u32 = 3;
 const MAX_PATTERN: usize = 980;
 /// Domains with subdomains to count in one search
 const FEW: usize = 2;
+/// Elasticsearch needs up to 0.4 MB of memory for each pattern, on each shard. An
+/// index with many domain fields needs one for each domain and field.
+const MOST_PATTERNS: usize = 2_000;
 /// Bytes of events that one search piece may hold in memory
 const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 /// Events fetched first, to see how large they are
@@ -71,7 +76,7 @@ pub struct Options {
 
 /// Why something in scope was not searched
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Ord, Eq)]
-enum Why {
+pub enum Why {
     TimedOut,
     Failed,
     Excluded,
@@ -79,7 +84,7 @@ enum Why {
 }
 
 impl Why {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Why::TimedOut => "timed out",
             Why::Failed => "failed",
@@ -227,6 +232,8 @@ struct Search<'a, W> {
     excluded: Vec<String>,
     /// How many events one search can cover before it times out, by tier
     manageable: Mutex<HashMap<Arc<str>, f64>>,
+    /// How many patterns to use in one search
+    most_patterns: AtomicUsize,
     /// All the data this search has touched, by `source_name`
     sources: BTreeSet<String>,
     progress: Option<Progress>,
@@ -847,6 +854,7 @@ impl<'a, W: Write> Search<'a, W> {
             tiers: BTreeMap::new(),
             excluded: Vec::new(),
             manageable: Mutex::default(),
+            most_patterns: AtomicUsize::new(MOST_PATTERNS),
             sources: BTreeSet::new(),
             progress: None,
             published: Mutex::default(),
@@ -1006,35 +1014,62 @@ impl<'a, W: Write> Search<'a, W> {
             return Ok(());
         }
         let groups = self.groups();
+        let unseen = match &caps {
+            Ok((index, caps)) if self.lookup.blocked(caps).is_none() => {
+                let used = groups.iter().flat_map(|group| self.lookup.usable(caps, group).fields).collect();
+                unseen::find(self.elastic, index, caps, &used, whole, self.timeout).await
+            }
+            _ => Ok(Vec::new()),
+        };
+        if unseen.is_err() && !last_try {
+            self.results.lock().expect("a search panicked").failed_rows.push(row.clone());
+            return Ok(());
+        }
         let mut fields = BTreeMap::new();
         let mut absent = Vec::new();
+        let mut covered = Vec::new();
         let mut finished = true;
         for group in &groups {
             let (usable, problem) = match &caps {
                 Ok((_, caps)) => match self.lookup.blocked(caps) {
-                    Some(Blocked::Unmapped) => (Vec::new(), None),
-                    Some(Blocked::Problem(problem)) => (Vec::new(), Some((Why::NotSearchable, problem))),
+                    Some(Blocked::Unmapped) => (Usable::default(), None),
+                    Some(Blocked::Problem(problem)) => (Usable::default(), Some((Why::NotSearchable, problem))),
                     None => {
                         let usable = self.lookup.usable(caps, group);
-                        (usable.fields, usable.problem.map(|problem| (Why::NotSearchable, problem)))
+                        let problem = match &unseen {
+                            Ok(unseen) => {
+                                let wants = |name: &str, kind: &str| self.lookup.wants(group, name, kind);
+                                let more =
+                                    unseen.iter().filter_map(|one| one.problem(group.kind, &usable.fields, wants));
+                                let all: Vec<String> = usable.problem.iter().cloned().chain(more).collect();
+                                (!all.is_empty()).then(|| (Why::NotSearchable, all.join("; ")))
+                            }
+                            Err(e) => {
+                                Some((Why::from(e), format!("could not check for values that are not indexed: {e:#}")))
+                            }
+                        };
+                        (usable, problem)
                     }
                 },
-                Err(e) => (Vec::new(), Some((Why::from(e), format!("could not read its fields: {e:#}")))),
+                Err(e) => (Usable::default(), Some((Why::from(e), format!("could not read its fields: {e:#}")))),
             };
             if let Some((why, detail)) = problem {
                 self.add_gap(&index, vec![group.clone()], whole, why, detail);
                 finished = false;
-            } else if usable.is_empty() {
+            } else if !usable.is_covered(group) {
                 absent.push(group.clone());
             }
-            if !usable.is_empty() {
-                fields.insert(group, usable);
+            if usable.is_covered(group) {
+                covered.push(group.clone());
+            }
+            if !usable.fields.is_empty() {
+                fields.insert(group, usable.fields);
             }
         }
 
         {
             let mut results = self.results.lock().expect("a search panicked");
-            results.searched.extend(fields.keys().map(|&group| group.clone()));
+            results.searched.extend(covered);
             if !absent.is_empty() {
                 results.unmapped.push((index.clone(), absent.clone()));
             }
@@ -1196,7 +1231,9 @@ impl<'a, W: Write> Search<'a, W> {
                 eprintln!("{index}: {error:#}, asking each shard");
                 let shards = 0..piece.shards;
                 queue.extend(shards.map(|n| (Piece { shard: Some(n), ..piece.clone() }, 0)));
-            } else if failed.is_some_and(|failed| !failed.permanent) && self.elastic.wait(tries, &error).await {
+            } else if (failed.is_some_and(|failed| !failed.permanent) || is_too_heavy(&error))
+                && self.elastic.wait(tries, &error).await
+            {
                 queue.push((piece, tries + 1));
             } else if may_have_moved(&error)
                 && renames < MAX_RENAMES
@@ -1244,8 +1281,49 @@ impl<'a, W: Write> Search<'a, W> {
         groups_of(piece.batch.iter().map(|(i, _)| &self.iocs[*i]))
     }
 
-    /// Search one piece. All of it succeeds, or none of it counts.
+    /// Search one piece. All of it succeeds, or none of it counts. If looking for
+    /// all the IOCs at once is too much, look for some of them at a time.
     async fn search_piece(&self, piece: &Piece) -> Result<(Vec<Match>, Duration)> {
+        let (mut matches, mut took, mut bytes) = (Vec::new(), Duration::ZERO, 0);
+        let mut queue = vec![piece.clone()];
+        while let Some(part) = queue.pop() {
+            let halves = || {
+                let (first, second) = part.batch.split_at(part.batch.len() / 2);
+                [second, first].map(|batch| Piece { batch: Arc::new(batch.to_vec()), ..part.clone() })
+            };
+            let can_split = part.batch.len() > 1;
+            if can_split && self.is_too_much(&part.batch) {
+                queue.extend(halves());
+                continue;
+            }
+            match self.search_part(&part, &mut bytes).await {
+                Ok((found, time)) => {
+                    matches.extend(found);
+                    took += time;
+                }
+                Err(error) if can_split && is_too_heavy(&error) => {
+                    self.use_fewer_than(&part.batch);
+                    queue.extend(halves());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((matches, took))
+    }
+
+    /// Would looking for all of these at once take too much memory?
+    fn is_too_much(&self, batch: &[(usize, Value)]) -> bool {
+        patterns(batch) > self.most_patterns.load(Ordering::Relaxed)
+    }
+
+    /// It did, so remember that for the searches after this one.
+    fn use_fewer_than(&self, batch: &[(usize, Value)]) {
+        if patterns(batch) > 1 {
+            self.most_patterns.fetch_min(patterns(batch) / 2, Ordering::Relaxed);
+        }
+    }
+
+    async fn search_part(&self, piece: &Piece, bytes: &mut usize) -> Result<(Vec<Match>, Duration)> {
         let Piece { slice, batch, .. } = piece;
         let range = in_scope(*slice, self.filters);
         let filter = any_ioc(&range, batch);
@@ -1270,7 +1348,6 @@ impl<'a, W: Write> Search<'a, W> {
             buckets.extend(part);
         }
         let mut matches = Vec::new();
-        let mut bytes = 0;
         for (i, query) in batch.iter() {
             let Some(bucket) = buckets.get(&i.to_string()) else {
                 continue; // ruled out while narrowing down
@@ -1280,7 +1357,7 @@ impl<'a, W: Write> Search<'a, W> {
                 continue;
             }
             let wanted = count.min(self.room(*i));
-            let events = self.fetch_events(piece, *i, &range, query, wanted, &mut bytes).await?;
+            let events = self.fetch_events(piece, *i, &range, query, wanted, bytes).await?;
             matches.push(Match {
                 ioc: *i,
                 count,
@@ -1533,7 +1610,10 @@ impl<'a, W: Write> Search<'a, W> {
                     queue.push((group, 0));
                 }
                 Err(error) if is_missing(&error) => moved.append(&mut group),
-                Err(error) if error.is::<ShardsFailed>() && self.elastic.wait(tries, &error).await => {
+                Err(error)
+                    if (error.is::<ShardsFailed>() || is_too_heavy(&error))
+                        && self.elastic.wait(tries, &error).await =>
+                {
                     queue.push((group, tries + 1));
                 }
                 Err(error) => return Err(error.context(group.remove(0))),
@@ -1570,13 +1650,27 @@ impl<'a, W: Write> Search<'a, W> {
                 .enumerate()
                 .filter_map(|(i, ioc)| Some((i, ioc.query(&fields[&ioc.group])?)))
                 .collect();
-            for batch in queries.chunks(BATCH) {
+            let mut queue: Vec<&[(usize, Value)]> = queries.chunks(BATCH).collect();
+            while let Some(batch) = queue.pop() {
+                let (first, second) = batch.split_at(batch.len() / 2);
+                if batch.len() > 1 && self.is_too_much(batch) {
+                    queue.extend([first, second]);
+                    continue;
+                }
                 let mut scope: Vec<Value> = self.filters.iter().map(Filter::query).collect();
                 scope.push(any_of(batch));
                 let filter = json!({ "bool": {
                     "must_not": { "exists": { "field": "@timestamp" } }, "filter": scope
                 }});
-                for (ioc, count) in self.count_each(&names.join(","), filter, batch).await? {
+                let found = match self.count_each(&names.join(","), filter, batch).await {
+                    Err(error) if batch.len() > 1 && is_too_heavy(&error) => {
+                        self.use_fewer_than(batch);
+                        queue.extend([first, second]);
+                        continue;
+                    }
+                    found => found?,
+                };
+                for (ioc, count) in found {
                     *counts.entry(ioc).or_default() += count;
                 }
             }
@@ -1604,12 +1698,6 @@ impl<'a, W: Write> Search<'a, W> {
     }
 }
 
-fn range(slice: Slice) -> Value {
-    json!({ "range": { "@timestamp": {
-        "gte": slice.from, "lt": slice.to, "format": "epoch_millis"
-    }}})
-}
-
 /// Events with any of these IOCs. With many IOCs and many fields, one clause for
 /// each pair could be more than Elasticsearch accepts, so those on the same field
 /// are put together. It also saves time: for a wildcard such as "*.bad.example",
@@ -1618,16 +1706,21 @@ fn range(slice: Slice) -> Value {
 fn any_of(batch: &[(usize, Value)]) -> Value {
     let mut any = Vec::new();
     let mut exact: BTreeMap<(Option<&str>, &str), BTreeSet<&str>> = BTreeMap::new();
-    let mut patterns: BTreeMap<(Option<&str>, &str, &str), Vec<String>> = BTreeMap::new();
+    // How the pattern starts, and whether Elasticsearch must ignore case
+    let mut patterns: BTreeMap<(Option<&str>, &str, &str, bool), Vec<String>> = BTreeMap::new();
     for clause in batch.iter().filter_map(|(_, query)| query["bool"]["should"].as_array()).flatten() {
         let (path, inner) = unwrap_nested(clause);
         // The values only hold letters, digits, "-", "_", ":" and dots
         if let Some((field, name)) = wildcard(clause) {
-            patterns.entry((path, field, ".*\\.")).or_default().push(name.replace('.', "\\."));
+            patterns.entry((path, field, ".*\\.", true)).or_default().push(name.replace('.', "\\."));
+        } else if let Some((field, pattern)) = regexp(clause) {
+            patterns.entry((path, field, "", false)).or_default().push(pattern.into());
         } else if let Some((field, term)) = inner["term"].as_object().and_then(|term| term.iter().next()) {
             match (term.as_str(), term["value"].as_str()) {
                 (Some(value), _) => drop(exact.entry((path, field)).or_default().insert(value)),
-                (_, Some(value)) => patterns.entry((path, field, "")).or_default().push(value.replace('.', "\\.")),
+                (_, Some(value)) => {
+                    patterns.entry((path, field, "", true)).or_default().push(value.replace('.', "\\."))
+                }
                 _ => any.push(clause.clone()),
             }
         } else {
@@ -1643,7 +1736,7 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
     for ((path, field), values) in exact {
         add(path, json!({ "terms": { field: values } }));
     }
-    for ((path, field, start), names) in patterns {
+    for ((path, field, start, any_case), names) in patterns {
         let mut joined: Vec<String> = Vec::new();
         for name in names {
             match joined.last_mut() {
@@ -1652,7 +1745,10 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
             }
         }
         for pattern in joined {
-            let options = json!({ "value": format!("{start}({pattern})"), "case_insensitive": true });
+            let mut options = json!({ "value": format!("{start}({pattern})") });
+            if any_case {
+                options["case_insensitive"] = json!(true);
+            }
             add(path, json!({ "regexp": { field: options } }));
         }
     }
@@ -1673,6 +1769,12 @@ fn wildcard(clause: &Value) -> Option<(&str, &str)> {
     Some((field, options["value"].as_str()?.strip_prefix("*.")?))
 }
 
+/// The field and pattern of a clause that has one
+fn regexp(clause: &Value) -> Option<(&str, &str)> {
+    let (field, options) = unwrap_nested(clause).1["regexp"].as_object()?.iter().next()?;
+    Some((field, options["value"].as_str()?))
+}
+
 /// The same query, but Elasticsearch says for each event which fields matched.
 fn with_names(query: &Value) -> Value {
     let clauses = query["bool"]["should"].as_array().into_iter().flatten();
@@ -1687,7 +1789,20 @@ fn with_names(query: &Value) -> Value {
 }
 
 fn is_heavy(query: &Value) -> bool {
-    query["bool"]["should"].as_array().is_some_and(|any| any.iter().any(|clause| wildcard(clause).is_some()))
+    clauses(query).any(|clause| wildcard(clause).or(regexp(clause)).is_some())
+}
+
+/// How many clauses `any_of` turns into patterns
+fn patterns(batch: &[(usize, Value)]) -> usize {
+    let any_case = |clause: &Value| {
+        unwrap_nested(clause).1["term"].as_object().is_some_and(|term| term.values().any(Value::is_object))
+    };
+    let is_pattern = |clause: &&Value| wildcard(clause).or(regexp(clause)).is_some() || any_case(clause);
+    batch.iter().flat_map(|(_, query)| clauses(query)).filter(is_pattern).count()
+}
+
+fn clauses(query: &Value) -> impl Iterator<Item = &Value> {
+    query["bool"]["should"].as_array().into_iter().flatten()
 }
 
 /// Events in this slice of time that pass the search's filters
@@ -2225,7 +2340,7 @@ mod tests {
         file.truncate(journal.length as usize);
 
         let second = fake(|path, body| {
-            let field_caps = path.contains("_field_caps");
+            let field_caps = path.contains("_field_caps") || path.contains("_mapping");
             assert!(field_caps || shard(path) == Some("2"), "{path} was already searched");
             (200, if field_caps { ip_caps() } else { search_reply(body, 2 * HOUR) })
         })
@@ -2572,5 +2687,53 @@ mod tests {
         let (results, _) = search.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::Match);
         assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
+    }
+
+    #[tokio::test]
+    async fn searches_that_need_too_much_memory_look_for_fewer_iocs() {
+        let elastic = fake(|path, body| {
+            if path.contains("_settings") {
+                return (200, json!({ "day": { "settings": { "index.number_of_shards": "1" } } }));
+            }
+            if path.contains("_field_caps") {
+                return (200, json!({ "indices": ["day"], "fields": { "url.domain": { "keyword": { "searchable": true } } } }));
+            }
+            let pattern = body["query"].to_string();
+            if pattern.matches("evil").count() > 6 {
+                let cause = json!([{ "reason": "[parent] Data too large" }]);
+                return (429, json!({ "error": { "type": "search_phase_execution_exception", "reason": "all shards failed", "root_cause": cause } }));
+            }
+            (200, search_reply(body, -1))
+        })
+        .await;
+        let list: String = (0..20).map(|n| format!("d{n}.evil.example\n")).collect();
+        let (verdicts, results, undated) = search(&elastic, &list).await;
+        assert_eq!(undated.unwrap(), 0);
+        assert!(results.gaps.is_empty(), "{:?}", results.gaps.iter().map(|gap| &gap.detail).collect::<Vec<_>>());
+        assert!(verdicts.iter().all(|verdict| *verdict == Verdict::NoMatch), "{verdicts:?}");
+    }
+
+    #[test]
+    fn patterns_for_runtime_fields_are_joined_without_the_any_case_option() {
+        let fields = [Field { name: "query_name".into(), how: How::Runtime, nested: None }];
+        let iocs = ioc::parse_list("a.example\nb.example").unwrap();
+        let batch: Vec<_> = iocs.iter().enumerate().map(|(i, ioc)| (i, ioc.query(&fields).unwrap())).collect();
+        let query = any_of(&batch);
+        let any = query["bool"]["should"].as_array().unwrap();
+        assert_eq!(any.len(), 1);
+        let options = &any[0]["regexp"]["query_name"];
+        assert!(options["case_insensitive"].is_null() && options["value"].as_str().unwrap().contains("|(.*\\.)?[bB]"));
+        assert!(is_heavy(&batch[0].1) && patterns(&batch) == 2);
+    }
+
+    #[test]
+    fn errors_say_what_was_wrong_with_the_search() {
+        let error = HttpError::new(
+            400,
+            &json!({ "error": {
+            "type": "search_phase_execution_exception", "reason": "all shards failed", "root_cause": [{ "reason": "bad pattern" }]
+        } }),
+        );
+        assert_eq!(error.reason, "all shards failed: bad pattern");
     }
 }

@@ -69,7 +69,7 @@ fn reason(name: &str) -> &str {
         "no data" => "there was no data to search",
         "hidden" => "some searches are hidden from whoever made this report",
         "running" => "a search is still running",
-        "nothing searched" => "a search was never started",
+        "nothing searched" => "a search did not search anything",
         "lost" => "the results of a search are gone",
         other => other,
     }

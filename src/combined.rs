@@ -290,6 +290,7 @@ struct Look {
     narrower: Option<&'static str>,
     /// Whether it checked for events without a time
     checked: bool,
+    kind: Kind,
 }
 
 /// What these searches make of one index
@@ -297,6 +298,7 @@ fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidenc
     let mut seen = Vec::new(); // where a search saw events, and searched them
     let mut settled = Vec::new(); // where no more events were expected
     let mut ranges = Vec::new();
+    let mut not_searchable = false;
     let (mut any_searched, mut checked, mut asked, mut partly, mut narrower) = (false, false, false, false, None);
     for look in looks {
         let evidence = inputs[look.input].expect("only searches that count");
@@ -304,6 +306,9 @@ fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidenc
         asked = true;
         let status = looked.groups[look.group];
         partly |= status == Status::Partial;
+        // Another search of the same fields can't find those values either, even if it
+        // didn't notice them
+        not_searchable |= look.narrower.is_none() && looked.not_searchable.contains(&look.kind);
         if !matches!(status, Status::Searched | Status::Unmapped) {
             continue;
         }
@@ -336,6 +341,9 @@ fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidenc
             holds(&join(settled.iter().copied().chain(later.map(|(_, range)| *range)).collect()), piece.from, piece.to)
         }
     });
+    if not_searchable {
+        return (if anything || partly { Status::Partial } else { Status::Missed }, checked, "not searchable");
+    }
     if covered && anything {
         return (if any_searched { Status::Searched } else { Status::Unmapped }, checked, "");
     }
@@ -482,7 +490,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
                     None => finished && result["coverage"] == "complete",
                 };
                 let group = evidence.groups.binary_search(group).expect("every IOC has its group");
-                looks.push(Look { input: n, group, narrower, checked });
+                looks.push(Look { input: n, group, narrower, checked, kind });
             }
             own_reasons.extend(reasons.into_iter().flatten().map(String::from));
         }
@@ -629,7 +637,10 @@ mod tests {
         });
         let indices = indices.iter().map(|(name, (from, to), status)| {
             let slice = Some(Slice { from: from * DAY, to: to * DAY });
-            (name.to_string(), Looked { slice, exact: true, groups: vec![*status; groups.len()] })
+            (
+                name.to_string(),
+                Looked { slice, exact: true, groups: vec![*status; groups.len()], not_searchable: BTreeSet::new() },
+            )
         });
         Evidence {
             state: if complete { State::Complete } else { State::Partial },
@@ -775,6 +786,16 @@ mod tests {
         assert_eq!(say(vec![searched(Unmapped)], A), NOTHING);
         assert_eq!(say(vec![search(A, (0, 10), &[("mail", (1, 9), Unmapped)], ALL)], A), partial(&["unmapped"]));
         assert_eq!(say(vec![search(A, (0, 10), &[], ALL)], A), partial(&["no data"]));
+    }
+
+    #[tokio::test]
+    async fn what_no_search_can_find_is_never_ruled_out() {
+        let good = || search(A, (0, 10), &[("web", (1, 9), Searched)], ALL);
+        let mut noticed = search(A, (0, 10), &[("web", (1, 9), Status::Partial)], ALL);
+        noticed.indices.as_mut().unwrap().get_mut("web").unwrap().not_searchable.insert(Kind::Ip);
+        assert_eq!(say(vec![noticed, good()], A), partial(&["not searchable"]));
+        let timed_out = search(A, (0, 10), &[("web", (1, 9), Status::Partial)], ALL);
+        assert_eq!(say(vec![timed_out, good()], A), NOTHING);
     }
 
     #[tokio::test]

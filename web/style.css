@@ -49,7 +49,7 @@ nav a[aria-current] { color: var(--text); font-weight: 600; }
 .hint { margin: 6px 0 0; }
 .actions .hint { margin: 0; }
 input, textarea, button, select { font: inherit; color: inherit; }
-input[type=text], input[type=password], input[type=number], input[type=datetime-local], select, textarea { width: 100%; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+input[type=text], input[type=password], input[type=number], input[type=datetime-local], input[type=date], select, textarea { width: 100%; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 textarea { font: 13.5px/1.55 var(--mono); resize: vertical; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 h2:focus-visible { outline: 0; }
@@ -273,6 +273,10 @@ details[open] > summary { margin-bottom: 10px; }
 #admin th { position: relative; } /* keeps the hidden heading inside the table */
 #admin .why { width: 34ch; }
 #admin * + form.limits, #admin .sub + * { margin-top: 16px; }
+
+.audit-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 16px 0; }
+.audit-filters .field { flex: 1 1 170px; max-width: 260px; margin: 0; }
+.in-text { text-decoration: underline; }
 
 /* Investigations */
 .inv-tools select { width: auto; max-width: 220px; padding: 7px 10px; }

@@ -5,8 +5,8 @@
 //! gives no access to data: matches still need `Server::check_access`. Without the
 //! role there are no admins and no limits but `--parallel`.
 
-use crate::api::{Entry, Failure, Reply, Server, State, bad, broken, failure};
-use crate::audit::{Action, Outcome};
+use crate::api::{Entry, Failure, Reply, Server, State, bad, blocking, broken, failure};
+use crate::audit::{self, Action, Outcome};
 use crate::auth::Caller;
 use crate::journal::iso;
 use crate::links::{self, Link};
@@ -14,8 +14,8 @@ use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
 use anyhow::Result;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path as UrlPath, Request, State as Shared};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Extension, Path as UrlPath, Query, Request, State as Shared};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +30,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const SETTING: &str = "limits";
+/// Entries of the audit log in one reply
+const AUDIT_PAGE: usize = 100;
 const MAX_REASON: usize = 300;
 const MAX_SEARCHES: usize = 1_000;
 
@@ -47,8 +49,29 @@ pub struct Limits {
     pub searches: Option<usize>,
     /// Searches at once for each analyst
     pub searches_each: Option<usize>,
+    /// When frozen data may be searched
+    pub frozen_hours: Option<Hours>,
     /// Why no waiting search may begin
     pub paused: Option<String>,
+}
+
+/// Whole hours in UTC. From 20 to 6 is overnight.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hours {
+    from: u32,
+    /// The hour at which it ends
+    to: u32,
+}
+
+impl Hours {
+    fn are_valid(self) -> bool {
+        self.from < 24 && self.to < 24 && self.from != self.to
+    }
+
+    fn include(self, hour: u32) -> bool {
+        if self.from < self.to { (self.from..self.to).contains(&hour) } else { hour >= self.from || hour < self.to }
+    }
 }
 
 /// The limits, and who set them
@@ -128,17 +151,21 @@ pub fn load(store: &Store, searches: &mut BTreeMap<String, Entry>) -> rusqlite::
 
 /// How many requests may run at once. Admins can't go above what the server was
 /// started with, which whoever runs the cluster agreed to.
-pub fn slots(limits: &Limits, most: &crate::plan::Limits) -> Slots {
+pub fn slots(limits: &Limits, most: &crate::plan::Limits, hour: u32) -> Slots {
     let all = limits.requests.unwrap_or(most.parallel).min(most.parallel);
     let frozen = limits.frozen_requests.unwrap_or(most.frozen).min(most.frozen).min(all);
-    Slots { all, frozen, each: limits.requests_each.unwrap_or(all) }
+    let frozen_from = limits.frozen_hours.filter(|hours| !hours.include(hour)).map(|hours| hours.from);
+    Slots { all, frozen, frozen_from, each: limits.requests_each.unwrap_or(all) }
 }
 
 /// Let waiting searches begin, as far as the limits allow. Analysts with the fewest
-/// running go first. Called whenever a search starts or ends, or the limits change.
+/// running go first. Called whenever a search starts or ends, or the limits change, and
+/// every minute. Searches that can do nothing but wait for the hours of frozen data
+/// don't count, or they would block all others. So when those hours begin, more
+/// searches than the limit can be running for a while.
 pub fn begin_waiting(limits: &Limits, searches: &mut BTreeMap<String, Entry>) {
     let mut running: HashMap<Option<String>, usize> = HashMap::new();
-    for entry in searches.values().filter(|entry| entry.has_turn) {
+    for entry in searches.values().filter(|entry| entry.has_turn && entry.rests_until().is_none()) {
         *running.entry(entry.scope.owner.clone()).or_default() += 1;
     }
     let each = limits.searches_each.unwrap_or(usize::MAX);
@@ -171,12 +198,40 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/names", post(link_name))
         .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
         .with_state(server)
+}
+
+/// The audit log, newest first. Reading it is written down as well.
+async fn audit_log(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    wanted: Result<Query<audit::Wanted>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(wanted) = wanted?;
+    server.record(&caller, Action::OpenAudit, json!({ "looked_for": wanted }))?;
+    let dir = server.audit.dir.clone();
+    let audit::Page { lines, next, back_to, damaged } =
+        blocking(move || audit::read(&dir, &wanted, AUDIT_PAGE)).await?;
+    let entries: Vec<Value> = lines
+        .into_iter()
+        .map(|mut line| {
+            if let Some(details) = line["lauger"].as_object_mut() {
+                details.remove("previous_hash");
+            }
+            json!({
+                "number": line["event"]["sequence"], "time": line["@timestamp"], "user": line["user"]["id"],
+                "address": line["source"]["ip"], "action": line["event"]["action"],
+                "refused": line["event"]["outcome"] == "failure", "details": line["lauger"]
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "entries": entries, "next": next, "back_to": back_to, "damaged": damaged })))
 }
 
 /// Everything here is only for admins.
@@ -187,12 +242,13 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("priority") => Action::ChangePriority,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
+        Some("audit") => Action::OpenAudit,
         _ => Action::ChangeLimits,
     };
     let Some(caller) = caller else {
         return next.run(request).await;
     };
-    if request.method() == Method::POST {
+    if request.method() == Method::POST || action == Action::OpenAudit {
         let details = json!({ "request": request.uri().path() });
         server.audit.try_write(&caller.who, action, Outcome::Failure, details);
     }
@@ -256,6 +312,9 @@ async fn change_limits(
         if value.is_some_and(|value| !(1..=most).contains(&value)) {
             return Err(bad(format!("{name} must be from 1 to {most}, or null for no other limit")));
         }
+    }
+    if limits.frozen_hours.is_some_and(|hours| !hours.are_valid()) {
+        return Err(bad("frozen_hours must be two different hours from 0 to 23, or null for any hour"));
     }
     limits.paused = limits.paused.as_deref().map(check_reason).transpose()?;
     let setting = Setting { limits, by: caller.name.clone(), time: Some(iso(Utc::now().timestamp_millis())) };
@@ -372,4 +431,18 @@ async fn change_priority(
     }
     save(&server.store, &id, Kind::LowPriority, entry.low_priority.as_ref()).map_err(not_saved)?;
     Ok(Json(entry.summary(&id, &caller)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_can_go_past_midnight() {
+        let open = |from, to| (0..24).filter(|hour| Hours { from, to }.include(*hour)).collect::<Vec<_>>();
+        assert_eq!(open(9, 12), [9, 10, 11]);
+        assert_eq!(open(22, 2), [0, 1, 22, 23]);
+        assert_eq!(open(22, 0), [22, 23]);
+        assert!(!Hours { from: 5, to: 5 }.are_valid() && !Hours { from: 5, to: 24 }.are_valid());
+    }
 }

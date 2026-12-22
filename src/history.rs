@@ -15,7 +15,7 @@ use crate::ioc::{Group, Ioc, Kind};
 use crate::journal::{Scope, iso};
 use crate::metrics;
 use crate::request::Slice;
-use crate::search::original_name;
+use crate::search::{Why, original_name};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use chrono::DateTime;
@@ -92,6 +92,8 @@ pub struct Looked {
     pub exact: bool,
     /// For each of the groups asked for
     pub groups: Vec<Status>,
+    /// IOC types with values or fields in this index that no search can find
+    pub not_searchable: BTreeSet<Kind>,
 }
 
 /// The groups of IOCs in a search, in a fixed order
@@ -107,6 +109,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
     let mut slices: BTreeMap<String, (Slice, bool)> = BTreeMap::new();
     let mut done: HashMap<String, Vec<Group>> = HashMap::new();
     let mut gaps: HashMap<String, BTreeSet<Kind>> = HashMap::new();
+    let mut not_searchable: HashMap<String, BTreeSet<Kind>> = HashMap::new();
     let mut unmapped: HashMap<String, Vec<Group>> = HashMap::new();
     let mut begun: HashMap<String, BTreeSet<Group>> = HashMap::new();
     let mut planned = false;
@@ -143,7 +146,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             Some("not_searched") => {
                 let kinds = record["ioc_types"].as_array().context("no IOC types")?.iter();
                 let kinds: Option<Vec<Kind>> = kinds.map(|name| Some(Group::from_name(name.as_str()?)?.kind)).collect();
-                gaps.entry(index()).or_default().extend(kinds.context("unknown IOC type")?);
+                let kinds = kinds.context("unknown IOC type")?;
+                if record["reason"] == Why::NotSearchable.name() {
+                    not_searchable.entry(index()).or_default().extend(&kinds);
+                }
+                gaps.entry(index()).or_default().extend(kinds);
             }
             Some("unmapped") => drop(unmapped.insert(index(), named("ioc_types").context("no IOC types")?)),
             _ => {}
@@ -178,6 +185,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
                 slice: slices.get(name).map(|(slice, _)| *slice),
                 exact: slices.get(name).is_some_and(|(_, exact)| *exact),
                 groups: groups.iter().map(status).collect(),
+                not_searchable: not_searchable.remove(name).filter(|_| !done.contains_key(name)).unwrap_or_default(),
             },
         );
     }

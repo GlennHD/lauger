@@ -40,7 +40,10 @@ const askToStop = ({ id, owner }, after) =>
 async function openAdmin() {
   adminState = null;
   adminParts = { load: el("div"), limits: el("div"), names: el("div") };
-  $("admin").replaceChildren(el("h1", {}, "Admin"), adminParts.load, adminParts.limits, adminParts.names);
+  $("admin").replaceChildren(
+    el("div", { className: "head" }, el("h1", {}, "Admin"),
+      el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("list"), "Audit log"))),
+    adminParts.load, adminParts.limits, adminParts.names);
   await refreshAdmin();
 }
 
@@ -90,7 +93,7 @@ function drawLoad() {
     return [
       search.yours ? "You" : search.owner ?? "",
       el("td", {}, el("a", { href: `#/search/${id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
-      el("td", {}, search.state,
+      el("td", {}, search.rests_until == null ? search.state : `waiting for frozen hours, from ${hour(search.rests_until)} UTC`,
         low && el("span", { className: "why" }, `Low priority, by ${low.by}: ${low.reason}`)),
       num(progress?.total ? `${count(progress.done)} of ${count(progress.total)}` : ""),
       num(count(load.running)),
@@ -127,6 +130,18 @@ function drawLimits() {
     return el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: `limit-${name}` }, label)), inputs[name],
       el("p", { className: "hint", id: `hint-${name}` }, hint));
   };
+  const hours = ["from", "to"].map((name) => {
+    const select = el("select", { id: `frozen-${name}`, onchange: () => {
+      // Both or neither
+      if (!hours[0].value !== !hours[1].value) for (const other of hours) if (other !== select) other.value = select.value && String((Number(select.value) + (name === "from" ? 10 : 14)) % 24);
+    } },
+    el("option", { value: "" }, "Any hour"),
+    ...Array.from({ length: 24 }, (_, n) => el("option", { value: n }, hour(n))));
+    select.value = limits.frozen_hours?.[name] ?? "";
+    select.setAttribute("aria-describedby", "hint-hours");
+    return select;
+  });
+  const frozenHours = () => (hours[0].value ? { from: Number(hours[0].value), to: Number(hours[1].value) } : null);
   const save = el("button", { className: "primary" }, icon("check"), "Save limits");
   const resume = el("button", { type: "button", onclick: () => act(resume, () => saveLimits({ paused: null })) }, icon("play"), "Let searches begin again");
   const pause = el("button", { type: "button", onclick: () =>
@@ -137,7 +152,7 @@ function drawLimits() {
     ...(limits.paused ? [el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "New searches are paused. "), limits.paused), el("p", {}, resume))] : []),
     el("form", { className: "limits", onsubmit: (event) => {
       event.preventDefault();
-      act(save, () => saveLimits(Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.value ? Number(input.value) : null]))));
+      act(save, () => saveLimits({ frozen_hours: frozenHours(), ...Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.value ? Number(input.value) : null])) }));
     } },
     el("fieldset", {}, el("legend", {}, "Each analyst"),
       field("searches_each", "Searches at once", 1000, "More than this wait, and begin by themselves."),
@@ -145,7 +160,12 @@ function drawLimits() {
     el("fieldset", {}, el("legend", {}, "The whole team"),
       field("searches", "Searches at once", 1000, "Whoever has the fewest running goes next."),
       field("requests", "Requests at once", most.requests, `At most ${count(most.requests)}, which is what the server was started with.`),
-      field("frozen_requests", "Of those, for frozen data", most.frozen_requests, `At most ${count(most.frozen_requests)}. Frozen data is slow, so the rest stays free for faster data.`)),
+      field("frozen_requests", "Of those, for frozen data", most.frozen_requests, `At most ${count(most.frozen_requests)}. Frozen data is slow, so the rest stays free for faster data.`),
+      el("div", { className: "field" },
+        el("div", { className: "row" },
+          el("div", {}, el("div", { className: "label" }, el("label", { htmlFor: "frozen-from" }, "Frozen data from")), hours[0]),
+          el("div", {}, el("div", { className: "label" }, el("label", { htmlFor: "frozen-to" }, "until (UTC)")), hours[1])),
+        el("p", { className: "hint", id: "hint-hours" }, "Searches do all other data first, wait, and go on by themselves."))),
     el("p", { className: "actions" }, save, !limits.paused && pause,
       set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
 }

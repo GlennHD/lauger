@@ -63,7 +63,7 @@ half unless changed), so those for faster data don't wait behind them.
 
 Requests that show results or change something are written to the [audit
 log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
-No request reads the log.
+Only admins can read the log, see below.
 
 ## Admins
 
@@ -77,13 +77,24 @@ matches or events that they have no access to.
   `GET /api/searches`, with `progress` and `load` (`running` and `waiting` requests, and
   the `seconds` its finished ones took).
 - `POST /api/admin/limits` replaces all limits: `{"searches_each": 3, "requests_each": null,
-  "searches": null, "requests": 6, "frozen_requests": 2, "paused": null}`. `_each` ones
+  "searches": null, "requests": 6, "frozen_requests": 2, "frozen_hours": {"from": 20, "to": 6},
+  "paused": null}`. `_each` ones
   are for each analyst. Null or left out means no other limit. A text in `paused` keeps
   new searches waiting, and is shown as the reason.
+  Outside the `frozen_hours` (UTC) no request for frozen data begins. A search with nothing
+  else left has that hour in `rests_until`, and `GET /api/searches/{id}` has the
+  `frozen_hours`.
 - `POST /api/admin/searches/{id}/stop` takes `{"reason": "..."}`. Replies 202.
 - `POST /api/admin/searches/{id}/priority` takes `{"low": true, "reason": "..."}`, or
   `{"low": false}`.
 
+- `GET /api/admin/audit?user=bob&action=export-events&outcome=failure&search=<id>&to=2026-12-31&before=<number>`
+  reads the audit log, newest first. All of these are optional, and `user` can be a part
+  of the name. Replies `{"entries": [{"number": 42, "time": "...", "user": "native1/bob",
+  "address": "...", "action": "export-events", "refused": false, "details": {...}}],
+  "next": 17, "back_to": "...", "damaged": 0}`. With a `next`, there is more to look at:
+  pass it as `before`, even if there are no entries. `back_to` is how far it looked,
+  and `damaged` counts lines that could not be read. AUDIT.md explains the actions.
 - `POST /api/admin/names` takes `{"old": "native1/bob", "new": "saml1/bob", "reason": "..."}`
   and links a user name that changed. `yours` is then true for the new one. Results under
   a linked name need read access from everyone, and its searches can't be started:

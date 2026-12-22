@@ -13,7 +13,8 @@
 
 use crate::store;
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -27,6 +28,8 @@ use std::time::{Duration, Instant};
 /// Pages ask again every few seconds, or for more events. For this long, that
 /// counts as opening something once.
 const SAME_VISIT: Duration = Duration::from_secs(60 * 60);
+/// Lines to look at for one page
+const MOST_LOOKED_AT: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -56,6 +59,7 @@ pub enum Action {
     ExportReport,
     LinkName,
     UnlinkName,
+    OpenAudit,
 }
 
 impl Action {
@@ -87,6 +91,7 @@ impl Action {
             Action::ExportReport => ("export-report", "database", "access"),
             Action::LinkName => ("link-user-name", "configuration", "creation"),
             Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
+            Action::OpenAudit => ("open-audit-log", "database", "access"),
         }
     }
 
@@ -98,6 +103,7 @@ impl Action {
                 | Action::OpenEvents
                 | Action::OpenInvestigation
                 | Action::OpenReport
+                | Action::OpenAudit
         )
     }
 }
@@ -120,7 +126,7 @@ pub struct Who {
 }
 
 pub struct Audit {
-    dir: PathBuf,
+    pub dir: PathBuf,
     state: Mutex<State>,
 }
 
@@ -279,6 +285,92 @@ fn hash(line: &[u8]) -> String {
     Sha256::digest(line).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Which entries to show. Empty means all.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wanted {
+    /// Only entries with a lower number, for the next page
+    #[serde(skip_serializing)]
+    pub before: Option<u64>,
+    /// Part of "<realm>/<user name>"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// "success" or "failure"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Its id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    /// The last day, in UTC
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<NaiveDate>,
+}
+
+impl Wanted {
+    fn includes(&self, line: &Value) -> bool {
+        let is = |wanted: &Option<String>, found: &Value| wanted.as_ref().is_none_or(|wanted| found == wanted);
+        let user = line["user"]["id"].as_str().unwrap_or_default().to_lowercase();
+        // The time starts with the day, so that text can be compared
+        let day = line["@timestamp"].as_str().and_then(|time| time.get(..10)).unwrap_or_default();
+        self.user.as_ref().is_none_or(|part| user.contains(&part.to_lowercase()))
+            && is(&self.action, &line["event"]["action"])
+            && is(&self.outcome, &line["event"]["outcome"])
+            && is(&self.search, &line["lauger"]["search"]["id"])
+            && self.to.is_none_or(|last| day <= last.to_string().as_str())
+    }
+}
+
+/// Some of the log, newest first
+#[derive(Debug, Default)]
+pub struct Page {
+    pub lines: Vec<Value>,
+    /// Look on from before this number. None if this was the start of the log.
+    pub next: Option<u64>,
+    /// The time of the oldest line that was looked at
+    pub back_to: Value,
+    /// Lines that are not JSON or have no number
+    pub damaged: usize,
+}
+
+/// Read the log backwards. Gives up after looking at `MOST_LOOKED_AT` lines,
+/// so that a rare filter can't keep the server busy for long: `next` then goes on.
+pub fn read(dir: &Path, wanted: &Wanted, limit: usize) -> Result<Page> {
+    let mut page = Page::default();
+    let mut looked_at = 0;
+    for name in files(dir)?.into_iter().rev() {
+        let text = std::fs::read(dir.join(&name)).with_context(|| format!("could not read {name}"))?;
+        // Whatever follows the last line break is still being written
+        let Some(whole) = text.iter().rposition(|&byte| byte == b'\n') else {
+            continue;
+        };
+        for line in text[..whole].rsplit(|&byte| byte == b'\n') {
+            let parsed: Option<(u64, Value)> = (serde_json::from_slice(line).ok())
+                .and_then(|line: Value| Some((line["event"]["sequence"].as_u64()?, line)));
+            let Some((number, line)) = parsed else {
+                page.damaged += 1;
+                continue;
+            };
+            if wanted.before.is_some_and(|before| number >= before) {
+                page.damaged = 0; // counted on an earlier page
+                continue;
+            }
+            // Only now is it clear that there is more
+            if page.lines.len() == limit || looked_at == MOST_LOOKED_AT {
+                page.next = Some(number + 1);
+                return Ok(page);
+            }
+            looked_at += 1;
+            page.back_to = line["@timestamp"].clone();
+            if wanted.includes(&line) {
+                page.lines.push(line);
+            }
+        }
+    }
+    Ok(page)
+}
+
 /// What `check` found in a log without breaks
 #[derive(Debug, PartialEq)]
 pub struct Checked {
@@ -392,6 +484,61 @@ mod tests {
         for (path, mode) in [(folder.0.clone(), 0o700), (folder.file(), 0o600)] {
             let found = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
             assert_eq!(found & 0o777, mode, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn pages_go_from_new_to_old() {
+        let folder = Folder::new("pages");
+        let audit = Audit::open(folder.0.clone()).unwrap();
+        for id in ["a", "b", "a", "a"] {
+            export(&audit, id).unwrap();
+        }
+        // As if it began last month, and was damaged since
+        let (now, old) = (folder.file(), folder.0.join("2020-01.ndjson"));
+        let text = std::fs::read_to_string(&now).unwrap();
+        let (first, rest) = text.split_at(text.match_indices('\n').nth(1).unwrap().0 + 1);
+        std::fs::write(&old, first).unwrap();
+        std::fs::write(&now, rest.replacen('\n', "\nnonsense\n", 1) + "{\"half").unwrap();
+
+        let numbers =
+            |page: &Page| page.lines.iter().map(|line| line["event"]["sequence"].as_u64().unwrap()).collect::<Vec<_>>();
+        let get =
+            |wanted: &Wanted, before, limit| read(&folder.0, &Wanted { before, ..wanted.clone() }, limit).unwrap();
+        let all = Wanted::default();
+        let page = get(&all, None, 2);
+        assert_eq!((numbers(&page), page.next, page.damaged), (vec![5, 4], Some(4), 1));
+        let page = get(&all, page.next, 2);
+        assert_eq!((numbers(&page), page.next), (vec![3, 2], Some(2)));
+        let page = get(&all, page.next, 2);
+        assert_eq!((numbers(&page), page.next), (vec![1], None));
+
+        let text = |text: &str| Some(text.to_string());
+        for (wanted, expected) in [
+            (Wanted { search: text("a"), ..Default::default() }, vec![5, 4, 2]),
+            (Wanted { user: text("BOB"), search: text("b"), ..Default::default() }, vec![3]),
+            (Wanted { user: text("eve"), ..Default::default() }, vec![]),
+            (Wanted { action: text("start-server"), ..Default::default() }, vec![1]),
+            (Wanted { outcome: text("failure"), ..Default::default() }, vec![]),
+            (Wanted { to: NaiveDate::from_ymd_opt(2020, 1, 1), ..Default::default() }, vec![]),
+            (Wanted { to: Some(Utc::now().date_naive()), ..Default::default() }, vec![5, 4, 3, 2, 1]),
+        ] {
+            assert_eq!(numbers(&get(&wanted, None, 10)), expected, "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn the_page_names_every_action() {
+        let page = include_str!("../web/audit.js");
+        let guide = include_str!("../AUDIT.md");
+        let source = include_str!("audit.rs");
+        let names = source
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Action::")?.split_once("=> (\"")?.1.split('"').next());
+        let names: Vec<&str> = names.collect();
+        assert!(names.len() > 20);
+        for name in names {
+            assert!(page.contains(&format!("\"{name}\":")) && guide.contains(&format!("`{name}`")), "{name}");
         }
     }
 
