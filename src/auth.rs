@@ -140,7 +140,7 @@ pub struct Analyst {
 }
 
 impl Analyst {
-    fn new(name: Option<String>, owner: Option<String>, elastic: Elastic) -> Self {
+    pub fn new(name: Option<String>, owner: Option<String>, elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
         Self { name, owner, elastic, checks, readable: Mutex::default() }
     }

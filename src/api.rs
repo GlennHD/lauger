@@ -11,6 +11,7 @@ use crate::auth::{self, Access, Credentials, Analyst, Web};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
+use crate::history::{self, Live};
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::metrics::{self, Past, Setting, Totals};
@@ -52,7 +53,7 @@ const MAX_REPORT: u64 = 16 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum State {
+pub enum State {
     Planning,
     Ready,
     Searching,
@@ -63,7 +64,7 @@ enum State {
 }
 
 impl State {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             State::Planning => "planning",
             State::Ready => "ready",
@@ -96,6 +97,8 @@ struct Server {
     searches: Mutex<BTreeMap<String, Entry>>,
     /// Templates and settings
     store: Store,
+    /// Searches whose file has changed since `history` read it, because that failed
+    unread: Mutex<BTreeSet<String>>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
 }
@@ -137,7 +140,7 @@ fn broken(error: impl Into<anyhow::Error>) -> Failure {
 type Reply<T> = Result<T, Failure>;
 
 /// Owners are "<realm>/<user name>".
-fn owner_name(owner: &str) -> Option<String> {
+pub fn owner_name(owner: &str) -> Option<String> {
     let (realm, name) = owner.split_once('/')?;
     Some(if realm == "_es_api_key" { format!("API key {name}") } else { name.into() })
 }
@@ -196,6 +199,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/fields", post(fields))
         .route("/api/metrics", get(show_metrics).post(change_metrics))
         .route("/api/iocs", post(check_iocs))
+        .route("/api/history", get(ioc_history).post(many_histories))
         .route("/api/searches", get(list).post(create))
         .route("/api/searches/{id}", get(show))
         .route("/api/searches/{id}/start", post(start))
@@ -236,6 +240,7 @@ impl Server {
         // This also makes sure that no other server uses the folder
         let store = Store::open(&dir)?;
         let mut searches = BTreeMap::new();
+        let mut files = Vec::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
             let Some(id) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".ndjson")) else {
@@ -247,12 +252,40 @@ impl Server {
             }
             match load(&path) {
                 Ok(entry) => {
+                    files.push(id.to_string());
                     searches.insert(id.to_string(), entry);
                 }
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
-        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), store, checking: Default::default() })
+        files.sort();
+        history::catch_up(&store, &dir, &files).context("could not read the saved searches")?;
+        let searches = Mutex::new(searches);
+        Ok(Self { limits, confirm, dir, searches, store, unread: Mutex::default(), checking: Default::default() })
+    }
+
+    /// Bring what `history` knows about a search up to date with its file. If that
+    /// fails, `history` can't be asked until it has worked.
+    fn remember(&self, id: &str) {
+        self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert(id.into());
+        if let Err(error) = self.read_unread() {
+            eprintln!("Could not add {id} to the earlier searches yet: {error:#}");
+        }
+    }
+
+    fn read_unread(&self) -> Result<()> {
+        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(id) = unread.first().cloned() {
+            history::save(&self.store, &id, &self.path(&id))?;
+            unread.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// The states that are newer than what the files say
+    fn live(&self) -> Live {
+        let live = |entry: &Entry| matches!(entry.state, State::Planning | State::Ready | State::Searching);
+        self.searches().iter().filter(|(_, entry)| live(entry)).map(|(id, entry)| (id.clone(), entry.state)).collect()
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -349,6 +382,10 @@ impl Server {
             {
                 eprintln!("Could not save why {id} failed: {error:#}");
             }
+            if state != State::Ready {
+                let (server, id) = (server.clone(), id.clone());
+                let _ = tokio::task::spawn_blocking(move || server.remember(&id)).await;
+            }
             if let Some(entry) = server.searches().get_mut(&id) {
                 entry.state = state;
                 entry.message = message;
@@ -416,6 +453,13 @@ fn state_of(report: &Value) -> State {
 
 /// Read back a search from an earlier run of the server.
 fn load(path: &Path) -> Result<Entry> {
+    let (scope, state, message, report) = read_end(path)?;
+    Ok(Entry { state, message, report: Arc::new(Mutex::new(report)), ..Entry::new(scope) })
+}
+
+/// What a results file says about its search: what was asked for, how it ended, why
+/// if it failed, and its report.
+pub fn read_end(path: &Path) -> Result<(Scope, State, Option<String>, Value)> {
     let mut file = File::open(path)?;
     let mut line = Vec::new();
     BufReader::new(&file).read_until(b'\n', &mut line)?;
@@ -435,7 +479,7 @@ fn load(path: &Path) -> Result<Entry> {
         (state, search::cut_off_report(&scope, search::read_results(path)?.1))
     };
     let message = last["message"].as_str().map(String::from);
-    Ok(Entry { state, message, report: Arc::new(Mutex::new(report)), ..Entry::new(scope) })
+    Ok((scope, state, message, report))
 }
 
 impl Entry {
@@ -784,6 +828,72 @@ fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
         .collect()
 }
 
+// Earlier searches of an IOC
+
+/// Do something with files or the database where waiting is allowed.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
+    tokio::task::spawn_blocking(work).await.map_err(broken)?.map_err(broken)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WantedList {
+    iocs: Vec<history::Wanted>,
+}
+
+/// Who already searched for these IOCs, in short
+async fn many_histories(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+    body: Result<Json<WantedList>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let wanted = body?.0.iocs;
+    let live = server.live();
+    let (this, states, owner) = (server.clone(), live.clone(), analyst.owner.clone());
+    let found = blocking(move || {
+        this.read_unread()?;
+        history::find(&this.store, wanted, &states, &owner)
+    })
+    .await?;
+    analyst.learn(found.sources().names()).await;
+    Ok(Json(blocking(move || found.record(&server.store, &analyst, &live)).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneIoc {
+    ioc: String,
+    ioc_type: String,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Every search of one IOC, newest first
+async fn ioc_history(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+    query: Result<Query<OneIoc>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(OneIoc { ioc, ioc_type, before, limit }) = query?;
+    let limit = limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(bad("\"limit\" must be between 1 and 200"));
+    }
+    let before = match before {
+        Some(text) => Some(history::parse_place(&text).ok_or_else(|| bad("\"before\" must be the \"next\" of another page"))?),
+        None => None,
+    };
+    let live = server.live();
+    let owner = analyst.owner.clone();
+    let page = blocking(move || {
+        server.read_unread()?;
+        history::page(&server.store, &history::Wanted { ioc, ioc_type }, before, limit, &owner)
+    })
+    .await?;
+    analyst.learn(page.sources().names()).await;
+    Ok(Json(page.record(&analyst, &live).map_err(broken)?))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewSearch {
@@ -874,6 +984,7 @@ async fn create(
     search::create_results(&server.path(&id), &scope)
         .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}")))?;
     let entry = searches.entry(id.clone()).or_insert(Entry::new(scope));
+    server.remember(&id);
     server.run(&analyst, &id, entry, None);
     Ok((StatusCode::CREATED, Json(entry.record(&id, &analyst))))
 }
@@ -1780,6 +1891,73 @@ mod tests {
         let local = test.restarted(Access::local(fake(|_, _| (500, Value::Null)).await)).await;
         assert_eq!(local.post(&format!("{search}/start"), json!({})).await.0, 403);
         assert_eq!(local.status(&format!("{search}/file")).await, 403);
+    }
+
+    #[tokio::test]
+    async fn earlier_searches_of_an_ioc_say_what_they_covered() {
+        let test = Test::with_sign_in("history", elastic_with_users(Arc::default()).await).await;
+        assert_eq!(test.status("history?ioc=198.51.100.1&ioc_type=ip").await, 401);
+        assert_eq!(test.post("history", json!({ "iocs": [] })).await.0, 401);
+        let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
+        let asked = json!({ "iocs": [
+            { "ioc": "198.51.100.1", "ioc_type": "ip" }, { "ioc": "198.51.100.2", "ioc_type": "ip" },
+            { "ioc": "192.0.2.1", "ioc_type": "ip" }, { "ioc": "nonsense", "ioc_type": "nonsense" }
+        ] });
+        let ask = async |who: &Test| who.post("history", asked.clone()).await.1["iocs"].clone();
+        assert_eq!(ask(&bob).await, json!([]));
+
+        // A planned search has not looked at anything
+        let search = bob.create().await;
+        bob.wait(&search, "ready").await;
+        assert_eq!(ask(&eve).await, json!([]));
+        let listed = eve.get("history?ioc=198.51.100.1&ioc_type=ip").await;
+        assert_eq!((&listed["searches"][0]["state"], &listed["searches"][0]["searched"]), (&json!("ready"), &json!(false)));
+
+        // Without the frozen index it is partial
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
+        bob.wait(&search, "partial").await;
+        let seen = ask(&ann).await;
+        assert_eq!(seen.as_array().unwrap().len(), 2);
+        let latest = &seen[0]["latest"];
+        assert_eq!((&seen[0]["searches"], &seen[0]["running"], &seen[0]["latest_match"]["id"]), (&json!(1), &Value::Null, &latest["id"]));
+        assert_eq!((&latest["owner"], &latest["result"], &latest["events"], &latest["events_minimum"]), (&json!("bob"), &json!("match"), &json!(1), &json!(true)));
+        assert_eq!(latest["indices"], json!({ "total": 2, "searched": 1, "partial": 0, "unmapped": 0, "not_searched": 1 }));
+        assert_eq!((&latest["coverage"], &latest["reasons"]), (&json!("partial"), &json!(["excluded"])));
+        let second = &seen[1];
+        assert_eq!((&second["latest"]["result"], &second["latest_match"], &second["hidden_results"]), (&json!("partial"), &Value::Null, &json!(false)));
+
+        // Then the rest is searched too, and it is still one search
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&search, "complete").await;
+        let seen = ask(&ann).await;
+        assert_eq!((&seen[0]["searches"], &seen[0]["latest"]["events"], &seen[1]["latest"]["result"]), (&json!(1), &json!(2), &json!("no match")));
+        assert_eq!(seen[1]["latest"]["indices"]["searched"], 2);
+
+        // eve can't read all of the data. She sees the search, and that results are
+        // hidden, in the same way for the IOC that matched and the one that didn't.
+        let hidden = ask(&eve).await;
+        for place in [0, 1] {
+            let mut open = seen[place].clone();
+            for field in ["result", "events", "events_minimum", "first_match", "last_match", "reasons", "no_data_before"] {
+                open["latest"][field] = Value::Null;
+            }
+            open["latest"]["can_read"] = json!(false);
+            open["latest_match"] = Value::Null;
+            open["hidden_results"] = json!(true);
+            assert_eq!(hidden[place], open);
+        }
+
+        // A server that lost its database, or kept it, says the same
+        for lose in [false, true] {
+            let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+            if lose {
+                let _ = std::fs::remove_file(test.dir.join("lauger.db-wal"));
+                std::fs::remove_file(test.dir.join("lauger.db")).unwrap();
+            }
+            let again = test.restarted(access).await;
+            assert_eq!(ask(&again.browser("ann").await).await, seen);
+            assert_eq!(ask(&again.browser("eve").await).await, hidden);
+        }
     }
 
     #[tokio::test]

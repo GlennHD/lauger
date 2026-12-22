@@ -8,6 +8,7 @@ mod scale;
 mod sim;
 mod fields;
 mod filter;
+mod history;
 mod search;
 mod ioc;
 mod journal;
