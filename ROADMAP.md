@@ -11,7 +11,7 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 1 | [Safe storage](#1-safe-storage) | M | | now |
+| 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
 | 3 | [Audit log](#3-audit-log) | M | | now |
 | 4 | [IOC import](#4-ioc-import) | M | | now |
@@ -31,18 +31,7 @@ everything works without internet access or paid services.
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
-## Bugs to fix first
-
-Found by using the server against the simulated cluster of 18,000 indices.
-
-| | Bug | Effect | Fix in |
-|---|---|---|---|
-| B3 | After a restart, a stopped search reports progress as finished: 6,336 of 6,336 indices, when 17,988 were in scope. | The state and coverage are still right, but the API's numbers mislead and the page can't say how much is left. The "plan" record has the real total. | 1 |
-| B4 | The list shows "0" under Matched for searches that failed or have not started. | It looks like nothing was found, though nothing was searched. It should be empty, and partial searches need a mark. | 5 |
-| B5 | `GET /health` replies `ok` when the disk is full and every search fails. | A load balancer or monitor sees nothing wrong. | 9 |
-| B6 | The list doesn't say when a search was made, and can't be searched by IOC. | Hard to use beyond a few dozen searches. | 5 |
-| B7 | Searches that fail in planning, or were never started, vanish on a restart. | Nobody can see that they were tried. | 1 |
-| B8 | The empty table heading above the row buttons has no name. | Minor, for screen readers. It was the only finding of an automated check (axe) on four pages, light and dark. | 2 |
+## Known limits
 
 With 10,000 small saved searches the server started in 1.8 seconds and used 590 MB of
 memory. The list was one 2.5 MB reply without pages. It works, but memory grows with
@@ -52,33 +41,12 @@ every search ever made.
 
 ### 1. Safe storage
 
-**Problem.** Results files are good storage for searches. Notes, tags, lists and
-history need something that can be changed safely, looked up quickly, and moved to a
-new version of lauger.
+The database (`src/store.rs`) is done. Left to do: `lauger backup <folder>`, which makes
+a consistent copy while the server runs, and `lauger restore`, which checks one before
+using it.
 
-**What the analyst sees.** Nothing new, except that searches that failed in planning
-stay listed, and a stopped search says how much is left.
-
-**Design.** Add one SQLite file, `lauger.db`, in the results folder.
-
-- Results files stay the only truth about what was searched and found. The database
-  has an index of them, which can be rebuilt, and what people write, which can't.
-- SQLite is built into the program, so there is no second service to run.
-  PostgreSQL would allow several servers, but one is enough for this load.
-- Keep it on a local or block disk (AWS EBS). SQLite
-  [advises against network file systems](https://sqlite.org/useovernet.html), so not EFS.
-- The database has a version number. A new version of lauger makes a copy, then
-  changes the database in one transaction. An older one refuses to open a newer file.
-  Kibana works [much the same way](https://www.elastic.co/docs/deploy-manage/upgrade/deployment-or-cluster/saved-object-migrations).
-- A lock on the folder makes a second server refuse to start.
-- Folders are made with mode 700 and files with 600.
-- Move `templates.json` into the database, and keep the old file.
-
-**Files.** New `src/store.rs`. `src/api.rs` (opening), `src/templates.rs`,
-`src/journal.rs` and `src/search.rs` (creating files, `cut_off_report`), `Cargo.toml`.
-
-**Test.** Open a database from each older version. Stop the server during a change.
-Start a second server. Delete the index and check that it is rebuilt the same.
+An index of the results files belongs to piece 5, which knows what it has to hold. It
+must be possible to delete it and build it again from the files.
 
 ### 2. Tests on every change
 
@@ -92,7 +60,7 @@ simulated cluster that makes a search, reads the results and runs axe in light a
 A check of dependencies for known security holes. Each night, more random
 failures (`LAUGER_SEEDS`) and `lab/check.py` on a real Elasticsearch.
 
-**Files.** New `.github/workflows/` and `tests/browser/`. `web/app.js` for B8.
+**Files.** New `.github/workflows/` and `tests/browser/`.
 
 **Test.** A branch that breaks a test, and one that breaks a label, must both fail.
 
@@ -153,7 +121,7 @@ same frozen data. This is the most expensive waste left, and nobody can answer
 
 **What the analyst sees.** While filling in the table: "Searched by bob on 3 May,
 1 Jan to 1 May, 12 of 40 data streams, complete". A page for each IOC lists every
-search of it. The list of searches has dates, pages, and finds IOCs.
+search of it. The list of searches comes in pages.
 
 **Design.** Index each IOC with its search, target, range, fields, filters and coverage.
 TheHive shows where else an [observable was seen](https://docs.strangebee.com/thehive/user-guides/analyst-corner/cases/observables/about-observables/)
@@ -262,8 +230,8 @@ searches with one button to carry on with all of them.
 - An example for AWS: a load balancer, one server and an encrypted EBS volume.
 - For Kubernetes, exactly one replica that stops before the new one starts, because
   the folder is locked. A Helm chart can wait.
-- `/health` says that the program runs. A new `/ready` also checks the disk and
-  the database. If Elasticsearch is down, say so there but stay ready, or a load
+- `/health` says that the program runs, and `/ready` that the disk can be written.
+  `/ready` must also check the database. If Elasticsearch is down, say so there but stay ready, or a load
   balancer would take the page away too.
 - Counters in Prometheus' text format on a separate address: requests by tier, errors,
   time spent waiting, running searches, free disk space.

@@ -91,7 +91,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
 - Results files in `searches/` are the only truth about what was searched and found. A
   finished one ends with a "report" record; one without it was cut off and can be
-  resumed.
+  resumed. The file exists from the moment a search is made, and a "failed" record
+  says why it failed.
 - What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
   To add tables, add a step to the end of `STEPS`. Never change a step that is in
   main. Don't keep anything there about coverage that the results files can't confirm.
