@@ -85,6 +85,46 @@ holds names only: searches still run with the analyst's own access.
 - `POST /api/templates/{id}` takes the same, and changes a template.
 - `POST /api/templates/{id}/delete` takes `{}`.
 
+## GET /api/metrics
+
+Totals for the whole team, for searches made in the last `days` (optional). They
+come from saved searches, and Elasticsearch is not asked anything.
+
+```json
+{
+  "searches": 12, "analysts": 3,
+  "searched": {
+    "iocs": 480, "different_iocs": 310, "events": 36000, "bytes": 10485760, "indices": 180,
+    "tiers": [{ "tier": "frozen", "indices": 90, "events": 18000, "bytes": 5242880 }]
+  },
+  "found": { "iocs": 4, "events": 61, "searches": 3, "hidden_searches": 2 },
+  "saved": {
+    "timeouts": 40, "queries": 25, "minutes": 50,
+    "setting": { "minutes_per_query": 2, "set_by": null }
+  },
+  "left_out": { "too_old": 1, "filtered": 0, "undated": 0 },
+  "unit": "week",
+  "steps": [{ "from": "2026-12-21", "searches": 12, "events": 36000, "iocs": 480, "queries_avoided": 25 }]
+}
+```
+
+- `searched`: only indices that were searched completely. Each counts once for
+  each search, however often it was resumed. `bytes` is the share of an index that
+  is in the time range, going by its events.
+- `found` leaves out searches whose data the analyst is not known to have access
+  to, and `hidden_searches` counts those. `GET /api/searches` checks their access.
+- `saved.queries` is the fewest extra queries it would take to cover the same time
+  by hand, without repeating one that was too large for lauger. Slices of many
+  indices that overlap in time count once. `minutes` is `queries` ×
+  `minutes_per_query`, and is an estimate.
+- `left_out`: `too_old` searches did not record events, sizes or timeouts. The number
+  of events that pass a filter is not recorded, so `filtered` ones are not in
+  `events`, `bytes` and `indices`. `undated` ones are in no step.
+- `unit` is `day`, `week` or `month`, depending on the period.
+
+`POST /api/metrics` takes `{"minutes_per_query": 5}`, from 1 to 60. Any analyst can
+change it, for everyone. It is kept in `metrics.json` in the results folder.
+
 ## GET /api/fields?target=logs-*
 
 The fields that can be searched in a target, with their types, for suggestions:
@@ -210,6 +250,10 @@ Poll this while the search is `planning` or `searching`.
     ],
     "not_searched_count": 1,
     "unmapped": [{ "fields": "domain", "indices": 180 }],
+    "work": {
+      "tiers": [{ "tier": "hot", "indices": 40, "events": 8000, "bytes": 2097152 }],
+      "timeouts": 3, "queries_avoided": 2
+    },
     "undated_events": null
   }
 }
@@ -240,6 +284,8 @@ Poll this while the search is `planning` or `searching`.
 - `reason` is `timed out`, `failed`, `excluded` or `not searchable`.
 - `not_searched` holds the first 200, with excluded ones last.
   `not_searched_count` counts all of them.
+- `work`: what the metrics count, over all runs of the search. Null in older files
+  that did not record it.
 - `undated_events`: matching events without an `@timestamp`, which are not in the
   results. If there are any, coverage is partial. Null if they have not been checked.
 

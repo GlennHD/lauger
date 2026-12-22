@@ -45,6 +45,14 @@ minimum, shown with a plus sign, such as `4+`.
 lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
 out without searching, which is not a gap.
 
+## Metrics
+
+| Term | Meaning |
+|---|---|
+| covered * | In the time range of an index that was searched completely. Elasticsearch can rule out much of it without reading it. |
+| queries avoided * | The fewest extra queries it would take to cover the same time by hand, without repeating one that was too large for lauger. |
+| time saved * | An estimate: queries avoided × the minutes that one query by hand takes, which the team can set. |
+
 ## Other terms
 
 | Term | Meaning |

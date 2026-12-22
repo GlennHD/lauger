@@ -1427,7 +1427,7 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches"].includes(page)) return location.replace("#/searches");
+  if (!["", "search", "searches", "metrics"].includes(page)) return location.replace("#/searches");
   for (const id of ["new", "searches", "search", "metrics"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");

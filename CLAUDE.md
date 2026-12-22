@@ -87,6 +87,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
 - Results files in `searches/` are the server's only storage. A finished one ends
   with a "report" record; one without it was cut off and can be resumed.
+- The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
+  recorded in its report under "work", and never asks Elasticsearch. The results
+  file has the sizes in its "plan" record and a "cut" record for each slice that
+  was too large. Leave out what was not recorded, and never count work twice.
 - Raw message text is only searched with `--search-message`, because it is heavy.
 
 - `src/sim.rs` is a simulated large cluster that knows what each search really

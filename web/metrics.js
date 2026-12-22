@@ -4,8 +4,8 @@
 const PERIODS = [[30, "30 days"], [90, "90 days"], [365, "12 months"], [null, "All time"]];
 let period = 90;
 
-/// 1234567 becomes "1.2M"
-const short = (n) => n.toLocaleString("en-US", { notation: "compact", maximumFractionDigits: n < 1000 ? 0 : 1 });
+/// 1234567 becomes "1.2M", but 1234 stays "1,234"
+const short = (n) => n < 10_000 ? count(n) : n.toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 });
 
 function duration(minutes) {
   if (minutes < 60) return [count(minutes), minutes === 1 ? "minute" : "minutes"];

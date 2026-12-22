@@ -140,6 +140,12 @@ Elasticsearch request for Kibana. **Change and search again** starts from the sa
 settings. Filters and changed fields narrow what was searched, so the results
 always show them.
 
+**Metrics** shows what lauger has done for the team: events and data covered, IOCs
+checked, matches, and an estimate of the time saved. The estimate is the number of
+extra queries that the same searches would have taken by hand, times the minutes for
+each one. Anyone can set the minutes. Searches from older versions don't have all of
+these numbers, and are left out where they don't.
+
 The page uses a JSON API, described in [API.md](API.md).
 
 ### Share it with a team
