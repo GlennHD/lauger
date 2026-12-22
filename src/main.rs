@@ -10,6 +10,7 @@ mod filter;
 mod search;
 mod ioc;
 mod journal;
+mod metrics;
 mod page;
 mod plan;
 mod queue;

@@ -80,6 +80,10 @@ impl Case {
         let (start, end) = (self.scope.start.timestamp_millis(), self.scope.end.timestamp_millis());
         let wrong = world.false_claims(report, all, &self.scope.iocs, start, end);
         assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
+        // The metrics must not claim more either, however often it was resumed
+        let covered: u64 = report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["events"].as_u64().unwrap()).sum();
+        let there: u64 = all.iter().filter(|index| index.last >= start && index.first <= end).map(|index| index.events).sum();
+        assert!(covered <= there, "{covered} events covered of {there}");
     }
 }
 
@@ -106,6 +110,8 @@ async fn a_big_search_finishes_without_a_request_per_field_lookup() {
     let world = sim.lock().unwrap();
     println!("search: {:?} in {:?}", world.requests, start.elapsed());
     assert_eq!(report["coverage"], "complete");
+    let indices: u64 = report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum();
+    assert_eq!((indices, &report["work"]["queries_avoided"]), (2_700, &json!(0)));
     assert!(world.total_requests() < 2_700 * 11 / 10, "{} requests", world.total_requests());
     case.check(&world, &report, &all);
 }
@@ -162,6 +168,12 @@ async fn slice_sizes_are_learned() {
     assert_eq!(report["coverage"], "complete");
     case.check(&world, &report, &all);
     assert!(world.timeouts < 400, "{} timeouts", world.timeouts);
+    // Data on frozen could be searched an hour at a time, so by hand it takes
+    // about one query for each hour
+    let hours = 24 * all.iter().filter(|index| index.tier == "frozen").count() as u64;
+    let avoided = report["work"]["queries_avoided"].as_u64().unwrap();
+    println!("{avoided} queries avoided over {hours} hours");
+    assert!(avoided > hours / 8 && avoided < hours, "{avoided} queries avoided over {hours} hours");
 }
 
 #[tokio::test(flavor = "multi_thread")]

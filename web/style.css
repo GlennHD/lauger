@@ -193,3 +193,29 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 18px 0
 pre { margin: 0; padding: 10px 12px; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 @media (max-width: 760px) { #form { grid-template-columns: minmax(0, 1fr); } .top { gap: 18px; } }
+
+/* Metrics */
+.saved { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 16px 56px; align-items: end; margin-top: 24px; padding: 26px 28px; background: color-mix(in srgb, var(--accent) 9%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 8px; }
+.saved h2 { margin: 0 0 6px; }
+.estimate { margin-left: 6px; padding: 2px 8px; border: 1px solid var(--accent); border-radius: 99px; color: var(--accent); font-size: 12.5px; font-weight: 600; }
+.hero { margin: 0; font-size: clamp(56px, 9vw, 104px); font-weight: 650; line-height: 1; letter-spacing: -.03em; color: var(--accent); }
+.hero span { font-size: .3em; letter-spacing: 0; font-weight: 600; }
+.saved .sub { max-width: 62ch; margin-top: 8px; }
+.formula { margin: 0; font-size: 17px; }
+.formula input[type=number] { width: 68px; padding: 3px 6px; text-align: right; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1px; overflow: hidden; background: var(--line); border: 1px solid var(--line); border-radius: 8px; }
+.stats + .sub { margin-top: 10px; }
+.stat { padding: 18px 20px; background: var(--panel); }
+.stat p { margin: 0; }
+.stat-label { color: var(--dim); font-weight: 600; font-size: 13.5px; }
+.stat .stat-value { margin: 4px 0; font-size: 46px; font-weight: 650; line-height: 1.1; letter-spacing: -.02em; white-space: nowrap; }
+.found .stat-value { color: var(--match); }
+.tiers { margin-top: 16px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 14px; }
+.chart { padding: 16px 18px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.chart h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.chart .axis { margin-bottom: 8px; }
+.counting { margin-top: 28px; }
+.counting li { max-width: 90ch; margin-bottom: 4px; }
+details[open] > summary { margin-bottom: 10px; }
+@media (max-width: 760px) { .saved { grid-template-columns: minmax(0, 1fr); } }

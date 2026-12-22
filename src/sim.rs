@@ -220,7 +220,9 @@ impl World {
                 let red = found.iter().filter(|&&i| self.indices[i].is(Trouble::Red)).count();
                 let indices: Map<String, Value> = found.iter().map(|&i| (
                     self.indices[i].name(),
-                    json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 50_u64 << 30 } } }),
+                    json!({ "primaries": {
+                        "store": { "total_data_set_size_in_bytes": 50_u64 << 30 }, "docs": { "count": self.indices[i].events }
+                    } }),
                 )).collect();
                 (200, json!({ "_shards": { "failed": red }, "indices": indices }))
             }

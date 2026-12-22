@@ -11,6 +11,7 @@
 use crate::filter::{Filter, Operator};
 use crate::ioc::{self, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
+use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis};
 use crate::{Elastic, HttpError};
@@ -179,6 +180,8 @@ pub struct Results<W> {
     filtered: bool,
     /// Indices where the fields for some groups of IOCs, or for a filter, are unmapped
     unmapped: Vec<(String, Vec<Group>)>,
+    /// For the metrics
+    work: Work,
     /// Work that failed, to try again at the end
     failed_rows: Vec<Row>,
     failed_pieces: Vec<Piece>,
@@ -318,9 +321,12 @@ pub async fn search(
 ) -> Result<Finished> {
     let Tiers { exclude, last } = tiers;
     let rows = ready.left();
-    let Ready { scope, journal, plan } = ready;
+    let Ready { scope, mut journal, plan } = ready;
     let mut file = open_results(path, &scope, &journal)?;
     let gone = save_plan(&mut file, &scope, &journal, &plan)?;
+    for row in &plan.rows {
+        journal.work.plan(original_name(&row.name), Size::of(row));
+    }
     let (excluded, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, exclude));
     let (last, first): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, last));
 
@@ -385,9 +391,19 @@ fn save_plan(file: &mut File, scope: &Scope, journal: &Journal, plan: &Plan) -> 
     let mut now: BTreeMap<&str, Slice> =
         plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
     now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
+    let sizes: BTreeMap<&str, Size> =
+        plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
     let indices: Vec<Value> = now
         .iter()
-        .map(|(index, slice)| json!({ "index": index, "from": iso(slice.from), "to": iso(slice.to) }))
+        .map(|(index, slice)| {
+            let mut record = json!({ "index": index, "from": iso(slice.from), "to": iso(slice.to) });
+            if let Some(Size { tier, events, bytes }) = sizes.get(index) {
+                record["tier"] = json!(tier);
+                record["events"] = json!(events);
+                record["bytes"] = json!(bytes);
+            }
+            record
+        })
         .collect();
     writeln!(file, "{}", json!({ "type": "plan", "indices": indices }))?;
 
@@ -568,6 +584,14 @@ fn report<W>(
             counts[1] += 1;
         }
     }
+    let searched: BTreeSet<&str> = (results.done.iter().map(String::as_str))
+        .filter(|index| ![&excluded, &partial, &waiting].iter().any(|others| others.contains(index)))
+        .collect();
+    let groups = groups_of(iocs);
+    let nothing_to_search: BTreeSet<&str> = (results.unmapped.iter())
+        .filter(|(_, absent)| groups.iter().all(|group| absent.contains(group)))
+        .map(|(index, _)| original_name(index))
+        .collect();
     let tiers: Vec<Value> = by_tier
         .iter()
         .map(|(tier, [indices, searched, partial, excluded])| json!({
@@ -588,6 +612,7 @@ fn report<W>(
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
+        "work": results.work.record(&searched, &nothing_to_search),
         // Who may see the results depends on these
         "sources": sources,
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
@@ -715,7 +740,7 @@ type Earlier = HashMap<(String, usize), Searched>;
 impl<W> Results<W> {
     /// Start from what an earlier run found.
     fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
-        let Journal { done: finished, searched: earlier, found, .. } = journal;
+        let Journal { done: finished, searched: earlier, found, work, .. } = journal;
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
@@ -732,6 +757,7 @@ impl<W> Results<W> {
             searched,
             filtered: !scope.filters.is_empty(),
             unmapped,
+            work,
             failed_rows: Vec::new(),
             failed_pieces: Vec::new(),
             late_events: String::new(),
@@ -1057,6 +1083,22 @@ impl<'a, W: Write> Search<'a, W> {
         manageable.get(&piece.tier).is_some_and(|most| piece.events() > *most)
     }
 
+    /// Is it so large that one no larger has timed out? `learn` then allows half.
+    fn is_as_large_as_a_timeout(&self, piece: &Piece) -> bool {
+        let manageable = self.manageable.lock().expect("a search panicked");
+        manageable.get(&piece.tier).is_some_and(|most| piece.events() >= *most * 2.0)
+    }
+
+    /// Note that a piece was too much for one search.
+    fn save_cut(&self, piece: &Piece, timed_out: bool) -> Result<()> {
+        let (index, Slice { from, to }) = (original_name(&piece.index), piece.slice);
+        let record =
+            json!({ "type": "cut", "index": index, "from": iso(from), "to": iso(to), "timed_out": timed_out });
+        let mut results = self.results.lock().expect("a search panicked");
+        results.work.cut(index, from, to, timed_out);
+        writeln!(results.out, "{record}").context("could not save results")
+    }
+
     fn learn(&self, piece: &Piece, timed_out: bool, took: Duration) {
         let mut manageable = self.manageable.lock().expect("a search panicked");
         let events = piece.events();
@@ -1092,6 +1134,9 @@ impl<'a, W: Write> Search<'a, W> {
                 && self.is_unmanageable(&piece)
                 && let Some(halves) = halves(piece.clone())
             {
+                if self.is_as_large_as_a_timeout(&piece) {
+                    self.save_cut(&piece, false)?;
+                }
                 queue.extend(halves);
                 continue;
             }
@@ -1118,6 +1163,7 @@ impl<'a, W: Write> Search<'a, W> {
                 eprintln!("{index}: {error:#}, cutting {} to {} in half", show(slice.from), show(slice.to));
                 if timed_out {
                     self.learn(&piece, true, Duration::ZERO);
+                    self.save_cut(&piece, true)?;
                 }
                 queue.extend(halves);
             } else if (timed_out || failed.is_some()) && shards_left {
@@ -1878,6 +1924,7 @@ mod tests {
             events: 100,
             shards: 1,
             bytes: 1,
+            docs: None,
         }
     }
 
@@ -1992,6 +2039,7 @@ mod tests {
         let (verdicts, results, _) = search(&elastic, TWO_IPS).await;
         assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
         assert_eq!(results.found[0].count, 1); // not counted again after a cut
+        assert!(results.work.record(&BTreeSet::new(), &BTreeSet::new())["queries_avoided"].as_u64() > Some(0));
         assert!(results.gaps.is_empty());
     }
 

@@ -5,11 +5,15 @@
 //! index that needs nothing more adds an "index_done" record. A resumed search
 //! trusts everything up to the last of these records and cuts off the rest.
 //!
+//! Each slice of time that had to be cut in half adds a "cut" record, for the
+//! metrics.
+//!
 //! Each run also adds a "plan" record with the indices in scope. If one is
 //! deleted before it was searched, a resumed search can then say so.
 
 use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
+use crate::metrics::{Size, Work};
 use crate::request::Slice;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -76,6 +80,8 @@ pub struct Journal {
     pub found: Vec<Found>,
     /// Every index in scope so far, by original name, and the time it covers
     pub planned: BTreeMap<String, Slice>,
+    /// For the metrics
+    pub work: Work,
     /// Bytes of the file to keep
     pub length: u64,
 }
@@ -178,6 +184,7 @@ impl Journal {
                 Ok(true)
             }
             Some("index_done") => {
+                self.work.finish(&index()?);
                 self.done.insert(index()?, groups(&record["unmapped"])?);
                 Ok(true)
             }
@@ -186,7 +193,16 @@ impl Journal {
                     let name = index["index"].as_str().context("no index")?;
                     let slice = Slice { from: millis(&index["from"])?, to: millis(&index["to"])? };
                     self.planned.insert(name.into(), slice);
+                    // Older files have no sizes
+                    if let (Some(tier), Some(events)) = (index["tier"].as_str(), index["events"].as_u64()) {
+                        self.work.plan(name, Size { tier: tier.into(), events, bytes: index["bytes"].as_u64() });
+                    }
                 }
+                Ok(true)
+            }
+            Some("cut") => {
+                let timed_out = record["timed_out"].as_bool().context("a setting is missing")?;
+                self.work.cut(&index()?, millis(&record["from"])?, millis(&record["to"])?, timed_out);
                 Ok(true)
             }
             // Events count once their "searched" record follows. The report at

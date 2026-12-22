@@ -12,6 +12,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope, iso};
+use crate::metrics::{self, Past, Setting, SettingFile, Totals};
 use crate::page;
 use crate::sso::Realm;
 use crate::plan::{self, Limits};
@@ -92,6 +93,8 @@ struct Server {
     dir: PathBuf,
     searches: Mutex<BTreeMap<String, Entry>>,
     templates: Templates,
+    /// How the metrics estimate time saved
+    setting: SettingFile,
 }
 
 /// An error reply
@@ -182,6 +185,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/templates", get(templates).post(add_template))
         .route("/api/templates/{id}", post(change_template))
         .route("/api/templates/{id}/delete", post(delete_template))
+        .route("/api/metrics", get(show_metrics).post(change_metrics))
         .route("/api/fields", get(fields))
         .route("/api/iocs", post(check_iocs))
         .route("/api/searches", get(list).post(create))
@@ -226,7 +230,8 @@ impl Server {
             }
         }
         let templates = Templates::open(dir.join("templates.json"))?;
-        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), templates })
+        let setting = SettingFile::open(dir.join("metrics.json"))?;
+        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), templates, setting })
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -567,6 +572,64 @@ async fn delete_template(
 ) -> Reply<Json<Value>> {
     server.templates.delete(id, &analyst.owner)?;
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Period {
+    /// How many days back. Without it, all of them.
+    days: Option<u32>,
+}
+
+/// Team totals. What was found counts only searches that the analyst is known
+/// to have access to. This never asks Elasticsearch, so that it stays quick.
+async fn show_metrics(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+    query: Result<Query<Period>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(Period { days }) = query?;
+    if days.is_some_and(|days| !(1..=36_500).contains(&days)) {
+        return Err(bad("days must be from 1 to 36500"));
+    }
+    let searches = server.searches();
+    let mut totals = Totals::new(Utc::now().date_naive(), days);
+    for (id, entry) in searches.iter() {
+        let can_read = entry.can_read(&analyst);
+        let report = entry.report.lock().unwrap_or_else(PoisonError::into_inner);
+        totals.add(Past {
+            created: metrics::created(id),
+            owner: entry.scope.owner.as_deref(),
+            iocs: &entry.scope.iocs,
+            filtered: !entry.scope.filters.is_empty(),
+            report: &report,
+            can_read,
+        });
+    }
+    Ok(Json(totals.record(&server.setting.get())))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSetting {
+    minutes_per_query: u32,
+}
+
+async fn change_metrics(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+    body: Result<Json<NewSetting>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(NewSetting { minutes_per_query }) = body?;
+    if !(1..=60).contains(&minutes_per_query) {
+        return Err(bad("minutes per query must be from 1 to 60"));
+    }
+    let setting = Setting { minutes_per_query, set_by: analyst.name.clone() };
+    server
+        .setting
+        .set(setting.clone())
+        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save it: {error:#}")))?;
+    Ok(Json(json!(setting)))
 }
 
 #[derive(Deserialize)]
@@ -1162,7 +1225,7 @@ mod tests {
             return json!({ "nodes": nodes, "shards": shards });
         }
         if path.contains("_stats") {
-            let size = json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 10 } } });
+            let size = json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 10 }, "docs": { "count": 1 } } });
             let indices: Value = names.iter().map(|name| (name.to_string(), size.clone())).collect();
             return json!({ "_shards": { "failed": 0 }, "indices": indices });
         }
@@ -1588,6 +1651,46 @@ mod tests {
         let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
         assert_eq!(local.post(&format!("{search}/start"), json!({})).await.0, 403);
         assert_eq!(local.status(&format!("{search}/file")).await, 403);
+    }
+
+    #[tokio::test]
+    async fn metrics_count_the_team_but_hide_what_was_found() {
+        let test = Test::with_sign_in("metrics", elastic_with_users(Arc::default()).await).await;
+        assert_eq!(test.status("metrics").await, 401);
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        let search = bob.create().await;
+        bob.wait(&search, "ready").await;
+        assert_eq!(bob.get("metrics").await["searches"], 0); // only planned
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
+        bob.wait(&search, "partial").await;
+        assert_eq!(bob.get("metrics").await["searched"]["events"], 1);
+        // Searching the rest adds only the rest
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&search, "complete").await;
+
+        let (seen, hidden) = (bob.get("metrics?days=30").await, eve.get("metrics?days=30").await);
+        let searched = json!({
+            "iocs": 2, "different_iocs": 2, "events": 2, "bytes": 20, "indices": 2, "tiers": [
+                { "tier": "frozen", "indices": 1, "events": 1, "bytes": 10 },
+                { "tier": "hot", "indices": 1, "events": 1, "bytes": 10 }
+            ]
+        });
+        assert_eq!((&seen["searches"], &seen["searched"]), (&json!(1), &searched));
+        assert_eq!((&hidden["searches"], &hidden["searched"]), (&json!(1), &searched));
+        assert_eq!(seen["found"], json!({ "iocs": 1, "events": 2, "searches": 1, "hidden_searches": 0 }));
+        assert_eq!(hidden["found"], json!({ "iocs": 0, "events": 0, "searches": 0, "hidden_searches": 1 }));
+
+        assert_eq!(seen["saved"]["setting"], json!({ "minutes_per_query": 2, "set_by": null }));
+        assert_eq!(eve.post("metrics", json!({ "minutes_per_query": 0 })).await.0, 400);
+        assert_eq!(eve.post("metrics", json!({ "minutes_per_query": 7 })).await.0, 200);
+        assert_eq!(bob.get("metrics").await["saved"]["setting"], json!({ "minutes_per_query": 7, "set_by": "eve" }));
+        assert_eq!(bob.status("metrics?days=0").await, 400);
+
+        // Another server reads the same back from the folder
+        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
+        let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
+        let read = again.browser("bob").await.get("metrics?days=30").await;
+        assert_eq!((&read["searched"], &read["saved"]["setting"]["minutes_per_query"]), (&searched, &json!(7)));
     }
 
     #[tokio::test]

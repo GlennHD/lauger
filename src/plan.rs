@@ -26,9 +26,17 @@ pub struct Row {
     pub shards: usize,
     /// Size of the primary shards, including data kept only in a snapshot
     pub bytes: u64,
+    /// All of its documents, also those outside the range. None if not known.
+    pub docs: Option<u64>,
 }
 
 impl Row {
+    /// Its share of the size, going by the number of events in the range
+    pub fn bytes_in_range(&self) -> Option<u64> {
+        let docs = self.docs.filter(|docs| *docs > 0 && *docs >= self.events)?;
+        Some((u128::from(self.bytes) * u128::from(self.events) / u128::from(docs)) as u64)
+    }
+
     /// Cheaper tiers sort first.
     pub fn cost(&self) -> usize {
         ["frozen", "cold", "warm"].iter().position(|tier| self.is_on(tier)).map_or(0, |i| 3 - i)
@@ -272,7 +280,7 @@ async fn look_up_group(
 ) -> Result<Vec<Result<Planned>>> {
     let target = names.join(",");
     let shards = elastic.get(&format!("{target}/_search_shards")).await?;
-    let stats = elastic.get(&format!("{target}/_stats/store")).await?;
+    let stats = elastic.get(&format!("{target}/_stats/store,docs")).await?;
     ensure!(stats["_shards"]["failed"] == json!(0), "some shards did not report their size");
     let tiers = tiers_by_index(&shards)?;
     let events = count_events(elastic, names, whole, timeout).await?;
@@ -357,6 +365,7 @@ fn build(name: &str, settings: &Settings, tiers: &[String], stats: &Value, event
         events: events.count,
         shards,
         bytes: data_size(stats).with_context(|| format!("no data size for {name}"))?,
+        docs: stats["primaries"]["docs"]["count"].as_u64(),
     }))
 }
 

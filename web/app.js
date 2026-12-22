@@ -85,7 +85,7 @@ let user = null; // stays null on a server without sign-in
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "metrics"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
@@ -1359,13 +1359,15 @@ function route() {
   showError(null);
   const [, page = ""] = location.hash.split("/");
   if (!["", "search", "searches"].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search"]) $(id).hidden = id !== (page || "new");
+  for (const id of ["new", "searches", "search", "metrics"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {
     drawSearches().catch(showError);
+  } else if (page === "metrics") {
+    drawMetrics().catch(showError);
   } else if (page === "search") {
     search = null;
     drawn = "";
