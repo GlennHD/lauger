@@ -975,6 +975,12 @@ function coverage(report) {
   }
   if (user) out.push(el("p", { className: "sub" }, `Covers only the data that ${user} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
+  else {
+    const domains = hunt.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;
+    const ranges = hunt.iocs.filter((ioc) => ioc.ioc_type === "cidr").length;
+    const left = [domains && `${plural(domains, "domain")} with subdomains`, ranges && plural(ranges, "IP range")].filter(Boolean);
+    if (left.length) out.push(el("p", { className: "sub" }, `Raw message text was not searched for ${left.join(" and ")}.`));
+  }
   if (report.undated_events) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }
