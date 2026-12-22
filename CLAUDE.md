@@ -136,7 +136,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
   To add tables, add a step to the end of `STEPS`. Never change a step that is in
   main. Don't keep anything there about coverage that the results files can't confirm.
-- `src/reuse.rs` decides what a repeated search (`--again`, "Search new data") can take from
+- `src/reuse.rs` decides what a repeated search (`--again`, "Search up to now") can take from
   the earlier one, which `earlier` in its first record names. An index counts as unchanged by
   its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
   records have `reused` or `partly_reused`. The earlier search can be a colleague's, so
@@ -167,6 +167,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   reply is 409 with the `current` one, and nothing is saved.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
+- An IOC that would find a very common value (`src/common_values.rs`, `web/common-values.js`)
+  gets a warning, and never anything else: it must be searched and reported like any other.
+- `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
+  has every state in it.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
   it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
