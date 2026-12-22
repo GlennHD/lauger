@@ -31,8 +31,8 @@ signed in.
 
 Everyone sees every search. Each has `owner` (a name, or null if it was made without
 sign-in), `yours`, and `can_read`: whether you may see its results. You may see
-those of your own searches, and of others if Elasticsearch lets you read all the data
-they covered. If not, `matches`, `plan` and `message` are null, `report` has only
+those of your own searches, unless Elasticsearch says that you can't read some of that
+data any more, and of others if Elasticsearch lets you read all the data they covered. If not, `matches`, `plan` and `message` are null, `report` has only
 `coverage`, `progress`, `tiers` and `not_searched_count`, and `events`, `timeline`,
 `events.csv` and `file` reply 403. So do `start` and `stop` on searches that aren't yours.
 

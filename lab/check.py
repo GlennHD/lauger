@@ -585,10 +585,21 @@ def check_web():
         bob = Analyst(server, "bob")
         web = [event for event in events if "logs-web" in event["index"]]
         assert len(bob.json("GET", f"/api/searches/{shared}/events?limit=1000")["events"]) == len(web)
-        # The same search as bob covers only what bob can read
-        own, search = bob.plan()
+        # Bob can't see anything behind one of the two patterns, and must be told
+        body = {"target": TARGET, "iocs": "198.51.100.1", "last": "7d"}
+        failed = bob.wait(bob.json("POST", "/api/searches", body, 201)["id"], "failed", "ready")
+        assert "no indices match lab-firewall-*" in (failed["message"] or ""), failed
+        # A single pattern covers only what bob can read
+        own, search = bob.plan("logs-*.lab-default")
         assert search["plan"]["total"]["indices"] == 7, search["plan"]
         assert sum(counts(bob.start(own, "search", "complete")["report"]).values()) == len(web)
+        # Someone who loses access also loses their old results
+        path = f"/api/searches/{own}/events"
+        assert bob.ask("GET", path)[0] == 200
+        lab.call("PUT", "_security/role/lab-bob", {"indices": [{"names": ["something-else"], "privileges": PRIVILEGES}]})
+        assert Analyst(server, "bob").ask("GET", path)[0] == 403
+        users()
+        lab.wait_for("access again", lambda: Analyst(server, "bob").ask("GET", path)[0] == 200)
 
 
 CHECKS = [check_plan, check_asks_first, check_search, check_decline_then_add, check_kill_and_resume, check_again,
