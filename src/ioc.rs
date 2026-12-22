@@ -180,6 +180,17 @@ impl Kind {
     }
 
 
+    /// The most characters an IOC of this kind can have in an event
+    pub fn longest(self) -> u64 {
+        match self {
+            Kind::Ip | Kind::Cidr => 45,
+            Kind::Domain | Kind::Subdomains => 253,
+            Kind::Md5 => 32,
+            Kind::Sha1 => 40,
+            Kind::Sha256 => 64,
+        }
+    }
+
     /// Free text is split into words, so only whole values can be found in it.
     pub fn in_text(self) -> bool {
         !matches!(self, Kind::Cidr | Kind::Subdomains)
@@ -435,22 +446,29 @@ impl Ioc {
     fn clauses(&self, field: &Field) -> Vec<Value> {
         let name = &field.name;
         // Some tools log hashes and domains in upper or mixed case
-        let term = |value: &str| json!({ "term": { name: { "value": value, "case_insensitive": true } } });
+        let term = |value: &str| match field.how {
+            How::Runtime => json!({ "regexp": { name: { "value": any_case(value) } } }),
+            _ => json!({ "term": { name: { "value": value, "case_insensitive": true } } }),
+        };
         match (self.group.kind, field.how) {
             (kind, How::Text) if !kind.in_text() => Vec::new(),
             (_, How::Text) => {
                 self.spellings().iter().map(|value| json!({ "match_phrase": { name: value } })).collect()
             }
             (Kind::Ip | Kind::Cidr, How::Ip) => vec![json!({ "term": { name: self.value } })],
-            (Kind::Ip, How::Keyword) if !self.value.contains(':') => vec![json!({ "term": { name: self.value } })],
-            (Kind::Cidr, How::Keyword) => {
+            (Kind::Ip, _) if !self.value.contains(':') => vec![json!({ "term": { name: self.value } })],
+            (_, How::Ip) => Vec::new(),
+            (Kind::Cidr, _) => {
                 range_pattern(&self.value).map(|pattern| json!({ "regexp": { name: { "value": pattern } } })).into_iter().collect()
             }
-            (_, How::Ip) => Vec::new(),
-            (Kind::Subdomains, How::Keyword) => {
+            (Kind::Subdomains, How::Runtime) => {
+                let pattern = format!("(.*\\.)?{}", any_case(&self.value[2..]));
+                vec![json!({ "regexp": { name: { "value": pattern } } })]
+            }
+            (Kind::Subdomains, _) => {
                 vec![term(&self.value[2..]), json!({ "wildcard": { name: { "value": self.value, "case_insensitive": true } } })]
             }
-            (_, How::Keyword) => self.spellings().iter().map(|value| term(value)).collect(),
+            _ => self.spellings().iter().map(|value| term(value)).collect(),
         }
     }
 
@@ -464,6 +482,19 @@ impl Ioc {
         }
         all
     }
+}
+
+/// A pattern that matches this value in upper, lower or mixed case. Elasticsearch
+/// has an option for that, but refuses it on runtime fields.
+fn any_case(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '.' => "\\.".into(),
+            c if c.is_ascii_alphabetic() => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
+            c => c.to_string(),
+        })
+        .collect()
 }
 
 /// Matches the IPv4 addresses in a range that are stored as text. An IPv6 address
@@ -653,5 +684,15 @@ mod tests {
         assert_eq!(any[1]["match_phrase"]["message"], json!("bad.example"));
         let query = one("203.0.113.0/24").query(&[field("source.ip", How::Ip)]).unwrap();
         assert_eq!(query["bool"]["should"][0]["term"]["source.ip"], json!("203.0.113.0/24"));
+    }
+
+    #[test]
+    fn runtime_fields_get_patterns_without_the_any_case_option() {
+        let query = one("bad-1.example").query(&[field("query_name", How::Runtime)]).unwrap();
+        let options = &query["bool"]["should"][0]["regexp"]["query_name"];
+        assert_eq!(options, &json!({ "value": "(.*\\.)?[bB][aA][dD]-1\\.[eE][xX][aA][mM][pP][lL][eE]" }));
+        // The whole of a flattened field is searched like a keyword
+        let flattened = one("bad.example").query(&[field("event", How::Flattened)]);
+        assert_eq!(flattened, one("bad.example").query(&[field("event", How::Keyword)]));
     }
 }

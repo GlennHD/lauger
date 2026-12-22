@@ -123,6 +123,8 @@ searches it by the fields it has:
 - **Domains and hashes**: by name. lauger knows the
   [ECS](https://www.elastic.co/docs/reference/ecs) names and common ones from other
   sources, such as `url_domain` and `file_sha256`.
+- **Flattened fields**, which keep a whole object as one field: in all of their keys, for
+  every type of IOC.
 - **What you add**, as names or as patterns such as `*_ip`.
 
 To see the fields in your data, and others that may hold IOCs:
@@ -308,7 +310,15 @@ that the API key or signed-in analyst can see. Check these before relying on it:
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
-  `is` or `exists`.
+  `is` or `exists`. Flattened fields are searched, but an index with no other field
+  still counts as having none.
+- **Values that Elasticsearch did not index.** It keeps an event even if a value doesn't
+  fit its field, is too long, or is in a field that the mapping leaves out. Where that
+  affects a field for IOCs, lauger makes the result partial and names the field. For
+  fields that are not mapped it looks at 50 events of each index, so a rare one can be
+  missed. Elasticsearch does not report values that are too long for a flattened field.
+- **Runtime fields.** They are searched, but Elasticsearch runs a script on every event.
+  On large indices that can time out, and then the result is partial.
 - **Subdomains of exact domains.** With the type `domain+exact`, only that exact
   name is found.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns

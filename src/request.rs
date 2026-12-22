@@ -17,6 +17,13 @@ pub struct Slice {
     pub to: i64,
 }
 
+/// A query for the events in it
+pub fn range(slice: Slice) -> Value {
+    json!({ "range": { "@timestamp": {
+        "gte": slice.from, "lt": slice.to, "format": "epoch_millis"
+    }}})
+}
+
 #[derive(Debug)]
 struct SearchTimedOut;
 
