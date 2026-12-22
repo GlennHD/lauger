@@ -10,7 +10,7 @@
 //! to read less, and events may have arrived since.
 
 use crate::api::{self, State};
-use crate::auth::Analyst;
+use crate::auth::{Analyst, Data};
 use crate::ioc::{Group, Ioc, Kind, refang};
 use crate::journal::{Scope, iso};
 use crate::links::Links;
@@ -83,6 +83,13 @@ pub fn add_lists(db: &Transaction, _: &Path) -> Result<()> {
          CREATE INDEX past_by_search ON past_ioc (search);
          CREATE INDEX past_match ON past_ioc (search) WHERE result = 'match';",
     )?;
+    Ok(())
+}
+
+/// For `store::STEPS`: `past_sources` holds an `auth::Data` instead of a list of names.
+/// Every file is read again.
+pub fn add_unconfirmed(db: &Transaction, _: &Path) -> Result<()> {
+    db.execute_batch("UPDATE past_search SET modified = -1, sources = NULL; DELETE FROM past_sources;")?;
     Ok(())
 }
 
@@ -280,8 +287,8 @@ pub fn save(store: &Store, id: &str, path: &Path) -> Result<()> {
 
 fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
     let Past { scope, report, .. } = past;
-    let names: BTreeSet<&str> = report["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let sources = if names.is_empty() { None } else { Some(sources_number(db, &serde_json::to_string(&names)?)?) };
+    let data = Data::of(report);
+    let sources = if data.names.is_empty() { None } else { Some(sources_number(db, &serde_json::to_string(&data)?)?) };
     let created = metrics::created(id).map_or(0, |time| time.and_utc().timestamp_millis());
     let before: Option<(i64, Vec<u8>)> = db
         .prepare_cached("SELECT number, asked FROM past_search WHERE id = ?1")?
@@ -401,9 +408,9 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
     Ok(())
 }
 
-fn sources_number(db: &Connection, names: &str) -> rusqlite::Result<i64> {
-    let hash = Sha256::digest(names).to_vec();
-    db.prepare_cached("INSERT OR IGNORE INTO past_sources (hash, names) VALUES (?1, ?2)")?.execute((&hash, names))?;
+fn sources_number(db: &Connection, data: &str) -> rusqlite::Result<i64> {
+    let hash = Sha256::digest(data).to_vec();
+    db.prepare_cached("INSERT OR IGNORE INTO past_sources (hash, names) VALUES (?1, ?2)")?.execute((&hash, data))?;
     db.prepare_cached("SELECT number FROM past_sources WHERE hash = ?1")?.query_row([hash], |row| row.get(0))
 }
 
@@ -599,7 +606,7 @@ pub struct Found {
 
 /// Lists of data by number. Whether an analyst can read a search depends on these.
 #[derive(Default)]
-pub struct Sources(HashMap<i64, BTreeSet<String>>);
+pub struct Sources(HashMap<i64, Data>);
 
 impl Sources {
     fn read(db: &Connection, numbers: impl IntoIterator<Item = i64>) -> Result<Self> {
@@ -614,14 +621,13 @@ impl Sources {
 
     /// For `Analyst::learn`
     pub fn names(&self) -> BTreeSet<String> {
-        self.0.values().flatten().cloned().collect()
+        self.0.values().flat_map(|data| &data.names).cloned().collect()
     }
 
-    /// The same rule as for the search itself: its owner, or whoever can read all of
-    /// the data it touched
+    /// The same rule as for the search itself
     fn can_read(&self, analyst: &Analyst, owner: &Option<String>, sources: Option<i64>) -> bool {
-        analyst.trusts(owner)
-            || sources.and_then(|number| self.0.get(&number)).is_some_and(|names| analyst.can_read(names))
+        let data = sources.and_then(|number| self.0.get(&number));
+        analyst.can_read(owner, data.unwrap_or(&Data::default()))
     }
 }
 
@@ -683,8 +689,8 @@ pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, analyst: &Analyst) 
             sort(&mut earlier.running, |line| *line);
             all.push(earlier);
         }
-        let others = searches.values().filter(|(whose, _)| !analyst.trusts(whose)).filter_map(|(_, sources)| *sources);
-        Ok(Found { sources: Sources::read(db, others)?, all })
+        let unsure = searches.values().filter(|(whose, _)| analyst.needs_check(whose));
+        Ok(Found { sources: Sources::read(db, unsure.filter_map(|(_, sources)| *sources))?, all })
     })
 }
 
@@ -839,8 +845,8 @@ pub fn page(store: &Store, wanted: &Wanted, before: Option<Before>, limit: usize
         let next = places.last().filter(|_| more).map(|((created, search, _), _)| format!("{created}.{search}"));
         let lines =
             places.into_iter().map(|(place, relation)| read_line(db, place, relation)).collect::<Result<Vec<_>>>()?;
-        let others = lines.iter().filter(|line| !analyst.trusts(&line.owner)).filter_map(|line| line.sources);
-        Ok(Page { sources: Sources::read(db, others)?, lines, next })
+        let unsure = lines.iter().filter(|line| analyst.needs_check(&line.owner)).filter_map(|line| line.sources);
+        Ok(Page { sources: Sources::read(db, unsure)?, lines, next })
     })
 }
 
@@ -1031,8 +1037,8 @@ pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) ->
         lines.truncate(limit);
         let next = lines.last().filter(|_| more).map(|((created, number), _)| format!("{created}.{number}"));
         let lines: Vec<Listed> = lines.into_iter().map(|(_, line)| line).collect();
-        let others = lines.iter().filter(|line| !analyst.trusts(&line.owner)).filter_map(|line| line.sources);
-        Ok(List { sources: Sources::read(db, others)?, lines, next })
+        let unsure = lines.iter().filter(|line| analyst.needs_check(&line.owner)).filter_map(|line| line.sources);
+        Ok(List { sources: Sources::read(db, unsure)?, lines, next })
     })
 }
 
@@ -1072,13 +1078,13 @@ fn first_moment(totals: &metrics::Totals) -> i64 {
 }
 
 /// The data of the searches that `add_up` will add, except where the analyst needs no check
-pub fn sources_of_others(store: &Store, totals: &metrics::Totals, analyst: &Analyst) -> Result<Sources> {
+pub fn sources_to_check(store: &Store, totals: &metrics::Totals, analyst: &Analyst) -> Result<Sources> {
     store.read(|db| {
         let mut find =
             db.prepare("SELECT DISTINCT owner, sources FROM past_search WHERE created >= ?1 AND sources IS NOT NULL")?;
         let all = find.query_map([first_moment(totals)], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let all = all.collect::<rusqlite::Result<Vec<(Option<String>, i64)>>>()?;
-        Sources::read(db, all.into_iter().filter(|(owner, _)| !analyst.trusts(owner)).map(|(_, sources)| sources))
+        Sources::read(db, all.into_iter().filter(|(owner, _)| analyst.needs_check(owner)).map(|(_, sources)| sources))
     })
 }
 
@@ -1458,7 +1464,7 @@ mod tests {
             assert!(!matched.is_empty());
             let different = metrics::Different { iocs: iocs.len() as u64, matched: matched.len() as u64 };
             let mut totals = metrics::Totals::new(today, days);
-            let sources = sources_of_others(&folder.store, &totals, &analyst()).unwrap();
+            let sources = sources_to_check(&folder.store, &totals, &analyst()).unwrap();
             assert_eq!(sources.names(), BTreeSet::from(["logs-a".into(), "logs-b".into()]));
             let found = add_up(&folder.store, &mut totals, &analyst(), &sources, &Links::default()).unwrap();
             let setting = metrics::Setting::default();

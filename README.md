@@ -12,8 +12,8 @@ lauger only reads from Elasticsearch. It does not enrich or score IOCs.
 
 > **Status:** early. It has been tried on small Elasticsearch 9.5 clusters, with real
 > cold and frozen data, and on a simulated large one. It has not been tried on a real
-> cluster at production scale. Sign-in for teams is new, and has not had an
-> independent security review. See [Limits](#limits).
+> cluster at production scale. Claude, the AI that helped write it, has reviewed its
+> security, but no independent person has. See [Limits](#limits).
 
 ## Set up
 
@@ -110,7 +110,7 @@ lauger search "logs-*" --iocs iocs.txt --last 180d
 ```
 
 - Data streams, single indices and patterns all work, separated by commas. Quote
-  patterns.
+  patterns. If one of several matches nothing you can see, lauger stops and names it.
 - Faster tiers are searched first. lauger asks before searching the frozen tier.
   Use `--yes` to search it without asking, or `--no` to leave it out.
 - `--confirm cold,frozen` changes which tiers it asks about.
@@ -473,6 +473,9 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
   spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
   there is none.
+- **Other ways to write a value.** A domain that a log stores with a dot at the end
+  (`bad.example.`, as some DNS servers do), and an IPv4 address stored as
+  `::ffff:198.51.100.7` in a text field, are not found.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
@@ -506,9 +509,11 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   page shares one API key and sees every search made that way. Do not put it on a
   network through a proxy or tunnel.
 - **Sign-in protects the page, not the server.** Whoever runs the server can read
-  the results files, and the credentials in its memory. Saved results stay
-  readable to their owner, even if they later lose access to that data but can
-  still sign in.
+  the results files, and the credentials in its memory.
+- **Saved results are checked by name.** An analyst who can no longer read some of the
+  data can't open their old results of it either, within 5 minutes. lauger can't see
+  that for data they could only read through an alias, or if they now see fewer
+  documents or fields of it.
 - **IOCs are shared.** Everyone who can sign in sees the IOCs, comments and filters
   of every search, so keep secrets out of them.
 - **Single sign-on is only tested with Keycloak,** through a real Elasticsearch. Okta,

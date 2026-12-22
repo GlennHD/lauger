@@ -9,7 +9,7 @@
 //! it for each index.
 
 use crate::api::{self, State};
-use crate::auth::Analyst;
+use crate::auth::{Analyst, Data};
 use crate::fields::{AUTOMATIC, Class};
 use crate::filter::Filter;
 use crate::history::{self, Looked, Status};
@@ -42,7 +42,7 @@ pub struct Evidence {
     /// In milliseconds since 1970, if the name of the file says it
     created: Option<i64>,
     /// The data it touched, which decides who may see the results
-    pub sources: BTreeSet<String>,
+    pub data: Data,
     /// For each IOC. Empty if nothing was searched.
     results: Vec<Value>,
     groups: Vec<Group>,
@@ -60,11 +60,10 @@ impl Evidence {
             Value::Array(results) if results.len() == scope.iocs.len() => results,
             _ => Vec::new(),
         };
-        let sources = report["sources"].as_array().into_iter().flatten();
         Ok(Self {
             state,
             created: metrics::created(id).map(|time| time.and_utc().timestamp_millis()),
-            sources: sources.filter_map(|name| name.as_str().map(String::from)).collect(),
+            data: Data::of(&report),
             results,
             groups,
             indices,
@@ -74,7 +73,7 @@ impl Evidence {
     }
 
     pub fn can_read(&self, analyst: &Analyst) -> bool {
-        analyst.trusts(&self.scope.owner) || analyst.can_read(&self.sources)
+        analyst.can_read(&self.scope.owner, &self.data)
     }
 
     fn has_results(&self) -> bool {
@@ -653,7 +652,7 @@ mod tests {
         Evidence {
             state: if complete { State::Complete } else { State::Partial },
             created: Some(days.1 * DAY + 100 * DAY),
-            sources: BTreeSet::from(["logs".into()]),
+            data: Data { names: BTreeSet::from(["logs".into()]), ..Data::default() },
             results: results.collect(),
             indices: Some(indices.collect()),
             groups,
