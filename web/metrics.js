@@ -58,7 +58,7 @@ function savedPanel({ queries, minutes, timeouts, setting }) {
         el("strong", {}, count(queries)), ` ${queries === 1 ? "query" : "queries"} nobody had to run by hand × `, input, " minutes each"),
       el("p", { className: "sub" }, queries
         ? "The fewest extra queries it would take to cover the same time by hand without repeating one that was too large for lauger."
-        : "No search has been too large for one query so far, so lauger claims no time saved."),
+        : "lauger has not recorded a search that was too large for one query, so it claims no time saved."),
       el("p", { className: "sub" }, `${plural(timeouts, "timeout")} split into smaller searches automatically.`,
         setting.set_by && ` Minutes set by ${setting.set_by}.`)));
 }
