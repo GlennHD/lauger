@@ -7,7 +7,7 @@ const WHY = {
   "not asked": "no search looked for it in some of the data", "other times": "some times were not searched for it",
   filters: "some data was only searched with filters", fields: "some data was only searched in fewer fields",
   "not searched": "some data could not be searched, or was left out", "timed out": "some requests timed out",
-  failed: "some requests failed", excluded: "some data was left out by choice", "not searchable": "some fields can't be searched",
+  failed: "some requests failed", excluded: "some data was excluded by choice", "not searchable": "some fields can't be searched",
   "not checked": "events without a time were not checked", "no @timestamp": "a matching event has no time",
   unmapped: "the data has no fields for it", "no data": "there was no data to search",
   hidden: "some searches are hidden from you", running: "a search is still running",
@@ -409,6 +409,7 @@ function drawInvReport() {
     report.hidden_searches > 0 && el("p", {}, el("strong", {}, `${plural(report.hidden_searches, "search is", "searches are")} hidden. `),
       "Your Elasticsearch access does not cover the data. What was found or covered there is left out here and in the files you download, so a colleague may see more."),
     report.coverage === "complete" ? el("p", {}, "Together, these searches covered all of their data for every IOC.")
+      : partial.length && partial.every(({ reasons }) => reasons.every((reason) => reason === "hidden")) ? el("p", {}, `From what you can see, ${plural(partial.length, "IOC")} can't be ruled out.`)
       : el("p", {}, `Not everything was searched for every IOC, so ${plural(partial.length, "IOC")} can't be ruled out${report.matches ? " and there may be more events than shown" : ""}.`),
     report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}. This says nothing about others.`),
     report.left_out.length > 0 && el("p", {}, `Fields that were not searched: ${report.left_out.join(", ")}.`),
@@ -447,7 +448,7 @@ function invRow(row, matches, open) {
     el("td", { className: { match: "r-match", "no match": "r-none" }[row.result] ?? "r-partial" }, row.result,
       why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : upper(why)),
       chosen && el("span", { className: "why" }, chosen)),
-    el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, row.ioc), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
+    el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, bare(row.ioc)), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
     ...(matches ? [
       el("td", { className: "comment" }, row.result !== "match" ? "" : marked
         ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, upper(marked)), el("span", { className: "why wide-why" }, `${row.mark.reason}${row.mark.by ? ` (${row.mark.by}, ${day(row.mark.time)})` : ""}`)]
@@ -456,7 +457,7 @@ function invRow(row, matches, open) {
       el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
       el("td", { className: "inv-by" }, found.map((one, i) => [i > 0 && ", ", el("a", { href: `#/search/${one.id}` }, [one.owner, one.created && day(one.created)].filter(Boolean).join(" on ") || "a search")]).flat()),
     ] : []),
-    el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, `${count(searched)} of ${count(total - unmapped)}`),
+    el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, total ? `${count(searched)} of ${count(total - unmapped)}` : ""),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
       el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history"))),
   ];

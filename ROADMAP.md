@@ -7,16 +7,32 @@ to about 300 lines with tests, **M** up to 1,000, **L** more.
 Fixed limits: no enrichment, searches only ever read from Elasticsearch, and
 everything works without internet access or paid services.
 
+## Done
+
+Plan, search and resume. The web page and its API, sign-in and single sign-on. Different
+fields in each index, checks on real hot to frozen data. The audit log, the database and
+backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
+new data, carrying on a colleague's search, investigations. Admins, fair limits and
+metrics. Automated checks, a container image and a guide for AWS.
+
 ## Order
+
+Most useful first. A team can start using lauger before any of these are built.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
+| 11 | [Notifications in the page](#11-notifications) | S | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
-| 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
+| 14 | [A simpler search page](#14-a-simpler-search-page) | S | 11 | after 11 |
+| 11 | [Notifications by webhook](#11-notifications) | S | 11 in the page | after 11 |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
+**Building at the same time.** The first three can go together: 11 is mostly new files, 10 is in
+the results files, and 12 is in `src/auth.rs`. Then the next two can go together. 14 waits
+for 11 because both change the buttons of a search.
+
+`src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
@@ -27,7 +43,6 @@ of memory. The first start after an upgrade reads every file, which took a minut
 metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
-
 
 ### 10. Expiry
 
@@ -59,7 +74,7 @@ and the page says that events were deleted, never that there were none.
 **What the analyst sees.** A bell with finished, failed and first-match messages, and
 the state in the tab's title. They can follow a colleague's search.
 
-**Design.** In the page first. After that, one webhook set by an admin, to an
+**Design.** In the page first, which is enough for a team to start with. After that, one webhook set by an admin, to an
 address inside the network. It sends the search's link and state only, because whoever
 reads the channel may not have access to the data. Partial is never worded as done.
 
@@ -84,6 +99,28 @@ Automated searches still need a choice for frozen data.
 **Test.** A revoked key stops working within the time promised. Requests from other
 websites are still refused.
 
+### 14. A simpler search page
+
+**Problem.** The page grew quickly, and using it for a day as an analyst, a team lead and an
+admin showed parts that overlap.
+
+**What the analyst sees.**
+
+- One **Search again** button instead of three that sound alike: **Search new data**,
+  **Change and search again** and **Search what is missing**. It offers what makes sense for
+  that search, and says what each choice reads again.
+- A warning, before searching, for IOCs that would match nearly everything, such as `8.8.8.8`,
+  a private range or the team's own domain. Admins keep the list. The analyst can search
+  anyway.
+- In the audit log, one line for opening an investigation instead of two, and the
+  same user names as on other pages, with the realm only where two are alike.
+
+**Files.** `web/app.js`, `web/audit.js`, `src/audit.rs`. New `src/harmless.rs` with a step in
+`src/store.rs`.
+
+**Test.** Every state of a search offers only choices that work. An IOC on the
+list is still searched and reported like any other.
+
 ### 13. Later
 
 - **Nightly checks:** more random failures (`LAUGER_SEEDS`) and `lab/check.py` on a real
@@ -99,9 +136,7 @@ websites are still refused.
   one more in the list, only that one would have to be searched in old data.
 - **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
   answer. Elasticsearch can leave one out without an error.
-- **Known-harmless values:** warn before searching for `8.8.8.8` or a private range, from
-  a list the team keeps.
-- **Accessibility:** beyond the automated check in 2, try each new page with only a
+- **Accessibility:** beyond the automated check, try each new page with only a
   keyboard and with a screen reader, and offer local time next to UTC.
 
 ## Decisions
@@ -141,6 +176,7 @@ different access.
 
 The server and page were used against the simulated cluster (`src/sim.rs`), with 10,000
 made-up saved searches, two servers in one folder, a restart during a search and a full
-disk. The real cluster in `lab/` was not run for this, so nothing here says how fast
-Elasticsearch is. Comparisons come from the current documentation of Kibana, Elastic
+disk. Later they were used for a day's work as an analyst, a team lead and an admin on
+the real Elasticsearch in `lab/`. That one is small, so nothing here says how fast a
+large one is. Comparisons come from the current documentation of Kibana, Elastic
 Security, MISP, OpenCTI and TheHive.

@@ -88,7 +88,7 @@ function searchedPanel({ searches, searched, left_out }) {
 function foundPanel({ iocs, events, searches, hidden_searches }) {
   return el("section", {},
     el("h2", {}, "Found"),
-    el("div", { className: "stats found" },
+    el("div", { className: "stats matched" },
       stat(short(iocs), "Different IOCs with a match", null, count(iocs)),
       stat(short(events), "Matching events", null, count(events)),
       stat(short(searches), "Searches with a match", null, count(searches))),

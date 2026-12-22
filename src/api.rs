@@ -26,7 +26,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
-use crate::{Elastic, parse_days, parse_target};
+use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
@@ -936,13 +936,14 @@ fn ioc_record(ioc: &Ioc) -> Value {
 // Request handlers
 
 async fn targets(Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Value>> {
-    let reply = analyst
-        .elastic
-        .share()
-        .get("_resolve/index/*?expand_wildcards=open")
-        .await
-        .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
-    Ok(Json(group_targets(&reply)))
+    match analyst.elastic.share().get("_resolve/index/*?expand_wildcards=open").await {
+        Ok(reply) => Ok(Json(group_targets(&reply))),
+        // An admin of lauger may have no access to any data
+        Err(error) if error.downcast_ref::<HttpError>().is_some_and(|error| error.status == 403) => {
+            Ok(Json(group_targets(&Value::Null)))
+        }
+        Err(error) => Err(failure(StatusCode::BAD_GATEWAY, format!("{error:#}"))),
+    }
 }
 
 // Templates

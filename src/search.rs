@@ -1891,16 +1891,17 @@ fn regexp(clause: &Value) -> Option<(&str, &str)> {
     Some((field, options["value"].as_str()?))
 }
 
-/// The same query, but Elasticsearch says for each event which fields matched.
+/// The same query, but Elasticsearch says for each event which fields matched. Each
+/// name is used once, because only the last clause with a name would count.
 fn with_names(query: &Value) -> Value {
-    let clauses = query["bool"]["should"].as_array().into_iter().flatten();
-    let named: Vec<Value> = clauses
-        .map(|clause| {
-            let kind = unwrap_nested(clause).1.as_object().and_then(|kind| kind.values().next());
-            let field = kind.and_then(|options| options.as_object()?.keys().next());
-            json!({ "bool": { "should": [clause], "_name": field } })
-        })
-        .collect();
+    let mut fields: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for clause in clauses(query) {
+        let kind = unwrap_nested(clause).1.as_object().and_then(|kind| kind.values().next());
+        let field = kind.and_then(|options| options.as_object()?.keys().next());
+        fields.entry(field.map_or("", String::as_str)).or_default().push(clause);
+    }
+    let named: Vec<Value> =
+        fields.iter().map(|(field, clauses)| json!({ "bool": { "should": clauses, "_name": field } })).collect();
     json!({ "bool": { "should": named, "minimum_should_match": 1 } })
 }
 
@@ -2667,6 +2668,23 @@ mod tests {
         assert_eq!(any["bool"]["should"][0]["nested"]["path"], "net");
         assert_eq!(any["bool"]["should"][0]["nested"]["query"]["terms"]["net.ip"].as_array().unwrap().len(), 2);
         assert_eq!(with_names(&batch[0].1)["bool"]["should"][0]["bool"]["_name"], "net.ip");
+    }
+
+    #[test]
+    fn each_field_is_named_once() {
+        // A domain is looked up twice in a field: as it is, and below it. With the same
+        // name on both, Elasticsearch would only report the second.
+        let fields = ["url.domain", "dns.question.name"].map(|name| Field {
+            name: name.into(),
+            how: How::Keyword,
+            nested: None,
+        });
+        let query = ioc::parse_list("bad.example").unwrap()[0].query(&fields).unwrap();
+        assert_eq!(clauses(&query).count(), 4);
+        let named = with_names(&query);
+        let names: Vec<_> = clauses(&named).map(|clause| clause["bool"]["_name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["dns.question.name", "url.domain"]);
+        assert!(clauses(&named).all(|clause| clause["bool"]["should"].as_array().unwrap().len() == 2));
     }
 
     #[tokio::test]
