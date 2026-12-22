@@ -57,6 +57,10 @@ async function api(path, body) {
     throw new Error("Can't reach the lauger server. Hunts carry on while it is running.");
   }
   const json = await reply.json().catch(() => ({}));
+  if (reply.status === 401 && path !== "sign-in") {
+    showSignIn();
+    throw new Error("Sign in to go on. Running hunts carry on.");
+  }
   if (!reply.ok) throw Object.assign(new Error(json.error || `The server replied ${reply.status}`), json);
   return json;
 }
@@ -72,6 +76,53 @@ async function act(button, work) {
   showError(null);
   try { await work(); } catch (error) { showError(error); }
   button.disabled = false;
+}
+
+// ---- Signing in ----
+
+let user = null; // stays null on a server without sign-in
+
+function showSignIn() {
+  clearTimeout(pollTimer);
+  visit += 1;
+  for (const id of ["nav", "user", "new", "hunts", "hunt"]) $(id).hidden = true;
+  $("sign-in").hidden = false;
+}
+
+function showUser(name) {
+  // Nothing of the hunter before may stay on the page
+  if (user && name !== user) return location.reload();
+  user = name;
+  $("user-name").textContent = name ?? "";
+  $("user").hidden = !name;
+  $("nav").hidden = false;
+  $("sign-in").hidden = true;
+  route();
+}
+
+const drawWay = () => {
+  const byKey = $("sign-in-form").elements.way.value === "key";
+  $("way-key").hidden = !byKey;
+  $("way-password").hidden = byKey;
+};
+
+async function signIn() {
+  const byKey = $("sign-in-form").elements.way.value === "key";
+  const session = await api("sign-in", byKey
+    ? { api_key: $("api-key").value }
+    : { username: $("username").value, password: $("password").value });
+  $("password").value = $("api-key").value = "";
+  showUser(session.user);
+}
+
+async function signOut() {
+  await api("sign-out", {});
+  location.reload();
+}
+
+async function begin() {
+  const session = await api("session");
+  if (session.sign_in && !session.user) showSignIn(); else showUser(session.user);
 }
 
 // ---- New hunt ----
@@ -398,6 +449,7 @@ function coverage(report) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
   }
+  if (user) out.push(el("p", { className: "sub" }, `Covers only the data that ${user} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
   if (report.undated_events) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
@@ -523,7 +575,14 @@ $("find").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); if ($("find").value.trim()) addTyped(); }
 });
 $("range").addEventListener("change", drawRange);
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { if ($("sign-in").hidden) route(); });
+$("sign-in-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  act($("sign-in-button"), signIn);
+});
+$("sign-in-form").addEventListener("change", drawWay);
+$("sign-out").addEventListener("click", () => act($("sign-out"), signOut));
 drawRange();
 drawTargets();
-route();
+drawWay();
+begin().catch(showError);

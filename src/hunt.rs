@@ -461,6 +461,7 @@ fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
         end,
         iocs: ioc::parse_list(&text)?,
         search_message: options.search_message,
+        owner: None,
     };
     let journal = Journal::new(&scope);
     Ok((scope, journal))
@@ -1235,6 +1236,7 @@ mod tests {
             end: DateTime::from_timestamp_millis(4 * HOUR).unwrap(),
             iocs: iocs.to_vec(),
             search_message: false,
+            owner: None,
         }
     }
 
