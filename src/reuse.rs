@@ -211,9 +211,6 @@ impl Earlier {
         let Some(past) = self.indices.get(name) else {
             return Some(Why::New);
         };
-        if !past.done {
-            return Some(Why::Unfinished);
-        }
         let same = past.planned.as_ref().zip(mark).is_some_and(|((events, earlier), now)| {
             // With as many events, all of them in the earlier range, they are the same ones
             *events == row.events
@@ -221,7 +218,11 @@ impl Earlier {
                 && row.last <= self.scope.end
                 && now.is_same_data(earlier, name)
         });
-        if same { None } else { Some(Why::Changed) }
+        match (past.done, same) {
+            (true, true) => None,
+            (true, false) => Some(Why::Changed),
+            (false, same) => Some(Why::Unfinished { same }),
+        }
     }
 }
 
@@ -229,8 +230,9 @@ impl Earlier {
 enum Why {
     /// The earlier search didn't have it
     New,
-    /// The earlier search didn't finish it
-    Unfinished,
+    /// The earlier search didn't finish it. If it is still the same, then what was
+    /// searched doesn't have to be searched again.
+    Unfinished { same: bool },
     /// It changed since, or can't be compared
     Changed,
 }
@@ -243,6 +245,8 @@ pub struct Reuse {
     problem: Option<String>,
     /// Indices to copy the results of, by original name
     pub indices: BTreeSet<String>,
+    /// Indices to copy what there is of, and then search the rest
+    partly: BTreeSet<String>,
     new: usize,
     unfinished: usize,
     changed: usize,
@@ -271,7 +275,12 @@ impl Reuse {
                 None if !begun => drop(reuse.indices.insert(name.into())),
                 None | Some(Why::Changed) => reuse.changed += 1,
                 Some(Why::New) => reuse.new += 1,
-                Some(Why::Unfinished) => reuse.unfinished += 1,
+                Some(Why::Unfinished { same }) => {
+                    reuse.unfinished += 1;
+                    if same && !begun {
+                        reuse.partly.insert(name.into());
+                    }
+                }
             }
         }
         reuse.gone = earlier.indices.keys().filter(|name| !now.contains(name.as_str())).count();
@@ -281,7 +290,8 @@ impl Reuse {
 
     /// Copy what the earlier search found into the file of the new one, and into its journal.
     pub fn copy(&self, file: &mut File, journal: &mut Journal) -> Result<()> {
-        let Some(earlier) = self.earlier.as_ref().filter(|_| !self.indices.is_empty()) else {
+        let Some(earlier) = self.earlier.as_ref().filter(|_| !self.indices.is_empty() || !self.partly.is_empty())
+        else {
             return Ok(());
         };
         let mut left: BTreeSet<&str> = self.indices.iter().map(String::as_str).collect();
@@ -299,14 +309,16 @@ impl Reuse {
             };
             let index = record["index"].as_str().unwrap_or_default();
             let is_done = record["type"] == "index_done";
-            if (is_done || record["type"] == "searched") && left.contains(index) {
+            if (is_done || record["type"] == "searched") && (left.contains(index) || self.partly.contains(index)) {
                 if is_done {
                     left.remove(index);
                 }
                 // The search that really read it, if the earlier one didn't either
-                if record["reused"].is_null() {
-                    record["reused"] = json!(earlier.name);
-                }
+                let key = if self.partly.contains(index) { "partly_reused" } else { "reused" };
+                let old = record["reused"].as_str().or(record["partly_reused"].as_str());
+                let search = old.unwrap_or(&earlier.name).to_string();
+                record.as_object_mut().context("not a record")?.retain(|key, _| !key.ends_with("reused"));
+                record[key] = json!(search);
                 events.extend(format!("{record}\n").into_bytes());
                 file.write_all(&events).context("could not save results")?;
                 journal.add(&record)?;

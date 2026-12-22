@@ -268,10 +268,11 @@ impl World {
             let realm = json!({ "name": "native1" });
             return (200, json!({ "username": "ann", "roles": self.roles, "authentication_realm": realm }));
         }
-        let api = ["_settings", "_search_shards", "_stats", "_field_caps", "_msearch", "_search", "_resolve"]
-            .into_iter()
-            .find(|name| api.starts_with(name) || target == *name)
-            .unwrap_or("other");
+        let api =
+            ["_settings", "_search_shards", "_stats", "_field_caps", "_msearch", "_search", "_resolve", "_mapping"]
+                .into_iter()
+                .find(|name| api.starts_with(name) || target == *name)
+                .unwrap_or("other");
         *self.requests.entry(api).or_default() += 1;
         let clock = self.total_requests();
         self.longest_path = self.longest_path.max(path.len() + query.len());
@@ -329,6 +330,7 @@ impl World {
                     found.iter().map(|&i| (self.indices[i].name(), self.indices[i].stats())).collect();
                 (200, json!({ "_shards": { "failed": red }, "indices": indices }))
             }
+            "_mapping" => (200, json!({})),
             "_field_caps" => self.field_caps(&found, query, &body),
             "_search" => {
                 let shard = query.split_once("_shards:").map(|(_, n)| n.parse().unwrap());
@@ -683,10 +685,13 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
                             let pattern = value["value"].as_str().unwrap();
                             assert!(pattern.len() <= 1_000, "Elasticsearch refuses this pattern");
                             // An IP range in a text field: 198\.51\.100\.[0-9]{1,3}
-                            if let Some((fixed, _)) = pattern.split_once("[0-9]") {
-                                let any = pattern.matches("[0-9]").count();
-                                let ip = format!("{}{}", fixed.replace('\\', ""), vec!["0"; any].join("."));
-                                found.insert((field.clone(), format!("{ip}/{}", 32 - 8 * any)));
+                            if pattern.contains("[0-9]") {
+                                for range in pattern.trim_matches(['(', ')']).split('|') {
+                                    let (fixed, _) = range.split_once("[0-9]").unwrap();
+                                    let any = range.matches("[0-9]").count();
+                                    let ip = format!("{}{}", fixed.replace('\\', ""), vec!["0"; any].join("."));
+                                    found.insert((field.clone(), format!("{ip}/{}", 32 - 8 * any)));
+                                }
                                 continue;
                             }
                             let (start, names) = pattern.split_once('(').unwrap();

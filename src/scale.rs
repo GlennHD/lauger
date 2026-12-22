@@ -183,7 +183,7 @@ async fn a_big_search_finishes_without_a_request_per_field_lookup() {
     let world = sim.lock().unwrap();
     println!("search: {:?} in {:?}", world.requests, start.elapsed());
     assert_eq!(report["coverage"], "complete");
-    assert!(world.total_requests() < 2_700 * 12 / 10, "{} requests", world.total_requests());
+    assert!(world.total_requests() < 2_700 * 13 / 10, "{} requests", world.total_requests());
     let indices: u64 =
         report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum();
     assert_eq!((indices, &report["work"]["queries_avoided"]), (2_700, &json!(0)));
@@ -575,6 +575,46 @@ async fn searching_again_covers_what_is_new_and_nothing_twice() {
     let indices =
         |work: &Value| work.as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum::<u64>();
     assert_eq!((indices(&report["work"]["tiers"]), indices(&report["work"]["reused"])), (6, 155));
+}
+
+/// Of an index that could not be finished, only what is missing is searched
+#[tokio::test(flavor = "multi_thread")]
+async fn searching_again_fills_the_gaps() {
+    let mut indices = sim::big_cluster(1, 40, END);
+    let frozen = indices.iter().position(|index| index.tier == "frozen").unwrap();
+    let (name, start) = (indices[frozen].original.clone(), indices[frozen].first);
+    indices[frozen].hits.push(Hit { time: start + 20 * HOUR, ioc: ip(1), shard: 0, field: None });
+    indices[frozen].trouble.push(Trouble::Stuck(start, start + 1));
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let first = Case::new("gaps1", hundred(), 40);
+    assert_eq!(first.search(&elastic, &[]).await.unwrap()["coverage"], "partial");
+
+    let all = {
+        let mut world = sim.lock().unwrap();
+        world.frozen_searches = 0;
+        let index = world.indices.iter_mut().find(|index| index.original == name).unwrap();
+        index.trouble.clear();
+        index.hits.push(Hit { time: start, ioc: ip(2), shard: 0, field: None });
+        world.indices.clone()
+    };
+    let second = first.follow("gaps2", END);
+    let report = second.search(&elastic, &[]).await.unwrap();
+    let world = sim.lock().unwrap();
+    second.check(&world, &report, &all);
+    assert_eq!(report["coverage"], "complete");
+    assert_eq!((&report["earlier"]["indices"], &report["earlier"]["unfinished"]), (&json!(39), &json!(1)));
+    let events = |ioc| result(&report, &ip(ioc))["events"].clone();
+    assert_eq!((events(1), events(2)), (json!(1), json!(1)));
+    let file = std::fs::read_to_string(&second.path).unwrap();
+    let records = file.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let records: Vec<Value> = records.filter(|r| r["type"] == "searched" && r["index"] == *name).collect();
+    let (old, new): (Vec<_>, Vec<_>) = records.iter().partition(|record| record["partly_reused"].is_string());
+    assert!(!old.is_empty() && !new.is_empty());
+    let time = |record: &Value, end: &str| {
+        DateTime::parse_from_rfc3339(record[end].as_str().unwrap()).unwrap().timestamp_millis()
+    };
+    assert!(new.iter().all(|record| time(record, "to") < start + HOUR), "{new:?}");
+    assert!(world.frozen_searches <= 4, "one slice, and what it takes to get its event");
 }
 
 #[tokio::test(flavor = "multi_thread")]

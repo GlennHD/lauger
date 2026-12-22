@@ -71,7 +71,6 @@ Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 - **Carry on for someone else** makes a new search for what is missing, with the new
   analyst's access, linked to the old one. Until then, **Change and search again** starts
   from the beginning.
-- **Frozen data only at set hours,** if the Elastic admins want that.
 - **A page to read the audit log.** Decide first whether every admin should see what
   their colleagues did.
 
@@ -229,7 +228,7 @@ Each has a default, so nothing waits for an answer.
 | How long to keep events, results and the audit log | Team lead, legal | Keep everything |
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
-| How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour |
+| How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
 | Whether lauger may hold a key for scheduled searches | Team lead, Elastic admins | No: the page shows what is due, and an analyst starts it |
 | Where messages may be sent | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |

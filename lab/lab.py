@@ -143,7 +143,8 @@ def planted_tiers():
     return planted
 
 
-def seed():
+def set_up():
+    """The license, the snapshots and the ILM policy"""
     wait_for("Elasticsearch", lambda: call("GET", "_cluster/health")["number_of_nodes"] == 4)
     # Frozen data and single sign-on need a license. A new cluster makes itself a trial.
     wait_for("the trial license", lambda: call("GET", "_license", ok=(404,)).get("license", {}).get("type") == "trial")
@@ -156,6 +157,10 @@ def seed():
         "cold": {"min_age": never, "actions": snapshot},
         "frozen": {"min_age": never, "actions": snapshot},
     }}})
+
+
+def seed():
+    set_up()
     keyword = {"type": "keyword"}
     mappings = {"properties": {
         "@timestamp": {"type": "date"}, "message": {"type": "text"},

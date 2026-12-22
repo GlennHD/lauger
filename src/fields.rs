@@ -10,6 +10,8 @@ use crate::ioc::{Group, Kind};
 use crate::journal::Scope;
 use crate::request::{self, is_timeout};
 use crate::reuse::hash;
+use crate::search::original_name;
+use crate::unseen::hides_fields;
 use crate::{Elastic, HttpError};
 use anyhow::{Result, ensure};
 use futures::{StreamExt, stream};
@@ -33,6 +35,10 @@ const MAX_SUGGESTED: usize = 20;
 pub enum How {
     Ip,
     Keyword,
+    /// A whole object kept as one field. Searching it looks in all of its keys.
+    Flattened,
+    /// A keyword that a script works out for each event
+    Runtime,
     /// Split into words
     Text,
 }
@@ -41,6 +47,8 @@ impl How {
     fn from_type(name: &str) -> Option<Self> {
         match name {
             "ip" => Some(How::Ip),
+            "flattened" => Some(How::Flattened),
+            "runtime keyword" => Some(How::Runtime),
             "keyword" | "constant_keyword" | "wildcard" => Some(How::Keyword),
             "text" | "match_only_text" => Some(How::Text),
             _ => None,
@@ -51,6 +59,8 @@ impl How {
         match self {
             How::Ip => "ip",
             How::Keyword => "keyword",
+            How::Flattened => "flattened",
+            How::Runtime => "runtime keyword",
             How::Text => "text",
         }
     }
@@ -320,7 +330,10 @@ fn want(group: &Group, rules: &Rules, name: &str, kind: &str) -> Want {
         Want::No
     } else if listed(group.kind.fields().iter().copied(), name) {
         Want::Named
-    } else if (class == Class::Ip && kind == "ip") || listed(class.common().iter().copied(), name) {
+    } else if kind == How::Flattened.name()
+        || (class == Class::Ip && kind == "ip")
+        || listed(class.common().iter().copied(), name)
+    {
         Want::Perhaps
     } else {
         Want::No
@@ -333,6 +346,15 @@ pub struct Usable {
     pub fields: Vec<Field>,
     /// What is wrong with fields that should be searched but can't be
     pub problem: Option<String>,
+}
+
+impl Usable {
+    /// Does it have a field that is meant for these IOCs? A flattened field can hold
+    /// them, but most only hold things like labels, so it doesn't count as one.
+    pub fn is_covered(&self, group: &Group) -> bool {
+        let chosen = |field: &Field| listed(strings(&group.fields).filter(|name| *name != AUTOMATIC), &field.name);
+        self.fields.iter().any(|field| field.how != How::Flattened || chosen(field))
+    }
 }
 
 /// Why a filter keeps an index from being searched
@@ -398,10 +420,16 @@ impl Lookup {
         let mut replies = ask(elastic, indices, options, &self.names, &self.at_once).await?;
         let any_ip =
             |group: &Group| Class::of(group.kind) == Class::Ip && group.fields.iter().any(|field| field == AUTOMATIC);
-        if self.groups.iter().any(any_ip) {
+        if self.groups.iter().any(|group| group.fields.iter().any(|field| field == AUTOMATIC)) {
+            let types = if self.groups.iter().any(any_ip) { "ip,flattened" } else { "flattened" };
             let body = json!({ "fields": ["*"] });
-            replies.push(elastic.field_caps(indices, &format!("{options}&types=ip"), &body).await?);
+            replies.push(elastic.field_caps(indices, &format!("{options}&types={types}"), &body).await?);
         }
+        // Only listed for indices that have it in any event
+        let ignored = json!({ "fields": ["_ignored"] });
+        replies.push(elastic.field_caps(indices, &format!("{options}&include_empty_fields=false"), &ignored).await?);
+        let parts = "*.mappings.runtime.*.type,*.mappings.dynamic,*.mappings.**.dynamic,*.mappings.**.enabled";
+        let mut mappings: Value = elastic.get(&format!("{indices}/_mapping?filter_path={parts}")).await?;
         let mut replies = replies.iter().map(split);
         let mut all = replies.next().unwrap_or_default();
         for mut reply in replies {
@@ -416,7 +444,20 @@ impl Lookup {
                 true
             });
         }
+        for (name, mapping) in mappings.as_object_mut().into_iter().flatten() {
+            // ILM can rename an index between two requests
+            let caps = all.iter_mut().find(|(other, _)| original_name(other) == original_name(name));
+            if let Some((_, caps)) = caps {
+                caps["hides_fields"] = json!(hides_fields(&mapping["mappings"]));
+                caps["runtime"] = mapping["mappings"]["runtime"].take();
+            }
+        }
         Ok(all)
+    }
+
+    /// Would this field be searched for these IOCs, if it could be?
+    pub fn wants(&self, group: &Group, name: &str, kind: &str) -> bool {
+        want(group, &self.rules, name, kind) != Want::No
     }
 
     /// The same for one index, which may be called something else by now.
@@ -453,6 +494,7 @@ impl Lookup {
                     }
                     continue;
                 };
+                let how = if how == How::Keyword && is_runtime(caps, name) { How::Runtime } else { how };
                 let field = Field { name: name.clone(), how, nested: nested_path(caps, name) };
                 if cap["searchable"] != json!(true) {
                     bad.push((name, "is not indexed".into()));
@@ -462,8 +504,8 @@ impl Lookup {
                     let what = if group.kind == Kind::Cidr { "ranges" } else { "subdomains" };
                     bad.push((name, format!("is text, where {what} can't be matched")));
                 } else {
-                    if how == How::Keyword && self.v6_ranges.contains(group) {
-                        bad.push((name, "is a keyword, where IPv6 ranges can't be matched".into()));
+                    if how != How::Ip && self.v6_ranges.contains(group) {
+                        bad.push((name, format!("is a {}, where IPv6 ranges can't be matched", how.name())));
                     }
                     good.push(field);
                 }
@@ -549,6 +591,12 @@ async fn ask(
 
 fn is_too_complex(error: &anyhow::Error) -> bool {
     error.downcast_ref::<HttpError>().is_some_and(|error| error.status == 400 && error.reason.contains("too complex"))
+}
+
+/// Runtime fields can also come in groups, such as `net` with `net.ip`
+fn is_runtime(caps: &Value, name: &str) -> bool {
+    let parents = name.match_indices('.').map(|(at, _)| &name[..at]);
+    parents.chain([name]).any(|name| caps["runtime"][name].is_object())
 }
 
 /// The nested object that a field is in. Elasticsearch lists the parents of
@@ -674,7 +722,7 @@ pub async fn survey(
                     None => lookup.usable(&caps, group),
                 };
                 all.push(format!("{} {usable:?}", group.name()));
-                if usable.fields.is_empty() && usable.problem.is_none() {
+                if !usable.is_covered(group) && usable.problem.is_none() {
                     seen.without += 1;
                     seen.without_in.insert(source_name(name));
                 }
@@ -1129,6 +1177,9 @@ mod tests {
     #[tokio::test]
     async fn patterns_that_are_too_complex_together_are_asked_for_in_parts() {
         let elastic = crate::fake::fake(|path, body| {
+            if path.contains("_mapping") {
+                return (200, json!({}));
+            }
             let asked = body["fields"].as_array().unwrap();
             if asked.len() > 10 {
                 return (400, json!({ "error": { "reason": "The field names are too complex to process." } }));
@@ -1192,5 +1243,33 @@ mod tests {
         // Once left out or added, they are not suggested again
         let rules = Rules { ip: rule(&["client_address"], &["host.ip"]), ..Default::default() };
         assert!(names(&suggest(&all, &rules, CLASSES), Class::Ip).is_empty());
+    }
+
+    #[test]
+    fn flattened_fields_are_searched_but_do_not_count_as_covered() {
+        let usable = |list: &str, rules: Rules, fields: &[&str]| {
+            let lookup = lookup(list, rules, false);
+            let usable = lookup.usable(&index(fields), &lookup.groups[0]);
+            (names(&usable).join(" "), usable.is_covered(&lookup.groups[0]))
+        };
+        for list in [IP, "bad.example", SHA256] {
+            assert_eq!(
+                usable(list, Rules::default(), &["labels:flattened", "threat.x:flattened"]),
+                ("labels".into(), false)
+            );
+        }
+        assert_eq!(usable(IP, Rules::default(), &["labels:flattened", "src:ip"]), ("labels src".into(), true));
+        let out = Rules { ip: rule(&[], &["labels"]), ..Default::default() };
+        assert_eq!(usable(IP, out, &["labels:flattened"]), (String::new(), false));
+    }
+
+    #[test]
+    fn keywords_made_by_a_script_are_told_apart() {
+        let lookup = lookup("bad.example", Rules::default(), false);
+        let mut caps = index(&["dns_query:keyword", "net.query_name:keyword", "url_domain:keyword"]);
+        caps["runtime"] = json!({ "dns_query": { "type": "keyword" }, "net": { "type": "composite" } });
+        let how: Vec<How> = lookup.usable(&caps, &lookup.groups[0]).fields.iter().map(|field| field.how).collect();
+        assert_eq!(how, [How::Runtime, How::Runtime, How::Keyword]);
+        assert_eq!(How::from_type(How::Runtime.name()), Some(How::Runtime)); // it is saved by name
     }
 }

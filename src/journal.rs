@@ -212,6 +212,9 @@ impl Journal {
             self.reused.insert(index()?, search.into());
             self.work.reuse(&index()?);
         }
+        if record["partly_reused"].is_string() {
+            self.work.reuse(&index()?);
+        }
         match record["type"].as_str() {
             Some("searched") => {
                 let batch = record["batch"].as_u64().context("no batch")? as usize;

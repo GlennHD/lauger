@@ -69,6 +69,12 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   list. Build queries from the types an index has: `regexp` on an `ip` field, for
   example, is an error. An IOC that no field can match needs no clause, because an
   empty query matches every event.
+- An event can hold values that no search finds (`src/unseen.rs`). Elasticsearch lists
+  values it ignored in `_ignored`, and `dynamic: false` or `enabled: false` leaves out
+  whole fields. Field lookups say which indices to check, so the others cost nothing.
+- Elasticsearch needs about 0.4 MB of memory for each domain and field, on each shard.
+  `search_piece` looks for fewer IOCs at once if there are many fields, or if a search
+  was too heavy. Runtime fields refuse `case_insensitive` patterns.
 - `search` remembers how large a request each tier can manage. If even the smallest
   slice times out, it stops cutting up its neighbours, or one stuck index could
   take days.
@@ -141,7 +147,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 - `lab/` is a throwaway Elasticsearch with real hot, warm, cold and frozen nodes, and
   Keycloak. Anything in it may be changed. `lab/check.py` compares lauger with what
-  was planted. Run it after changing how `search`, `plan` or sign-in talk to Elasticsearch.
+  was planted, and `lab/schemas.py` does the same for many ways to map the same fields.
+  Run both after changing how `search`, `plan` or sign-in talk to Elasticsearch.
 
 ## Build order
 

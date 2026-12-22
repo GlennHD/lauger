@@ -26,6 +26,7 @@ mod sim;
 mod sso;
 mod store;
 mod templates;
+mod unseen;
 
 use crate::fields::{CLASSES, Class, Rules};
 use anyhow::{Context, Result, bail, ensure};
@@ -268,12 +269,15 @@ struct HttpError {
 impl HttpError {
     fn new(status: u16, body: &Value) -> Self {
         let error = &body["error"];
-        Self {
-            status,
-            kind: error["type"].as_str().unwrap_or_default().into(),
-            // A proxy in front of Elasticsearch may not say why
-            reason: error["reason"].as_str().unwrap_or("no details").into(),
+        // A proxy in front of Elasticsearch may not say why
+        let mut reason = error["reason"].as_str().unwrap_or("no details").to_string();
+        // On its own this says only "all shards failed"
+        if error["type"] == "search_phase_execution_exception"
+            && let Some(cause) = error["root_cause"][0]["reason"].as_str()
+        {
+            reason = format!("{reason}: {cause}");
         }
+        Self { status, kind: error["type"].as_str().unwrap_or_default().into(), reason }
     }
 }
 
@@ -371,7 +375,9 @@ impl Elastic {
     async fn search<T: DeserializeOwned>(&self, target: &str, shard: Option<usize>, query: &Value) -> Result<T> {
         let only = shard.map_or(String::new(), |shard| format!("?preference=_shards:{shard}"));
         let url = format!("{}/{target}/_search{only}", self.url);
-        self.send(self.client.post(url).json(query), target.contains("partial-")).await
+        let request = self.client.post(url).json(query);
+        // Whoever asked can cut the search up, which helps more than waiting
+        self.send_while(request, target.contains("partial-"), |error| is_busy(error) && !is_too_heavy(error)).await
     }
 
     /// The fields of some indices, from their mappings. The names go in the body,
@@ -407,11 +413,20 @@ impl Elastic {
     /// Send a request, waiting and trying again if the cluster is busy or
     /// unreachable. This is safe because lauger's requests only read.
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder, frozen: bool) -> Result<T> {
+        self.send_while(request, frozen, is_busy).await
+    }
+
+    async fn send_while<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        frozen: bool,
+        try_again: impl Fn(&anyhow::Error) -> bool,
+    ) -> Result<T> {
         let mut tries = 0;
         loop {
             let request = request.try_clone().context("request can't be repeated")?;
             match self.send_once(request, frozen).await {
-                Err(error) if is_busy(&error) => {
+                Err(error) if try_again(&error) => {
                     if !self.wait(tries, &error).await {
                         return Err(error);
                     }
@@ -516,9 +531,19 @@ fn is_busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_timeout() && !e.is_builder())
 }
 
+/// Did the search need more memory than a node could spare, or more clauses than
+/// Elasticsearch accepts? Looking for fewer IOCs at once needs less of both.
+fn is_too_heavy(error: &anyhow::Error) -> bool {
+    let is_heavy =
+        |reason: &str| reason.contains("Data too large") || (reason.contains("too many") && reason.contains("clauses"));
+    error.downcast_ref::<HttpError>().is_some_and(|error| is_heavy(&error.reason))
+        || error.downcast_ref::<request::ShardsFailed>().is_some_and(|error| is_heavy(&error.to_string()))
+}
+
 /// Is the trouble with one index, while the cluster itself is fine?
 fn is_one_index(error: &anyhow::Error) -> bool {
     error.is::<request::ShardsFailed>()
+        || is_too_heavy(error)
         || error.downcast_ref::<HttpError>().is_some_and(|error| {
             error.status != 429
                 && ["search_phase_execution_exception", "no_shard_available_action_exception"]
