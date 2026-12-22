@@ -2631,6 +2631,9 @@ mod tests {
     #[tokio::test]
     async fn searches_that_need_too_much_memory_look_for_fewer_iocs() {
         let elastic = fake(|path, body| {
+            if path.contains("_settings") {
+                return (200, json!({ "day": { "settings": { "index.number_of_shards": "1" } } }));
+            }
             if path.contains("_field_caps") {
                 return (200, json!({ "indices": ["day"], "fields": { "url.domain": { "keyword": { "searchable": true } } } }));
             }
@@ -2643,8 +2646,10 @@ mod tests {
         })
         .await;
         let list: String = (0..20).map(|n| format!("d{n}.evil.example\n")).collect();
-        let (verdicts, results, _) = search(&elastic, &list).await;
-        assert!(results.gaps.is_empty() && verdicts.iter().all(|verdict| *verdict == Verdict::NoMatch), "{verdicts:?}");
+        let (verdicts, results, undated) = search(&elastic, &list).await;
+        assert_eq!(undated.unwrap(), 0);
+        assert!(results.gaps.is_empty(), "{:?}", results.gaps.iter().map(|gap| &gap.detail).collect::<Vec<_>>());
+        assert!(verdicts.iter().all(|verdict| *verdict == Verdict::NoMatch), "{verdicts:?}");
     }
 
     #[test]
