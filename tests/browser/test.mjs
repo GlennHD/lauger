@@ -153,6 +153,22 @@ async function run() {
     await accessible(page, "results");
 
     await investigate(page, id);
+    await page.goto(`${site}/#/search/${id}`);
+
+    // Nothing has changed since, so the frozen tier needs no choice this time
+    await page.getByRole("button", { name: "Search new data" }).click();
+    await startButton.waitFor();
+    await accessible(page, "coverage of searching new data");
+    await startButton.click();
+    await page.locator("#search .sub strong", { hasText: /^(Partial|Complete|Failed)$/ }).waitFor();
+    const newer = await (await fetch(`${site}/api/searches/${page.url().split("/").at(-1)}`)).json();
+    check(newer.earlier === id, "the new search does not name the earlier one");
+    check(newer.report.earlier.indices > 0 && newer.report.earlier.new === 0, `not reused: ${JSON.stringify(newer.report.earlier)}`);
+    const again = Object.fromEntries(newer.report.results.map(({ ioc, result, new_events }) => [ioc, [result, new_events]]));
+    check(String(again["198.51.100.3"]) === "match,0", `the planted IP was ${again["198.51.100.3"]} the second time`);
+    check(again["203.0.113.9"][0] === "partial", `the other IP was ${again["203.0.113.9"]} the second time`);
+    await page.getByText("How lauger knows what has not changed").click();
+    await accessible(page, "results of searching new data");
 
     for (const [name, hash, heading] of [
       ["list of searches", "#/searches", "Searches"],

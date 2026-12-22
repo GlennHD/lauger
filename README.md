@@ -156,6 +156,45 @@ This only reads mappings. Three kinds of field are left out unless you add them:
 `host.ip` and `observer.ip`, because a machine's own address is in all of its events,
 and `threat.*`, because it holds known IOCs and not what happened.
 
+### Search only new data
+
+To look for the same IOCs again later, repeat the search from its results file:
+
+```
+lauger search --again lauger-search-20260102T030405Z.ndjson
+```
+
+In the browser, use **Search new data** on a finished search. It covers the same data and
+IOCs from the same start up to now, but only reads what is new or has changed. Results
+for the rest are copied from the earlier search, and the page says how many indices that
+is, from which search, and why. IOCs with events that the earlier search did not have
+show as "2 new".
+
+This does not go by dates. Elasticsearch numbers every write to an index, so lauger can see
+that nothing was added, changed or deleted, without reading any events. Results are used
+again only if all of these are the same as then:
+
+- the number of the last write to each shard, and the number of events in the range
+- which index it is, also after ILM moved it to cold or frozen
+- the IOCs, the filters, and the fields that would be searched
+- who searches: the user name, the roles and the API key
+
+So an event that arrives late is found, however old its `@timestamp` is. An index that got
+one is searched again in full, as is any index that lauger is not sure about. Of an index
+that the earlier search did not finish, only the missing part is searched.
+
+Good to know:
+
+- Two changes go unnoticed: a runtime field that got another script but kept its name and
+  type, and a role that was changed to show other events, but exactly as many. To
+  read everything again, use **Change and search again**, or leave out `--again`.
+- Data that was deleted since is not in the new search. lauger says how many
+  indices that are, and the earlier search keeps its results.
+- Searches made before this existed did not save the write numbers, so the first time
+  everything is searched.
+- From Elasticsearch 9.2, ILM can copy an index before it freezes it. lauger still
+  recognizes the index of a data stream, but searches a standalone one once more.
+
 ## Use it from the browser
 
 ```

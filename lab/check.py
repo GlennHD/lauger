@@ -6,6 +6,7 @@
 Build lauger first (cargo build --release), and fill the lab (lab.py seed).
 """
 
+import functools
 import html
 import http.client
 import http.cookiejar
@@ -56,10 +57,15 @@ def expected(tiers=None):
     return counts
 
 
-def environment(url=lab.URL):
+@functools.cache
+def api_key():
+    """One for all searches, because results are not used again for another key"""
     role = {"index": [{"names": NAMES, "privileges": PRIVILEGES}]}
-    key = lab.call("POST", "_security/api_key", {"name": "check", "role_descriptors": {"lauger": role}})
-    return {**os.environ, "ELASTIC_URL": url, "ELASTIC_API_KEY": key["encoded"]}
+    return lab.call("POST", "_security/api_key", {"name": "check", "role_descriptors": {"lauger": role}})["encoded"]
+
+
+def environment(url=lab.URL):
+    return {**os.environ, "ELASTIC_URL": url, "ELASTIC_API_KEY": api_key()}
 
 
 def start(*args, url=lab.URL):
@@ -225,6 +231,49 @@ def check_kill_and_resume():
 
 
 SLOW = "lab-slow-000001"
+
+
+def check_again():
+    """Search again after a late event, a move to the frozen tier and a force merge.
+    It moves an index for good, so after some runs it needs a new lab."""
+    assert_complete(search("first.ndjson", "--yes")[0], "first.ndjson")
+
+    def again(earlier, out):
+        """Search again, and count the requests that reach frozen data"""
+        code, text = lauger("search", "--again", earlier, "--out", out, "--yes")
+        assert code == 0, text
+        return report(out)["earlier"]
+
+    total = len(lab.tiers_now())
+    same = again("first.ndjson", "same.ndjson")
+    assert (same["indices"], same["new"], same["changed"]) == (total, 0, 0), same
+    assert_complete(0, "same.ndjson")
+    assert all(row["new_events"] == 0 for row in report("same.ndjson")["results"])
+
+    now = sorted(lab.tiers_now().items())
+    # Not the write index, because ILM can't move that one
+    merged = next(name for name, nodes in now if nodes == {"warm"} and name.startswith(".ds-logs-"))
+    moved = next(name for name, nodes in now if nodes == {"warm"} and name.startswith(".ds-logs-endpoint"))
+    lab.call("POST", f"{merged}/_forcemerge?max_num_segments=1")
+    lab.move(moved, "frozen")
+    lab.wait_for(f"{moved} to move", lambda: lab.tiers_now().get(f"partial-{moved}") == {"frozen"})
+    after = again("same.ndjson", "moved.ndjson")
+    print(f"  after a merge of {merged} and a move of {moved}: {after}")
+    assert after["indices"] == total, after
+    assert_complete(0, "moved.ndjson")
+
+    # An event for a time that was searched long ago
+    late = next(name for name, nodes in now if nodes == {"hot"} and name.startswith(".ds-logs-web"))
+    old = lab.call("GET", f"{late}/_search?size=1&sort=@timestamp")["hits"]["hits"][0]["_source"]
+    event = {**old, "source": {"ip": "203.0.113.250"}}
+    id = lab.call("POST", "logs-web.lab-default/_doc?refresh=true", event)["_id"]
+    try:
+        found = again("moved.ndjson", "late.ndjson")
+        assert (found["indices"], found["changed"]) == (total - 1, 1), found
+        new = {row["ioc"]: row["new_events"] for row in report("late.ndjson")["results"] if row["new_events"]}
+        assert new == {"203.0.113.250": 1}, new
+    finally:
+        lab.call("DELETE", f"{late}/_doc/{id}?refresh=true")
 
 
 def slow_index():
@@ -542,7 +591,7 @@ def check_web():
         assert sum(counts(bob.start(own, "search", "complete")["report"]).values()) == len(web)
 
 
-CHECKS = [check_plan, check_asks_first, check_search, check_decline_then_add, check_kill_and_resume,
+CHECKS = [check_plan, check_asks_first, check_search, check_decline_then_add, check_kill_and_resume, check_again,
           check_web, check_timeouts, check_node_stopped, check_renamed_during_search]
 
 EVERY_LAB = [check.__name__.removeprefix("check_") for check in CHECKS]

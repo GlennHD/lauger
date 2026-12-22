@@ -1,6 +1,7 @@
 //! The `plan` command: which indices a search would cover, and where they live.
 
 use crate::request::{self, Slice, is_timeout};
+use crate::reuse::Version;
 use crate::{Elastic, is_busy, is_one_index};
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -28,6 +29,8 @@ pub struct Row {
     pub bytes: u64,
     /// All of its documents, also those outside the range. None if not known.
     pub docs: Option<u64>,
+    /// None if Elasticsearch didn't say enough
+    pub version: Option<Version>,
 }
 
 impl Row {
@@ -115,6 +118,8 @@ pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) ->
 pub struct Settings {
     pub shards: usize,
     tier_preference: Option<String>,
+    /// All of them, for `Version`
+    all: Value,
 }
 
 /// List the indices in the target now.
@@ -124,7 +129,8 @@ pub async fn list(elastic: &Elastic, target: &str) -> Result<BTreeMap<String, Se
     let mut all = BTreeMap::new();
     for target in split_target(target) {
         let path = format!(
-            "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference\
+            "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference,\
+             index.uuid,index.creation_date,index.store.snapshot.snapshot_uuid\
              ?flat_settings=true&expand_wildcards=open,closed"
         );
         let Value::Object(indices) = elastic.get(&path).await? else {
@@ -136,7 +142,7 @@ pub async fn list(elastic: &Elastic, target: &str) -> Result<BTreeMap<String, Se
             let shards = text("index.number_of_shards").and_then(|n| n.parse().ok());
             let shards = shards.with_context(|| format!("no shard count for {name}"))?;
             let tier_preference = text("index.routing.allocation.include._tier_preference").map(String::from);
-            all.insert(name, Settings { shards, tier_preference });
+            all.insert(name, Settings { shards, tier_preference, all: settings.clone() });
         }
     }
     Ok(all)
@@ -278,7 +284,14 @@ async fn look_up_group(
 ) -> Result<Vec<Result<Planned>>> {
     let target = names.join(",");
     let shards = elastic.get(&format!("{target}/_search_shards")).await?;
-    let stats = elastic.get(&format!("{target}/_stats/store,docs")).await?;
+    // This comes before counting. An event that arrives between the two then looks
+    // like a change later on, never like something that was counted.
+    let stats = elastic
+        .get(&format!(
+            "{target}/_stats/store,docs?level=shards&filter_path=_shards.failed,indices.*.primaries,\
+             indices.*.shards.*.routing.primary,indices.*.shards.*.seq_no"
+        ))
+        .await?;
     ensure!(stats["_shards"]["failed"] == json!(0), "some shards did not report their size");
     let tiers = tiers_by_index(&shards)?;
     let events = count_events(elastic, names, whole, timeout).await?;
@@ -364,6 +377,7 @@ fn build(name: &str, settings: &Settings, tiers: &[String], stats: &Value, event
         shards,
         bytes: data_size(stats).with_context(|| format!("no data size for {name}"))?,
         docs: stats["primaries"]["docs"]["count"].as_u64(),
+        version: Version::read(&settings.all, stats, shards),
     }))
 }
 

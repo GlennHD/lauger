@@ -9,6 +9,7 @@ use crate::filter::{Filter, Operator};
 use crate::ioc::{Group, Kind};
 use crate::journal::Scope;
 use crate::request::{self, is_timeout};
+use crate::reuse::hash;
 use crate::search::original_name;
 use crate::unseen::hides_fields;
 use crate::{Elastic, HttpError};
@@ -678,6 +679,8 @@ pub struct Survey {
     /// Typed names and patterns that no index has a field for
     missing: BTreeSet<String>,
     suggested: BTreeMap<Class, Vec<(String, String)>>,
+    /// For each index, something that changes with the fields a search would use
+    pub fingerprints: HashMap<String, String>,
 }
 
 /// `names` are indices, and `source_name` turns one into the name to show.
@@ -711,12 +714,14 @@ pub async fn survey(
                 missing.retain(|typed| !fields.keys().any(|field| listed([*typed].into_iter(), field)));
             }
             let blocked = lookup.blocked(&caps);
+            let mut all = Vec::new();
             for (group, seen) in &mut survey.groups {
                 let usable = match &blocked {
                     Some(Blocked::Problem(problem)) => Usable { fields: Vec::new(), problem: Some(problem.clone()) },
                     Some(Blocked::Unmapped) => Usable::default(),
                     None => lookup.usable(&caps, group),
                 };
+                all.push(format!("{} {usable:?}", group.name()));
                 if !usable.is_covered(group) && usable.problem.is_none() {
                     seen.without += 1;
                     seen.without_in.insert(source_name(name));
@@ -728,6 +733,7 @@ pub async fn survey(
                     *seen.problems.entry(problem).or_default() += 1;
                 }
             }
+            survey.fingerprints.insert(name.clone(), hash(&all));
         }
     }
     drop(replies);
@@ -1011,6 +1017,7 @@ mod tests {
             rules,
             filters: Vec::new(),
             search_message,
+            earlier: None,
             owner: None,
         })
     }

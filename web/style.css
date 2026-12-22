@@ -125,6 +125,7 @@ td a.icon-only { width: 28px; height: 28px; }
 .found .key { display: inline-block; min-width: 68px; color: var(--dim); }
 .why.wide-why { width: auto; max-width: 60ch; }
 .why.r-bad { color: var(--bad); }
+.why.new { width: auto; color: var(--match); font-weight: 600; }
 .field-notes { margin-top: 12px; }
 .field-notes p { margin: 0 0 8px; }
 h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }

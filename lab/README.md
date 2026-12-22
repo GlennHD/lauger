@@ -21,8 +21,8 @@ frozen data and single sign-on for 30 days.
 declining frozen data and adding it later, a killed search, real timeouts, a stopped
 node, indices that ILM renames during a search, and the web API with users who have
 different access. `schemas.py` covers field types: IPs stored as text, nested and
-flattened objects, aliases, runtime fields, values that are not indexed and more. The scripts only ever talk to this computer. `renamed_during_search`
-moves a few indices for good, so after some runs it needs a new lab.
+flattened objects, aliases, runtime fields, values that are not indexed and more. The scripts only ever talk to this computer. `again` and `renamed_during_search`
+move a few indices for good, so after some runs it needs a new lab.
 
 ## Single sign-on
 

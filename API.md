@@ -517,6 +517,44 @@ Replies 202 with the search. If the data has moved since it was planned, it is
 planned again. If that brings up a tier that needs a choice, the search goes back
 to `ready`, and `message` says so.
 
+## POST /api/searches/{id}/again
+
+Search for the same again, from the same start up to now. No body. Only the owner can do
+this, once the search is `stopped`, `partial`, `complete` or `failed`. Otherwise the reply
+is 403 or 409.
+
+It makes and plans a new search, and replies 201 like `POST /api/searches`. Call `start`
+on that one. Results for indices that have not changed are copied from the earlier search,
+as described in the [README](README.md#search-only-new-data).
+
+The new search has the id of the old one in `earlier`, and its plan and report tell more:
+
+```json
+{
+  "earlier": {
+    "indices": 155,
+    "from": [{ "search": "20261122T031500123Z", "created": "2026-11-22T03:15:00+00:00", "indices": 155 }],
+    "problem": null, "earlier_to": "2026-11-22T03:15:00.123+00:00",
+    "new": 1, "changed": 5, "unfinished": 0, "gone": 0
+  }
+}
+```
+
+- `indices`: how many are not searched again, and `from` the searches that really read
+  them. That can be one before the earlier one.
+- `problem`: why nothing can be used again, such as another user name. Then the counts
+  after it are null.
+- The rest is searched: `new` indices, `changed` ones (or not certain to be the same), and
+  those that the earlier search left `unfinished`. Of these, parts that it did
+  search are used if nothing changed.
+- `gone`: indices of the earlier search without data in this range now. The new search
+  says nothing about them.
+- `plan.left`: `tiers` and `total` like those of the plan, for what is still to search.
+- `report.results[].new_events`: matching events that the earlier search did not have, once
+  the search is finished.
+- `report.work.reused`: like `work.tiers`, for indices that another search read. The metrics
+  leave them out.
+
 ## POST /api/searches/{id}/stop
 
 No body. Finished work is kept. Replies 202; the state becomes `stopped` a
