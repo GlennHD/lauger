@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod audit;
 mod auth;
@@ -136,6 +137,9 @@ enum Command {
         /// and =<label> to name its button. Can be repeated.
         #[arg(long, value_name = "REALM", requires = "sign_in", value_parser = sso::parse_realm)]
         sso: Vec<sso::Realm>,
+        /// Elasticsearch role whose users are lauger's admins: they can stop any search and set limits
+        #[arg(long, value_name = "ROLE", requires = "sign_in", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        admin_role: Option<String>,
         /// Folder for results files
         #[arg(long, value_name = "FOLDER", default_value = "searches")]
         dir: PathBuf,
@@ -554,13 +558,27 @@ async fn main() -> Result<()> {
         Command::Backup { folder, dir } => backup::backup(&dir, &folder),
         Command::Restore { folder, dir } => backup::restore(&folder, &dir),
         Command::Import(args) => import::run(&args),
-        Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
+        Command::Serve {
+            listen,
+            port,
+            sign_in,
+            tls_cert,
+            tls_key,
+            public_url,
+            proxy,
+            sso,
+            admin_role,
+            dir,
+            limits,
+            confirm,
+        } => {
             let limits = limits.limits(8);
             let web = auth::Web {
                 listen: SocketAddr::new(listen, port),
                 sign_in,
                 tls: tls_cert.zip(tls_key),
                 proxy: public_url.map(|url| auth::Proxy::new(&url, proxy)).transpose()?,
+                admin_role,
             };
             let elastic = if sign_in { Elastic::without_key(&limits) } else { Elastic::from_env(&limits) }?;
             let sso = if sso.is_empty() {

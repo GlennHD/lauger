@@ -149,18 +149,21 @@ async function act(button, work) {
 // ---- Signing in ----
 
 let user = null; // stays null on a server without sign-in
+let admin = false; // only decides what to show: the server checks each request
 
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "metrics"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
-function showUser(name) {
+function showUser({ user: name, admin: isAdmin }) {
   // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
   user = name;
+  admin = isAdmin === true;
+  $("admin-link").hidden = !admin;
   $("user-name").textContent = name ?? "";
   $("user").hidden = !name;
   $("nav").hidden = false;
@@ -180,7 +183,7 @@ async function signIn() {
     ? { api_key: $("api-key").value }
     : { username: $("username").value, password: $("password").value });
   $("password").value = $("api-key").value = "";
-  showUser(session.user);
+  showUser(session);
 }
 
 /// Go to the company's sign-in page. It comes back to this one.
@@ -212,7 +215,7 @@ async function signOut() {
 async function begin() {
   const session = await api("session");
   drawSso(session.sso);
-  if (session.sign_in && !session.user) showSignIn(); else showUser(session.user);
+  if (session.sign_in && !session.user) showSignIn(); else showUser(session);
   const problem = SSO_PROBLEMS[new URLSearchParams(location.search).get("sso")];
   if (location.search) history.replaceState(null, "", `/${location.hash}`);
   if (problem && !session.user) showError(new Error(problem));
@@ -1059,17 +1062,29 @@ function matchedCell({ matches, coverage }) {
 }
 
 async function drawSearches() {
-  const { searches } = await api("searches");
-  // On a server with sign-in, searches have owners
-  const shared = searches.some((search) => search.owner);
+  const visited = visit;
+  let asked = 0;
+  // Null if something else was asked for since, or the analyst has moved on
+  const load = async (before) => {
+    const mine = ++asked;
+    const find = findSearch.value.trim();
+    const page = await api(`searches?${new URLSearchParams({ ...(find && { find }), ...(user && onlyMine.checked && { mine: true }), ...(before && { before }) })}`);
+    return mine === asked && visited === visit ? page : null;
+  };
   const list = el("div");
-  let holdsIoc = new Set(); // searches where the text is in an IOC, which only the server knows
-  let findTimer;
+  let searches = [];
+  let next = null;
+  const more = iconButton("chevrons-down", "Load more searches", () => act(more, async () => {
+    const page = await load(next);
+    if (!page) return;
+    searches = [...searches, ...page.searches];
+    next = page.next;
+    draw();
+  }));
   const draw = () => {
-    const text = findSearch.value.trim().toLowerCase();
-    const shown = searches.filter((search) => (!shared || !onlyMine.checked || search.yours)
-      && (holdsIoc.has(search.id) || [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text))));
-    const rows = shown.map((search) => [
+    // On a server with sign-in, searches have owners
+    const shared = Boolean(user) || searches.some((search) => search.owner);
+    const rows = searches.map((search) => [
       time(search.created),
       el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
@@ -1082,26 +1097,30 @@ async function drawSearches() {
     list.replaceChildren(rows.length
       ? table(["Made (UTC)", "Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
       : el("p", { className: "sub" }, "No searches fit this view."));
+    more.hidden = !next;
   };
-  const findIoc = async () => {
-    const text = findSearch.value.trim();
-    const found = text ? (await api(`searches?ioc=${encodeURIComponent(text)}`)).searches : [];
-    if (text !== findSearch.value.trim()) return; // typed on since
-    holdsIoc = new Set(found.map(({ id }) => id));
-    draw();
+  const start = async () => {
+    const page = await load();
+    if (page) ({ searches, next } = page);
+    if (page) draw();
+    return page;
   };
-  onlyMine.onchange = draw;
+  let findTimer;
+  const change = () => start().then(() => showError(null)).catch(showError);
+  onlyMine.onchange = change;
   findSearch.oninput = () => {
-    holdsIoc = new Set();
-    draw();
     clearTimeout(findTimer);
-    findTimer = setTimeout(() => findIoc().catch(showError), 250);
+    findTimer = setTimeout(change, 250);
   };
-  $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
-    ? [el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
-    : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
-  draw();
-  if (findSearch.value.trim()) await findIoc();
+  const page = await start();
+  if (!page) return;
+  const none = !searches.length && !findSearch.value.trim() && !(user && onlyMine.checked);
+  const { active, waiting } = page.yours;
+  $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
+    ? [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]
+    : [waiting > 0 && el("p", { className: "notice" }, `${count(active - waiting)} of your ${plural(active, "active search", "active searches")} ${active - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`),
+      el("div", { className: "tools-row" }, findSearch, user && el("label", { className: "check" }, onlyMine, "Only mine")),
+      list, more].filter(Boolean)));
 }
 
 // ---- One search ----
@@ -1158,7 +1177,8 @@ function drawHead() {
         query,
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
-        search.yours !== false && ["planning", "searching"].includes(search.state) && stop)));
+        ["planning", "waiting", "searching"].includes(search.state) && (search.yours !== false ? stop
+          : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")))));
 }
 
 /// The search as one request, for those who want to check it or run it in Kibana
@@ -1360,6 +1380,15 @@ function drawReport() {
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
+  const { stopped_by, low_priority, yours } = search;
+  if (stopped_by) {
+    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
+      yours && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
+  }
+  if (low_priority && state !== "complete") {
+    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
+      el("p", {}, "Other searches go first, so this one takes longer.")));
+  }
   if (message) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, el("p", {}, message)));
   if (plan?.failed_indices) {
     add(el("div", { className: "notice bad" },
@@ -1671,7 +1700,7 @@ async function refresh() {
     if (mine !== visit) return; // the analyst moved on
     if (lost) { lost = false; showError(null); }
     drawSearch(latest);
-    if (!["planning", "searching"].includes(latest.state)) return;
+    if (!["planning", "waiting", "searching"].includes(latest.state)) return;
     wait = latest.state === "planning" ? 700 : 1500;
   } catch (error) {
     if (mine !== visit) return;
@@ -1688,8 +1717,8 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches", "ioc", "metrics"].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search", "ioc", "metrics"]) $(id).hidden = id !== (page || "new");
+  if (!["", "search", "searches", "ioc", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
+  for (const id of ["new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
@@ -1700,6 +1729,8 @@ function route() {
     drawHistory().catch(showError);
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
+  } else if (page === "admin") {
+    openAdmin().catch(showError);
   } else if (page === "search") {
     search = null;
     drawn = "";

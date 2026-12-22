@@ -15,7 +15,7 @@ Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
 With it, everything except these requests replies 401 until the analyst has
 signed in.
 
-- `GET /api/session` replies `{"sign_in": true, "user": "bob", "sso": [{"name":
+- `GET /api/session` replies `{"sign_in": true, "user": "bob", "admin": false, "sso": [{"name":
   "lauger-saml", "label": "Company account"}]}`. `sign_in` says whether the server
   uses sign-in. `user` is null if nobody is signed in. `sso` lists the realms for
   single sign-on.
@@ -45,6 +45,7 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 |---|---|---|---|
 | `planning` | Looking up indices, tiers and sizes. | | yes |
 | `ready` | Planned. Waiting for `start`. | yes | |
+| `waiting` | Started, but over a limit or paused by an admin. Begins by itself. `message` says why. | | yes |
 | `searching` | Searching. Results so far are shown. | | yes |
 | `stopped` | Stopped by `stop` or a server restart, maybe before it searched anything. | yes | |
 | `partial` | Finished, but something in scope was not searched. | yes | |
@@ -54,8 +55,8 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 `start` on a stopped, partial or failed search covers only what is missing.
 
 There are no queue positions. All running searches share one limit on requests
-(`--parallel`, 8 unless changed). The search with the fewest requests running goes
-next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
+(`--parallel`, 8 unless changed). The analyst with the fewest requests running goes next,
+and then the search of theirs with the fewest. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
 
 ## Audit log
@@ -63,6 +64,28 @@ half unless changed), so those for faster data don't wait behind them.
 Requests that show results or change something are written to the [audit
 log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
 No request reads the log.
+
+## Admins
+
+With `--admin-role`, analysts with that Elasticsearch role are admins, and `session` says
+`"admin": true`. For everyone else these requests reply 403. Admins still can't see
+matches or events that they have no access to.
+
+- `GET /api/admin` replies with `requests` (`running`, `frozen` for how many of them, and
+  `waiting`), `most` (what the server was started with), `limits`, `set_by`, `set_at`, and
+  `searches`: all that are planning, waiting or searching. Each is as in
+  `GET /api/searches`, with `progress` and `load` (`running` and `waiting` requests, and
+  the `seconds` its finished ones took).
+- `POST /api/admin/limits` replaces all limits: `{"searches_each": 3, "requests_each": null,
+  "searches": null, "requests": 6, "frozen_requests": 2, "paused": null}`. `_each` ones
+  are for each analyst. Null or left out means no other limit. A text in `paused` keeps
+  new searches waiting, and is shown as the reason.
+- `POST /api/admin/searches/{id}/stop` takes `{"reason": "..."}`. Replies 202.
+- `POST /api/admin/searches/{id}/priority` takes `{"low": true, "reason": "..."}`, or
+  `{"low": false}`.
+
+Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each null or
+`{"by": "grace", "reason": "...", "time": "..."}`.
 
 ## Health checks
 
@@ -100,8 +123,9 @@ holds names only: searches still run with the analyst's own access.
 
 ## GET /api/metrics
 
-Totals for the whole team, for searches made in the last `days` (optional). They
-come from saved searches, and Elasticsearch is not asked anything.
+Totals for the whole team, for all saved searches made in the last `days` (optional).
+One that is running counts what it had searched before it was last started.
+Elasticsearch is only asked which data you can read.
 
 ```json
 {
@@ -124,8 +148,8 @@ come from saved searches, and Elasticsearch is not asked anything.
 - `searched`: only indices that were searched completely. Each counts once for
   each search, however often it was resumed. `bytes` is the share of an index that
   is in the time range, going by its events.
-- `found` leaves out searches whose data the analyst is not known to have access
-  to, and `hidden_searches` counts those. `GET /api/searches` checks their access.
+- `found` leaves out searches with data that Elasticsearch doesn't confirm the analyst
+  can read, and `hidden_searches` counts those.
 - `saved.queries` is the fewest extra queries it would take to cover the same time
   by hand, without repeating one that was too large for lauger. Slices of many
   indices that overlap in time count once. `minutes` is `queries` ×
@@ -322,13 +346,24 @@ rejected line is refused with 400, and `rejected` is added to the error.
 
 ## GET /api/searches
 
-All searches, newest first: `{"searches": [...]}`. Each is like the one below, without
+The searches of everyone, newest first, in pages: `{"searches": [...], "next":
+"1766373300123.42", "yours": {"active": 3, "waiting": 1}}`. Each is like the one below, without
 `iocs`, `plan` and `report`, and with `matches`, the number of IOCs that match so
 far. `matches` is null if nothing was searched yet, and then `coverage` is null too.
 With `coverage` `partial`, `matches` is a minimum. `created` is when the search was
 made, or null if its results file has another name.
 
-`?ioc=bad.example` lists only searches with that text in one of their IOCs or comments.
+Query, all optional:
+
+- `limit` (1 to 200, default 50) and `before` (the `next` of the page before). `next`
+  is null on the last page.
+- `find`: only searches with this text in an IOC, a comment, `target`, the name of the
+  owner, the state, or the field or values of a filter.
+- `ioc`: the same, but only in IOCs and comments.
+- `mine`: `true` for only your own.
+
+`yours` counts all your searches that are running or waiting for a turn, whatever the page
+shows.
 
 ## GET /api/searches/{id}
 

@@ -618,7 +618,7 @@ pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<Stri
     store.read(|db| {
         let ranges = ranges(db)?;
         let mut running = Vec::new();
-        for (id, _) in live.iter().filter(|(_, state)| matches!(state, State::Planning | State::Searching)) {
+        for (id, _) in live.iter().filter(|(_, state)| state.is_active()) {
             let mut find = db.prepare_cached("SELECT created, number FROM past_search WHERE id = ?1")?;
             running.extend(find.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?);
         }
@@ -1130,7 +1130,7 @@ mod tests {
             std::time::Duration::ZERO,
             queue,
         );
-        Analyst::new(None, None, elastic)
+        Analyst::new(None, None, false, elastic)
     }
 
     struct Folder {
@@ -1265,5 +1265,122 @@ mod tests {
         folder.catch_up();
         assert_eq!(folder.ask("198.51.100.7", "ip"), Value::Null);
         assert_eq!((folder.count("past_search"), folder.count("past_ioc")), (1, 1));
+    }
+
+    /// Everything the list and the metrics say, worked out from the files alone
+    #[tokio::test]
+    async fn the_list_and_the_totals_fit_a_scan_of_the_files() {
+        let folder = Folder::new("scan");
+        let mut ids = Vec::new();
+        for n in 0..23_u64 {
+            let id = format!("202601{:02}T000000{:03}Z", n / 4 + 1, n);
+            let iocs = format!("198.51.100.{}\n*.c{}.example,,Case {}", n % 5 + 1, n % 7, n % 3);
+            let owner = [None, Some("native1/bob"), Some("native1/Ann")][n as usize % 3];
+            let status = [Status::Searched, Status::Missed, Status::Unmapped][n as usize / 2 % 3];
+            let first = iocs.lines().next().unwrap();
+            let matched = if n % 2 == 0 { vec![first] } else { vec![] };
+            let mut text = file(&iocs, owner, &[(["logs-a", "logs-b"][n as usize % 2], status)], &matched);
+            if n % 6 == 5 {
+                // Cut off before its report
+                text.truncate(text.trim_end().rfind('\n').unwrap() + 1);
+            }
+            folder.write(&id, &text);
+            ids.push(id);
+        }
+        folder.catch_up();
+        let scanned: Vec<_> = ids
+            .iter()
+            .rev()
+            .map(|id| (id, api::read_end(&folder.dir.0.join(format!("{id}.ndjson"))).unwrap()))
+            .collect();
+
+        // "stopped" is newer than the file of one of them
+        let live = Live::from([(ids[7].clone(), State::Searching)]);
+        let listed = |ioc: &str, find: &str, owner: Option<Option<String>>| {
+            let (mut all, mut before) = (Vec::new(), None);
+            loop {
+                let (ioc, find) = (Some(ioc.to_string()), Some(find.to_string()));
+                let listing = Listing { ioc, find, owner: owner.clone(), before, limit: 4 };
+                let list = list(&folder.store, &listing, &live, &None).unwrap();
+                assert!(list.lines.len() <= 4);
+                all.extend(list.lines.into_iter().map(|line| (line.id, line.record["matches"].clone())));
+                match list.next {
+                    Some(next) => before = parse_before(&next),
+                    None => return all,
+                }
+            }
+        };
+        let bob = Some("native1/bob".to_string());
+        for text in ["", "198.51.100.1", "198.51.100[.]3", "*.C1.example", "case 2", "logs-", "bob", "ann", "native1"]
+            .into_iter()
+            .chain(["searching", "stopped", "complete", "host.name", "nothing"])
+        {
+            for owner in [None, Some(None), Some(bob.clone())] {
+                let wanted = text.replace("[.]", ".").to_lowercase();
+                let wanted = wanted.trim_start_matches("*.");
+                let scan = |only_iocs: bool| -> Vec<(String, Value)> {
+                    let fits = |id: &str, scope: &Scope, state: State| {
+                        let state = live.get(id).copied().unwrap_or(state).name();
+                        let name = scope.owner.as_deref().and_then(api::owner_name).unwrap_or_default();
+                        let in_ioc =
+                            |ioc: &Ioc| [&ioc.value, &ioc.comment].iter().any(|t| t.to_lowercase().contains(wanted));
+                        scope.iocs.iter().any(in_ioc)
+                            || !only_iocs
+                                && [&scope.target, &name, state, "host.name"]
+                                    .iter()
+                                    .any(|t| t.to_lowercase().contains(wanted))
+                    };
+                    let kept = scanned.iter().filter(|(id, (scope, state, ..))| {
+                        owner.as_ref().is_none_or(|owner| *owner == scope.owner) && fits(id, scope, *state)
+                    });
+                    kept.map(|(id, (_, _, _, report))| {
+                        let count = |all: &Vec<Value>| all.iter().filter(|one| one["result"] == "match").count();
+                        (id.to_string(), json!(report["results"].as_array().map(count)))
+                    })
+                    .collect()
+                };
+                assert_eq!(listed("", text, owner.clone()), scan(false), "{text:?} by {owner:?}");
+                assert_eq!(listed(text, "", owner.clone()), scan(true), "{text:?} in IOCs, by {owner:?}");
+            }
+        }
+
+        // Without sign-in only searches without an owner can be read here
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        for days in [None, Some(3)] {
+            let (mut expected, mut iocs, mut matched) =
+                (metrics::Totals::new(today, days), HashSet::new(), HashSet::new());
+            for (id, (scope, _, _, report)) in &scanned {
+                let created = metrics::created(id).unwrap().date();
+                if report.is_null() || expected.first().is_some_and(|first| created < first) {
+                    continue;
+                }
+                let can_read = scope.owner.is_none();
+                let results = report["results"].as_array().unwrap();
+                let checked = metrics::checked(report);
+                iocs.extend(
+                    scope.iocs.iter().zip(&checked).filter(|(_, checked)| **checked).map(|(ioc, _)| &ioc.value),
+                );
+                let found = scope.iocs.iter().zip(results).filter(|(_, result)| result["result"] == "match");
+                matched.extend(found.clone().filter(|_| can_read).map(|(ioc, _)| &ioc.value));
+                expected.add(metrics::Past {
+                    created: Some(created),
+                    owner: scope.owner.as_deref(),
+                    filtered: true,
+                    work: &report["work"],
+                    iocs: checked.iter().filter(|checked| **checked).count() as u64,
+                    matches: found.clone().count() as u64,
+                    events: found.filter_map(|(_, result)| result["events"].as_u64()).sum(),
+                    can_read,
+                });
+            }
+            assert!(!matched.is_empty());
+            let different = metrics::Different { iocs: iocs.len() as u64, matched: matched.len() as u64 };
+            let mut totals = metrics::Totals::new(today, days);
+            let sources = sources_of_others(&folder.store, &totals, &None).unwrap();
+            assert_eq!(sources.names(), BTreeSet::from(["logs-a".into(), "logs-b".into()]));
+            let found = add_up(&folder.store, &mut totals, &analyst(), &sources).unwrap();
+            let setting = metrics::Setting::default();
+            assert_eq!(totals.record(&setting, &found), expected.record(&setting, &different));
+        }
     }
 }
