@@ -1,5 +1,7 @@
 mod api;
+mod audit;
 mod auth;
+mod backup;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
@@ -9,6 +11,7 @@ mod sim;
 mod fields;
 mod filter;
 mod history;
+mod import;
 mod search;
 mod ioc;
 mod journal;
@@ -90,6 +93,8 @@ enum Command {
         #[arg(long)]
         no: bool,
     },
+    /// Turn a CSV, MISP or STIX file into an IOC list, to check and then search
+    Import(import::Args),
     /// Show which fields hold IPs, domains and hashes, and others that may
     Fields {
         /// Data stream or index pattern, such as logs-firewall.default
@@ -97,6 +102,12 @@ enum Command {
         target: String,
         #[command(flatten)]
         rules: RuleArgs,
+    },
+    /// Check that nobody changed the audit log of a server (see AUDIT.md)
+    Audit {
+        /// The server's folder for results files
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
+        dir: PathBuf,
     },
     /// Run the web page and API, on this computer only unless told otherwise (see API.md)
     Serve {
@@ -135,6 +146,22 @@ enum Command {
         #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
               value_parser = ["hot", "warm", "cold", "frozen", "none"])]
         confirm: Vec<String>,
+    },
+    /// Copy the server's folder to a new one, with every search, template and setting. The server can keep running
+    Backup {
+        /// Folder for the copy, which must be new or empty
+        folder: PathBuf,
+        /// The server's folder for results files
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
+        dir: PathBuf,
+    },
+    /// Check a backup, and copy it to a new folder for the server
+    Restore {
+        /// Folder with the backup
+        folder: PathBuf,
+        /// The server's folder for results files, which must be new or empty
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
+        dir: PathBuf,
     },
 }
 
@@ -495,6 +522,7 @@ fn is_one_index(error: &anyhow::Error) -> bool {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Audit { dir } => audit::run(&dir),
         Command::Plan { target, last, limits } => {
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
@@ -527,6 +555,9 @@ async fn main() -> Result<()> {
                 .await
                 .context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
         }
+        Command::Backup { folder, dir } => backup::backup(&dir, &folder),
+        Command::Restore { folder, dir } => backup::restore(&folder, &dir),
+        Command::Import(args) => import::run(&args),
         Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
             let limits = limits.limits(8);
             let web = auth::Web {

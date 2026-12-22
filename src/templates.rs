@@ -112,15 +112,16 @@ pub fn save(
     })
 }
 
-pub fn delete(store: &Store, id: i64, owner: &Option<String>) -> Result<(), Refusal> {
+/// Returns the one it deleted.
+pub fn delete(store: &Store, id: i64, owner: &Option<String>) -> Result<Template, Refusal> {
     store.write(|db| {
-        check_own(&list(db)?, id, owner)?;
+        let template = check_own(&list(db)?, id, owner)?.clone();
         db.execute("DELETE FROM template WHERE id = ?1", [id])?;
-        Ok(())
+        Ok(template)
     })
 }
 
-fn check_own(list: &[Template], id: i64, owner: &Option<String>) -> Result<(), Refusal> {
+fn check_own<'a>(list: &'a [Template], id: i64, owner: &Option<String>) -> Result<&'a Template, Refusal> {
     let template = list.iter().find(|template| template.id == id).ok_or(Refusal::NotFound)?;
-    if template.owner == *owner { Ok(()) } else { Err(Refusal::NotYours) }
+    if template.owner == *owner { Ok(template) } else { Err(Refusal::NotYours) }
 }

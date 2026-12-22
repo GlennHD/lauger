@@ -74,6 +74,25 @@ lauger works out each type. A type and a comment can follow the IOC, after comma
 refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
+### Import from MISP, STIX or CSV
+
+```
+lauger import report.json --out iocs.txt
+```
+
+This reads a MISP export (JSON or CSV), a STIX 2 bundle or a CSV file, and writes an
+IOC list to check and then search. On the web page, select **Import file** or drop
+the file on the table. Files are read, never fetched.
+
+- Indicators that are revoked, expired, deleted or not marked for detection
+  (`to_ids`) are shown but not selected. So are observables that are not indicators,
+  and URLs, because only their host can be searched. In the list they are commented out.
+- Whatever can't be searched is listed with the reason, such as email addresses, and
+  STIX patterns that join conditions with AND.
+- For CSV, lauger guesses what each column is. Change that on the page, or with
+  `--columns ioc,type,comment,ignore`.
+- A file can be up to 10 MB and hold 10,000 IOCs.
+
 ## Use it from the command line
 
 See what a search would cover, without searching for any IOCs:
@@ -200,6 +219,9 @@ name that analysts type in the browser, and any chain certificates.
   without that can run the same search as themselves. Only the owner can start or
   stop a search. An API key that was given fewer privileges than its user counts as an
   analyst of its own.
+- **An audit log says who did what:** signed in, searched, opened or exported results.
+  [AUDIT.md](AUDIT.md) says what is in it, who can read it, and how to send it to
+  another system.
 - **Running searches carry on** after the tab closes or the analyst signs out.
   Credentials are only kept in the server's memory. After a restart, analysts sign
   in again and carry on with their searches themselves.
@@ -288,6 +310,29 @@ saves, such as templates and settings.
   after the upgrade is lost, but not searches.
 - **From versions before the database,** `templates.json` and `metrics.json` are taken
   over once and then no longer used.
+
+### Back up and restore
+
+```
+lauger backup /backups/lauger-2026-12-22
+```
+
+This copies everything to a new folder, and the server can keep running. A search that
+is running is saved as it is at that moment, and can be carried on after a restore. Run
+it every night, for example with cron, on the computer that runs lauger and as the same
+user. Use `--dir` if the server has one. Then copy the result to another disk. The exit
+code is 0 only if the backup is complete. lauger never deletes old backups.
+
+To go back to one, stop the server, move the old results folder away, and run:
+
+```
+lauger restore /backups/lauger-2026-12-22
+```
+
+This first checks that nothing in the backup is missing or damaged. It never overwrites
+anything, so the results folder (or `--dir`) must be new or empty. Backups hold the same
+log data as the results folder, so protect them like it. Certificates, `.env` and
+service settings are not in them.
 
 ## What the results mean
 

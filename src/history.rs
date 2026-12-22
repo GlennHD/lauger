@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -532,6 +533,10 @@ impl Sources {
 /// States of the searches that are in memory, by id. They are newer than the index.
 pub type Live = BTreeMap<String, State>;
 
+/// The searches whose results are in a reply, and their owners. This must be in the
+/// audit log before the reply is sent.
+pub type Shown = BTreeMap<String, Option<String>>;
+
 /// Look up who searched these. Then `Analyst::learn` the names of the data, and call
 /// `Found::record`.
 pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<String>) -> Result<Found> {
@@ -593,11 +598,14 @@ impl Found {
     }
 
     /// The reply of `POST /api/history` (see API.md)
-    pub fn record(&self, store: &Store, analyst: &Analyst, live: &Live) -> Result<Value> {
-        store.read(|db| {
+    pub fn record(&self, store: &Store, analyst: &Analyst, live: &Live) -> Result<(Value, Shown)> {
+        let shown = RefCell::default();
+        let reply = store.read(|db| {
             let mut all = Vec::new();
             for Earlier { wanted, lines, running } in &self.all {
-                let full = |place: Place, relation| read_line(db, place, relation)?.record(&self.sources, analyst, live);
+                let full = |place: Place, relation| {
+                    read_line(db, place, relation)?.record(&self.sources, analyst, live, &mut shown.borrow_mut())
+                };
                 let can_read = |line: &&Line| self.sources.can_read(analyst, &line.owner, line.sources);
                 // Of the same IOC if there are any
                 let first = |wanted: &dyn Fn(&&Line) -> bool| {
@@ -615,8 +623,9 @@ impl Found {
                     "hidden_results": lines.iter().any(|line| !can_read(&line))
                 }));
             }
-            Ok(json!({ "iocs": all }))
-        })
+            anyhow::Ok(json!({ "iocs": all }))
+        })?;
+        Ok((reply, shown.into_inner()))
     }
 }
 
@@ -674,8 +683,11 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
 }
 
 impl Full {
-    fn record(self, sources: &Sources, analyst: &Analyst, live: &Live) -> Result<Value> {
+    fn record(self, sources: &Sources, analyst: &Analyst, live: &Live, shown: &mut Shown) -> Result<Value> {
         let can_read = sources.can_read(analyst, &self.owner, self.sources);
+        if can_read && !self.results["result"].is_null() {
+            shown.insert(self.id.clone(), self.owner.clone());
+        }
         let mut record = self.open;
         record["id"] = json!(self.id);
         record["created"] = json!((self.created > 0).then(|| iso(self.created)));
@@ -745,9 +757,11 @@ impl Page {
     }
 
     /// The reply of `GET /api/history` (see API.md)
-    pub fn record(self, analyst: &Analyst, live: &Live) -> Result<Value> {
-        let lines: Result<Vec<Value>> = self.lines.into_iter().map(|line| line.record(&self.sources, analyst, live)).collect();
-        Ok(json!({ "searches": lines?, "next": self.next }))
+    pub fn record(self, analyst: &Analyst, live: &Live) -> Result<(Value, Shown)> {
+        let mut shown = Shown::new();
+        let lines = self.lines.into_iter().map(|line| line.record(&self.sources, analyst, live, &mut shown));
+        let lines = lines.collect::<Result<Vec<_>>>()?;
+        Ok((json!({ "searches": lines, "next": self.next }), shown))
     }
 }
 
@@ -838,7 +852,7 @@ mod tests {
         fn ask(&self, ioc: &str, ioc_type: &str) -> Value {
             let wanted = vec![Wanted { ioc: ioc.into(), ioc_type: ioc_type.into() }];
             let found = find(&self.store, wanted, &Live::new(), &None).unwrap();
-            found.record(&self.store, &analyst(), &Live::new()).unwrap()["iocs"].get(0).cloned().unwrap_or_default()
+            found.record(&self.store, &analyst(), &Live::new()).unwrap().0["iocs"].get(0).cloned().unwrap_or_default()
         }
 
         /// Ids and relations of all the searches of one IOC, by pages of two
@@ -846,7 +860,7 @@ mod tests {
             let wanted = Wanted { ioc: ioc.into(), ioc_type: ioc_type.into() };
             let (mut all, mut before) = (Vec::new(), None);
             loop {
-                let record = page(&self.store, &wanted, before, 2, &None).unwrap().record(&analyst(), &Live::new()).unwrap();
+                let record = page(&self.store, &wanted, before, 2, &None).unwrap().record(&analyst(), &Live::new()).unwrap().0;
                 let text = |line: &Value, name: &str| line[name].as_str().unwrap().to_string();
                 all.extend(record["searches"].as_array().unwrap().iter().map(|line| (text(line, "id"), text(line, "relation"))));
                 match record["next"].as_str() {
