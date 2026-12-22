@@ -16,11 +16,15 @@
 //! - How many of its events are in the range, as seen by whoever searches. That
 //!   notices access to other events, and events that were written but could not be
 //!   searched yet when the earlier search counted them.
-//! - The fields that would be searched, and who searches, with their roles.
+//! - The fields that would be searched, and who searches, with their roles. For someone
+//!   else's search, whoever carries on must be able to read all of its data, without
+//!   roles that hide some of it. The server checks that before this gets the file. With
+//!   as many events in the range, the other analyst then can't have missed any.
 //! - Which index it is (see `Version::is_same_data`), because names can be used again.
 //!
 //! All of this is in the "plan" record of a results file, as a "mark" on each index.
 
+use crate::api::owner_name;
 use crate::journal::{Journal, Scope, iso};
 use crate::plan::{Plan, Row};
 use crate::search::original_name;
@@ -83,19 +87,33 @@ pub struct Mark {
     mounted: bool,
     /// A hash of everything else
     state: String,
+    /// The same without who searched. Empty in files from before this was saved.
+    #[serde(default)]
+    for_anyone: String,
 }
 
 impl Mark {
     /// `fields` stands for the fields that a search would use, and `access` for who searches.
     pub fn new(version: &Version, fields: &str, access: &str) -> Self {
         let Version { id, created, mounted, writes } = version.clone();
-        Self { id, created, mounted, state: hash(&(SEARCHES_LIKE, writes, fields, access)) }
+        Self {
+            id,
+            created,
+            mounted,
+            state: hash(&(SEARCHES_LIKE, &writes, fields, access)),
+            for_anyone: hash(&(SEARCHES_LIKE, writes, fields)),
+        }
     }
 
     /// Does an index with this mark still hold what it held at the time of `earlier`?
     /// Both are called `name`, apart from what ILM adds.
-    fn is_same_data(&self, earlier: &Mark, name: &str) -> bool {
-        if self.state != earlier.state {
+    fn is_same_data(&self, earlier: &Mark, name: &str, someone_else: bool) -> bool {
+        let same = if someone_else {
+            self.for_anyone == earlier.for_anyone && !self.for_anyone.is_empty()
+        } else {
+            self.state == earlier.state
+        };
+        if !same {
             return false;
         }
         // An index gets a new id when ILM mounts it from a snapshot, but keeps the time
@@ -140,6 +158,8 @@ pub struct Earlier {
     /// How the first record of the new search calls it
     name: String,
     scope: Scope,
+    /// Someone else made it, or the same person under an old user name
+    someone_else: bool,
     /// By original name
     indices: HashMap<String, Past>,
     /// It looked for matches without an `@timestamp`, and there were none
@@ -148,6 +168,7 @@ pub struct Earlier {
 
 impl Earlier {
     /// Read the results file of an earlier search with the same scope, apart from the dates.
+    /// The caller has checked that the analyst may see its results.
     pub fn read(path: &Path, name: &str, scope: &Scope) -> Result<Self> {
         let mut lines = BufReader::new(File::open(path)?).split(b'\n');
         let first = lines.next().context("the file is empty")??;
@@ -155,9 +176,14 @@ impl Earlier {
         let asked =
             |scope: &Scope| (scope.iocs.clone(), scope.rules.clone(), scope.filters.clone(), scope.search_message);
         ensure!(asked(&old) == asked(scope), "it did not search for the same");
-        ensure!(old.owner == scope.owner, "it was made under another user name");
-        let mut earlier =
-            Self { path: path.into(), name: name.into(), scope: old, indices: HashMap::new(), none_undated: false };
+        let mut earlier = Self {
+            path: path.into(),
+            name: name.into(),
+            someone_else: old.owner != scope.owner,
+            scope: old,
+            indices: HashMap::new(),
+            none_undated: false,
+        };
         for line in lines {
             let line = line?;
             if is_event(&line) {
@@ -200,7 +226,11 @@ impl Earlier {
                 let past = self.indices.entry(index.into()).or_default();
                 (past.begun, past.done) = (true, true);
             }
-            Some("report") => self.none_undated = record["report"]["undated_events"] == json!(0),
+            // Events without a time are not in the counts, so nothing shows whether someone
+            // else could see them all
+            Some("report") => {
+                self.none_undated = !self.someone_else && record["report"]["undated_events"] == json!(0);
+            }
             _ => {}
         }
     }
@@ -216,7 +246,7 @@ impl Earlier {
             *events == row.events
                 && row.first >= self.scope.start
                 && row.last <= self.scope.end
-                && now.is_same_data(earlier, name)
+                && now.is_same_data(earlier, name, self.someone_else)
         });
         match (past.done, same) {
             (true, true) => None,
@@ -371,6 +401,8 @@ impl Reuse {
         let known = self.earlier.is_some();
         json!({
             "indices": reused.len() + planned, "from": from, "problem": self.problem,
+            "owner": self.earlier.as_ref().filter(|earlier| earlier.someone_else)
+                .and_then(|earlier| owner_name(earlier.scope.owner.as_deref()?)),
             "earlier_to": self.earlier.as_ref().map(|earlier| iso(earlier.scope.end.timestamp_millis())),
             "new": known.then_some(self.new), "changed": known.then_some(self.changed),
             "unfinished": known.then_some(self.unfinished), "gone": known.then_some(self.gone)
@@ -432,7 +464,7 @@ mod tests {
     #[test]
     fn a_write_or_another_index_is_noticed() {
         let before = mark(&settings("a", "1"), 7);
-        let same = |settings: &Value, last: i64, name: &str| mark(settings, last).is_same_data(&before, name);
+        let same = |settings: &Value, last: i64, name: &str| mark(settings, last).is_same_data(&before, name, false);
         assert!(same(&settings("a", "1"), 7, "logs"));
         assert!(!same(&settings("a", "1"), 8, "logs"), "an event arrived late");
         assert!(!same(&settings("b", "2"), 7, "logs"), "made again under the same name");
@@ -443,15 +475,20 @@ mod tests {
         assert!(!same(&mounted("s", "2"), 7, "logs"));
         assert!(same(&mounted("s", "2"), 7, ".ds-logs-2026.01.01-000001"));
         // From cold to frozen
-        assert!(mark(&mounted("s", "2"), 7).is_same_data(&mark(&mounted("s", "3"), 7), "logs"));
+        assert!(mark(&mounted("s", "2"), 7).is_same_data(&mark(&mounted("s", "3"), 7), "logs", false));
     }
 
     #[test]
     fn whoever_searches_and_the_fields_must_be_the_same() {
         let version = Version::read(&settings("a", "1"), &stats(7, 7), 1).unwrap();
         let before = Mark::new(&version, "fields", "me");
-        assert!(!Mark::new(&version, "more fields", "me").is_same_data(&before, "logs"));
-        assert!(!Mark::new(&version, "fields", "someone else").is_same_data(&before, "logs"));
+        assert!(!Mark::new(&version, "more fields", "me").is_same_data(&before, "logs", true));
+        let other = Mark::new(&version, "fields", "someone else");
+        assert!(!other.is_same_data(&before, "logs", false));
+        assert!(other.is_same_data(&before, "logs", true), "the server checked their access");
+        let mut old = json!(before);
+        old.as_object_mut().unwrap().remove("for_anyone");
+        assert!(!other.is_same_data(&serde_json::from_value(old).unwrap(), "logs", true));
     }
 
     #[test]

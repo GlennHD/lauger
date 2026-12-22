@@ -62,7 +62,7 @@ fn reason(name: &str) -> &str {
         "not searched" => "some data could not be searched, or was left out",
         "timed out" => "some requests timed out",
         "failed" => "some requests failed",
-        "excluded" => "some data was left out by choice",
+        "excluded" => "some data was excluded by choice",
         "not searchable" => "some fields can't be searched",
         "not checked" => "events without a time were not checked",
         "no @timestamp" => "a matching event has no time",

@@ -117,6 +117,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   it writes, so a new request needs a line there.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
+- `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
+  name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
+  restart cut off.
 - Results files in `searches/` are the only truth about what was searched and found. A
   finished one ends with a "report" record; one without it was cut off and can be
   resumed. The file exists from the moment a search is made, and a "failed" record
@@ -127,7 +130,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `src/reuse.rs` decides what a repeated search (`--again`, "Search new data") can take from
   the earlier one, which `earlier` in its first record names. An index counts as unchanged by
   its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
-  records have `reused` or `partly_reused`. If a change to lauger makes it find other
+  records have `reused` or `partly_reused`. The earlier search can be a colleague's, so
+  `Server::earlier` checks the access each time. If a change to lauger makes it find other
   events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now.
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and
