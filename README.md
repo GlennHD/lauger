@@ -238,7 +238,8 @@ lauger serve --sign-in --listen 0.0.0.0 --port 8080 --public-url https://lauger.
 you can, because lauger believes what these addresses say about the analyst's address.
 Everything else is refused. The load balancer must keep the `Host` header and set
 `X-Forwarded-For` and `X-Forwarded-Proto`. AWS does this if the "preserve host
-header" setting is on. `GET /health` is for its health checks.
+header" setting is on. `GET /health` is for its health checks, and `GET /ready` also notices
+a full disk.
 
 Passwords cross the network between the load balancer and lauger. To encrypt that
 part too, add `--tls-cert` and `--tls-key`, and have the load balancer use HTTPS.

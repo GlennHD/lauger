@@ -421,10 +421,19 @@ fn open_results(path: &Path, scope: &Scope, journal: &Journal) -> Result<File> {
         file.seek(SeekFrom::End(0))?;
         return Ok(file);
     }
+    create_results(path, scope)
+}
+
+/// Create the results file of a new search, which so far says only what was asked for.
+pub fn create_results(path: &Path, scope: &Scope) -> Result<File> {
     // create_new refuses to overwrite the results of an earlier search
     let mut file =
         File::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
-    writeln!(file, "{}", scope.record())?;
+    if let Err(error) = writeln!(file, "{}", scope.record()) {
+        // Half a record would be in the way of the next try
+        let _ = std::fs::remove_file(path);
+        return Err(error).with_context(|| format!("could not write {}", path.display()));
+    }
     Ok(file)
 }
 
@@ -435,11 +444,20 @@ pub fn read_results(path: &Path) -> Result<(Scope, Journal)> {
 }
 
 /// The report of a search that was cut off, from its results file. Which tiers
-/// its indices are on is not known.
+/// its indices are on is not known, and "total" counts any that were excluded.
+/// Null if it never got as far as searching.
 pub fn cut_off_report(scope: &Scope, journal: Journal) -> Value {
+    if journal.planned.is_empty() && journal.done.is_empty() && journal.searched.is_empty() {
+        return Value::Null;
+    }
     let sources = journal_sources(&journal);
+    // Files from before plans were saved don't say how much there was to search
+    let total = (!journal.planned.is_empty())
+        .then(|| journal.planned.keys().chain(journal.done.keys()).collect::<BTreeSet<_>>().len());
     let results = Results::new(scope, journal, std::io::sink()).0;
-    report(&scope.iocs, &results, results.done.len(), &BTreeMap::new(), &sources, &Value::Null, None)
+    let mut report = report(&scope.iocs, &results, 0, &BTreeMap::new(), &sources, &Value::Null, None);
+    report["progress"]["total"] = json!(total);
+    report
 }
 
 fn journal_sources(journal: &Journal) -> BTreeSet<String> {
