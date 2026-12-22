@@ -54,12 +54,15 @@ minimum, shown with a plus sign, such as `4+`.
 lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
 out without searching, which is not a gap.
 
-## Searching new data
+## Searching again
 
 | Term | Meaning |
 |---|---|
+| the rest * | What a search has not searched yet. It goes on with the same search. |
+| up to now * | A new search for the same, that keeps the results of data that has not changed. |
+| with changes * | A new search, from the form filled in with the old one. It reads everything again. |
 | earlier search * | The search that this one repeats, up to a later time. |
-| carry on yourself * | Make a search of your own that goes on where a colleague's ended. In the audit log this is `take-over-search`. |
+| take over * | Make a search of your own that goes on where a colleague's ended, up to now. In the audit log this is `take-over-search`. |
 | not changed * | Nothing was written to the index since the earlier search, and it would be searched in the same way. So its results are used again. |
 | new events * | Matching events that the earlier search did not have. Their `@timestamp` can be old. |
 
@@ -104,6 +107,7 @@ out without searching, which is not a gap.
 | filter | A condition that events must pass to be searched, as in Kibana. "No match" says nothing about events that a filter leaves out. |
 | exact * | The whole value is the same, apart from upper and lower case. For a domain, subdomains don't count. |
 | with subdomains * | The domain itself and every name below it. This is how domains are matched unless you choose exact. |
+| very common value * | Something that is in nearly every log, such as 8.8.8.8 or the team's own domain. Admins keep the list. An IOC that would find one gets a warning, and is searched and reported like any other. |
 | automatic fields * | The fields that lauger finds in the mapping of each index for a type of IOC: by type for IPs, and by name. Templates and searches can add to them or leave some out. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |

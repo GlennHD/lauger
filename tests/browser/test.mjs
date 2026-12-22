@@ -115,6 +115,60 @@ async function investigate(page, id) {
   check(file.ok && !(await file.text()).includes("<b>real</b>"), "the report does not escape what people write");
 }
 
+/// Each state offers only ways to search again that the server accepts in it.
+async function waysAreRight(page) {
+  const all = { can_start: true, can_read: true, report: null };
+  const open = { ...all, report: { not_searched_count: 1, undated_events: 0, progress: { done: 1, total: 1 } } };
+  const nothingLeft = { ...open, report: { ...open.report, not_searched_count: 0 } };
+  for (const [search, expected] of [
+    [{ ...all, state: "planning" }, "change"], [{ ...all, state: "ready" }, "change"],
+    [{ ...all, state: "waiting" }, "change"], [{ ...all, state: "searching" }, "change"],
+    [{ ...all, state: "stopped" }, "rest,now,change"], [{ ...all, state: "failed" }, "rest,now,change"],
+    [{ ...open, state: "partial" }, "rest,now,change"], [{ ...nothingLeft, state: "partial" }, "now,change"],
+    [{ ...all, state: "complete" }, "now,change"],
+    // A colleague's, with and without access to its data
+    [{ ...open, state: "stopped", can_start: false }, "now,change"],
+    [{ ...open, state: "partial", can_start: false, can_read: false }, "change"],
+    // One's own, after losing access to its data
+    [{ ...open, state: "partial", can_read: false }, "rest,change"],
+  ]) {
+    const ways = await page.evaluate((one) => String(waysToSearchAgain(one)), search);
+    check(ways === expected, `a search that is ${JSON.stringify(search)} offers ${ways}, not ${expected}`);
+  }
+}
+
+/// Opening an investigation is one line in the audit log, and names are short.
+async function auditLogIsTidy(page) {
+  const [names, actions] = await page.evaluate(() => {
+    const short = shortNames(["native1/ann", "native1/bob", "saml1/bob", "_es_api_key/ab12"]);
+    const entry = (action, time, user = "native1/ann", refused = false) =>
+      ({ action, time: `2026-01-01T00:0${time}Z`, user, address: "192.0.2.1", refused, details: { investigation: { id: 1, searches: [] } } });
+    const joined = joinOpenings([
+      entry("open-report", "5:00"), entry("open-report", "1:02"), entry("open-investigation", "1:01", "native1/bob"),
+      entry("sign-in", "1:01"), entry("open-investigation", "1:00"), entry("open-report", "0:59", "native1/ann", true),
+    ]);
+    return [["native1/ann", "native1/bob", "saml1/bob", "_es_api_key/ab12"].map(short), joined.map(({ action }) => action)];
+  });
+  check(names.join() === "ann,bob (native1),bob (saml1),API key ab12", `names in the audit log are ${names}`);
+  const expected = "open-report,open-both,open-investigation,sign-in,open-report";
+  check(actions.join() === expected, `the audit log shows ${actions}, not ${expected}`);
+}
+
+/// Paste IOCs and click once. Only frozen data needs a second click.
+async function searchAtOnce(page) {
+  await page.goto(`${site}/#/`);
+  await page.getByText("The same data as in your last search.").waitFor();
+  check(await page.evaluate(() => document.activeElement.name === "ioc"), "IOCs can't be pasted right away");
+  await page.keyboard.insertText("203.0.113.9");
+  await page.locator("#range").selectOption("90");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.locator("#search .notice", { hasText: "frozen: choose to search or exclude it" }).waitFor();
+  await page.getByRole("button", { name: "Start search" }).click();
+  await page.locator("#search .sub strong", { hasText: "Partial" }).waitFor();
+  const { report } = await (await fetch(`${site}/api/searches/${page.url().split("/").at(-1)}`)).json();
+  check(report.results[0].reasons.includes("excluded"), "frozen data was not left out");
+}
+
 async function run() {
   const build = spawnSync("cargo", ["build", "--locked", "--bin", "lauger"], { cwd: root, stdio: "inherit" });
   check(build.status === 0, "lauger did not build");
@@ -145,12 +199,17 @@ async function run() {
     await page.locator("#find").fill(".ds-logs-*"); // the simulated indices have no data streams around them
     await page.locator("#find").press("Enter");
     await page.locator("#range").selectOption("90");
-    await page.locator("#iocs tr").nth(2).waitFor();
+    await page.getByRole("textbox", { name: "IOC" }).nth(2).fill("8.8.8.8");
+    await page.locator("#iocs tr").nth(3).waitFor();
+    await page.locator("#iocs .note", { hasText: "Very common: Google public DNS" }).waitFor();
     await accessible(page, "new search");
+    await waysAreRight(page);
+    await auditLogIsTidy(page);
 
     await page.getByRole("button", { name: "Check coverage" }).click();
     const startButton = page.getByRole("button", { name: "Start search" });
     await startButton.waitFor();
+    await page.locator("#search .notice", { hasText: "1 IOC is very common" }).waitFor();
     await accessible(page, "coverage");
     for (const box of await page.locator("#search input[type=checkbox]").all()) await box.check();
     await startButton.click();
@@ -168,13 +227,21 @@ async function run() {
     const result = Object.fromEntries(report.results.map(({ ioc, result }) => [ioc, result]));
     check(result["198.51.100.3"] === "match", `the planted IP was ${result["198.51.100.3"]}`);
     check(result["203.0.113.9"] === "partial", `the other IP was ${result["203.0.113.9"]}, with data not searched`);
+    check(result["8.8.8.8"] === "partial", `the very common IP was ${result["8.8.8.8"]}, not searched like the others`);
     await accessible(page, "results");
 
     await investigate(page, id);
     await page.goto(`${site}/#/search/${id}`);
 
     // Nothing has changed since, so the frozen tier needs no choice this time
-    await page.getByRole("button", { name: "Search new data" }).click();
+    const again = page.getByRole("button", { name: "Search again", exact: true });
+    await again.click();
+    await accessible(page, "ways to search again");
+    await page.getByRole("button", { name: "Search the rest" }).click();
+    await page.locator("dialog").waitFor({ state: "hidden" });
+    await page.locator("#search .sub strong", { hasText: /^(Partial|Complete|Failed)$/ }).waitFor();
+    await again.click();
+    await page.getByRole("button", { name: "Search up to now" }).click();
     await startButton.waitFor();
     await accessible(page, "coverage of searching new data");
     await startButton.click();
@@ -182,11 +249,18 @@ async function run() {
     const newer = await (await fetch(`${site}/api/searches/${page.url().split("/").at(-1)}`)).json();
     check(newer.earlier === id, "the new search does not name the earlier one");
     check(newer.report.earlier.indices > 0 && newer.report.earlier.new === 0, `not reused: ${JSON.stringify(newer.report.earlier)}`);
-    const again = Object.fromEntries(newer.report.results.map(({ ioc, result, new_events }) => [ioc, [result, new_events]]));
-    check(String(again["198.51.100.3"]) === "match,0", `the planted IP was ${again["198.51.100.3"]} the second time`);
-    check(again["203.0.113.9"][0] === "partial", `the other IP was ${again["203.0.113.9"]} the second time`);
+    const found = Object.fromEntries(newer.report.results.map(({ ioc, result, new_events }) => [ioc, [result, new_events]]));
+    check(String(found["198.51.100.3"]) === "match,0", `the planted IP was ${found["198.51.100.3"]} the second time`);
+    check(found["203.0.113.9"][0] === "partial", `the other IP was ${found["203.0.113.9"]} the second time`);
     await page.getByText("How lauger knows what has not changed").click();
     await accessible(page, "results of searching new data");
+    await again.click();
+    await page.getByRole("button", { name: "Fill in the form" }).click();
+    await page.locator("#iocs .note", { hasText: "Very common: Google public DNS" }).waitFor();
+    await page.getByRole("button", { name: "Remove rows with very common values" }).click();
+    check((await page.evaluate(() => iocRecords().length)) === 3, "removing the very common row left something else");
+    await page.reload();
+    await searchAtOnce(page);
 
     for (const [name, hash, heading] of [
       ["list of searches", "#/searches", "Searches"],

@@ -36,7 +36,7 @@ function expiryNotices({ id, report, expiry }) {
     out.push(el("div", { className: "notice" },
       el("p", {}, el("strong", {}, `${plural(removed, "saved event")} expired and ${removed === 1 ? "was" : "were"} removed${report.events_removed_at ? ` by ${day(report.events_removed_at)}` : ""}. `),
         `${removed === 1 ? "It" : "They"} did match. The results, counts and coverage are from when the data was searched, and have not changed.`),
-      el("p", {}, "To see such events, look in Kibana, or use Change and search again.")));
+      el("p", {}, "To see such events, look in Kibana, or use Search again, With changes.")));
   }
   if (expiry) {
     out.push(el("div", { className: "notice" },

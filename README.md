@@ -164,7 +164,7 @@ To look for the same IOCs again later, repeat the search from its results file:
 lauger search --again lauger-search-20260102T030405Z.ndjson
 ```
 
-In the browser, use **Search new data** on a finished search. It covers the same data and
+In the browser, select **Search again** on a finished search, then **Search up to now**. It covers the same data and
 IOCs from the same start up to now, but only reads what is new or has changed. Results
 for the rest are copied from the earlier search, and the page says how many indices that
 is, from which search, and why. IOCs with events that the earlier search did not have
@@ -183,7 +183,7 @@ So an event that arrives late is found, however old its `@timestamp` is. An inde
 one is searched again in full, as is any index that lauger is not sure about. Of an index
 that the earlier search did not finish, only the missing part is searched.
 
-**Carry on yourself** does the same with a colleague's search, for example one that stopped
+**Search up to now** also works on a colleague's search, for example one that stopped
 while they are away. It makes a search of your own, which runs with your access and names
 both of you. You need read access to all the data that theirs covers, without roles that
 hide documents or fields. Its results are then used for every index that has not changed
@@ -193,7 +193,8 @@ Good to know:
 
 - Two changes go unnoticed: a runtime field that got another script but kept its name and
   type, and a role that was changed to show other events, but exactly as many. To
-  read everything again, use **Change and search again**, or leave out `--again`.
+  read everything again, select **Search again** and **Fill in the form**, or leave out
+  `--again`.
 - Data that was deleted since is not in the new search. lauger says how many
   indices that are, and the earlier search keeps its results.
 - Searches made before this existed did not save the write numbers, so the first time
@@ -211,8 +212,13 @@ Open <http://127.0.0.1:8080>. Paste IOCs into the table, one per
 line or as columns from a spreadsheet. lauger fills in the type, how it is matched,
 the fields to search and a comment. Change any of it, and add filters such as
 `host.name is web-1` to search only some of the events. Then choose the data and the time range,
-and select **Check coverage** to see what would be searched. If the range
-includes frozen data, choose whether to search it. Then select **Start search**.
+and select **Search**. The data of your last search is already chosen. If the range
+includes frozen data, lauger first asks whether to search it. To see what would be
+searched before anything is, select **Check coverage first**, and then **Start search**.
+
+An IOC that is in nearly every log, such as `8.8.8.8` or a private address, gets a
+warning, and lauger then always shows the coverage first. It never removes the IOC: you
+can, or search for it like any other. [Admins](#admins-and-limits) keep the list of these values.
 
 Point at an icon, or move to it with the Tab key, to see what it does.
 
@@ -234,8 +240,9 @@ If nobody uses the page for an hour, it signs out, and the title says **Sign in*
 
 In the results you can sort, filter, see matches over time, and open events to
 filter for or filter out their values. **Show query** gives you the search as one
-Elasticsearch request for Kibana. **Change and search again** starts from the same
-settings. Filters and changed fields narrow what was searched, so the results
+Elasticsearch request for Kibana. **Search again** offers what works for that search, and
+says what each choice reads: only what is missing, everything up to now without what has
+not changed, or the form filled in with the same settings. Filters and changed fields narrow what was searched, so the results
 always show them.
 
 **Investigations** keep the searches about one incident together, with notes, tags,
@@ -325,11 +332,14 @@ admin can:
   [below](#messages-to-a-channel).
 - **Link an old user name to a new one.** lauger names owners by realm, so someone who
   moves to single sign-on is a new user. After the link, their old searches and templates
-  are theirs again. They can stop those searches but not start them: **Carry on
-  yourself** makes a new one with their present access. Make sure that both names are the
+  are theirs again. They can stop those searches but not start them: **Search up
+  to now** makes a new one with their present access. Make sure that both names are the
   same person. A wrong link shows nobody any results, because results under a linked
   name need read access from everyone, and it can be removed.
 
+- **Keep the list of very common values,** such as public DNS servers, private addresses
+  and your own domains. Analysts get a warning before they search for one. It is still
+  searched. The list starts with some that every team has. Without admins it stays as it is.
 - **Let saved events expire,** as [below](#expiry-of-saved-events).
 - **Read the [audit log](AUDIT.md),** to see who searched, opened or exported what. That
   they looked is in the log too.
@@ -464,7 +474,7 @@ would remove**. Only then can you turn it on. Nothing in Elasticsearch ever chan
   a reason and for up to a year at a time. Admins see what is kept, and can end it.
 - **Investigations:** searches in an open one are left alone, and for 14 days after it was closed.
   After that, a closed one can be kept in the same way.
-- **"Search new data"** copies events from the earlier search. They expire as early as the
+- **Search up to now** copies events from the earlier search. They expire as early as the
   originals do.
 - **Other copies are not touched:** backups, and files that people downloaded. Delete old
   backups yourself. A restored backup brings back its events, until they expire again.

@@ -191,9 +191,10 @@ matches or events that they have no access to.
   reads the audit log, newest first. All of these are optional, and `user` can be a part
   of the name. Replies `{"entries": [{"number": 42, "time": "...", "user": "native1/bob",
   "user_name": "bob", "address": "...", "action": "export-events", "refused": false, "details": {...}}],
-  "next": 17, "back_to": "...", "damaged": 0}`. With a `next`, there is more to look at:
+  "next": 17, "back_to": "...", "damaged": 0, "owners": [...]}`. With a `next`, there is more to look at:
   pass it as `before`, even if there are no entries. `back_to` is how far it looked,
   and `damaged` counts lines that could not be read. AUDIT.md explains the actions.
+  `owners` is everyone who has made a search or template, to see which names look alike.
 - `POST /api/admin/webhook` takes `{"address": "https://chat.example.com/hooks/..."}`, or
   null to turn messages off. The address must be on a site given with `--webhook-site`. It
   is saved only if a test message gets there, or else the reply is 502. The request needs
@@ -206,6 +207,12 @@ matches or events that they have no access to.
   `can_start` is false. `GET /api/admin` lists the links as `names`, and as `owners`
   everyone who has made a search or template.
 - `POST /api/admin/names/remove` takes `{"old": "native1/bob"}`.
+- `POST /api/admin/common-values` takes `{"value": "*.corp.example", "what": "Our own domain"}`
+  and adds a [very common value](#very-common-values), or changes what is said about it.
+  `corp.example` is only that name, and `*.corp.example` every name below it too.
+  `GET /api/admin` lists them as `common_values`, with `by` and `time`, which are null for
+  the ones that came with lauger.
+- `POST /api/admin/common-values/remove` takes `{"value": "*.corp.example"}`.
 
 - `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
   nothing: `{"days": null, "starts": null, "set_by": null, "set_at": null, "kept": [...],
@@ -392,6 +399,14 @@ The reply:
 only be searched if the analyst asks. `columns` is empty except for plain CSV.
 Everything in the file that could be an IOC is in `iocs` or in `problems`.
 
+## Very common values
+
+Some values are in nearly every log, such as `8.8.8.8` or a private address. If an IOC
+would find one, `POST /api/iocs` has `"common": {"value": "10.0.0.0/8", "what": "Private
+addresses"}` on its line, and otherwise null. A search that is `ready` lists them in
+`common`, as `[{"ioc": "10.1.2.3", "common": {...}}]`. This is only a warning: they are
+searched and reported like any other.
+
 ## POST /api/iocs
 
 Check an IOC list without searching. The list is either text or rows.
@@ -497,7 +512,9 @@ Each search looks like this:
 
 ## POST /api/searches
 
-Create a search and plan it, as the analyst who is signed in. Nothing is searched for IOCs until `start`.
+Create a search and plan it, as the analyst who is signed in. Nothing is searched for IOCs until `start`,
+unless `"start": true` is in the request. It then goes on by itself, but stays `ready` if a
+tier needs a choice or there is no data in the range, and `message` says so.
 
 ```json
 {

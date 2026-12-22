@@ -135,7 +135,7 @@ async function drawHistory() {
     $("iocs").prepend(iocRow({ ioc: bare(ioc), match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "" }));
     iocsChanged();
     location.hash = "#/";
-  } }, icon("search"), "Search for it again");
+  } }, icon("search"), "New search for this");
   $("ioc").replaceChildren(
     el("div", { className: "head" },
       el("div", {}, el("h1", { className: "ioc-name" }, bare(ioc)), el("p", { className: "sub" }, `${TYPES[ioc_type]}. Searches by everyone on this server, newest first.`)),

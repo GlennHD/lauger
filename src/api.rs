@@ -11,6 +11,7 @@ use crate::admin::{self, Notice};
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
 use crate::combined;
+use crate::common_values;
 use crate::expiry;
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
@@ -820,10 +821,13 @@ impl Server {
             let mut searches = self.searches();
             let entry = searches.get_mut(id).context("the search is gone")?;
             entry.plan = plan;
-            if choices.is_none() || !missing.is_empty() {
+            if choices.is_none() || !missing.is_empty() || ready.is_empty() {
+                let message = if !missing.is_empty() {
+                    Some(format!("some data is on {}: choose to search or exclude it", missing.join("/")))
+                } else {
+                    choices.map(|_| "there is no data in this time range, so there is nothing to search".into())
+                };
                 entry.ready = Some((Instant::now(), ready));
-                let message = (!missing.is_empty())
-                    .then(|| format!("some data is now on {}: choose to search or exclude it", missing.join("/")));
                 return Ok((State::Ready, message));
             }
             entry.state = State::Searching;
@@ -1330,14 +1334,20 @@ struct IocList {
     iocs: List,
 }
 
-async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Value>> {
+async fn check_iocs(
+    Shared(server): Shared<Arc<Server>>,
+    body: Result<Json<IocList>, JsonRejection>,
+) -> Reply<Json<Value>> {
     let checked = body?.0.iocs.check();
     let rejected = rejected_records(&checked);
+    let common = common_values::List::load(&server.store)?;
     let lines: Vec<Value> = checked
         .iter()
         .filter_map(|row| {
-            let mut record = ioc_record(row.ioc.as_ref().ok()?);
+            let ioc = row.ioc.as_ref().ok()?;
+            let mut record = ioc_record(ioc);
             record["line"] = json!(row.line);
+            record["common"] = common.found_by(ioc);
             Some(record)
         })
         .collect();
@@ -1434,6 +1444,9 @@ struct NewSearch {
     /// Which fields hold IPs, domains and hashes, besides lauger's own
     #[serde(default)]
     fields: Rules,
+    /// Start it as soon as it is planned, unless there is something to choose first
+    #[serde(default)]
+    start: bool,
 }
 
 impl NewSearch {
@@ -1492,18 +1505,20 @@ async fn create(
         earlier: None,
         owner: caller.owner.clone(),
     };
-    server.make(&caller, scope, repeat).await
+    server.make(&caller, scope, repeat, new.start).await
 }
 
 impl Server {
-    /// Save a new search and start planning it, or show the one that an earlier try made.
+    /// Save a new search and plan it, or show the one that an earlier try made. With
+    /// `at_once`, it then goes on by itself, unless there is a tier to choose about or no data.
     async fn make(
         self: &Arc<Self>,
         caller: &Caller,
         scope: Scope,
         repeat: Option<Repeat>,
+        at_once: bool,
     ) -> Reply<(StatusCode, Json<Value>)> {
-        match self.make_once(caller, scope, repeat)? {
+        match self.make_once(caller, scope, repeat, at_once)? {
             (_, Some(record)) => Ok((StatusCode::CREATED, Json(record))),
             (id, None) => Ok((StatusCode::OK, self.show(&id, caller).await?)),
         }
@@ -1515,6 +1530,7 @@ impl Server {
         caller: &Caller,
         scope: Scope,
         repeat: Option<Repeat>,
+        at_once: bool,
     ) -> Reply<(String, Option<Value>)> {
         // Held until the end, so that two tries at once can't make two
         let mut searches = self.searches();
@@ -1559,7 +1575,12 @@ impl Server {
         // A search that is not in the index would be missing from the list
         let saved = history::save(&self.store, &id, &path)
             .map_err(|error| broken(error.context("could not save the search")))
-            .and_then(|()| self.record(caller, Action::CreateSearch, details));
+            .and_then(|()| self.record(caller, Action::CreateSearch, details))
+            .and_then(|()| {
+                let mut details = entry.audit_details(&id);
+                details["search"]["excluded_tiers"] = json!([]);
+                if at_once { self.record(caller, Action::StartSearch, details) } else { Ok(()) }
+            });
         if let Err(refused) = saved {
             let _ = std::fs::remove_file(&path);
             if let Err(error) = history::forget(&self.store, &HashSet::from([id.as_str()])) {
@@ -1568,8 +1589,9 @@ impl Server {
             return Err(refused);
         }
         let entry = searches.entry(id.clone()).or_insert(entry);
-        self.run(caller, &id, entry, None);
-        let record = entry.record(&id, caller);
+        self.run(caller, &id, entry, at_once.then(Choices::new));
+        self.begin_waiting(&mut searches);
+        let record = self.find(&mut searches, &id)?.record(&id, caller);
         Ok((id, Some(record)))
     }
 
@@ -1580,6 +1602,13 @@ impl Server {
         let mut record = entry.record(id, caller);
         let limits = self.team_limits.lock().unwrap_or_else(PoisonError::into_inner);
         record["frozen_hours"] = json!(limits.frozen_hours);
+        if entry.state == State::Ready {
+            // The last chance to notice, because the search can be very heavy
+            let list = common_values::List::load(&self.store)?;
+            let common = entry.scope.iocs.iter().map(|ioc| (ioc, list.found_by(ioc)));
+            let common = common.filter(|(_, found)| !found.is_null());
+            record["common"] = common.map(|(ioc, found)| json!({ "ioc": ioc.value, "common": found })).collect();
+        }
         if !record["report"]["results"].is_null() {
             self.record(caller, Action::OpenResults, entry.audit_details(id))?;
             record["expiry"] = expiry::of_search(self, id).map_err(broken)?;
@@ -1614,7 +1643,7 @@ async fn again(
         // Its results go into the new search
         server.check_access(&id, &caller, Action::TakeOver).await?;
     }
-    server.make(&caller, scope, repeat).await
+    server.make(&caller, scope, repeat, false).await
 }
 
 #[derive(Deserialize)]
@@ -2246,6 +2275,91 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_search_can_start_by_itself() {
+        let test = Test::with_sign_in("at-once", elastic_with_users(Arc::default()).await).await;
+        let bob = test.browser("bob").await;
+        let create = async |target: &str, start: bool| {
+            let body =
+                json!({ "target": target, "iocs": "198.51.100.1", "from": "1970-01-01T00:00:00Z", "start": start });
+            let (status, search) = bob.post("searches", body).await;
+            assert_eq!(status, 201, "{search}");
+            format!("searches/{}", search["id"].as_str().unwrap())
+        };
+        let mut seen = test.audited().len();
+        // Frozen data always needs a choice first
+        let search = create("logs", true).await;
+        assert_eq!(test.new_actions(&mut seen), ["bob create-search success", "bob start-search success"]);
+        let asked = bob.wait(&search, "ready").await;
+        assert_eq!(asked["plan"]["needs_choice"], json!(["frozen"]));
+        assert!(asked["message"].as_str().unwrap().contains("choose to search or exclude it"), "{asked}");
+        assert_eq!(asked["report"], Value::Null, "nothing may be searched yet");
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&search, "complete").await;
+    }
+
+    /// If no tier needs a choice, nothing is left to ask, and without any data there is nothing to say.
+    #[tokio::test]
+    async fn a_search_that_starts_by_itself_says_nothing_about_no_data() {
+        for (events, state) in [(1, "complete"), (0, "ready")] {
+            let elastic = fake(move |path, body| {
+                let mut reply = answer(path, body);
+                if path.contains("_msearch") {
+                    for part in reply["responses"].as_array_mut().unwrap() {
+                        part["hits"]["total"]["value"] = json!(events);
+                    }
+                }
+                (200, reply)
+            })
+            .await;
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-at-once-{state}", std::process::id()));
+            let server = Server::open(dir.clone(), Limits { parallel: 4, frozen: 4, timeout: 60 }, Vec::new()).unwrap();
+            let url = serve(server, Access::local(elastic)).await;
+            let test = Test { url, dir, client: reqwest::Client::new() };
+            let body =
+                json!({ "target": "logs", "iocs": "198.51.100.2", "from": "1970-01-01T00:00:00Z", "start": true });
+            let search = format!("searches/{}", test.post("searches", body).await.1["id"].as_str().unwrap());
+            let record = test.wait(&search, state).await;
+            assert_eq!(record["report"].is_null(), state == "ready", "{record}");
+        }
+    }
+
+    #[tokio::test]
+    async fn common_values_only_warn() {
+        let test = Test::with_sign_in("common", elastic_with_users(Arc::default()).await).await;
+        let (ann, eve) = (test.browser("ann").await, test.browser("eve").await);
+        let list = json!({ "iocs": "198.51.100.1\n8.8.8.8\nhost.corp.example\n10.0.0.0/8" });
+        let warned = async || -> Vec<Value> {
+            let (_, reply) = ann.post("iocs", list.clone()).await;
+            assert_eq!((&reply["iocs"].as_array().unwrap().len(), &reply["rejected"]), (&4, &json!([])));
+            reply["lines"].as_array().unwrap().iter().map(|line| line["common"]["what"].clone()).collect()
+        };
+        assert_eq!(warned().await, [json!(null), json!("Google public DNS"), json!(null), json!("Private addresses")]);
+
+        // Admins keep the list
+        assert_eq!(eve.post("admin/common-values", json!({ "value": "nonsense", "what": "x" })).await.0, 400);
+        assert_eq!(eve.post("admin/common-values", json!({ "value": "10.0.0.1", "what": "" })).await.0, 400);
+        for what in ["us", "Our own domain"] {
+            let (status, saved) =
+                eve.post("admin/common-values", json!({ "value": "*.Corp.example", "what": what })).await;
+            assert_eq!((status, &saved["value"], &saved["by"]), (200, &json!("*.corp.example"), &json!("eve")));
+        }
+        assert_eq!(eve.get("admin").await["common_values"][0]["what"], "Our own domain");
+        assert_eq!(eve.post("admin/common-values/remove", json!({ "value": "8.8.8.8" })).await.0, 200);
+        assert_eq!(eve.post("admin/common-values/remove", json!({ "value": "8.8.8.8" })).await.0, 404);
+        assert_eq!(warned().await, [json!(null), json!(null), json!("Our own domain"), json!("Private addresses")]);
+
+        // The IOC is searched and reported like any other
+        assert_eq!(eve.post("admin/common-values", json!({ "value": "198.51.100.1", "what": "A test" })).await.0, 200);
+        let search = ann.create().await;
+        let planned = ann.wait(&search, "ready").await;
+        let expected = json!({ "ioc": "198.51.100.1", "common": { "value": "198.51.100.1", "what": "A test" } });
+        assert_eq!(planned["common"], json!([expected]));
+        ann.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = ann.wait(&search, "complete").await;
+        assert_eq!((&done["report"]["results"][0]["result"], &done["common"]), (&json!("match"), &Value::Null));
+    }
+
+    #[tokio::test]
     async fn events_come_in_pages_and_as_csv() {
         let test = Test::new("events", fake(|path, body| (200, answer(path, body))).await).await;
         let search = test.create().await;
@@ -2571,7 +2685,7 @@ pub mod tests {
             reply["lines"],
             json!([{
                 "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
-                "fields": ["url.domain"], "automatic_fields": false, "comment": "C2"
+                "fields": ["url.domain"], "automatic_fields": false, "comment": "C2", "common": null
             }])
         );
         assert_eq!(reply["rejected"][0]["line"], 3);
@@ -3507,7 +3621,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 58] = [
+    const AUDITED: [(&str, &str); 60] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3572,6 +3686,8 @@ pub mod tests {
         ("POST /api/admin/webhook", "change-webhook"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
+        ("POST /api/admin/common-values", "change-common-values"),
+        ("POST /api/admin/common-values/remove", "change-common-values"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
         // Like the list of searches, and which of these someone has read or follows
@@ -3801,6 +3917,8 @@ pub mod tests {
             ("POST /api/admin/webhook", json!({ "address": null })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
+            ("POST /api/admin/common-values", json!({ "value": "*.corp.example", "what": "our own" })),
+            ("POST /api/admin/common-values/remove", json!({ "value": "*.corp.example" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),
         ] {

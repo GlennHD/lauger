@@ -360,6 +360,11 @@ impl Ready {
         rows
     }
 
+    /// Nothing is in range and nothing was searched before, so there is nothing to say.
+    pub fn is_empty(&self) -> bool {
+        self.plan.rows.is_empty() && self.plan.failed.is_empty() && self.journal.planned.is_empty()
+    }
+
     /// How this search compares with the earlier one, for the web API. Null if there is none.
     pub fn reuse_record(&self) -> Value {
         self.reuse.as_ref().map_or(Value::Null, |reuse| reuse.record(&self.journal.reused))
