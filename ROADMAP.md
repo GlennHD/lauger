@@ -11,7 +11,7 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 1 | [Safe storage](#1-safe-storage) | M | | now |
+| 1 | [Safe storage](#1-safe-storage) | S | | being built; its database is ready to use |
 | 2 | [Tests on every change](#2-tests-on-every-change) | S | | now |
 | 3 | [Audit log](#3-audit-log) | M | | now |
 | 5 | [Searched before](#5-searched-before) | L | 1 | after 1 |
@@ -30,14 +30,7 @@ everything works without internet access or paid services.
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
-## Bugs to fix first
-
-Found by using the server against the simulated cluster of 18,000 indices.
-
-| | Bug | Effect | Fix in |
-|---|---|---|---|
-| B1 | Two servers can use one results folder if their ports differ. | Each overwrites the other's `templates.json`. In a test, a saved template was lost without an error. | 1 |
-| B2 | Results files are created readable by every account on the server (mode 644, folder 755). | They hold real log data. | 1 |
+## Known limits
 
 With 10,000 small saved searches the server started in 1.8 seconds and used 590 MB of
 memory. The list was one 2.5 MB reply without pages. It works, but memory grows with
@@ -47,32 +40,12 @@ every search ever made.
 
 ### 1. Safe storage
 
-**Problem.** Results files are good storage for searches. Notes, tags, lists and
-history need something that can be changed safely, looked up quickly, and moved to a
-new version of lauger.
+The database (`src/store.rs`) is done. Left to do: `lauger backup <folder>`, which makes
+a consistent copy while the server runs, and `lauger restore`, which checks one before
+using it.
 
-**What the analyst sees.** Nothing new.
-
-**Design.** Add one SQLite file, `lauger.db`, in the results folder.
-
-- Results files stay the only truth about what was searched and found. The database
-  has an index of them, which can be rebuilt, and what people write, which can't.
-- SQLite is built into the program, so there is no second service to run.
-  PostgreSQL would allow several servers, but one is enough for this load.
-- Keep it on a local or block disk (AWS EBS). SQLite
-  [advises against network file systems](https://sqlite.org/useovernet.html), so not EFS.
-- The database has a version number. A new version of lauger makes a copy, then
-  changes the database in one transaction. An older one refuses to open a newer file.
-  Kibana works [much the same way](https://www.elastic.co/docs/deploy-manage/upgrade/deployment-or-cluster/saved-object-migrations).
-- A lock on the folder makes a second server refuse to start.
-- Folders are made with mode 700 and files with 600.
-- Move `templates.json` into the database, and keep the old file.
-
-**Files.** New `src/store.rs`. `src/api.rs` (opening), `src/templates.rs`,
-`src/journal.rs` and `src/search.rs` (creating files), `Cargo.toml`.
-
-**Test.** Open a database from each older version. Stop the server during a change.
-Start a second server. Delete the index and check that it is rebuilt the same.
+An index of the results files belongs to piece 5, which knows what it has to hold. It
+must be possible to delete it and build it again from the files.
 
 ### 2. Tests on every change
 

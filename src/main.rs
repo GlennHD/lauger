@@ -18,6 +18,7 @@ mod plan;
 mod queue;
 mod request;
 mod sso;
+mod store;
 mod templates;
 
 use crate::fields::{CLASSES, Class, Rules};
