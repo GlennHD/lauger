@@ -227,17 +227,8 @@ fn text(server: &Server) -> String {
     );
 
     let searches = server.searches();
-    let states = [
-        State::Planning,
-        State::Ready,
-        State::Waiting,
-        State::Searching,
-        State::Stopped,
-        State::Partial,
-        State::Complete,
-        State::Failed,
-    ];
-    let states: Vec<_> = states
+    // Finished ones are not all in memory, so only those at work are counted
+    let states: Vec<_> = [State::Planning, State::Waiting, State::Searching]
         .iter()
         .map(|state| {
             let number = searches.values().filter(|entry| entry.state == *state).count();
@@ -245,7 +236,7 @@ fn text(server: &Server) -> String {
         })
         .collect();
     drop(searches);
-    metric("searches", "gauge", "Saved searches by state", &states);
+    metric("active_searches", "gauge", "Searches at work, by state", &states);
     if let Ok((free, total)) = disk(server) {
         metric("disk_free_bytes", "gauge", "Free space where results are saved", &one(free));
         metric("disk_size_bytes", "gauge", "Size of that disk", &one(total));

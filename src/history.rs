@@ -11,14 +11,15 @@
 
 use crate::api::{self, State};
 use crate::auth::Analyst;
-use crate::ioc::{Group, Ioc, Kind};
+use crate::ioc::{Group, Ioc, Kind, refang};
 use crate::journal::{Scope, iso};
+use crate::links::Links;
 use crate::metrics;
 use crate::request::Slice;
 use crate::search::original_name;
 use crate::store::Store;
 use anyhow::{Context, Result};
-use chrono::DateTime;
+use chrono::{DateTime, NaiveTime};
 use ipnet::IpNet;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Deserialize;
@@ -65,6 +66,22 @@ pub fn make_table(db: &Transaction, _: &Path) -> Result<()> {
           events INTEGER, first_match TEXT, last_match TEXT, reasons TEXT,
           PRIMARY KEY (value, created, search)) STRICT, WITHOUT ROWID;
          CREATE INDEX past_comment ON past_ioc (comment) WHERE comment IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+/// For `store::STEPS`: what the list of searches and the metrics need. Every file is
+/// read again, to fill the new columns.
+pub fn add_lists(db: &Transaction, _: &Path) -> Result<()> {
+    db.execute_batch(
+        "-- 'checked' is as in metrics.rs. In 'past_search' it is a count.
+         ALTER TABLE past_ioc ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE past_search ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE past_search ADD COLUMN matching_events INTEGER NOT NULL DEFAULT 0;
+         UPDATE past_search SET modified = -1;
+         CREATE INDEX past_newest ON past_search (created, number);
+         CREATE INDEX past_by_search ON past_ioc (search);
+         CREATE INDEX past_match ON past_ioc (search) WHERE result = 'match';",
     )?;
     Ok(())
 }
@@ -259,6 +276,9 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
     }
     let results = report["results"].as_array().filter(|results| results.len() == scope.iocs.len());
     let matches = results.map(|results| results.iter().filter(|result| result["result"] == "match").count() as i64);
+    let checked = if results.is_some() { metrics::checked(report) } else { Vec::new() };
+    let matched = results.into_iter().flatten().filter(|result| result["result"] == "match");
+    let events: i64 = matched.filter_map(|result| result["events"].as_i64()).sum();
     let groups: Vec<Value> = past
         .groups
         .iter()
@@ -277,14 +297,17 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
     let number: i64 = db
         .prepare_cached(
             "INSERT INTO past_search (id, size, modified, asked, created, owner, target, start, end, filters, fields,
-              search_message, state, message, coverage, no_data_before, ioc_count, matches, groups, work, sources)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+              search_message, state, message, coverage, no_data_before, ioc_count, matches, groups, work, sources,
+              checked, matching_events)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+              ?22, ?23)
              ON CONFLICT (id) DO UPDATE SET size = excluded.size, modified = excluded.modified, asked = excluded.asked,
               owner = excluded.owner, target = excluded.target, start = excluded.start, end = excluded.end,
               filters = excluded.filters, fields = excluded.fields, search_message = excluded.search_message,
               state = excluded.state, message = excluded.message, coverage = excluded.coverage,
               no_data_before = excluded.no_data_before, ioc_count = excluded.ioc_count, matches = excluded.matches,
-              groups = excluded.groups, work = excluded.work, sources = excluded.sources
+              groups = excluded.groups, work = excluded.work, sources = excluded.sources,
+              checked = excluded.checked, matching_events = excluded.matching_events
              RETURNING number",
         )?
         .query_row(
@@ -309,15 +332,18 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
                 matches,
                 serde_json::to_string(&groups)?,
                 report["work"].to_string(),
-                sources
+                sources,
+                checked.iter().filter(|checked| **checked).count() as i64,
+                events
             ],
             |row| row.get(0),
         )?;
 
     let mut add = db.prepare_cached(
         "INSERT OR REPLACE INTO past_ioc
-         (value, created, search, part, comment, looked, result, coverage, events, first_match, last_match, reasons)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         (value, created, search, part, comment, looked, result, coverage, events, first_match, last_match, reasons,
+          checked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     for (i, ioc) in scope.iocs.iter().enumerate() {
         let part = past.groups.binary_search(&ioc.group).ok().context("an IOC without a group")?;
@@ -349,7 +375,8 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
             result.and_then(|result| result["events"].as_i64()),
             text("first_match"),
             text("last_match"),
-            result.and_then(|result| result.get("reasons")).map(Value::to_string)
+            result.and_then(|result| result.get("reasons")).map(Value::to_string),
+            checked.get(i).is_some_and(|checked| *checked)
         ])?;
     }
     Ok(())
@@ -421,7 +448,8 @@ pub fn catch_up(store: &Store, dir: &Path, ids: &[String]) -> Result<()> {
     forget(store, &gone)
 }
 
-fn forget(store: &Store, gone: &HashSet<&str>) -> Result<()> {
+/// Take searches out of the index, because their files are gone.
+pub fn forget(store: &Store, gone: &HashSet<&str>) -> Result<()> {
     if gone.is_empty() {
         return Ok(());
     }
@@ -817,6 +845,227 @@ impl Page {
     }
 }
 
+// The list of all searches
+
+/// If more IOCs or comments than this hold a text, nearly every search will
+const MANY: i64 = 5_000;
+
+/// Which searches to list. Texts are parts of what they are compared with.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// In an IOC or its comment
+    pub ioc: Option<String>,
+    /// There, or in the data, the analyst's name, the state or a filter
+    pub find: Option<String>,
+    /// Only those of these owners. None within is someone without sign-in.
+    pub owners: Option<Vec<Option<String>>>,
+    pub before: Option<Before>,
+    pub limit: usize,
+}
+
+/// A search in the list
+pub struct Listed {
+    pub id: String,
+    pub owner: Option<String>,
+    sources: Option<i64>,
+    /// As in `GET /api/searches`, but `matches` and `message` need access
+    pub record: Value,
+}
+
+/// One page of the list, newest first
+pub struct List {
+    pub lines: Vec<Listed>,
+    pub next: Option<String>,
+    sources: Sources,
+}
+
+impl List {
+    pub fn sources(&self) -> &Sources {
+        &self.sources
+    }
+
+    pub fn can_read(&self, analyst: &Analyst, line: &Listed) -> bool {
+        self.sources.can_read(analyst, &line.owner, line.sources)
+    }
+}
+
+/// An SQL condition: the search `s` has an IOC or comment that holds the text in
+/// this parameter
+fn holds_ioc(db: &Connection, text: &str, parameter: &str) -> rusqlite::Result<String> {
+    let few = |query: &str| -> rusqlite::Result<bool> {
+        let count = format!("SELECT count(*) FROM ({query} LIMIT {MANY})");
+        Ok(db.query_row(&count, [text], |row| row.get::<_, i64>(0))? < MANY)
+    };
+    // A rare text is quickest to look for first, and a common one search by search
+    let rare = few("SELECT 1 FROM past_value WHERE instr(value, ?1)")?
+        && few("SELECT 1 FROM past_ioc WHERE comment IS NOT NULL AND instr(lower(comment), ?1)")?;
+    Ok(if rare {
+        format!(
+            "s.number IN (SELECT search FROM past_ioc
+              WHERE value IN (SELECT number FROM past_value WHERE instr(value, {parameter}))
+              UNION SELECT search FROM past_ioc INDEXED BY past_comment WHERE comment IS NOT NULL AND instr(lower(comment), {parameter}))"
+        )
+    } else {
+        format!(
+            "EXISTS (SELECT 1 FROM past_ioc p JOIN past_value v ON v.number = p.value
+              WHERE p.search = s.number AND (instr(v.value, {parameter}) OR instr(lower(p.comment), {parameter})))"
+        )
+    })
+}
+
+/// The states in `live` are newer than the index.
+pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) -> Result<List> {
+    let clean = |text: &Option<String>| {
+        let text = refang(text.as_deref().unwrap_or_default().trim()).to_lowercase();
+        text.trim_start_matches("*.").to_string()
+    };
+    let (ioc, find) = (clean(&listing.ioc), clean(&listing.find));
+    let states: BTreeMap<&String, &str> = live.iter().map(|(id, state)| (id, state.name())).collect();
+    let states = serde_json::to_string(&states)?;
+    store.read(|db| {
+        let mut wanted = String::new();
+        if !ioc.is_empty() {
+            wanted += &format!(" AND {}", holds_ioc(db, &ioc, "?4")?);
+        }
+        if !find.is_empty() {
+            wanted += &format!(
+                " AND (instr(lower(s.target), ?5) OR instr(lower(substr(s.owner, instr(s.owner, '/') + 1)), ?5)
+                 OR instr(coalesce((SELECT value FROM json_each(?7) WHERE key = s.id), s.state), ?5)
+                 OR EXISTS (SELECT 1 FROM json_each(s.filters) f
+                  WHERE instr(lower(f.value ->> 'field'), ?5) OR instr(lower(f.value ->> 'values'), ?5))
+                 OR {})",
+                holds_ioc(db, &find, "?5")?
+            );
+        }
+        if listing.owners.is_some() {
+            wanted += " AND EXISTS (SELECT 1 FROM json_each(?6) o WHERE o.value IS s.owner)";
+        }
+        // The last condition is always true, but SQLite wants every parameter used
+        let mut query = db.prepare_cached(&format!(
+            "SELECT s.* FROM past_search s WHERE (s.created, s.number) < (?1, ?2){wanted}
+              AND coalesce(?4, ?5, ?6, ?7) IS NOT NULL
+             ORDER BY s.created DESC, s.number DESC LIMIT ?3"
+        ))?;
+        let (created, number) = listing.before.unwrap_or((i64::MAX, i64::MAX));
+        let owners = serde_json::to_string(&listing.owners)?;
+        let limit = listing.limit;
+        let rows = query.query_map(params![created, number, limit as i64 + 1, ioc, find, owners, states], |row| {
+            let place: Before = (row.get("created")?, row.get("number")?);
+            Ok((place, Listed::read(row)?))
+        })?;
+        let mut lines = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = lines.len() > limit;
+        lines.truncate(limit);
+        let next = lines.last().filter(|_| more).map(|((created, number), _)| format!("{created}.{number}"));
+        let lines: Vec<Listed> = lines.into_iter().map(|(_, line)| line).collect();
+        let others = lines.iter().filter(|line| !analyst.trusts(&line.owner)).filter_map(|line| line.sources);
+        Ok(List { sources: Sources::read(db, others)?, lines, next })
+    })
+}
+
+impl Listed {
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        let text = |name: &str| row.get::<_, Option<String>>(name);
+        let parse = |name: &str| -> rusqlite::Result<Value> {
+            Ok(serde_json::from_str(&row.get::<_, String>(name)?).unwrap_or_default())
+        };
+        let created: i64 = row.get("created")?;
+        let owner = text("owner")?;
+        let record = json!({
+            "id": text("id")?, "created": (created > 0).then(|| iso(created)),
+            "state": text("state")?, "coverage": text("coverage")?, "message": text("message")?,
+            "owner": owner.as_deref().and_then(api::owner_name),
+            "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
+            "search_message": row.get::<_, bool>("search_message")?,
+            "filters": parse("filters")?, "fields": parse("fields")?,
+            "ioc_count": row.get::<_, i64>("ioc_count")?, "matches": row.get::<_, Option<i64>>("matches")?
+        });
+        Ok(Self { id: row.get("id")?, owner, sources: row.get("sources")?, record })
+    }
+}
+
+/// Everyone who made a search
+pub fn owners(store: &Store) -> Result<BTreeSet<String>> {
+    store.read(|db| {
+        let mut find = db.prepare("SELECT DISTINCT owner FROM past_search WHERE owner IS NOT NULL")?;
+        Ok(find.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+// Totals for the metrics
+
+fn first_moment(totals: &metrics::Totals) -> i64 {
+    totals.first().map_or(i64::MIN, |day| day.and_time(NaiveTime::MIN).and_utc().timestamp_millis())
+}
+
+/// The data of the searches that `add_up` will add, except where the analyst needs no check
+pub fn sources_of_others(store: &Store, totals: &metrics::Totals, analyst: &Analyst) -> Result<Sources> {
+    store.read(|db| {
+        let mut find =
+            db.prepare("SELECT DISTINCT owner, sources FROM past_search WHERE created >= ?1 AND sources IS NOT NULL")?;
+        let all = find.query_map([first_moment(totals)], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let all = all.collect::<rusqlite::Result<Vec<(Option<String>, i64)>>>()?;
+        Sources::read(db, all.into_iter().filter(|(owner, _)| !analyst.trusts(owner)).map(|(_, sources)| sources))
+    })
+}
+
+/// Add every search that has searched something to the totals. What was found counts
+/// only where `Analyst::learn` has shown that they can read it.
+pub fn add_up(
+    store: &Store,
+    totals: &mut metrics::Totals,
+    analyst: &Analyst,
+    sources: &Sources,
+    links: &Links,
+) -> Result<metrics::Different> {
+    let first = first_moment(totals);
+    store.read(|db| {
+        let mut readable: HashSet<i64> = HashSet::new();
+        let mut find = db.prepare(
+            "SELECT number, created, owner, sources, filters <> '[]' AS filtered, work, checked, matches, matching_events
+             FROM past_search WHERE created >= ?1 AND coverage IS NOT NULL",
+        )?;
+        let mut rows = find.query([first])?;
+        while let Some(row) = rows.next()? {
+            let created: i64 = row.get("created")?;
+            let owner: Option<String> = row.get("owner")?;
+            let can_read = sources.can_read(analyst, &owner, row.get("sources")?);
+            if can_read {
+                readable.insert(row.get("number")?);
+            }
+            // One person counts once, whatever their names were
+            let owner = owner.map(|owner| links.now(&owner));
+            let work: Value = serde_json::from_str(&row.get::<_, String>("work")?)?;
+            let count = |name: &str| row.get::<_, Option<i64>>(name).map(|count| count.unwrap_or(0) as u64);
+            totals.add(metrics::Past {
+                created: DateTime::from_timestamp_millis(created).filter(|_| created > 0).map(|time| time.date_naive()),
+                owner: owner.as_deref(),
+                filtered: row.get("filtered")?,
+                work: &work,
+                iocs: count("checked")?,
+                matches: count("matches")?,
+                events: count("matching_events")?,
+                can_read,
+            });
+        }
+        let iocs: i64 = db.query_row(
+            "SELECT count(*) FROM past_value v
+             WHERE EXISTS (SELECT 1 FROM past_ioc p WHERE p.value = v.number AND p.created >= ?1 AND p.checked = 1)",
+            [first],
+            |row| row.get(0),
+        )?;
+        let mut find = db.prepare("SELECT value, search FROM past_ioc WHERE result = 'match' AND created >= ?1")?;
+        let mut matched: HashSet<i64> = HashSet::new();
+        let mut rows = find.query([first])?;
+        while let Some(row) = rows.next()? {
+            if readable.contains(&row.get(1)?) {
+                matched.insert(row.get(0)?);
+            }
+        }
+        Ok(metrics::Different { iocs: iocs as u64, matched: matched.len() as u64 })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,5 +1273,122 @@ mod tests {
         folder.catch_up();
         assert_eq!(folder.ask("198.51.100.7", "ip"), Value::Null);
         assert_eq!((folder.count("past_search"), folder.count("past_ioc")), (1, 1));
+    }
+
+    /// Everything the list and the metrics say, worked out from the files alone
+    #[tokio::test]
+    async fn the_list_and_the_totals_fit_a_scan_of_the_files() {
+        let folder = Folder::new("scan");
+        let mut ids = Vec::new();
+        for n in 0..23_u64 {
+            let id = format!("202601{:02}T000000{:03}Z", n / 4 + 1, n);
+            let iocs = format!("198.51.100.{}\n*.c{}.example,,Case {}", n % 5 + 1, n % 7, n % 3);
+            let owner = [None, Some("native1/bob"), Some("native1/Ann")][n as usize % 3];
+            let status = [Status::Searched, Status::Missed, Status::Unmapped][n as usize / 2 % 3];
+            let first = iocs.lines().next().unwrap();
+            let matched = if n % 2 == 0 { vec![first] } else { vec![] };
+            let mut text = file(&iocs, owner, &[(["logs-a", "logs-b"][n as usize % 2], status)], &matched);
+            if n % 6 == 5 {
+                // Cut off before its report
+                text.truncate(text.trim_end().rfind('\n').unwrap() + 1);
+            }
+            folder.write(&id, &text);
+            ids.push(id);
+        }
+        folder.catch_up();
+        let scanned: Vec<_> = ids
+            .iter()
+            .rev()
+            .map(|id| (id, api::read_end(&folder.dir.0.join(format!("{id}.ndjson"))).unwrap()))
+            .collect();
+
+        // "stopped" is newer than the file of one of them
+        let live = Live::from([(ids[7].clone(), State::Searching)]);
+        let listed = |ioc: &str, find: &str, owners: Option<Vec<Option<String>>>| {
+            let (mut all, mut before) = (Vec::new(), None);
+            loop {
+                let (ioc, find) = (Some(ioc.to_string()), Some(find.to_string()));
+                let listing = Listing { ioc, find, owners: owners.clone(), before, limit: 4 };
+                let list = list(&folder.store, &listing, &live, &analyst()).unwrap();
+                assert!(list.lines.len() <= 4);
+                all.extend(list.lines.into_iter().map(|line| (line.id, line.record["matches"].clone())));
+                match list.next {
+                    Some(next) => before = parse_before(&next),
+                    None => return all,
+                }
+            }
+        };
+        let bob = Some("native1/bob".to_string());
+        for text in ["", "198.51.100.1", "198.51.100[.]3", "*.C1.example", "case 2", "logs-", "bob", "ann", "native1"]
+            .into_iter()
+            .chain(["searching", "stopped", "complete", "host.name", "nothing"])
+        {
+            for owners in [None, Some(vec![None]), Some(vec![bob.clone(), None])] {
+                let wanted = text.replace("[.]", ".").to_lowercase();
+                let wanted = wanted.trim_start_matches("*.");
+                let scan = |only_iocs: bool| -> Vec<(String, Value)> {
+                    let fits = |id: &str, scope: &Scope, state: State| {
+                        let state = live.get(id).copied().unwrap_or(state).name();
+                        let name = scope.owner.as_deref().and_then(api::owner_name).unwrap_or_default();
+                        let in_ioc =
+                            |ioc: &Ioc| [&ioc.value, &ioc.comment].iter().any(|t| t.to_lowercase().contains(wanted));
+                        scope.iocs.iter().any(in_ioc)
+                            || !only_iocs
+                                && [&scope.target, &name, state, "host.name"]
+                                    .iter()
+                                    .any(|t| t.to_lowercase().contains(wanted))
+                    };
+                    let kept = scanned.iter().filter(|(id, (scope, state, ..))| {
+                        owners.as_ref().is_none_or(|owners| owners.contains(&scope.owner)) && fits(id, scope, *state)
+                    });
+                    kept.map(|(id, (_, _, _, report))| {
+                        let count = |all: &Vec<Value>| all.iter().filter(|one| one["result"] == "match").count();
+                        (id.to_string(), json!(report["results"].as_array().map(count)))
+                    })
+                    .collect()
+                };
+                assert_eq!(listed("", text, owners.clone()), scan(false), "{text:?} by {owners:?}");
+                assert_eq!(listed(text, "", owners.clone()), scan(true), "{text:?} in IOCs, by {owners:?}");
+            }
+        }
+
+        // Without sign-in only searches without an owner can be read here
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        for days in [None, Some(3)] {
+            let (mut expected, mut iocs, mut matched) =
+                (metrics::Totals::new(today, days), HashSet::new(), HashSet::new());
+            for (id, (scope, _, _, report)) in &scanned {
+                let created = metrics::created(id).unwrap().date();
+                if report.is_null() || expected.first().is_some_and(|first| created < first) {
+                    continue;
+                }
+                let can_read = scope.owner.is_none();
+                let results = report["results"].as_array().unwrap();
+                let checked = metrics::checked(report);
+                iocs.extend(
+                    scope.iocs.iter().zip(&checked).filter(|(_, checked)| **checked).map(|(ioc, _)| &ioc.value),
+                );
+                let found = scope.iocs.iter().zip(results).filter(|(_, result)| result["result"] == "match");
+                matched.extend(found.clone().filter(|_| can_read).map(|(ioc, _)| &ioc.value));
+                expected.add(metrics::Past {
+                    created: Some(created),
+                    owner: scope.owner.as_deref(),
+                    filtered: true,
+                    work: &report["work"],
+                    iocs: checked.iter().filter(|checked| **checked).count() as u64,
+                    matches: found.clone().count() as u64,
+                    events: found.filter_map(|(_, result)| result["events"].as_u64()).sum(),
+                    can_read,
+                });
+            }
+            assert!(!matched.is_empty());
+            let different = metrics::Different { iocs: iocs.len() as u64, matched: matched.len() as u64 };
+            let mut totals = metrics::Totals::new(today, days);
+            let sources = sources_of_others(&folder.store, &totals, &analyst()).unwrap();
+            assert_eq!(sources.names(), BTreeSet::from(["logs-a".into(), "logs-b".into()]));
+            let found = add_up(&folder.store, &mut totals, &analyst(), &sources, &Links::default()).unwrap();
+            let setting = metrics::Setting::default();
+            assert_eq!(totals.record(&setting, &found), expected.record(&setting, &different));
+        }
     }
 }

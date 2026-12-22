@@ -67,6 +67,10 @@ impl Links {
         owner.into()
     }
 
+    pub fn old_names(&self) -> Vec<String> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect()
+    }
+
     pub fn is_linked(&self, owner: &str) -> bool {
         self.0.read().unwrap_or_else(PoisonError::into_inner).contains_key(owner)
     }

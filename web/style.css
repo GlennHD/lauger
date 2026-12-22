@@ -108,8 +108,8 @@ th button.icon-only, .pill button.icon-only { width: auto; height: auto; padding
 .past strong { font-size: inherit; white-space: normal; }
 .ioc-name { font-family: var(--mono); font-size: 21px; }
 .data { min-width: 24ch; }
-.limits { min-width: 28ch; }
-.limits span { display: block; font-size: 13.5px; }
+.past-limits { min-width: 28ch; }
+.past-limits span { display: block; font-size: 13.5px; }
 .tools { white-space: nowrap; }
 td a.icon-only { width: 28px; height: 28px; }
 .sheet .bad td { background: color-mix(in srgb, var(--bad) 9%, transparent); }

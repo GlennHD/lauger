@@ -11,58 +11,27 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 5 | [Searched before](#5-searched-before) | L | | now |
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
 | 7 | [Investigations](#7-investigations) | L | | now |
-| 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
+| 8 | [Search only new data](#8-search-only-new-data) | M | | now |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
+**Building at the same time.** 7, 8 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
 ## Known limits
 
-With 10,000 small saved searches the server started in 1.8 seconds and used 590 MB of
-memory. The list was one 2.5 MB reply without pages. It works, but memory grows with
-every search ever made.
+With 30,000 made-up saved searches (964 MB) the server starts in 0.1 seconds and uses 60 MB
+of memory. The first start after an upgrade reads every file, which took a minute. The
+metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
-
-### 5. Searched before
-
-**Problem.** Forty analysts get the same report and search for the same IOCs, over the
-same frozen data. This is the most expensive waste left, and nobody can answer
-"have we looked for this?"
-
-**What the analyst sees.** While filling in the table: "Searched by bob on 3 May,
-1 Jan to 1 May, 12 of 40 data streams, complete". A page for each IOC lists every
-search of it. The list of searches comes in pages.
-
-**Design.** Index the results files in the database. It must be possible to delete the
-index and build it again from the files. It has each IOC with its search, target, range, fields, filters and coverage.
-TheHive shows where else an [observable was seen](https://docs.strangebee.com/thehive/user-guides/analyst-corner/cases/observables/about-observables/)
-in a similar way, but does not track coverage, which matters most here.
-
-- Never call an IOC clean. Say what was searched, and what was not.
-- A search with filters, other fields or partial coverage is shown as such, and never
-  counts as covering the data.
-- Everyone sees that a search was made. Matches need `Server::check_access`, and
-  someone without access is told that they are hidden, not that there are none.
-- It only informs. Skipping data because a colleague searched it is not
-  safe: they may have had less access, and events may have arrived since.
-- Keep reports on disk instead of in memory, now that the index has the summary.
-
-**Files.** New `src/history.rs` and `web/history.js`. `src/api.rs` (list),
-`web/app.js` (list, and one line for each IOC).
-
-**Test.** Compare with a simple scan of all results files, for random searches. Two
-users with different access. 50,000 searches in under a second.
 
 ### 6. Admins and fair limits
 

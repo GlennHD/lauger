@@ -50,21 +50,28 @@ pub fn note(server: &Server, id: &str, running: Option<&Option<Choices>>) {
     }
 }
 
-/// The caller's searches that a restart cut off
-fn interrupted(server: &Server, caller: &Caller) -> Reply<Unfinished> {
-    let searches = server.searches();
+/// The caller's searches that a restart cut off. This also reads them from their
+/// files, so that they are in memory afterwards.
+async fn interrupted(server: &Server, caller: &Caller) -> Reply<Unfinished> {
     let mut list: Unfinished = server.store.setting(UNFINISHED).map_err(broken)?;
+    for id in list.keys() {
+        // One whose file is gone is left out below
+        let _ = server.open_search(id).await;
+    }
+    let searches = server.searches();
     list.retain(|id, _| {
         searches.get(id).is_some_and(|entry| {
-            entry.scope.owner == caller.who.owner && matches!(entry.state, State::Stopped | State::Ready)
+            caller.trusts(&entry.scope.owner) && matches!(entry.state, State::Stopped | State::Ready)
         })
     });
     Ok(list)
 }
 
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
-    let ids: Vec<String> = interrupted(&server, &caller)?.into_keys().collect();
-    Ok(Json(json!({ "ids": ids })))
+    let list = interrupted(&server, &caller).await?;
+    let searches = server.searches();
+    let shown = list.keys().filter_map(|id| Some(json!({ "id": id, "target": searches.get(id)?.scope.target })));
+    Ok(Json(json!({ "searches": shown.collect::<Vec<_>>() })))
 }
 
 #[derive(Deserialize)]
@@ -88,7 +95,7 @@ async fn change(
     body: Result<Json<Change>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let action = body?.0.action;
-    let list = interrupted(&server, &caller)?;
+    let list = interrupted(&server, &caller).await?;
     if action == What::Resume {
         server.check_new_work()?;
     }

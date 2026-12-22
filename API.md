@@ -141,8 +141,9 @@ holds names only: searches still run with the analyst's own access.
 
 ## GET /api/metrics
 
-Totals for the whole team, for searches made in the last `days` (optional). They
-come from saved searches, and Elasticsearch is not asked anything.
+Totals for the whole team, for all saved searches made in the last `days` (optional).
+One that is running counts what it had searched before it was last started.
+Elasticsearch is only asked which data you can read.
 
 ```json
 {
@@ -165,8 +166,8 @@ come from saved searches, and Elasticsearch is not asked anything.
 - `searched`: only indices that were searched completely. Each counts once for
   each search, however often it was resumed. `bytes` is the share of an index that
   is in the time range, going by its events.
-- `found` leaves out searches whose data the analyst is not known to have access
-  to, and `hidden_searches` counts those. `GET /api/searches` checks their access.
+- `found` leaves out searches with data that Elasticsearch doesn't confirm the analyst
+  can read, and `hidden_searches` counts those.
 - `saved.queries` is the fewest extra queries it would take to cover the same time
   by hand, without repeating one that was too large for lauger. Slices of many
   indices that overlap in time count once. `minutes` is `queries` ×
@@ -363,13 +364,24 @@ rejected line is refused with 400, and `rejected` is added to the error.
 
 ## GET /api/searches
 
-All searches, newest first: `{"searches": [...]}`. Each is like the one below, without
+The searches of everyone, newest first, in pages: `{"searches": [...], "next":
+"1766373300123.42", "yours": {"active": 3, "waiting": 1}}`. Each is like the one below, without
 `iocs`, `plan` and `report`, and with `matches`, the number of IOCs that match so
 far. `matches` is null if nothing was searched yet, and then `coverage` is null too.
 With `coverage` `partial`, `matches` is a minimum. `created` is when the search was
 made, or null if its results file has another name.
 
-`?ioc=bad.example` lists only searches with that text in one of their IOCs or comments.
+Query, all optional:
+
+- `limit` (1 to 200, default 50) and `before` (the `next` of the page before). `next`
+  is null on the last page.
+- `find`: only searches with this text in an IOC, a comment, `target`, the name of the
+  owner, the state, or the field or values of a filter.
+- `ioc`: the same, but only in IOCs and comments.
+- `mine`: `true` for only your own.
+
+`yours` counts all your searches that are running or waiting for a turn, whatever the page
+shows.
 
 ## GET /api/searches/{id}
 

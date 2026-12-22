@@ -157,7 +157,7 @@ function historyRow(look, shared, noted) {
     el("td", { className: "time" }, `${day(look.from)} to ${day(look.to)}`),
     el("td", { className }, result[0]?.toUpperCase() + result.slice(1), why && el("span", { className: "why" }, why[0].toUpperCase() + why.slice(1))),
     num(!look.searched && !indices ? "" : indices ? `${count(indices.searched)} of ${count(indices.total)}` : "not known"),
-    el("td", { className: "limits" }, pastLimits(look).map((limit) => el("span", {}, limit))),
+    el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit))),
     ...(noted ? [el("td", { className: "comment" }, look.comment)] : []),
     el("td", { className: STATES[look.state] ?? "" }, look.state),
   ];
