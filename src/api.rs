@@ -7,17 +7,19 @@
 //! Everyone sees every search, but its results only if Elasticsearch lets them
 //! read the data (`Server::check_access`).
 
-use crate::auth::{self, Access, Credentials, Analyst, Web};
+use crate::audit::{Action, Audit, Outcome};
+use crate::auth::{self, Access, Analyst, Caller, Credentials, Web};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
-use crate::metrics::{self, Past, Setting, SettingFile, Totals};
+use crate::metrics::{self, Past, Setting, Totals};
 use crate::page;
 use crate::sso::Realm;
 use crate::plan::{self, Limits};
-use crate::templates::{Refusal, Template, Templates};
+use crate::store::Store;
+use crate::templates::{self, Refusal, Template};
 use crate::{Elastic, parse_days, parse_target};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
@@ -47,6 +49,8 @@ use tokio::sync::{mpsc, oneshot};
 const PLAN_LIFETIME: Duration = Duration::from_secs(600);
 /// Where to look for the report at the end of a results file
 const MAX_REPORT: u64 = 16 * 1024 * 1024;
+/// Room for a table of every IOC in an imported file, with comments
+const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
 
@@ -93,9 +97,9 @@ struct Server {
     confirm: Vec<String>,
     dir: PathBuf,
     searches: Mutex<BTreeMap<String, Entry>>,
-    templates: Templates,
-    /// How the metrics estimate time saved
-    setting: SettingFile,
+    /// Templates and settings
+    store: Store,
+    audit: Arc<Audit>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
 }
@@ -129,6 +133,11 @@ fn bad(error: impl std::fmt::Display) -> Failure {
     failure(StatusCode::BAD_REQUEST, error)
 }
 
+/// Something is wrong on the server, such as a full disk
+fn broken(error: impl Into<anyhow::Error>) -> Failure {
+    failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", error.into()))
+}
+
 type Reply<T> = Result<T, Failure>;
 
 /// Owners are "<realm>/<user name>".
@@ -153,7 +162,6 @@ pub async fn serve(
         }
         None => None,
     };
-    // Taking the port first keeps two servers from sharing a folder by accident
     let listener = tokio::net::TcpListener::bind(web.listen)
         .await
         .with_context(|| format!("could not listen on {}", web.listen))?;
@@ -176,6 +184,7 @@ pub async fn serve(
 
 fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
     let ready = get(ready).with_state(server.clone());
+    let audit = server.audit.clone();
     let sign_in = Router::new()
         .route("/api/session", get(auth::session))
         .route("/api/sign-in", post(auth::sign_in).layer(DefaultBodyLimit::max(16 * 1024)))
@@ -186,13 +195,13 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
-        .route("/api/templates", get(templates).post(add_template))
+        .route("/api/templates", get(list_templates).post(add_template))
         .route("/api/templates/{id}", post(change_template))
         .route("/api/templates/{id}/delete", post(delete_template))
         .route("/api/fields", post(fields))
         .route("/api/metrics", get(show_metrics).post(change_metrics))
-        .route("/api/iocs", post(check_iocs))
-        .route("/api/searches", get(list).post(create))
+        .route("/api/iocs", post(check_iocs).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
+        .route("/api/searches", get(list).post(create).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
         .route("/api/searches/{id}", get(show))
         .route("/api/searches/{id}/start", post(start))
         .route("/api/searches/{id}/stop", post(stop))
@@ -202,10 +211,12 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}/events.csv", get(events_csv))
         .route("/api/searches/{id}/file", get(results_file))
         .with_state(server)
+        .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
         .merge(sign_in)
         .merge(page::router())
+        .layer(Extension(audit))
         .layer(middleware::from_fn_with_state(access, auth::guard))
         // For load balancers, which ask without the right host name
         .route("/health", get(|| async { "ok" }))
@@ -229,7 +240,8 @@ async fn ready(Shared(server): Shared<Arc<Server>>) -> (StatusCode, &'static str
 
 impl Server {
     fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
-        std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        // This also makes sure that no other server uses the folder
+        let store = Store::open(&dir)?;
         let mut searches = BTreeMap::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
@@ -247,9 +259,8 @@ impl Server {
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
-        let templates = Templates::open(dir.join("templates.json"))?;
-        let setting = SettingFile::open(dir.join("metrics.json"))?;
-        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), templates, setting, checking: Default::default() })
+        let audit = Arc::new(Audit::open(dir.join("audit"))?);
+        Ok(Self { audit, limits, confirm, dir, searches: Mutex::new(searches), store, checking: Default::default() })
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -262,22 +273,44 @@ impl Server {
 
     /// Find a search to change it, which only its owner may do. It runs with their
     /// access, so someone else's could add results they aren't allowed to see.
-    fn find_own<'a>(&self, searches: &'a mut BTreeMap<String, Entry>, id: &str, analyst: &Analyst) -> Reply<&'a mut Entry> {
+    fn find_own<'a>(
+        &self,
+        searches: &'a mut BTreeMap<String, Entry>,
+        id: &str,
+        caller: &Caller,
+        action: Action,
+    ) -> Reply<&'a mut Entry> {
         let entry = self.find(searches, id)?;
-        if entry.scope.owner != analyst.owner {
+        if entry.scope.owner != caller.owner {
+            self.audit.try_write(&caller.who, action, Outcome::Failure, entry.audit_details(id));
             let owner = entry.owner_name().unwrap_or("someone without sign-in".into());
             return Err(failure(StatusCode::FORBIDDEN, format!("this search belongs to {owner}: make your own copy to run it yourself")));
         }
         Ok(entry)
     }
 
-    /// Everything that returns matches or events must call this first.
-    async fn check_access(&self, id: &str, analyst: &Analyst) -> Reply<()> {
-        self.learn(Some(id), analyst).await;
-        if self.find(&mut self.searches(), id)?.can_read(analyst) {
-            return Ok(());
+    /// Everything that returns matches or events must call this first. It also
+    /// writes the audit log.
+    async fn check_access(&self, id: &str, caller: &Caller, action: Action) -> Reply<()> {
+        self.learn(Some(id), caller).await;
+        let (can_read, details) = {
+            let mut searches = self.searches();
+            let entry = self.find(&mut searches, id)?;
+            (entry.can_read(caller), entry.audit_details(id))
+        };
+        if can_read {
+            return self.record(caller, action, details);
         }
+        self.audit.try_write(&caller.who, action, Outcome::Failure, details);
         Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this search covers"))
+    }
+
+    /// Write a line to the audit log. If that fails, whatever it is about must not happen.
+    fn record(&self, caller: &Caller, action: Action, details: Value) -> Reply<()> {
+        self.audit.write(&caller.who, action, Outcome::Success, details).map_err(|error| {
+            eprintln!("Could not write to the audit log: {error}");
+            failure(StatusCode::INTERNAL_SERVER_ERROR, "the server can't write its audit log, so this is not allowed. Its disk may be full")
+        })
     }
 
     /// Find out what the analyst can read, for one search or for all of them.
@@ -468,6 +501,11 @@ impl Entry {
         self.scope.owner == analyst.owner || analyst.can_read(&self.sources())
     }
 
+    /// Which search it is, for the audit log
+    fn audit_details(&self, id: &str) -> Value {
+        json!({ "search": { "id": id, "owner": self.scope.owner } })
+    }
+
     fn owner_name(&self) -> Option<String> {
         owner_name(self.scope.owner.as_deref()?)
     }
@@ -561,6 +599,28 @@ impl From<Refusal> for Failure {
     }
 }
 
+impl Server {
+    /// Write the audit log about a change to a template, if it was made or refused.
+    fn record_template(
+        &self,
+        caller: &Caller,
+        action: Action,
+        id: Option<i64>,
+        done: Result<Template, Refusal>,
+    ) -> Reply<Template> {
+        match &done {
+            Ok(Template { id, name, target, .. }) => {
+                self.record(caller, action, json!({ "template": { "id": id, "name": name, "target": target } }))?;
+            }
+            Err(Refusal::NotYours) => {
+                self.audit.try_write(&caller.who, action, Outcome::Failure, json!({ "template": { "id": id } }));
+            }
+            Err(_) => {}
+        }
+        Ok(done?)
+    }
+}
+
 fn template_record(template: &Template, analyst: &Analyst) -> Value {
     json!({
         "id": template.id, "name": template.name, "target": template.target, "fields": template.fields,
@@ -568,44 +628,50 @@ fn template_record(template: &Template, analyst: &Analyst) -> Value {
     })
 }
 
-async fn templates(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension<Arc<Analyst>>) -> Json<Value> {
-    let mut all = server.templates.all();
+async fn list_templates(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+) -> Reply<Json<Value>> {
+    let mut all = templates::all(&server.store).map_err(broken)?;
     all.sort_by_key(|template| template.name.to_lowercase());
     let all: Vec<Value> = all.iter().map(|template| template_record(template, &analyst)).collect();
-    Json(json!({ "templates": all }))
+    Ok(Json(json!({ "templates": all })))
 }
 
 async fn add_template(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     body: Result<Json<NewTemplate>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let template = server.templates.save(None, &new.name, target, new.fields, &analyst.owner)?;
-    Ok((StatusCode::CREATED, Json(template_record(&template, &analyst))))
+    let saved = templates::save(&server.store, None, &new.name, target, new.fields, &caller.owner);
+    let template = server.record_template(&caller, Action::CreateTemplate, None, saved)?;
+    Ok((StatusCode::CREATED, Json(template_record(&template, &caller))))
 }
 
 async fn change_template(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
-    UrlPath(id): UrlPath<u64>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(id): UrlPath<i64>,
     body: Result<Json<NewTemplate>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let template = server.templates.save(Some(id), &new.name, target, new.fields, &analyst.owner)?;
-    Ok(Json(template_record(&template, &analyst)))
+    let saved = templates::save(&server.store, Some(id), &new.name, target, new.fields, &caller.owner);
+    let template = server.record_template(&caller, Action::ChangeTemplate, Some(id), saved)?;
+    Ok(Json(template_record(&template, &caller)))
 }
 
 async fn delete_template(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
-    UrlPath(id): UrlPath<u64>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(id): UrlPath<i64>,
 ) -> Reply<Json<Value>> {
-    server.templates.delete(id, &analyst.owner)?;
+    let deleted = templates::delete(&server.store, id, &caller.owner);
+    server.record_template(&caller, Action::DeleteTemplate, Some(id), deleted)?;
     Ok(Json(json!({})))
 }
 
@@ -627,6 +693,7 @@ async fn show_metrics(
     if days.is_some_and(|days| !(1..=36_500).contains(&days)) {
         return Err(bad("days must be from 1 to 36500"));
     }
+    let setting: Setting = server.store.setting(metrics::SETTING).map_err(broken)?;
     let searches = server.searches();
     let mut totals = Totals::new(Utc::now().date_naive(), days);
     for (id, entry) in searches.iter() {
@@ -641,7 +708,7 @@ async fn show_metrics(
             can_read,
         });
     }
-    Ok(Json(totals.record(&server.setting.get())))
+    Ok(Json(totals.record(&setting)))
 }
 
 #[derive(Deserialize)]
@@ -652,18 +719,20 @@ struct NewSetting {
 
 async fn change_metrics(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     body: Result<Json<NewSetting>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(NewSetting { minutes_per_query }) = body?;
     if !(1..=60).contains(&minutes_per_query) {
         return Err(bad("minutes per query must be from 1 to 60"));
     }
-    let setting = Setting { minutes_per_query, set_by: analyst.name.clone() };
+    let setting = Setting { minutes_per_query, set_by: caller.name.clone() };
     server
-        .setting
-        .set(setting.clone())
-        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save it: {error:#}")))?;
+        .store
+        .change_setting(metrics::SETTING, &setting)
+        .map_err(|error| broken(error.context("could not save it")))?;
+    let details = json!({ "setting": { "minutes_per_query": minutes_per_query } });
+    server.record(&caller, Action::ChangeSetting, details)?;
     Ok(Json(json!(setting)))
 }
 
@@ -818,7 +887,7 @@ impl NewSearch {
 
 async fn create(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     body: Result<Json<NewSearch>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
@@ -847,7 +916,7 @@ async fn create(
         rules: new.fields,
         filters: new.filters,
         search_message: new.search_message,
-        owner: analyst.owner.clone(),
+        owner: caller.owner.clone(),
     };
 
     let mut searches = server.searches();
@@ -864,11 +933,26 @@ async fn create(
         time += TimeDelta::milliseconds(1);
     };
     // From here on, a restart can't make it disappear
-    search::create_results(&server.path(&id), &scope)
+    let path = server.path(&id);
+    search::create_results(&path, &scope)
         .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}")))?;
-    let entry = searches.entry(id.clone()).or_insert(Entry::new(scope));
-    server.run(&analyst, &id, entry, None);
-    Ok((StatusCode::CREATED, Json(entry.record(&id, &analyst))))
+    let entry = Entry::new(scope);
+    let mut details = entry.audit_details(&id);
+    let Scope { target, start, end, iocs, filters, search_message, .. } = &entry.scope;
+    // The results file has the IOCs and filters
+    details["search"]["target"] = json!(target);
+    details["search"]["from"] = json!(iso(start.timestamp_millis()));
+    details["search"]["to"] = json!(iso(end.timestamp_millis()));
+    details["search"]["iocs"] = json!(iocs.len());
+    details["search"]["filters"] = json!(filters.len());
+    details["search"]["search_message"] = json!(search_message);
+    if let Err(refused) = server.record(&caller, Action::CreateSearch, details) {
+        let _ = std::fs::remove_file(&path);
+        return Err(refused);
+    }
+    let entry = searches.entry(id.clone()).or_insert(entry);
+    server.run(&caller, &id, entry, None);
+    Ok((StatusCode::CREATED, Json(entry.record(&id, &caller))))
 }
 
 #[derive(Deserialize)]
@@ -895,11 +979,17 @@ async fn list(
 
 async fn show(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
-    server.learn(Some(&id), &analyst).await;
-    Ok(Json(server.find(&mut server.searches(), &id)?.record(&id, &analyst)))
+    server.learn(Some(&id), &caller).await;
+    let mut searches = server.searches();
+    let entry = server.find(&mut searches, &id)?;
+    let record = entry.record(&id, &caller);
+    if !record["report"]["results"].is_null() {
+        server.record(&caller, Action::OpenResults, entry.audit_details(&id))?;
+    }
+    Ok(Json(record))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -921,7 +1011,7 @@ struct Start {
 
 async fn start(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Start>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
@@ -930,7 +1020,7 @@ async fn start(
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
     let mut searches = server.searches();
-    let entry = server.find_own(&mut searches, &id, &analyst)?;
+    let entry = server.find_own(&mut searches, &id, &caller, Action::StartSearch)?;
     if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
         return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
     }
@@ -938,24 +1028,30 @@ async fn start(
     if let Some(tier) = needed.iter().filter_map(Value::as_str).find(|tier| !choices.contains_key(*tier)) {
         return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
     }
-    server.run(&analyst, &id, entry, Some(choices));
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &analyst))))
+    let mut details = entry.audit_details(&id);
+    let excluded = choices.iter().filter(|(_, choice)| **choice == Choice::Exclude);
+    details["search"]["excluded_tiers"] = json!(excluded.map(|(tier, _)| tier).collect::<Vec<_>>());
+    server.record(&caller, Action::StartSearch, details)?;
+    server.run(&caller, &id, entry, Some(choices));
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &caller))))
 }
 
 async fn stop(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let mut searches = server.searches();
-    let entry = server.find_own(&mut searches, &id, &analyst)?;
+    let entry = server.find_own(&mut searches, &id, &caller, Action::StopSearch)?;
     if !matches!(entry.state, State::Planning | State::Searching) {
         return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
     }
+    // Never keep a heavy search running just because the disk is full
+    server.audit.try_write(&caller.who, Action::StopSearch, Outcome::Success, entry.audit_details(&id));
     if let Some(stop) = entry.stop.take() {
         let _ = stop.send(()); // an error means it has just finished
     }
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &analyst))))
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &caller))))
 }
 
 // Saved events
@@ -994,15 +1090,15 @@ impl Wanted {
 }
 
 /// The results file, or None if the search has not searched anything yet
-async fn find_file(server: &Server, id: &str, analyst: &Analyst) -> Reply<Option<PathBuf>> {
-    server.check_access(id, analyst).await?;
+async fn find_file(server: &Server, id: &str, caller: &Caller, action: Action) -> Reply<Option<PathBuf>> {
+    server.check_access(id, caller, action).await?;
     let path = server.path(id);
     Ok(path.exists().then_some(path))
 }
 
 async fn events(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     page: Result<Query<Page>, QueryRejection>,
 ) -> Reply<Json<Value>> {
@@ -1011,10 +1107,10 @@ async fn events(
     if !(1..=1000).contains(&limit) {
         return Err(bad("\"limit\" must be between 1 and 1000"));
     }
-    let Some(path) = find_file(&server, &id, &analyst).await? else {
+    let wanted = Wanted::new(page.ioc, page.filters)?;
+    let Some(path) = find_file(&server, &id, &caller, Action::OpenEvents).await? else {
         return Ok(Json(json!({ "events": [], "next": null })));
     };
-    let wanted = Wanted::new(page.ioc, page.filters)?;
     let read = move || {
         let mut events = Vec::new();
         let next = read_events(&path, page.after, &wanted, |mut record| {
@@ -1074,13 +1170,13 @@ const STEPS: i64 = 60;
 
 async fn timeline(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     only: Result<Query<Only>, QueryRejection>,
 ) -> Reply<Json<Value>> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &analyst).await?;
+    let path = find_file(&server, &id, &caller, Action::OpenEvents).await?;
     let (from, to) = {
         let mut searches = server.searches();
         let scope = &server.find(&mut searches, &id)?.scope;
@@ -1144,13 +1240,13 @@ async fn whole_query(
 
 async fn events_csv(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     only: Result<Query<Only>, QueryRejection>,
 ) -> Reply<Response> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &analyst).await?;
+    let path = find_file(&server, &id, &caller, Action::ExportEvents).await?;
     let comments: HashMap<String, String> = {
         let mut searches = server.searches();
         let iocs = &server.find(&mut searches, &id)?.scope.iocs;
@@ -1201,10 +1297,10 @@ fn csv_line(record: &Value) -> String {
 
 async fn results_file(
     Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
+    Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Response> {
-    let path = find_file(&server, &id, &analyst).await?
+    let path = find_file(&server, &id, &caller, Action::ExportFile).await?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "the search has not searched anything yet"))?;
     Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;
@@ -1321,7 +1417,10 @@ mod tests {
 
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
-        let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
+        serve(Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap(), access).await
+    }
+
+    async fn serve(server: Server, access: Access) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
         let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
@@ -1333,6 +1432,23 @@ mod tests {
         async fn new(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             Self { url: listen(elastic, &dir).await, dir, client: reqwest::Client::new() }
+        }
+
+        /// Another server that carries on from the same files, as after a crash. It
+        /// gets a copy, because only one server can use a folder.
+        async fn restarted(&self, access: Access) -> Self {
+            static COPIES: AtomicUsize = AtomicUsize::new(0);
+            let name = format!("{}-{}", self.dir.display(), COPIES.fetch_add(1, Ordering::Relaxed));
+            let dir = PathBuf::from(name);
+            std::fs::create_dir(&dir).unwrap();
+            for file in std::fs::read_dir(&self.dir).unwrap() {
+                let file = file.unwrap();
+                if file.path().is_dir() {
+                    continue; // the audit log, which starts again
+                }
+                std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+            }
+            Self { url: listen_with(access, &dir).await, dir, client: self.client.clone() }
         }
 
         async fn get(&self, path: &str) -> Value {
@@ -1401,9 +1517,7 @@ mod tests {
         assert_eq!(test.post(&format!("{search}/start"), json!({})).await.0, 409);
 
         // Another server reads the same report back from the folder
-        let url = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
-        let again: Value =
-            test.client.get(format!("{url}/{search}")).send().await.unwrap().json().await.unwrap();
+        let again = test.restarted(Access::local(fake(|_, _| (500, Value::Null)).await)).await.get(&search).await;
         assert_eq!((&again["state"], &again["report"]), (&done["state"], &done["report"]));
     }
 
@@ -1474,7 +1588,7 @@ mod tests {
             (200, answer(path, body))
         })
         .await;
-        let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
+        let again = test.restarted(Access::local(elastic)).await;
         let stopped = again.get(&search).await;
         assert_eq!((&stopped["state"], &stopped["matches"]), (&json!("stopped"), &json!(1)));
         assert_eq!(stopped["report"]["progress"], json!({ "done": 1, "total": 2 }));
@@ -1504,7 +1618,7 @@ mod tests {
         test.wait(&planned, "ready").await;
 
         // After a restart they are still there
-        let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
+        let again = test.restarted(Access::local(elastic)).await;
         for server in [&test, &again] {
             let list = server.get("searches").await;
             assert_eq!(list["searches"].as_array().unwrap().len(), 2);
@@ -1529,11 +1643,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_folder_that_cannot_be_written_is_not_ready() {
-        let test = Test::new("ready", fake(|_, _| (500, Value::Null)).await).await;
+        let dir = std::env::temp_dir().join(format!("lauger-test-{}-ready", std::process::id()));
+        let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
+        let mut server = Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap();
+        // Windows can't remove a folder with open files, such as the lock. So the
+        // results go in one below it.
+        let results = dir.join("results");
+        std::fs::create_dir(&results).unwrap();
+        server.dir = results.clone();
+        let access = Access::local(fake(|_, _| (500, Value::Null)).await);
+        let test = Test { url: serve(server, access).await, dir, client: reqwest::Client::new() };
         let url = test.url.replace("/api", "/ready");
         let status = async || test.client.get(&url).send().await.unwrap().status().as_u16();
         assert_eq!(status().await, 200);
-        std::fs::remove_dir_all(&test.dir).unwrap();
+        std::fs::remove_dir(&results).unwrap();
         assert_eq!(status().await, 503);
         let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
         assert_eq!(test.post("searches", body).await.0, 500);
@@ -1621,32 +1744,33 @@ mod tests {
     /// A server with sign-in, where Elasticsearch knows ann, bob and eve. `locked`
     /// turns bob away.
     async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
-        fake_with_auth(move |auth, path, body| {
-            let user = match auth {
-                "Basic Ym9iOnB3" if !locked.load(Ordering::Relaxed) => "bob", // password "pw"
-                "Basic ZXZlOnB3" => "eve",
-                "Basic YW5uOnB3" => "ann",
-                _ => return (401, Value::Null),
-            };
-            if path == "/_security/_authenticate" {
-                let realm = json!({ "name": "native1" });
-                return (200, json!({
-                    "username": user, "authentication_type": "realm", "authentication_realm": realm
-                }));
-            }
-            // ann can read all the data, bob and eve only one index
-            if path == "/_security/user/_has_privileges" {
-                let names = body["index"][0]["names"].as_array().unwrap();
-                let can = |name: &str| json!({ "read": user == "ann" || name == "day" });
-                let index: Value = names.iter().map(|name| (name.as_str().unwrap().to_string(), can(name.as_str().unwrap()))).collect();
-                return (200, json!({ "index": index }));
-            }
-            if path == "/_security/user/_privileges" {
-                return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
-            }
-            (200, answer(path, body))
-        })
-        .await
+        fake_with_auth(move |auth, path, body| user_answer(auth, path, body, locked.load(Ordering::Relaxed))).await
+    }
+
+    fn user_answer(auth: &str, path: &str, body: &Value, locked: bool) -> (u16, Value) {
+        let user = match auth {
+            "Basic Ym9iOnB3" if !locked => "bob", // password "pw"
+            "Basic ZXZlOnB3" => "eve",
+            "Basic YW5uOnB3" => "ann",
+            _ => return (401, Value::Null),
+        };
+        if path == "/_security/_authenticate" {
+            let realm = json!({ "name": "native1" });
+            return (200, json!({
+                "username": user, "authentication_type": "realm", "authentication_realm": realm
+            }));
+        }
+        // ann can read all the data, bob and eve only one index
+        if path == "/_security/user/_has_privileges" {
+            let names = body["index"][0]["names"].as_array().unwrap();
+            let can = |name: &str| json!({ "read": user == "ann" || name == "day" });
+            let index: Value = names.iter().map(|name| (name.as_str().unwrap().to_string(), can(name.as_str().unwrap()))).collect();
+            return (200, json!({ "index": index }));
+        }
+        if path == "/_security/user/_privileges" {
+            return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
+        }
+        (200, answer(path, body))
     }
 
     impl Test {
@@ -1701,12 +1825,13 @@ mod tests {
         assert_eq!(bob.post("templates/1", new("web", "logs-*")).await.1["target"], "logs-*");
 
         // They are still there after a restart
-        let path = test.dir.join("templates.json");
-        assert_eq!(Templates::open(path.clone()).unwrap().all()[0].target, "logs-*");
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await.browser("eve").await;
+        assert_eq!(again.get("templates").await["templates"][0]["target"], "logs-*");
         assert_eq!(bob.post("templates/1/delete", json!({})).await.0, 200);
         assert_eq!(eve.get("templates").await, json!({ "templates": [] }));
-        std::fs::write(&path, "[{").unwrap();
-        assert!(Templates::open(path).is_err());
+        // Its number is not used again
+        assert_eq!(bob.post("templates", new("New", "logs")).await.1["id"], 2);
     }
 
     #[tokio::test]
@@ -1749,16 +1874,15 @@ mod tests {
         // Nothing secret reaches the disk, and a new server knows the owner
         let file = bob.text(&format!("{search}/file")).await;
         assert!(file.contains("native1/bob") && !file.contains("Basic") && !file.contains("Ym9iOnB3"));
-        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
-        let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await;
         let old_session = Test { url: again.url.clone(), dir: PathBuf::new(), client: bob.client.clone() };
         assert_eq!(old_session.status(&search).await, 401);
         assert_eq!(again.browser("bob").await.status(&search).await, 200);
         assert_eq!(again.browser("ann").await.get(&search).await["report"], seen["report"]);
         assert_eq!(again.browser("eve").await.get(&search).await["can_read"], false);
         // Without sign-in, the key in .env must not add to someone's search
-        let local = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
-        let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
+        let local = test.restarted(Access::local(fake(|_, _| (500, Value::Null)).await)).await;
         assert_eq!(local.post(&format!("{search}/start"), json!({})).await.0, 403);
         assert_eq!(local.status(&format!("{search}/file")).await, 403);
     }
@@ -1797,10 +1921,265 @@ mod tests {
         assert_eq!(bob.status("metrics?days=0").await, 400);
 
         // Another server reads the same back from the folder
-        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
-        let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await;
         let read = again.browser("bob").await.get("metrics?days=30").await;
         assert_eq!((&read["searched"], &read["saved"]["setting"]["minutes_per_query"]), (&searched, &json!(7)));
+    }
+
+    /// Every request the server answers, and what it writes in the audit log
+    const AUDITED: [(&str, &str); 26] = [
+        ("GET /api/session", ""),
+        ("POST /api/sign-in", "sign-in"),
+        ("POST /api/sign-out", "sign-out"),
+        // Coming back from the identity provider is the sign-in
+        ("POST /api/sso", ""),
+        ("GET /sso/oidc", "sign-in"),
+        ("POST /sso/saml", "sign-in"),
+        // Names of data that the analyst can see in Elasticsearch
+        ("GET /api/targets", ""),
+        ("POST /api/fields", ""),
+        // Only reads what the analyst sent
+        ("POST /api/iocs", ""),
+        ("POST /api/import", ""),
+        ("GET /api/templates", ""),
+        ("POST /api/templates", "create-template"),
+        ("POST /api/templates/{id}", "change-template"),
+        ("POST /api/templates/{id}/delete", "delete-template"),
+        // Only totals
+        ("GET /api/metrics", ""),
+        ("POST /api/metrics", "change-setting"),
+        // Only how many IOCs matched
+        ("GET /api/searches", ""),
+        ("POST /api/searches", "create-search"),
+        ("POST /api/searches/{id}/start", "start-search"),
+        ("POST /api/searches/{id}/stop", "stop-search"),
+        // Only once there are results
+        ("GET /api/searches/{id}", "open-results"),
+        ("GET /api/searches/{id}/events", "open-events"),
+        ("GET /api/searches/{id}/timeline", "open-events"),
+        // What was asked for, which everyone sees anyway
+        ("GET /api/searches/{id}/query", ""),
+        ("GET /api/searches/{id}/events.csv", "export-events"),
+        ("GET /api/searches/{id}/file", "export-file"),
+    ];
+
+    /// The requests in the program's source, except for the page's own files
+    fn requests() -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mark = [".route", "("].concat();
+        for file in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for route in text.split(&mark).skip(1) {
+                let route = route.trim_start();
+                let Some((path, rest)) = route.strip_prefix('"').and_then(|route| route.split_once('"')) else { continue };
+                if !["/api", "/sso"].iter().any(|start| path.starts_with(start)) {
+                    continue;
+                }
+                let handlers = rest.split([';', '\n']).next().unwrap();
+                for method in ["get", "post", "put", "patch", "delete"] {
+                    if [" ", "."].iter().any(|before| handlers.contains(&format!("{before}{method}("))) {
+                        found.insert(format!("{} {path}", method.to_uppercase()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    impl Test {
+        /// The audit log without the lines that say the server started
+        fn audited(&self) -> Vec<Value> {
+            let mut files: Vec<PathBuf> =
+                std::fs::read_dir(self.dir.join("audit")).unwrap().map(|file| file.unwrap().path()).collect();
+            files.sort();
+            let text: String = files.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
+            let lines = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            lines.filter(|line| line["event"]["action"] != "start-server").collect()
+        }
+
+        /// Wait without opening the results, which would be written down
+        async fn wait_quietly(&self, state: &str) {
+            for _ in 0..500 {
+                if self.get("searches").await["searches"][0]["state"] == state {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never {state}");
+        }
+
+        /// The actions written since the last call, with who and the outcome
+        fn new_actions(&self, seen: &mut usize) -> Vec<String> {
+            let lines = self.audited();
+            let new = lines[*seen..].iter().map(|line| {
+                let text = |value: &Value| value.as_str().unwrap_or("?").to_string();
+                [&line["user"]["name"], &line["event"]["action"], &line["event"]["outcome"]].map(text).join(" ")
+            });
+            let new = new.collect();
+            *seen = lines.len();
+            new
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_that_matters_is_in_the_audit_log() {
+        let known: BTreeSet<String> = AUDITED.iter().map(|(request, _)| request.to_string()).collect();
+        let missing = "decide what each new request writes in the audit log, add it to AUDITED, and call it below";
+        assert_eq!(requests(), known, "{missing}");
+
+        let stuck = Arc::new(AtomicBool::new(true));
+        let flag = stuck.clone();
+        let elastic = crate::fake::fake_with_auth(move |auth, path, body| {
+            if path.ends_with("/_search") && flag.load(Ordering::Relaxed) {
+                return (429, Value::Null);
+            }
+            if path.starts_with("/_resolve") {
+                return (200, json!({}));
+            }
+            user_answer(auth, path, body, false)
+        })
+        .await;
+        let elastic = Elastic { first_wait: Duration::from_secs(60), ..elastic };
+        let test = Test::with_sign_in("audit", elastic).await;
+        let mut seen = 0;
+        let mut called: BTreeSet<&str> = BTreeSet::from(["POST /api/sso", "GET /sso/oidc", "POST /sso/saml"]); // in the test for single sign-on
+
+        let refused = json!({ "username": "Hunter2-typed-in-the-wrong-box", "password": "wrong-password" });
+        assert_eq!(test.post("sign-in", refused).await.0, 401);
+        assert_eq!(test.new_actions(&mut seen), ["? sign-in failure"]);
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        assert_eq!(test.new_actions(&mut seen), ["bob sign-in success", "eve sign-in success"]);
+        called.insert("POST /api/sign-in");
+
+        let search = bob.create().await;
+        bob.wait(&search, "ready").await;
+        called.insert("POST /api/searches");
+        assert_eq!(test.new_actions(&mut seen), ["bob create-search success"]);
+        let go = json!({ "tiers": { "frozen": "search" } });
+        let setup: [(&'static str, Value); 3] = [("start", go.clone()), ("stop", json!({})), ("start", go)];
+        for (what, body) in setup {
+            assert_eq!(bob.post(&format!("{search}/{what}"), body).await.0, 202);
+            assert_eq!(test.new_actions(&mut seen), [format!("bob {what}-search success")]);
+            if what == "stop" {
+                bob.wait_quietly("stopped").await;
+                stuck.store(false, Ordering::Relaxed);
+            }
+        }
+        called.extend(["POST /api/searches/{id}/start", "POST /api/searches/{id}/stop"]);
+        bob.wait_quietly("complete").await;
+        assert_eq!(test.new_actions(&mut seen), [""; 0]);
+
+        // The rest, in order. The template has id 1.
+        let template = json!({ "name": "Web", "target": "logs" });
+        let calls = [
+            ("GET /api/session", Value::Null),
+            ("GET /api/targets", Value::Null),
+            ("POST /api/fields", json!({ "target": "logs" })),
+            ("POST /api/iocs", json!({ "iocs": "198.51.100.1" })),
+            ("POST /api/import", json!({ "text": "ioc\n198.51.100.1\n" })),
+            ("GET /api/metrics", Value::Null),
+            ("POST /api/metrics", json!({ "minutes_per_query": 3 })),
+            ("POST /api/templates", template.clone()),
+            ("GET /api/templates", Value::Null),
+            ("POST /api/templates/{id}", template),
+            ("POST /api/templates/{id}/delete", json!({})),
+            ("GET /api/searches", Value::Null),
+            ("GET /api/searches/{id}/events", Value::Null),
+            ("GET /api/searches/{id}/query", Value::Null),
+            ("GET /api/searches/{id}/events.csv", Value::Null),
+            ("GET /api/searches/{id}/file", Value::Null),
+            ("GET /api/searches/{id}", Value::Null),
+        ];
+        let id = search.strip_prefix("searches/").unwrap();
+        // ann hasn't opened anything yet
+        let ann = test.browser("ann").await;
+        let own = ann.create().await;
+        ann.wait(&own, "ready").await;
+        test.new_actions(&mut seen);
+        for (request, body) in calls {
+            let (method, path) = request.split_once(" /api/").unwrap();
+            let path = path.replace("{id}", if path.starts_with("templates") { "1" } else { id });
+            if method == "GET" {
+                assert_eq!(ann.status(&path).await, 200, "{request}");
+            } else {
+                assert!(ann.post(&path, body).await.0 < 300, "{request}");
+            }
+            let action = AUDITED.iter().find(|(known, _)| *known == request).unwrap().1;
+            let expected: Vec<String> = (!action.is_empty()).then(|| format!("ann {action} success")).into_iter().collect();
+            assert_eq!(test.new_actions(&mut seen), expected, "{request}");
+            called.insert(request);
+        }
+
+        // Looking at events in another way counts once. bob is new to them.
+        for path in ["timeline", "events", "events?limit=1"] {
+            assert_eq!(bob.status(&format!("{search}/{path}")).await, 200);
+        }
+        assert_eq!(test.new_actions(&mut seen), ["bob open-events success"]);
+        called.insert("GET /api/searches/{id}/timeline");
+
+        // Refusals
+        for path in ["events", "timeline", "events.csv", "file"] {
+            assert_eq!(eve.status(&format!("{search}/{path}")).await, 403);
+        }
+        for path in ["start", "stop"] {
+            assert_eq!(eve.post(&format!("{search}/{path}"), json!({})).await.0, 403);
+        }
+        let refused = ["open-events", "export-events", "export-file", "start-search", "stop-search"];
+        assert_eq!(test.new_actions(&mut seen), refused.map(|action| format!("eve {action} failure")));
+        // She sees that there is a search, but no results
+        eve.get(&search).await;
+        assert_eq!(test.new_actions(&mut seen), [""; 0]);
+
+        assert_eq!(bob.post("sign-out", json!({})).await.0, 200);
+        assert_eq!(test.new_actions(&mut seen), ["bob sign-out success"]);
+        called.insert("POST /api/sign-out");
+        assert_eq!(called, AUDITED.iter().map(|(request, _)| *request).collect(), "{missing}");
+
+        // Everything has an address, and nothing secret or from an event is there
+        let lines = test.audited();
+        assert!(lines.iter().all(|line| line["source"]["ip"] == "127.0.0.1"));
+        let text = json!(lines).to_string();
+        for secret in ["Hunter2", "wrong-password", "Basic", "Ym9iOnB3", "say ", "198.51.100"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+        assert!(crate::audit::check(&test.dir.join("audit")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn without_an_audit_log_nothing_leaves_the_server() {
+        let test = Test::with_sign_in("unaudited", elastic_with_users(Arc::default()).await).await;
+        let bob = test.browser("bob").await;
+        let search = bob.create().await;
+        bob.wait(&search, "ready").await;
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
+        bob.wait(&search, "partial").await;
+        assert_eq!(bob.status(&format!("{search}/events")).await, 200);
+
+        // As if the disk was full
+        let audit = test.dir.join("audit");
+        std::fs::rename(&audit, test.dir.join("aside")).unwrap();
+        for path in ["events.csv", "file"] {
+            assert_eq!(bob.status(&format!("{search}/{path}")).await, 500, "{path}");
+        }
+        assert_eq!(bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await.0, 500);
+        assert_eq!(bob.get(&search).await["state"], "partial");
+        let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
+        assert_eq!(bob.post("searches", body).await.0, 500);
+        assert_eq!(bob.get("searches").await["searches"].as_array().unwrap().len(), 1);
+        let saved = std::fs::read_dir(&test.dir).unwrap().filter(|file| {
+            file.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "ndjson")
+        });
+        assert_eq!(saved.count(), 1, "a refused search must not come back after a restart");
+        let sign_in = json!({ "username": "ann", "password": "pw" });
+        assert_eq!(test.post("sign-in", sign_in).await.0, 500);
+        // Signing out always works
+        assert_eq!(bob.post("sign-out", json!({})).await.0, 200);
+        assert_eq!(bob.status("searches").await, 401);
     }
 
     #[tokio::test]
@@ -1893,21 +2272,26 @@ mod tests {
         let request = test.client.get(format!("{site}/sso/oidc?code=c&state=s1"));
         let reply = request.header("cookie", begin("other").await).send().await.unwrap();
         assert_eq!(reply.headers()["location"], "/?sso=failed");
+        let actions = ["bob sign-in success", "? sign-in failure", "? sign-in failure"];
+        assert_eq!(test.new_actions(&mut 0), actions);
     }
 
     #[tokio::test]
     async fn only_the_proxy_gets_in() {
         let networks = |text: &str| vec![crate::auth::parse_network(text).unwrap()];
-        for (network, proto, host, status) in [
+        for (n, (network, proto, host, status)) in [
             ("127.0.0.0/8", "https", "lauger.example", 200),
             ("127.0.0.0/8", "http", "lauger.example", 403),
             ("127.0.0.0/8", "https", "evil.example", 403),
             ("10.0.0.0/8", "https", "lauger.example", 403),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let proxy = auth::Proxy::new("https://lauger.example", networks(network)).unwrap();
             let elastic = elastic_with_users(Arc::default()).await;
             let access = Access::sign_in(elastic, false, Some(proxy), None).unwrap();
-            let dir = std::env::temp_dir().join(format!("lauger-test-{}-proxy", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-proxy{n}", std::process::id()));
             let test = Test { url: listen_with(access, &dir).await, dir, client: reqwest::Client::new() };
             let request = test.client.post(format!("{}/sign-in", test.url)).header("host", host);
             let request = request.header("x-forwarded-proto", proto).header("origin", "https://lauger.example");

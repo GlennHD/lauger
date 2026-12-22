@@ -5,11 +5,12 @@
 //! decides what they can see. lauger keeps no user list. Credentials and
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
+use crate::audit::{Action, Audit, Outcome, Who};
 use crate::sso::{self, Auth, Kind, Realm};
 use crate::queue::Queue;
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
-use axum::{Form, Json};
+use axum::{Extension, Form, Json};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Request, State as Shared};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -145,6 +146,10 @@ impl Analyst {
         Self { name, owner, elastic, checks, readable: Mutex::default() }
     }
 
+    fn who(&self, address: IpAddr) -> Who {
+        Who { name: self.name.clone(), owner: self.owner.clone(), address: Some(address) }
+    }
+
     /// Can they read all of this data? Only `learn` finds out.
     pub fn can_read(&self, sources: &BTreeSet<String>) -> bool {
         let readable = lock(&self.readable);
@@ -181,6 +186,21 @@ impl Analyst {
             });
             lock(&self.readable).extend(answers);
         }
+    }
+}
+
+/// Who is making this request, and from where
+#[derive(Clone)]
+pub struct Caller {
+    analyst: Arc<Analyst>,
+    pub who: Who,
+}
+
+impl std::ops::Deref for Caller {
+    type Target = Analyst;
+
+    fn deref(&self) -> &Analyst {
+        &self.analyst
     }
 }
 
@@ -263,6 +283,13 @@ impl Access {
         match self {
             Self::Local(analyst) => Some(analyst.clone()),
             Self::SignIn(sign_in) => sign_in.analyst(headers).await,
+        }
+    }
+
+    fn client(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+        match self {
+            Self::Local(_) => peer.ip(),
+            Self::SignIn(sign_in) => sign_in.client(peer, headers),
         }
     }
 
@@ -394,8 +421,20 @@ impl SignIn {
     }
 
     /// Start a session, in place of any earlier one. Returns its cookie.
-    fn open_session(&self, headers: &HeaderMap, client: IpAddr, identity: Identity, auth: Auth) -> Result<String> {
+    fn open_session(
+        &self,
+        headers: &HeaderMap,
+        client: IpAddr,
+        identity: Identity,
+        auth: Auth,
+        audit: &Audit,
+        method: &str,
+    ) -> Result<String> {
         let token = secret()?;
+        let who = Who { name: Some(identity.name.clone()), owner: Some(identity.owner.clone()), address: Some(client) };
+        audit
+            .write(&who, Action::SignIn, Outcome::Success, json!({ "sign_in": method }))
+            .context("could not write the audit log, so nobody can sign in")?;
         println!("{:?} signed in from {client}", identity.owner);
         let now = Instant::now();
         let analyst = Analyst::new(Some(identity.name), Some(identity.owner), self.elastic.with_auth(auth));
@@ -446,6 +485,13 @@ pub enum Credentials {
 }
 
 impl Credentials {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Password { .. } => "password",
+            Self::ApiKey { .. } => "api_key",
+        }
+    }
+
     /// The Authorization header for Elasticsearch
     fn header(&self) -> Result<String, &'static str> {
         match self {
@@ -516,6 +562,7 @@ fn too_many(wait: Duration) -> Response {
 /// POST /api/sign-in
 pub async fn sign_in(
     Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<Credentials>, JsonRejection>,
@@ -540,6 +587,9 @@ pub async fn sign_in(
         Ok(identity) => identity,
         Err(problem) if is_refusal(&problem) => {
             println!("Sign-in from {client} refused: {problem:#}");
+            // Without the user name, because people type passwords there by mistake
+            let who = Who { address: Some(client), ..Default::default() };
+            audit.try_write(&who, Action::SignIn, Outcome::Failure, json!({ "sign_in": credentials.method() }));
             return error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept that sign-in, or you have no role there");
         }
         Err(problem) => {
@@ -553,9 +603,9 @@ pub async fn sign_in(
     }
 
     let user = identity.name.clone();
-    match server.open_session(&headers, client, identity, auth) {
+    match server.open_session(&headers, client, identity, auth, &audit, credentials.method()) {
         Ok(cookie) => ([(header::SET_COOKIE, cookie)], Json(json!({ "sign_in": true, "user": user }))).into_response(),
-        Err(problem) => error(StatusCode::INTERNAL_SERVER_ERROR, problem),
+        Err(problem) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{problem:#}")),
     }
 }
 
@@ -615,6 +665,7 @@ pub async fn begin_sso(
 /// GET /sso/oidc: back from an OpenID Connect provider
 pub async fn finish_oidc(
     Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
@@ -624,7 +675,7 @@ pub async fn finish_oidc(
         None => format!("{}://{}", if access.https() { "https" } else { "http" }, host(&uri, &headers)),
     };
     let path = uri.path_and_query().map_or("", |path| path.as_str());
-    finish_sso(&access, peer, &headers, Kind::Oidc, &format!("{origin}{path}")).await
+    finish_sso(&access, &audit, peer, &headers, Kind::Oidc, &format!("{origin}{path}")).await
 }
 
 #[derive(Deserialize)]
@@ -636,15 +687,23 @@ pub struct SamlForm {
 /// POST /sso/saml: back from a SAML provider
 pub async fn finish_saml(
     Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Form(form): Form<SamlForm>,
 ) -> Response {
-    finish_sso(&access, peer, &headers, Kind::Saml, &form.response).await
+    finish_sso(&access, &audit, peer, &headers, Kind::Saml, &form.response).await
 }
 
 /// Always ends on the page, which explains what went wrong.
-async fn finish_sso(access: &Access, peer: SocketAddr, headers: &HeaderMap, kind: Kind, answer: &str) -> Response {
+async fn finish_sso(
+    access: &Access,
+    audit: &Audit,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    kind: Kind,
+    answer: &str,
+) -> Response {
     let Access::SignIn(server) = access else { return Redirect::to("/").into_response() };
     let Some(sso) = &server.sso else { return Redirect::to("/").into_response() };
     // Only the browser that began this sign-in can finish it, and only once.
@@ -660,7 +719,7 @@ async fn finish_sso(access: &Access, peer: SocketAddr, headers: &HeaderMap, kind
         let auth = Auth::Token(token);
         let identity = server.identify(&auth).await?;
         ensure!(identity.owner.starts_with(&format!("{}/", realm.name)), "the token is from another realm");
-        server.open_session(headers, client, identity, auth)
+        server.open_session(headers, client, identity, auth, audit, "sso")
     };
     let end = format!("{SSO_COOKIE}=; Path=/; HttpOnly; Secure; Max-Age=0");
     match sign_in.await {
@@ -670,18 +729,27 @@ async fn finish_sso(access: &Access, peer: SocketAddr, headers: &HeaderMap, kind
         }
         Err(problem) => {
             eprintln!("Single sign-on with realm {} from {client} failed: {problem:#}", realm.name);
+            let who = Who { address: Some(client), ..Default::default() };
+            audit.try_write(&who, Action::SignIn, Outcome::Failure, json!({ "sign_in": "sso", "realm": realm.name }));
             ([(header::SET_COOKIE, end)], Redirect::to("/?sso=failed")).into_response()
         }
     }
 }
 
 /// POST /api/sign-out. Running searches carry on.
-pub async fn sign_out(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -> Response {
+pub async fn sign_out(
+    Shared(access): Shared<Arc<Access>>,
+    Extension(audit): Extension<Arc<Audit>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     let Access::SignIn(server) = &*access else {
         return error(StatusCode::CONFLICT, "this server runs without sign-in");
     };
     let session = cookie(&headers, server.cookie_name()).and_then(|token| lock(&server.sessions).remove(token));
     if let Some(Session { analyst, .. }) = session {
+        let who = analyst.who(server.client(peer, &headers));
+        audit.try_write(&who, Action::SignOut, Outcome::Success, json!({}));
         let auth = analyst.elastic.auth.clone();
         drop(analyst); // it holds the token too
         if let Auth::Token(token) = auth {
@@ -694,10 +762,17 @@ pub async fn sign_out(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -
 // Middleware
 
 /// Let only signed-in analysts through, and tell the handler who it is.
-pub async fn require(Shared(access): Shared<Arc<Access>>, mut request: Request, next: Next) -> Response {
+pub async fn require(
+    Shared(access): Shared<Arc<Access>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let Some(analyst) = access.analyst(request.headers()).await else {
         return error(StatusCode::UNAUTHORIZED, "sign in first");
     };
+    let who = analyst.who(access.client(peer, request.headers()));
+    request.extensions_mut().insert(Caller { analyst: analyst.clone(), who });
     request.extensions_mut().insert(analyst);
     next.run(request).await
 }
