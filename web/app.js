@@ -1398,7 +1398,7 @@ function fieldsFound(found, before = false) {
 const REASONS = {
   "timed out": "some requests timed out", failed: "some requests failed",
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
-  excluded: "excluded by choice", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
+  excluded: "excluded by choice", "limited by a role": "a role hides some events or fields", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 

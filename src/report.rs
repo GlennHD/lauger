@@ -64,6 +64,7 @@ fn reason(name: &str) -> &str {
         "failed" => "some requests failed",
         "excluded" => "some data was excluded by choice",
         "not searchable" => "some fields can't be searched",
+        "limited by a role" => "a role hid events or fields from whoever searched",
         "not checked" => "events without a time were not checked",
         "no @timestamp" => "a matching event has no time",
         "unmapped" => "the data has no fields for it",
@@ -79,7 +80,10 @@ fn reason(name: &str) -> &str {
 fn reasons(row: &Value) -> String {
     let mut names: Vec<&str> = list(&row["reasons"]).filter_map(Value::as_str).collect();
     // The others say more exactly why
-    if names.iter().any(|name| ["timed out", "failed", "excluded", "not searchable"].contains(name)) {
+    if names
+        .iter()
+        .any(|name| ["timed out", "failed", "excluded", "not searchable", "limited by a role"].contains(name))
+    {
         names.retain(|name| *name != "not searched");
     }
     names.into_iter().map(reason).collect::<Vec<_>>().join("; ")

@@ -145,6 +145,8 @@ pub async fn access(elastic: &Elastic) -> Option<String> {
 struct Past {
     /// How many events were in the range, and the mark, when it was searched
     planned: Option<(u64, Mark)>,
+    /// A role hid some of it from whoever searched
+    limited: bool,
     begun: bool,
     done: bool,
     /// Matching events, by the place of the IOC in the list
@@ -212,6 +214,11 @@ impl Earlier {
                         past.planned = None;
                     }
                 }
+                for name in record["limited"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(past) = self.indices.get_mut(name) {
+                        past.limited = true;
+                    }
+                }
             }
             Some("searched") => {
                 let past = self.indices.entry(index.into()).or_default();
@@ -236,7 +243,7 @@ impl Earlier {
     }
 
     /// Why this index has to be searched, or None if its results can be used again
-    fn why_search(&self, row: &Row, mark: Option<&Mark>) -> Option<Why> {
+    fn why_search(&self, row: &Row, mark: Option<&Mark>, limited: bool) -> Option<Why> {
         let name = original_name(&row.name);
         let Some(past) = self.indices.get(name) else {
             return Some(Why::New);
@@ -246,6 +253,8 @@ impl Earlier {
             *events == row.events
                 && row.first >= self.scope.start
                 && row.last <= self.scope.end
+                // More can be seen now, if the role is gone
+                && (!past.limited || limited && !self.someone_else)
                 && now.is_same_data(earlier, name, self.someone_else)
         });
         match (past.done, same) {
@@ -287,7 +296,13 @@ pub struct Reuse {
 impl Reuse {
     /// Decide for each index in the plan. `journal` is what the new search has done
     /// already, if it was stopped before.
-    pub fn new(earlier: Result<Earlier>, plan: &Plan, marks: &BTreeMap<String, Mark>, journal: &Journal) -> Self {
+    pub fn new(
+        earlier: Result<Earlier>,
+        plan: &Plan,
+        marks: &BTreeMap<String, Mark>,
+        limited: &BTreeSet<String>,
+        journal: &Journal,
+    ) -> Self {
         let earlier = match earlier {
             Ok(earlier) => earlier,
             Err(error) => return Self { problem: Some(format!("{error:#}")), ..Self::default() },
@@ -301,7 +316,7 @@ impl Reuse {
                 continue;
             }
             let begun = journal.done.contains_key(name) || journal.searched.keys().any(|(index, _)| index == name);
-            match earlier.why_search(row, marks.get(name)) {
+            match earlier.why_search(row, marks.get(name), limited.contains(name)) {
                 None if !begun => drop(reuse.indices.insert(name.into())),
                 None | Some(Why::Changed) => reuse.changed += 1,
                 Some(Why::New) => reuse.new += 1,

@@ -136,6 +136,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
     let mut not_searchable: HashMap<String, BTreeSet<Kind>> = HashMap::new();
     let mut unmapped: HashMap<String, Vec<Group>> = HashMap::new();
     let mut begun: HashMap<String, BTreeSet<Group>> = HashMap::new();
+    let mut limited: BTreeSet<String> = BTreeSet::new();
     let mut planned = false;
     for line in file.split(b'\n') {
         let line = line?;
@@ -153,6 +154,8 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
         match record["type"].as_str() {
             Some("plan") => {
                 planned = true;
+                let names = record["limited"].as_array().into_iter().flatten();
+                limited.extend(names.filter_map(|name| name.as_str().map(String::from)));
                 for index in record["indices"].as_array().context("no indices")? {
                     let time = |field: &str| {
                         Some(DateTime::parse_from_rfc3339(index[field].as_str()?).ok()?.timestamp_millis())
@@ -198,6 +201,12 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             }
             _ if begun.get(name).is_some_and(|groups| groups.contains(group)) => Status::Partial,
             _ => Status::Missed,
+        };
+        // Whoever searched it could not see everything in it
+        let status = |group: &Group| match status(group) {
+            Status::Searched if limited.contains(name) => Status::Partial,
+            Status::Unmapped if limited.contains(name) => Status::Missed,
+            status => status,
         };
         // An earlier run planned it, but its events were gone by the last one
         if finished && !done.contains_key(name) && !gaps.contains_key(name) {
@@ -1470,5 +1479,21 @@ mod tests {
             let setting = metrics::Setting::default();
             assert_eq!(totals.record(&setting, &found), expected.record(&setting, &different));
         }
+    }
+
+    #[test]
+    fn what_a_role_hid_is_not_covered() {
+        let iocs = crate::ioc::parse_list("203.0.113.7").unwrap();
+        let group = iocs[0].group.clone();
+        let index = |name: &str| json!({ "index": name, "from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z", "events": 5 });
+        let lines = [
+            json!({ "type": "plan", "limited": ["a"], "indices": [index("a"), index("b")] }),
+            json!({ "type": "index_done", "index": "a", "unmapped": [] }),
+            json!({ "type": "index_done", "index": "b", "unmapped": [] }),
+        ];
+        let file = lines.map(|line| line.to_string()).join("\n");
+        let found = indices(file.as_bytes(), &[group], true).unwrap().unwrap();
+        let status = |name: &str| found[name].groups[0];
+        assert!(status("a") == Status::Partial && status("b") == Status::Searched);
     }
 }

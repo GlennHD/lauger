@@ -50,6 +50,7 @@ minimum, shown with a plus sign, such as `4+`.
 | failed | Elasticsearch returned an error, or a shard did not answer. |
 | excluded * | The analyst chose to leave it out, such as the frozen tier. |
 | not searchable * | The field exists, but is not indexed, or has a type that this IOC can't be matched in. |
+| limited by a role * | A role in Elasticsearch hides some of its events or fields from whoever searched, so lauger can't say what is in them. |
 
 lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
 out without searching, which is not a gap.

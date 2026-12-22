@@ -391,10 +391,13 @@ class Analyst:
         assert status == 200, f"{name} could not sign in"
         self.cookie = headers["Set-Cookie"].split(";")[0]
 
+    def headers(self):
+        return {"Cookie": self.cookie}
+
     def ask(self, method, path, body=None):
         connection = http.client.HTTPSConnection("localhost", self.server.port, timeout=60, context=self.server.trust)
         body = None if body is None else json.dumps(body)
-        connection.request(method, path, body, {"Cookie": self.cookie, "Content-Type": "application/json"})
+        connection.request(method, path, body, {**self.headers(), "Content-Type": "application/json"})
         reply = connection.getresponse()
         return reply.status, reply.headers, reply.read().decode()
 
@@ -635,7 +638,7 @@ def check_admins():
         # carol sees only some events, so an index where alice sees more is searched again
         web = "logs-web.lab-default"
         some, _ = carol.plan(web)
-        few = sum(counts(carol.start(some, "search", "complete")["report"]).values())
+        few = sum(counts(carol.start(some, "search", "partial")["report"]).values())
         whole, _ = alice.plan(web)
         many = counts(alice.start(whole, "search", "complete")["report"])
         assert few < sum(many.values()), "carol should miss some"

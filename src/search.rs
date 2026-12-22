@@ -85,6 +85,8 @@ pub enum Why {
     Failed,
     Excluded,
     NotSearchable,
+    /// A role hides some of its events or fields, so nobody knows what is in them
+    Limited,
 }
 
 impl Why {
@@ -94,6 +96,7 @@ impl Why {
             Why::Failed => "failed",
             Why::Excluded => "excluded",
             Why::NotSearchable => "not searchable",
+            Why::Limited => "limited by a role",
         }
     }
 
@@ -280,6 +283,8 @@ pub struct Ready {
     marks: BTreeMap<String, Mark>,
     /// See `Data`
     unconfirmed: BTreeSet<String>,
+    /// See `Journal::limited`
+    limited: BTreeSet<String>,
     /// What comes from an earlier search
     pub reuse: Option<Reuse>,
 }
@@ -320,13 +325,17 @@ pub async fn prepare(
         let mark = Mark::new(row.version.as_ref()?, survey.fingerprints.get(&row.name)?, access.as_ref()?);
         Some((original_name(&row.name).to_string(), mark))
     };
+    // What was searched with less access is not searched again when this one is resumed
+    let mut limited = journal.limited.clone();
+    let indices = plan.rows.iter().map(|row| &row.name).chain(plan.empty.iter().map(|index| &index.name));
+    limited.extend(auth::limited(elastic, &scope.target, indices.map(String::as_str)).await?);
     let marks: BTreeMap<String, Mark> = plan.rows.iter().filter_map(mark).collect();
     let reuse = match (&scope.earlier, earlier) {
         (Some(name), Some(path)) => {
             let (name, scope) = (name.clone(), scope.clone());
             // Files can be large, so read them where waiting is allowed
             let earlier = tokio::task::spawn_blocking(move || reuse::Earlier::read(&path?, &name, &scope)).await?;
-            Some(Reuse::new(earlier, &plan, &marks, &journal))
+            Some(Reuse::new(earlier, &plan, &marks, &limited, &journal))
         }
         _ => None,
     };
@@ -338,7 +347,7 @@ pub async fn prepare(
         unconfirmed.extend(journal.unconfirmed.difference(&now).cloned());
         unconfirmed.extend(auth::unconfirmed(elastic, now).await);
     }
-    Ok(Ready { scope, journal, plan, survey, marks, unconfirmed, reuse })
+    Ok(Ready { scope, journal, plan, survey, marks, unconfirmed, limited, reuse })
 }
 
 impl Ready {
@@ -379,9 +388,9 @@ pub async fn search(
 ) -> Result<Finished> {
     let Tiers { exclude, last } = tiers;
     let rows = ready.left();
-    let Ready { scope, mut journal, plan, survey, marks, unconfirmed, mut reuse } = ready;
+    let Ready { scope, mut journal, plan, survey, marks, unconfirmed, limited, mut reuse } = ready;
     let mut file = open_results(path, &scope, &journal)?;
-    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks, &unconfirmed)?;
+    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks, &unconfirmed, &limited)?;
     for row in &plan.rows {
         journal.work.plan(original_name(&row.name), Size::of(row));
     }
@@ -430,6 +439,9 @@ pub async fn search(
         let why = if index.timed_out { Why::TimedOut } else { Why::Failed };
         search.add_gap(&index.name, groups.clone(), scope_slice, why, index.reason.clone());
     }
+    for (index, slice) in limited_slices(&plan, &limited, scope_slice) {
+        search.add_gap(index, groups.clone(), slice, Why::Limited, "a role hides some of its events or fields".into());
+    }
     for (index, slice) in gone {
         search.add_gap(&index, groups.clone(), slice, Why::Failed, "deleted before it was searched".into());
     }
@@ -445,6 +457,18 @@ pub async fn search(
     Ok(Finished { iocs: scope.iocs, results, undated, report })
 }
 
+/// Where a role hides something. Indices that seem empty only count if nothing else
+/// of the same data stream does, because most really have no events in the range.
+fn limited_slices<'a>(plan: &'a Plan, limited: &BTreeSet<String>, all: Slice) -> Vec<(&'a str, Slice)> {
+    let is_limited = |name: &str| limited.contains(original_name(name));
+    let rows = plan.rows.iter().filter(|row| is_limited(&row.name));
+    let mut slices: Vec<(&str, Slice)> = rows.map(|row| (row.name.as_str(), whole(row))).collect();
+    let known: BTreeSet<String> = slices.iter().map(|(name, _)| source_name(name)).collect();
+    let empty = plan.empty.iter().map(|index| index.name.as_str());
+    slices.extend(empty.filter(|name| is_limited(name) && !known.contains(&source_name(name))).map(|name| (name, all)));
+    slices
+}
+
 fn is_on_any(row: &Row, tiers: &[String]) -> bool {
     tiers.iter().any(|tier| row.is_on(tier))
 }
@@ -458,6 +482,7 @@ fn save_plan(
     plan: &Plan,
     marks: &BTreeMap<String, Mark>,
     unconfirmed: &BTreeSet<String>,
+    limited: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Slice>> {
     let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
     let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
@@ -478,7 +503,11 @@ fn save_plan(
             record
         })
         .collect();
-    writeln!(file, "{}", json!({ "type": "plan", "unconfirmed": unconfirmed, "indices": indices }))?;
+    writeln!(
+        file,
+        "{}",
+        json!({ "type": "plan", "unconfirmed": unconfirmed, "limited": limited, "indices": indices })
+    )?;
 
     let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
     let mut gone = journal.planned.clone();
@@ -2888,5 +2917,46 @@ mod tests {
         } }),
         );
         assert_eq!(error.reason, "all shards failed: bad pattern");
+    }
+
+    #[tokio::test]
+    async fn a_role_that_hides_events_makes_a_search_partial() {
+        let limited = Arc::new(Mutex::new(true));
+        let asked = limited.clone();
+        let elastic = fake(move |path, body| {
+            if path.contains("_privileges") {
+                let query = if *asked.lock().unwrap() { json!(["{}"]) } else { json!([]) };
+                return (200, json!({ "indices": [{ "names": ["da*"], "query": query }] }));
+            }
+            (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, -1) })
+        })
+        .await;
+        let iocs = ioc::parse_list("198.51.100.1").unwrap();
+        let scope = scope(&iocs);
+        let names = auth::limited(&elastic, "all", ["day", "other"].into_iter()).await.unwrap();
+        assert_eq!(names, BTreeSet::from(["day".to_string()]));
+        *limited.lock().unwrap() = false;
+        assert!(auth::limited(&elastic, "day", ["day"].into_iter()).await.unwrap().is_empty());
+
+        let empty = |name: &str| plan::Empty::new(name);
+        let empty = vec![empty(".ds-a-2026.01.01-000001"), empty(".ds-a-2026.01.01-000002"), empty("b")];
+        let rows = vec![row(".ds-a-2026.01.01-000003"), row("day")];
+        let plan = Plan { rows, empty, failed: Vec::new() };
+        let all: BTreeSet<String> = plan
+            .rows
+            .iter()
+            .map(|row| row.name.clone())
+            .chain(plan.empty.iter().map(|index| index.name.clone()))
+            .collect();
+        let slices = limited_slices(&plan, &all, Slice { from: 0, to: HOUR });
+        assert_eq!(slices.iter().map(|(name, _)| *name).collect::<Vec<_>>(), [".ds-a-2026.01.01-000003", "day", "b"]);
+
+        let options = options();
+        let search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        search.add_gap("day", search.groups(), Slice { from: 0, to: HOUR }, Why::Limited, "a role".into());
+        search.search_all(vec![row("day")]).await.unwrap();
+        let (results, _) = search.finish(&BTreeSet::new()).await.unwrap();
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::Partial);
+        assert_eq!(reasons(&iocs[0], &results), BTreeSet::from(["limited by a role"]));
     }
 }

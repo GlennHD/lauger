@@ -97,6 +97,8 @@ pub struct Journal {
     pub planned: BTreeMap<String, Slice>,
     /// See `auth::Data`
     pub unconfirmed: BTreeSet<String>,
+    /// Indices in which a role hid something from whoever searched, by original name
+    pub limited: BTreeSet<String>,
     /// Matching events in each index, by original name and the place of the IOC
     pub matches: BTreeMap<String, BTreeMap<usize, u64>>,
     /// Indices with results from an earlier search, and which one searched them
@@ -248,6 +250,8 @@ impl Journal {
             Some("plan") => {
                 let unconfirmed = record["unconfirmed"].as_array().into_iter().flatten();
                 self.unconfirmed = unconfirmed.filter_map(|name| name.as_str().map(String::from)).collect();
+                let limited = record["limited"].as_array().into_iter().flatten();
+                self.limited.extend(limited.filter_map(|name| name.as_str().map(String::from)));
                 for index in record["indices"].as_array().context("no indices")? {
                     let name = index["index"].as_str().context("no index")?;
                     let slice = Slice { from: millis(&index["from"])?, to: millis(&index["to"])? };

@@ -273,6 +273,9 @@ impl World {
             let realm = json!({ "name": "native1" });
             return (200, json!({ "username": "ann", "roles": self.roles, "authentication_realm": realm }));
         }
+        if path == "/_security/user/_privileges" {
+            return (200, json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] }));
+        }
         let api =
             ["_settings", "_search_shards", "_stats", "_field_caps", "_msearch", "_search", "_resolve", "_mapping"]
                 .into_iter()

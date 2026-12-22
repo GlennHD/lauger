@@ -465,6 +465,9 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   complete. It does not look for gaps in the middle of the range.
 - **Data the key can't read.** Elasticsearch leaves out indices that a pattern
   matches but the key has no access to, and lauger can't see that they exist.
+- **Events that a role hides.** If a role of whoever searches hides some documents or
+  fields, results are partial, "limited by a role". One case goes unnoticed: an API key
+  with roles of its own, whose owner has a role that hides fields.
 - **Other fields.** lauger shows which fields it searches, and suggests others that
   may hold IOCs, but it can't recognize every name. An IOC that is only in another
   field or in raw text is not found. `--search-message` adds the `message` field. It

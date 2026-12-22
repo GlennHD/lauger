@@ -2023,6 +2023,9 @@ pub mod tests {
             let indices: Value = names.iter().map(|name| (name.to_string(), size.clone())).collect();
             return json!({ "_shards": { "failed": 0 }, "indices": indices });
         }
+        if path.contains("_privileges") {
+            return json!({ "indices": [{ "names": ["*"], "privileges": ["read"] }] });
+        }
         // The search for events without a date finds nothing
         let undated = !body["query"]["bool"]["must_not"].is_null();
         let count = if undated { 0 } else { names.len() };

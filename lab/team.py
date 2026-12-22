@@ -41,14 +41,14 @@ def no_claims(rows):
     assert not [row for row in rows if row["result"] == "no match"], rows
 
 
-def begin(analyst, slow):
-    """Start a search, and return in the middle of it."""
+def begin(analyst, slow, watcher=None):
+    """Start a search, and return in the middle of it. The watcher asks how far it is."""
     id, _ = analyst.plan()
     slow.set()
     analyst.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": "search"}}, 202)
 
     def done():
-        report = analyst.json("GET", f"/api/searches/{id}")["report"] or {}
+        report = (watcher or analyst).json("GET", f"/api/searches/{id}")["report"] or {}
         return (report.get("progress") or {}).get("done", 0)
 
     lab.wait_for("some progress", lambda: done() > 5)
@@ -198,11 +198,23 @@ def limited(bob, carol, dave, erin, searches, secrets):
     assert_claims(rows.values(), expected())
     no_claims(rows.values())
     part, _ = carol.plan(WEB)
-    seen = counts(carol.start(part, "search", "complete")["report"])
+    report = carol.start(part, "search", "partial")["report"]
+    seen = counts(report)
     assert 0 < sum(seen.values()) < sum(expected(data="logs-web").values()), seen
+    for analyst in (carol, dave):
+        # Nobody may take it for a search of all events
+        assert_claims(report["results"], expected(data="logs-web"))
+        assert_claims([one for row in report["results"] for one in history(analyst, row) if one["id"] == part],
+                      expected(data="logs-web"))
+    _, rows = combined(dave, investigate(dave, part))
+    assert_claims(rows.values(), expected(data="logs-web"))
+    assert "limited by a role" in rows["203.0.113.250"]["reasons"], rows["203.0.113.250"]
     _, search = again(dave, part)
     assert counts(search["report"]) == expected(data="logs-web"), search["report"]["earlier"]
-    return part
+    assert search["state"] == "complete"
+    # With a search of everything next to it, hers takes nothing away
+    whole, rows = combined(dave, investigate(dave, part, search["id"]))
+    assert whole["coverage"] == "complete" and rows["203.0.113.250"]["result"] == "no match", rows["203.0.113.250"]
 
 
 def late_event(alice, taken):
@@ -251,7 +263,9 @@ def losing_access(server, alice, dave, slow, searches, secrets):
     set_access("alice", *NAMES, query={"term": {"host.name": "web-1"}})
     alice = Analyst(server, "alice")
     own, _ = alice.plan()
-    alone = counts(alice.start(own, "search", "complete")["report"])
+    alone = alice.start(own, "search", "partial")["report"]
+    no_claims(alone["results"])
+    alone = counts(alone)
     _, search = again(alice, searches[0])
     print(f"  seeing {sum(alone.values())} of {sum(expected().values())} events: {search['report']['earlier']}")
     assert counts(search["report"]) == alone, "it has events that she can't see"
