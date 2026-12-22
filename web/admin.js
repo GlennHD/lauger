@@ -39,11 +39,11 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), expiry: el("div"), names: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("list"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.expiry, adminParts.names);
+    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.names);
   drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
@@ -59,10 +59,13 @@ async function refreshAdmin() {
     if (lost) { lost = false; showError(null); }
     const newLimits = adminState?.set_at !== latest.set_at;
     const first = !adminState;
+    const oldWebhook = JSON.stringify(adminState?.webhook.set);
     const oldNames = JSON.stringify(adminState?.names);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
+    if (first || JSON.stringify(latest.webhook.set) !== oldWebhook) drawWebhook();
+    drawLastMessage();
     if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
   } catch (error) {
     if (mine !== visit) return;
@@ -169,6 +172,53 @@ function drawLimits() {
         el("p", { className: "hint", id: "hint-hours" }, "Searches do all other data first, wait, and go on by themselves."))),
     el("p", { className: "actions" }, save, !limits.paused && pause,
       set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
+}
+
+/// Messages to a channel of the team. The server never sends the address back.
+function drawWebhook() {
+  const { sites, set } = adminState.webhook;
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  // Problems stay next to the form, because the page is asked again every few seconds
+  const change = async (button, body) => {
+    button.disabled = true;
+    problem.hidden = true;
+    try {
+      await api("admin/webhook", body);
+      await refreshAdmin();
+    } catch (error) {
+      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.hidden = false;
+    }
+    button.disabled = false;
+  };
+  const address = el("input", { type: "password", id: "webhook-address", autocomplete: "off", required: true });
+  address.setAttribute("aria-describedby", "hint-webhook");
+  const save = el("button", { className: "primary" }, icon("check"), set ? "Replace the address" : "Send a test and save");
+  const remove = set && el("button", { type: "button", className: "danger", onclick: () => change(remove, { address: null }) }, icon("bell-off"), "Turn off");
+  adminParts.webhook.replaceChildren(
+    el("h2", {}, "Messages to a channel"),
+    el("p", { className: "sub" }, set
+      ? `When a search ends, a message goes to ${set.site}. Set by ${set.by} on ${utc(set.time)} UTC.`
+      : "Off. lauger can write in a channel of your team's chat when a search ends."),
+    el("p", { className: "sub" }, "Messages have the name of the data, the state and a link. They never say whether something matched, because the channel may have readers without access to the data."),
+    adminParts.last,
+    ...(sites.length || set ? [el("form", { className: "limits", onsubmit: (event) => {
+      event.preventDefault();
+      change(save, { address: address.value });
+    } },
+    el("fieldset", {}, el("legend", {}, "Address"),
+      el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: address.id }, "Incoming webhook")), address,
+        el("p", { className: "hint", id: "hint-webhook" }, sites.length ? `From Slack, Mattermost or similar, starting with ${sites.map((site) => `${site}/`).join(" or ")}. It is a secret, so it is not shown again.` : "Whoever runs the server no longer allows any site, so no messages are sent."))),
+    problem,
+    el("p", { className: "actions" }, save, remove))]
+      : [el("p", { className: "hint" }, "To use this, whoever runs the server must first allow the site of your chat with --webhook-site.")]));
+}
+
+function drawLastMessage() {
+  const { last, set } = adminState.webhook;
+  adminParts.last.hidden = !last || !set;
+  adminParts.last.className = last?.problem ? "hint warn" : "sub";
+  adminParts.last.textContent = !last ? "" : last.problem ? `The last message, on ${utc(last.time)} UTC, was not delivered: ${last.problem}.` : `The last message was delivered on ${utc(last.time)} UTC.`;
 }
 
 /// User names that changed, for example with single sign-on

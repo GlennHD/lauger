@@ -987,7 +987,11 @@ pub fn run(args: &Args) -> Result<()> {
 
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     // A file grows when it is sent as a JSON string
-    Router::new().route("/api/import", post(import_file).layer(DefaultBodyLimit::max(3 * MAX_BYTES)))
+    Router::new()
+        .route("/api/import", post(import_file))
+        // For scripts, see `api::stable`
+        .route("/api/v1/import", post(import_file))
+        .layer(DefaultBodyLimit::max(3 * MAX_BYTES))
 }
 
 #[derive(Deserialize)]

@@ -12,8 +12,9 @@ everything works without internet access or paid services.
 Plan, search and resume. The web page and its API, sign-in and single sign-on. Different
 fields in each index, checks on real hot to frozen data. The audit log, the database and
 backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
-new data, carrying on a colleague's search, investigations, notifications in the page.
-Expiry of saved events. Admins, fair limits and metrics. Automated checks, a container image and a guide for AWS.
+new data, carrying on a colleague's search, investigations, notifications in the page and in
+a channel. Expiry of saved events. An API for scripts. Admins, fair limits and metrics.
+Automated checks, a container image and a guide for AWS.
 
 ## Order
 
@@ -21,13 +22,8 @@ Most useful first. A team can start using lauger before any of these are built.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 14 | [A simpler search page](#14-a-simpler-search-page) | S | | now |
-| 11 | [Notifications by webhook](#11-notifications-by-webhook) | S | | now |
 | 13 | [Later](#13-later) | | | |
-
-**Building at the same time.** These can all go together: 12 is in `src/auth.rs`, 14 in the
-page and 11 in `src/notify.rs`.
 
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -40,37 +36,6 @@ of memory. The first start after an upgrade reads every file, which took a minut
 metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
-
-### 11. Notifications by webhook
-
-**Problem.** The bell in the page only reaches analysts who have it open and are signed in.
-
-**What the analyst sees.** A message in the team's channel when a search ends.
-
-**Design.** One webhook set by an admin, to an
-address inside the network. It sends the search's link and state only, because whoever
-reads the channel may not have access to the data. Partial is never worded as done.
-
-**Files.** `src/notify.rs`, which is already called where a search ends, and `web/admin.js`.
-
-**Test.** A webhook that hangs must not slow a search. Someone without access gets no
-message about a match.
-
-### 12. API for automation
-
-**Problem.** Scripts and SOAR tools have to sign in like a browser and keep a cookie.
-
-**What the analyst sees.** An example in `API.md` that runs a search from a script.
-
-**Design.** Accept `Authorization: ApiKey ...` on each request, checked with
-Elasticsearch and remembered for a few minutes. Add `/api/v1/`, and promise not to
-break it. An optional key on `POST /searches` keeps a repeated request from making two.
-Automated searches still need a choice for frozen data.
-
-**Files.** `src/auth.rs`, `src/api.rs`, `API.md`.
-
-**Test.** A revoked key stops working within the time promised. Requests from other
-websites are still refused.
 
 ### 14. A simpler search page
 
@@ -112,6 +77,8 @@ list is still searched and reported like any other.
   one more in the list, only that one would have to be searched in old data.
 - **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
   answer. Elasticsearch can leave one out without an error.
+- **Whose key it is:** in lists, a search made by a script has the owner "API key" and the key's
+  id. The audit log also has its user and name.
 - **Accessibility:** beyond the automated check, try each new page with only a
   keyboard and with a screen reader, and offer local time next to UTC.
 
@@ -126,7 +93,7 @@ Each has a default, so nothing waits for an answer.
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
 | Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search new data** |
-| Where messages may be sent | Team lead | Only in the page |
+| Whether searches are announced in a channel, and where (`--webhook-site`) | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |
 
 ### Options for scheduled searches

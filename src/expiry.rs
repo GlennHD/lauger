@@ -788,7 +788,7 @@ pub fn check_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::tests::{Test, elastic_with_users};
+    use crate::api::tests::{Test, elastic_with_users, with_admins};
     use crate::store::TestDir;
 
     fn now() -> i64 {
@@ -814,7 +814,8 @@ mod tests {
 
     #[tokio::test]
     async fn events_expire_but_what_was_found_and_covered_stays() {
-        let (test, server) = Test::with_server("expiry", elastic_with_users(Arc::default()).await).await;
+        let (test, server) =
+            Test::and_server("expiry", with_admins(elastic_with_users(Arc::default()).await), |_| ()).await;
         let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
         let search = bob.begin().await;
         let before = bob.wait(&search, "complete").await;
@@ -922,7 +923,8 @@ mod tests {
 
     #[tokio::test]
     async fn searches_without_events_expire_in_the_log_too() {
-        let (test, server) = Test::with_server("expiry-none", elastic_with_users(Arc::default()).await).await;
+        let (test, server) =
+            Test::and_server("expiry-none", with_admins(elastic_with_users(Arc::default()).await), |_| ()).await;
         let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
         let body = json!({ "target": "logs", "iocs": "198.51.100.1", "from": "1970-01-01T00:00:00Z" });
         let planned = bob.post("searches", body).await.1["id"].as_str().unwrap().to_string();
