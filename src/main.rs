@@ -16,6 +16,7 @@ mod plan;
 mod queue;
 mod request;
 mod sso;
+mod store;
 mod templates;
 
 use anyhow::{Context, Result, bail, ensure};

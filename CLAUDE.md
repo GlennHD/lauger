@@ -85,8 +85,14 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   `Server::check_access` first, and anything that changes a search `Server::find_own`.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
-- Results files in `searches/` are the server's only storage. A finished one ends
-  with a "report" record; one without it was cut off and can be resumed.
+- Results files in `searches/` are the only truth about what was searched and found. A
+  finished one ends with a "report" record; one without it was cut off and can be
+  resumed.
+- What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
+  To add tables, add a step to the end of `STEPS`. Never change a step that is in
+  main. Don't keep anything there about coverage that the results files can't confirm.
+- Only one server can use a results folder. Make files with `store::create_new` and
+  folders with `store::create_dir`, so that other accounts can't read them.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
   recorded in its report under "work", and never asks Elasticsearch. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that

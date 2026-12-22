@@ -37,8 +37,6 @@ Found by using the server against the simulated cluster of 18,000 indices.
 
 | | Bug | Effect | Fix in |
 |---|---|---|---|
-| B1 | Two servers can use one results folder if their ports differ. | Each overwrites the other's `templates.json`. In a test, a saved template was lost without an error. | 1 |
-| B2 | Results files are created readable by every account on the server (mode 644, folder 755). | They hold real log data. | 1 |
 | B3 | After a restart, a stopped search reports progress as finished: 6,336 of 6,336 indices, when 17,988 were in scope. | The state and coverage are still right, but the API's numbers mislead and the page can't say how much is left. The "plan" record has the real total. | 1 |
 | B4 | The list shows "0" under Matched for searches that failed or have not started. | It looks like nothing was found, though nothing was searched. It should be empty, and partial searches need a mark. | 5 |
 | B5 | `GET /health` replies `ok` when the disk is full and every search fails. | A load balancer or monitor sees nothing wrong. | 9 |

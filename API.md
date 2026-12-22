@@ -73,7 +73,7 @@ Elastic itself and are left out, but can still be typed as a target.
 
 ## Templates
 
-A template is a named selection of data, kept in `templates.json` in the results
+A template is a named selection of data, kept in the database in the results
 folder. Everyone sees all of them, but only the owner can change or delete one. It
 holds names only: searches still run with the analyst's own access.
 
@@ -123,7 +123,7 @@ come from saved searches, and Elasticsearch is not asked anything.
 - `unit` is `day`, `week` or `month`, depending on the period.
 
 `POST /api/metrics` takes `{"minutes_per_query": 5}`, from 1 to 60. Any analyst can
-change it, for everyone. It is kept in `metrics.json` in the results folder.
+change it, for everyone. It is kept in the database in the results folder.
 
 ## GET /api/fields?target=logs-*
 

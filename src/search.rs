@@ -14,7 +14,7 @@ use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis};
-use crate::{Elastic, HttpError};
+use crate::{Elastic, HttpError, store};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -427,7 +427,7 @@ fn open_results(path: &Path, scope: &Scope, journal: &Journal) -> Result<File> {
     }
     // create_new refuses to overwrite the results of an earlier search
     let mut file =
-        File::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
+        store::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
     writeln!(file, "{}", scope.record())?;
     Ok(file)
 }
