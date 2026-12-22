@@ -96,6 +96,12 @@ matches or events that they have no access to.
   "next": 17, "back_to": "...", "damaged": 0}`. With a `next`, there is more to look at:
   pass it as `before`, even if there are no entries. `back_to` is how far it looked,
   and `damaged` counts lines that could not be read. AUDIT.md explains the actions.
+- `POST /api/admin/webhook` takes `{"address": "https://chat.example.com/hooks/..."}`, or
+  null to turn messages off. The address must be on a site given with `--webhook-site`. It
+  is saved only if a test message gets there, or else the reply is 502. The request needs
+  an `Origin` header, which is used for the links in the messages. `GET /api/admin` has
+  `webhook`: the allowed `sites`, `set` (null, or the `site`, `by` and `time`, never the
+  address) and `last` (the `time` of the last message, and the `problem` or null).
 - `POST /api/admin/names` takes `{"old": "native1/bob", "new": "saml1/bob", "reason": "..."}`
   and links a user name that changed. `yours` is then true for the new one. Results under
   a linked name need read access from everyone, and its searches can't be started:

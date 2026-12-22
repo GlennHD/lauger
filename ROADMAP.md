@@ -12,7 +12,8 @@ everything works without internet access or paid services.
 Plan, search and resume. The web page and its API, sign-in and single sign-on. Different
 fields in each index, checks on real hot to frozen data. The audit log, the database and
 backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
-new data, carrying on a colleague's search, investigations, notifications in the page. Admins, fair limits and
+new data, carrying on a colleague's search, investigations, notifications in the page and in a
+channel. Admins, fair limits and
 metrics. Automated checks, a container image and a guide for AWS.
 
 ## Order
@@ -24,11 +25,10 @@ Most useful first. A team can start using lauger before any of these are built.
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 14 | [A simpler search page](#14-a-simpler-search-page) | S | | now |
-| 11 | [Notifications by webhook](#11-notifications-by-webhook) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
 **Building at the same time.** These can all go together: 10 is in the results files, 12 in
-`src/auth.rs`, 14 in the page and 11 in `src/notify.rs`.
+`src/auth.rs` and 14 in the page.
 
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -64,21 +64,6 @@ keep one longer with a reason.
 
 **Test.** After expiry, coverage is unchanged,
 and the page says that events were deleted, never that there were none.
-
-### 11. Notifications by webhook
-
-**Problem.** The bell in the page only reaches analysts who have it open and are signed in.
-
-**What the analyst sees.** A message in the team's channel when a search ends.
-
-**Design.** One webhook set by an admin, to an
-address inside the network. It sends the search's link and state only, because whoever
-reads the channel may not have access to the data. Partial is never worded as done.
-
-**Files.** `src/notify.rs`, which is already called where a search ends, and `web/admin.js`.
-
-**Test.** A webhook that hangs must not slow a search. Someone without access gets no
-message about a match.
 
 ### 12. API for automation
 
@@ -147,7 +132,7 @@ Each has a default, so nothing waits for an answer.
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
 | Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search new data** |
-| Where messages may be sent | Team lead | Only in the page |
+| Whether searches are announced in a channel, and where (`--webhook-site`) | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |
 
 ### Options for scheduled searches

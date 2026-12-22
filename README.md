@@ -320,6 +320,8 @@ admin can:
   begin. Restarting the server stops them, like all searches.
 - **Pause new searches,** for example during an upgrade. Those that are running go on.
 
+- **Send messages to a channel** of the team's chat when a search ends. See
+  [below](#messages-to-a-channel).
 - **Link an old user name to a new one.** lauger names owners by realm, so someone who
   moves to single sign-on is a new user. After the link, their old searches and templates
   are theirs again. They can stop those searches but not start them: **Carry on
@@ -332,6 +334,32 @@ admin can:
 
 Admins see no more data than other analysts: matches and events still need read access to
 all the data that a search covers. What they do is in the audit log.
+
+#### Messages to a channel
+
+lauger can write in a channel of Slack, Mattermost or another chat that takes
+`{"text": "..."}` when a search ends or needs a choice. Whoever runs the server
+first allows the site of the chat:
+
+```
+lauger serve --sign-in --admin-role lauger_admin --webhook-site https://chat.example.com ...
+```
+
+Then an admin sets the address of an incoming webhook on the **Admin** page. It must be on
+that site, so an admin can't make the server send requests to anything else. It is saved
+only if a test message gets there. Before that, and without the option, nothing is sent.
+
+A message has the name of the data, the state and a link. It never says whether
+something matched, because the channel may have readers without access to the data. If
+the names of data streams are a secret too, don't use this.
+
+The address is a secret, because whoever has it can write to the channel. It is kept in
+`lauger.db`, not encrypted, and so in backups too. It is not on the page, in the audit log
+or in the output. If someone may have seen it, make a new one in the chat.
+
+If the chat does not answer, lauger tries twice more and then gives up. The Admin page
+says whether the last message was delivered. A restart loses messages that were not sent
+yet, but the bell in the page still has the news.
 
 #### Behind a load balancer
 

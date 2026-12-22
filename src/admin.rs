@@ -14,6 +14,7 @@ use crate::links::{self, Link};
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
+use crate::webhook;
 use anyhow::Result;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State as Shared};
@@ -192,6 +193,7 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/webhook", post(webhook::change))
         .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/names", post(link_name))
         .route("/api/admin/names/remove", post(unlink_name))
@@ -234,6 +236,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
     let action = match request.uri().path().rsplit('/').next() {
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
+        Some("webhook") => Action::ChangeWebhook,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
         Some("audit") => Action::OpenAudit,
@@ -256,6 +259,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
     let templates = templates::all(&server.store).map_err(broken)?;
     let mut owners = history::owners(&server.store).map_err(broken)?;
     owners.extend(templates.into_iter().filter_map(|saved| saved.owner));
+    let webhook = server.webhook.record(&server.store).map_err(broken)?;
     let (load, frozen) = server.load();
     let searches = server.searches();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
@@ -271,7 +275,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "requests": { "running": load.running, "frozen": frozen, "waiting": load.waiting },
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
-        "searches": active, "names": names, "owners": owners
+        "searches": active, "names": names, "owners": owners, "webhook": webhook
     })))
 }
 

@@ -27,6 +27,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
+use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
 use anyhow::{Context, Result, ensure};
@@ -145,6 +146,8 @@ pub struct Server {
     checking: tokio::sync::Mutex<()>,
     /// Bytes that must stay free for a new search
     pub min_free: u64,
+    /// Messages to a channel of the team
+    pub webhook: Webhook,
     /// Told to stop, so no new work is taken
     pub stopping: AtomicBool,
 }
@@ -203,6 +206,8 @@ pub struct Watching {
     pub monitor: Option<SocketAddr>,
     /// Bytes that must stay free for a new search
     pub min_free: u64,
+    /// Where admins may send messages to
+    pub webhook_sites: Vec<String>,
 }
 
 pub async fn serve(
@@ -232,6 +237,7 @@ pub async fn serve(
     let mut server =
         Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
     server.min_free = watching.min_free;
+    server.webhook = Webhook::new(watching.webhook_sites)?;
     let server = Arc::new(server);
     let clock = server.clone();
     tokio::spawn(async move {
@@ -353,6 +359,7 @@ impl Server {
             checking,
             evidence,
             min_free: 0,
+            webhook: Webhook::new(Vec::new())?,
             stopping: AtomicBool::new(false),
         })
     }
@@ -726,6 +733,9 @@ impl Server {
                 entry.used = Instant::now();
                 (entry.stop, entry.waiting, entry.watch) = (None, None, None);
                 entry.has_turn = false;
+                if was_started && !(stopping && state == State::Stopped) {
+                    webhook::tell(&server, &id, entry);
+                }
             }
             if !stopping {
                 server.begin_waiting(&mut searches);
@@ -1989,7 +1999,7 @@ pub mod tests {
     }
 
     pub struct Test {
-        url: String,
+        pub url: String,
         pub dir: PathBuf,
         client: reqwest::Client,
     }
@@ -2517,6 +2527,24 @@ pub mod tests {
         pub async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             Self { url: listen_with(with_admins(elastic), &dir).await, dir, client: reqwest::Client::new() }
+        }
+
+        /// The same, after a change to the server
+        pub async fn with_server(name: &str, access: Access, change: impl FnOnce(&mut Server)) -> Self {
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
+            let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
+            let server = Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap();
+            let server = server.with_admins(access.admin_queue()).unwrap();
+            let mut server = server.with_links(access.links()).unwrap();
+            change(&mut server);
+            Self { url: serve(server, access).await, dir, client: reqwest::Client::new() }
+        }
+
+        /// As the page does, which has an address
+        pub async fn post_from(&self, origin: &str, path: &str, body: Value) -> (u16, Value) {
+            let request = self.client.post(format!("{}/{path}", self.url)).header("origin", origin);
+            let reply = request.json(&body).send().await.unwrap();
+            (reply.status().as_u16(), reply.json().await.unwrap())
         }
 
         /// Make a search and start it, frozen data included.
@@ -3145,7 +3173,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 53] = [
+    const AUDITED: [(&str, &str); 54] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3202,6 +3230,7 @@ pub mod tests {
         ("GET /api/admin", ""),
         ("GET /api/admin/audit", "open-audit-log"),
         ("POST /api/admin/limits", "change-limits"),
+        ("POST /api/admin/webhook", "change-webhook"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
@@ -3394,6 +3423,7 @@ pub mod tests {
         for (request, body) in [
             ("GET /api/admin", Value::Null),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
+            ("POST /api/admin/webhook", json!({ "address": null })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),

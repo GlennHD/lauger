@@ -129,7 +129,7 @@ impl Web {
     }
 }
 
-fn is_this_computer(host: &str) -> bool {
+pub fn is_this_computer(host: &str) -> bool {
     ["127.0.0.1", "localhost", "[::1]"].contains(&host)
 }
 

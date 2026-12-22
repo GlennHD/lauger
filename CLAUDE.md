@@ -150,6 +150,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   news. What else they say comes from `Server::summaries`, like the list of searches, so
   the access rules are the same. A match is left out for whoever can't read the data. What
   the page asks by itself must not keep a session open (`BY_ITSELF` in `src/auth.rs`).
+- Messages to a channel (`src/webhook.rs`) never say whether something matched. Their address
+  is a secret: never put it, or an error that can hold it, in a reply, the audit log or the
+  output. They only go to a site from `--webhook-site`, without following redirects.
 - An investigation (`src/investigations.rs`, `web/investigations.js`) only stores what people
   write, and which searches are in it. `src/combined.rs` works out what these covered
   together, from their results files, each time. An IOC is only "no match" if they

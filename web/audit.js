@@ -20,6 +20,7 @@ const ACTIONS = {
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",
   "change-limits": "Changed the limits",
+  "change-webhook": "Changed the messages to a channel",
   "create-investigation": "Made an investigation",
   "change-investigation": "Changed an investigation",
   "open-investigation": "Opened an investigation",

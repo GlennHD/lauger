@@ -38,6 +38,7 @@ never deletes it.
 | `admin-stop-search` | An admin stopped a search, with the reason |
 | `change-priority` | An admin gave a search low or normal priority, with the reason |
 | `change-limits` | An admin changed the limits, or paused new searches |
+| `change-webhook` | An admin set or removed the address for messages to a channel. Only its site is written, because the rest is a secret |
 | `link-user-name` | An admin linked an old user name to a new one, with the reason |
 | `unlink-user-name` | An admin removed such a link |
 | `open-results` | Someone opened a search with results that they may see |
