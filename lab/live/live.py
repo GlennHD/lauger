@@ -157,8 +157,12 @@ SOURCES = {
 }
 
 
+# In every event, so that nobody takes one for real. In Kibana: tags : "lauger"
+TAGS = ["lauger", "made-up"]
+
+
 def stream(source):
-    return f"logs-{source}.live-default"
+    return f"logs-lauger.live.{source}-default"
 
 
 # --- Making events ---
@@ -195,7 +199,7 @@ def bulk(events, end):
     lines = []
     for number, (at, source, event, _) in enumerate(events):
         lines.append(json.dumps({"create": {"_index": stream(source), "_id": f"{int(end * 1000):x}-{number}"}}))
-        lines.append(json.dumps({"@timestamp": stamp(at), **event}, separators=(",", ":")))
+        lines.append(json.dumps({"@timestamp": stamp(at), "tags": TAGS, **event}, separators=(",", ":")))
     return gzip.compress(("\n".join(lines) + "\n").encode())
 
 
@@ -345,11 +349,13 @@ def console():
             "_meta": {"description": "Made-up events for testing lauger"},
             "template": {
                 "lifecycle": {"data_retention": RETENTION},
-                "mappings": {"dynamic": "strict", "properties": {"@timestamp": {"type": "date"}, **properties}},
+                "mappings": {"dynamic": "strict", "properties": {"@timestamp": {"type": "date"}, "tags": WORD, **properties}},
             },
         }
         print(f"PUT _index_template/lauger-live-{source}\n{json.dumps(template)}\n")
         print(f"PUT _data_stream/{stream(source)}\n")
+    # Another template with a higher priority would show up here
+    print("GET _data_stream/logs-lauger.live.*?filter_path=data_streams.name,data_streams.template")
 
 
 def iocs():
@@ -368,7 +374,7 @@ def main():
             case ["sample"]:
                 now = time.time()
                 for at, source, event, _ in make(random.Random(), now - 60, now, 10):
-                    print(stream(source), json.dumps({"@timestamp": stamp(at), **event}))
+                    print(stream(source), json.dumps({"@timestamp": stamp(at), "tags": TAGS, **event}))
             case ["check"]:
                 Elastic().check()
                 print("The address and the API key work.")

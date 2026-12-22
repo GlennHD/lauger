@@ -14,11 +14,15 @@ roles and no users, and it doesn't touch other data. It needs Elasticsearch 8.14
 
 | Data stream | Share of events | How it stores IPs, domains and hashes |
 |---|---|---|
-| `logs-firewall.live-default` | 40% | ECS: `source.ip`, `destination.ip` |
-| `logs-dns.live-default` | 25% | ECS: `source.ip`, `dns.question.name`, `dns.resolved_ip` |
-| `logs-proxy.live-default` | 15% | Other names, not stored as IPs: `client_ip`, `dst_ip`, `url_domain`, and `message` |
-| `logs-endpoint.live-default` | 10% | ECS: `file.hash.md5`, `.sha1` and `.sha256` |
-| `logs-windows.live-default` | 10% | One flattened field, `event_data` |
+| `logs-lauger.live.firewall-default` | 40% | ECS: `source.ip`, `destination.ip` |
+| `logs-lauger.live.dns-default` | 25% | ECS: `source.ip`, `dns.question.name`, `dns.resolved_ip` |
+| `logs-lauger.live.proxy-default` | 15% | Other names, not stored as IPs: `client_ip`, `dst_ip`, `url_domain`, and `message` |
+| `logs-lauger.live.endpoint-default` | 10% | ECS: `file.hash.md5`, `.sha1` and `.sha256` |
+| `logs-lauger.live.windows-default` | 10% | One flattened field, `event_data` |
+
+**Everything says that it is lauger's.** The names of the data streams start with `logs-lauger.live.`, and every event has the
+tags `lauger` and `made-up`. In Kibana, `tags : "lauger"` finds all of these events, and `not tags : "lauger"` hides them.
+The older test data (`logs-lauger.fake-default`, `lauger-fakedata-*` and `lauger-planted-iocs`) has lauger in its name, but not the tags.
 
 **Elasticsearch deletes the events itself**, with the retention in the templates (a data stream lifecycle of
 30 days). It starts a new index about once a week and deletes whole indices, so events stay for up to 37 days.
@@ -36,13 +40,14 @@ At 60 events a minute, which is the default:
 | Memory on the VM | about 20 MB. systemd stops it at 64 MB |
 
 It stops for the day after sending 10 MB, also if it was restarted, so it can't use more than
-310 MB a month. These were measured on Elasticsearch 9.5.5 in Docker, not on Elastic Cloud.
+310 MB a month. These were measured on Elasticsearch 9.5.5 in Docker, not on Elastic Cloud. The installer was tried on Debian 13.
 
 ## Set it up
 
 1. **Prepare Elasticsearch.** Run `python3 live.py console`, paste what it prints in Kibana under **Dev Tools**, select
    all of it and run it. It makes the templates and the data streams. This needs the cluster privilege
-   `manage_index_templates`, and `create_index` on `logs-*.live-default`.
+   `manage_index_templates`, and `create_index` and `view_index_metadata` on `logs-lauger.live.*`. The last reply lists the five data streams.
+   Each must have a template that starts with `lauger-live-`. If one has another, stop: that template has a higher priority.
 2. **Make its API key**, also in Dev Tools. This needs `manage_own_api_key`, and a key never has more access than
    whoever makes it:
 
@@ -54,7 +59,7 @@ It stops for the day after sending 10 MB, also if it was restarted, so it can't 
        "add_events": {
          "indices": [
            {
-             "names": ["logs-firewall.live-default", "logs-dns.live-default", "logs-endpoint.live-default", "logs-proxy.live-default", "logs-windows.live-default"],
+             "names": ["logs-lauger.live.firewall-default", "logs-lauger.live.dns-default", "logs-lauger.live.endpoint-default", "logs-lauger.live.proxy-default", "logs-lauger.live.windows-default"],
              "privileges": ["create_doc"]
            }
          ]
@@ -75,7 +80,7 @@ It ends with "It works", or with what went wrong.
 
 ## What to search for
 
-`python3 live.py iocs` prints this list to paste in lauger, with `logs-*.live-default` as the data to search:
+`python3 live.py iocs` prints this list to paste in lauger, with `logs-lauger.live.*` as the data to search:
 
 | IOC | Planted | In |
 |---|---|---|
@@ -102,7 +107,7 @@ documentation and tests, so none of them belong to anyone.
 To remove everything, run `sudo ./setup.sh --remove` on the VM first, and then this in Dev Tools. It deletes the events for good:
 
 ```
-DELETE _data_stream/logs-firewall.live-default,logs-dns.live-default,logs-endpoint.live-default,logs-proxy.live-default,logs-windows.live-default
+DELETE _data_stream/logs-lauger.live.*
 
 DELETE _index_template/lauger-live-*
 
