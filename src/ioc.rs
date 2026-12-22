@@ -2,7 +2,7 @@
 
 use crate::fields::{AUTOMATIC, Field, How, check_pattern};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -196,7 +196,7 @@ impl Kind {
 }
 
 /// One row of an IOC list. Only the IOC is needed; the rest is worked out.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Row {
     pub ioc: String,

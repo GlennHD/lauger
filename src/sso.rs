@@ -116,6 +116,10 @@ impl Auth {
         }
     }
 
+    pub fn is_api_key(&self) -> bool {
+        matches!(self, Self::Fixed(header) if header.starts_with("ApiKey "))
+    }
+
     pub fn can_renew(&self) -> bool {
         matches!(self, Self::Token(_))
     }
