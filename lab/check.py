@@ -44,12 +44,12 @@ def ioc_list():
     return lines + ["203.0.113.99", "203.0.113.250", "absent.example", lab.planted_hash(9)]
 
 
-def expected(tiers=None):
-    """Events that each IOC should have, if only these tiers are searched"""
+def expected(tiers=None, data=""):
+    """Events that each IOC should have, if only these tiers or this data are searched"""
     counts = dict.fromkeys(ioc.replace("tier", "*.tier").replace("absent", "*.absent") for ioc in ioc_list())
     counts = {ioc: 0 for ioc in counts}
     for name, tier in lab.planted_tiers().items():
-        if tiers is None or lab.tiers_now()[name] <= set(tiers):
+        if data in name and (tiers is None or lab.tiers_now()[name] <= set(tiers)):
             n = lab.TIERS.index(tier) + 1
             for ioc in (f"203.0.113.{n}", f"*.tier{n}.bad.example", lab.planted_hash(n)):
                 counts[ioc] += 3
@@ -413,13 +413,13 @@ class Analyst:
             time.sleep(0.1)
         raise AssertionError(f"still {search['state']}")
 
-    def plan(self, target=TARGET):
-        body = {"target": target, "iocs": "\n".join(ioc_list()), "last": "365d"}
+    def plan(self, target=TARGET, iocs=None, **more):
+        body = {"target": target, "iocs": "\n".join(iocs or ioc_list()), "last": "365d", **more}
         id = self.json("POST", "/api/searches", body, 201)["id"]
         return id, self.wait(id, "ready")
 
-    def start(self, id, frozen, *states):
-        self.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": frozen}}, 202)
+    def start(self, id, frozen, *states, **tiers):
+        self.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": frozen, **tiers}}, 202)
         return self.wait(id, *states)
 
 
@@ -452,13 +452,17 @@ class Server:
 
 
 def users():
-    """alice can read everything, bob one data stream, and carol only some of its events."""
+    """alice can read everything, and so can dave, through another role. bob reads one data
+    stream, and carol only some of its events. erin is an admin who can read nothing."""
     web = "logs-web.lab-default"
     roles = {
         "alice": {"names": NAMES, "privileges": PRIVILEGES},
         "bob": {"names": [web], "privileges": PRIVILEGES},
         "carol": {"names": [web], "privileges": PRIVILEGES, "query": {"term": {"host.name": "web-1"}}},
+        "dave": {"names": NAMES, "privileges": PRIVILEGES},
     }
+    lab.call("PUT", "_security/role/lab-admin", {})
+    lab.call("PUT", "_security/user/erin", {"password": lab.PASSWORD, "roles": ["lab-admin"]})
     for name, index in roles.items():
         lab.call("PUT", f"_security/role/lab-{name}", {"indices": [index]})
         lab.call("PUT", f"_security/user/{name}", {"password": lab.PASSWORD, "roles": [f"lab-{name}"]})
@@ -605,11 +609,6 @@ def check_web():
 def check_admins():
     """Taking over searches, and what admins can do, with real roles"""
     users()
-    # dave reads the same as alice through another role. erin is an admin who can read nothing.
-    lab.call("PUT", "_security/role/lab-dave", {"indices": [{"names": NAMES, "privileges": PRIVILEGES}]})
-    lab.call("PUT", "_security/role/lab-admin", {})
-    for name, role in (("dave", "lab-dave"), ("erin", "lab-admin")):
-        lab.call("PUT", f"_security/user/{name}", {"password": lab.PASSWORD, "roles": [role]})
     with Server("--admin-role", "lab-admin", "--dir", "admins") as server:
         alice, bob, carol, dave, erin = (Analyst(server, name) for name in ("alice", "bob", "carol", "dave", "erin"))
 
