@@ -39,7 +39,7 @@ fn result<'a>(report: &'a Value, ioc: &str) -> &'a Value {
 fn hundred() -> Vec<Ioc> {
     let list: Vec<String> = (0..40)
         .map(ip)
-        .chain((0..40).map(|n| format!("bad{n}.example")))
+        .chain((0..40).map(|n| format!("bad{n}.example{}", if n % 2 == 0 { "" } else { ",domain+exact" })))
         .chain((0..20).map(|n| format!("{n:064x}")))
         .collect();
     ioc::parse_list(&list.join("\n")).unwrap()
@@ -248,7 +248,9 @@ async fn chaos(seed: u64) {
             index.fields.retain(|field| *field != "url.domain");
         }
         if random.below(4) == 0 {
-            let ioc = [ip(random.below(6)), format!("bad{}.example", random.below(6))][random.below(2)].clone();
+            let domain = random.below(6);
+            let domain = format!("{}bad{domain}.example", if domain.is_multiple_of(2) { "*." } else { "" });
+            let ioc = [ip(random.below(6)), domain][random.below(2)].clone();
             if ioc.starts_with("198") || index.fields.contains(&"url.domain") {
                 let time = index.first + random.below(DAY as usize) as i64;
                 index.hits.push(Hit { time, ioc, shard: random.below(index.shards) });

@@ -506,7 +506,7 @@ fn values(query: &Value, found: &mut BTreeSet<String>) {
         Value::Object(map) => {
             for (key, value) in map {
                 match key.as_str() {
-                    "term" => {
+                    "term" | "wildcard" => {
                         for value in value.as_object().unwrap().values() {
                             let text = value.as_str().or(value["value"].as_str()).unwrap();
                             found.insert(text.to_string());

@@ -45,21 +45,26 @@ impl Group {
         self.fields == self.kind.fields()
     }
 
-    /// The name used in results files, such as `ip` or `ip:source.ip,client.ip`
+    /// The name used in results files, such as `ip:source.ip,client.ip`. It has
+    /// the fields, so that resuming a hunt searches the same ones even if the
+    /// standard fields have changed since.
     pub fn name(&self) -> String {
-        if self.is_standard() {
-            return self.kind.name().into();
-        }
         format!("{}:{}", self.kind.name(), self.fields.join(","))
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
+        // Older files call an exact domain just "domain"
+        let kind_named = |kind| if kind == "domain" { Some(Kind::Domain) } else { Kind::from_name(kind) };
         match name.split_once(':') {
             Some((kind, fields)) => Some(Self {
-                kind: Kind::from_name(kind)?,
+                kind: kind_named(kind)?,
                 fields: fields.split(',').map(String::from).collect(),
             }),
-            None => Kind::from_name(name).map(Self::standard),
+            // Older files have only the type
+            None => kind_named(name).map(|kind| {
+                let fields = if kind == Kind::Domain { WITH_REGISTERED } else { kind.fields() };
+                Self { kind, fields: fields.iter().map(|field| field.to_string()).collect() }
+            }),
         }
     }
 
@@ -69,6 +74,19 @@ impl Group {
     }
 }
 
+const WITH_REGISTERED: &[&str] = &[
+    "dns.question.name",
+    "dns.question.registered_domain",
+    "url.domain",
+    "url.registered_domain",
+    "source.domain",
+    "destination.domain",
+    "client.domain",
+    "server.domain",
+    "tls.client.server_name",
+    "related.hosts",
+];
+
 pub const KINDS: [Kind; 7] =
     [Kind::Ip, Kind::Cidr, Kind::Domain, Kind::Subdomains, Kind::Md5, Kind::Sha1, Kind::Sha256];
 
@@ -77,7 +95,7 @@ impl Kind {
         match self {
             Kind::Ip => "ip",
             Kind::Cidr => "cidr",
-            Kind::Domain => "domain",
+            Kind::Domain => "domain+exact",
             Kind::Subdomains => "domain+subdomains",
             Kind::Md5 => "md5",
             Kind::Sha1 => "sha1",
@@ -113,11 +131,11 @@ impl Kind {
                 "dns.resolved_ip",
                 "related.ip",
             ],
-            Kind::Domain | Kind::Subdomains => &[
+            // Registered domain fields hold the parent of the name that was
+            // seen, so they would make an exact match find subdomains too
+            Kind::Domain => &[
                 "dns.question.name",
-                "dns.question.registered_domain",
                 "url.domain",
-                "url.registered_domain",
                 "source.domain",
                 "destination.domain",
                 "client.domain",
@@ -125,6 +143,7 @@ impl Kind {
                 "tls.client.server_name",
                 "related.hosts",
             ],
+            Kind::Subdomains => WITH_REGISTERED,
             Kind::Md5 => &[
                 "file.hash.md5",
                 "process.hash.md5",
@@ -214,8 +233,11 @@ fn check_row(row: &Row) -> Result<Ioc> {
     ensure!(!text.is_empty(), "there is no IOC on this row");
     let mut comment = row.comment.trim().to_string();
     let (kind, value) = if !row.kind.is_empty() {
-        let kind = Kind::from_name(&row.kind.to_lowercase())
-            .with_context(|| format!("{:?} is not a type of IOC", row.kind))?;
+        let kind = match row.kind.to_lowercase().as_str() {
+            // Subdomains are included unless the hunter asks for an exact match
+            "domain" => Kind::Subdomains,
+            name => Kind::from_name(name).with_context(|| format!("{:?} is not a type of IOC", row.kind))?,
+        };
         parse_as(text, kind)?
     } else if let Some((first, rest)) = text.split_once(char::is_whitespace)
         && let Ok(found) = parse(first)
@@ -333,9 +355,7 @@ fn parse(text: &str) -> Result<(Kind, String)> {
         };
         return Ok((kind, value));
     }
-    if let Some(domain) = value.strip_prefix("*.")
-        && is_domain(domain)
-    {
+    if value.strip_prefix("*.").is_some_and(is_domain) {
         return Ok((Kind::Subdomains, value));
     }
     if is_domain(&value) {
@@ -344,7 +364,7 @@ fn parse(text: &str) -> Result<(Kind, String)> {
             !FILE_ENDINGS.contains(&ending),
             "{text:?} looks like a file name, which can't be searched. If it is a domain, set its type to Domain"
         );
-        return Ok((Kind::Domain, value));
+        return Ok((Kind::Subdomains, format!("*.{value}")));
     }
     bail!("{text:?} is not an IP, IP range, domain, MD5, SHA-1 or SHA-256")
 }
@@ -356,7 +376,7 @@ fn url_host(text: &str) -> Option<(Kind, String)> {
     let (host, _path) = address.split_once(['/', '?', '#']).unwrap_or((address, ""));
     let host = host.rsplit_once('@').map_or(host, |(_user, host)| host);
     let host = host.rsplit_once(':').map_or(host, |(host, _port)| host);
-    parse(host).ok().filter(|(kind, _)| value != host && matches!(kind, Kind::Ip | Kind::Domain))
+    parse(host).ok().filter(|(kind, _)| value != host && matches!(kind, Kind::Ip | Kind::Subdomains))
 }
 
 /// Read an IOC whose type was given
@@ -433,7 +453,7 @@ mod tests {
         assert_eq!(kind("203.0.113.7"), Kind::Ip);
         assert_eq!(kind("2001:db8::1"), Kind::Ip);
         assert_eq!(kind("203.0.113.0/24"), Kind::Cidr);
-        assert_eq!(kind("bad.example.com"), Kind::Domain);
+        assert_eq!(kind("bad.example.com"), Kind::Subdomains);
         assert_eq!(kind(&"a".repeat(32)), Kind::Md5);
         assert_eq!(kind(&"b".repeat(40)), Kind::Sha1);
         assert_eq!(kind(&"C".repeat(64)), Kind::Sha256);
@@ -442,13 +462,14 @@ mod tests {
     #[test]
     fn values_are_tidied() {
         assert_eq!(parse("203[.]0[.]113[.]7").unwrap().1, "203.0.113.7");
-        assert_eq!(parse("Bad.Example.COM.").unwrap().1, "bad.example.com");
+        assert_eq!(parse("Bad.Example.COM.").unwrap().1, "*.bad.example.com");
     }
 
     #[test]
     fn a_type_can_be_given() {
         let types = |text| parse_list(text).unwrap().into_iter().map(|ioc| (ioc.group.kind, ioc.value)).collect::<Vec<_>>();
-        assert_eq!(types("invoice.exe,domain"), [(Kind::Domain, "invoice.exe".into())]);
+        assert_eq!(types("invoice.exe,domain"), [(Kind::Subdomains, "*.invoice.exe".into())]);
+        assert_eq!(types("bad.example,domain+exact"), [(Kind::Domain, "bad.example".into())]);
         assert_eq!(types("bad.example\tdomain+subdomains"), [(Kind::Subdomains, "*.bad.example".into())]);
         assert_eq!(types("*.bad.example, Domain"), [(Kind::Subdomains, "*.bad.example".into())]);
         assert_eq!(types("203.0.113.7,ip"), [(Kind::Ip, "203.0.113.7".into())]);
@@ -462,9 +483,9 @@ mod tests {
     fn file_names_and_urls_are_explained() {
         assert!(error("Invoice.EXE").contains("file name"));
         for (url, host) in [
-            ("hxxps://bad[.]example:8443/a.php", "bad.example"),
+            ("hxxps://bad[.]example:8443/a.php", "*.bad.example"),
             ("http://user@203.0.113.7/x", "203.0.113.7"),
-            ("bad.example/a", "bad.example"),
+            ("bad.example/a", "*.bad.example"),
         ] {
             let ioc = one(url);
             assert_eq!((ioc.value.as_str(), ioc.comment), (host, format!("URL: {url}")));
@@ -473,9 +494,21 @@ mod tests {
     }
 
     #[test]
-    fn subdomains_are_searched_only_when_asked_for() {
-        assert_eq!(kind("*.bad.example"), Kind::Subdomains);
-        assert!(!one("bad.example").query(&["url.domain"]).to_string().contains("wildcard"));
+    fn exact_domains_leave_out_registered_domain_fields() {
+        let registered = |group: &Group| group.fields.iter().any(|field| field.ends_with("registered_domain"));
+        assert!(!registered(&one("bad.example,domain+exact").group));
+        assert!(registered(&one("bad.example").group));
+        // Hunts from before this carry on with the fields they started with
+        assert!(registered(&Group::from_name("domain").unwrap()));
+        assert_eq!(Group::from_name("domain:url.domain").unwrap().kind, Kind::Domain);
+        let group = one("bad.example,domain+exact").group;
+        assert_eq!(Group::from_name(&group.name()), Some(group));
+    }
+
+    #[test]
+    fn subdomains_are_searched_unless_exact_is_asked_for() {
+        assert_eq!(one("*.bad.example").value, one("bad.example").value);
+        assert!(!one("bad.example,domain+exact").query(&["url.domain"]).to_string().contains("wildcard"));
         let query = one("*[.]Bad.example").query(&["url.domain"]);
         let any = &query["bool"]["should"];
         assert_eq!(any[0]["term"]["url.domain"]["value"], json!("bad.example"));
@@ -513,7 +546,7 @@ mod tests {
         let group = read(&["custom.ip", "source.ip", "custom.ip"]).unwrap().group;
         assert_eq!(group.name(), "ip:source.ip,custom.ip");
         assert_eq!(Group::from_name(&group.name()), Some(group));
-        assert_eq!(read(Kind::Ip.fields()).unwrap().group.name(), "ip");
+        assert!(read(Kind::Ip.fields()).unwrap().group.is_standard());
         for bad in ["", "a b", "a,b", "a*", "message"] {
             assert!(read(&[bad]).is_err(), "{bad:?} should be rejected");
         }
@@ -528,7 +561,7 @@ mod tests {
 
     #[test]
     fn hashes_and_domains_ignore_case() {
-        let query = one("bad.example").query(&["url.domain", "message"]);
+        let query = one("bad.example,domain+exact").query(&["url.domain", "message"]);
         let any = &query["bool"]["should"];
         assert_eq!(any[0]["term"]["url.domain"]["case_insensitive"], json!(true));
         assert_eq!(any[1]["match_phrase"]["message"], json!("bad.example"));

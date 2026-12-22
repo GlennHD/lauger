@@ -190,7 +190,7 @@ function addTyped() {
 // and the command line always agree. The hunter can then change any of it.
 
 const TYPES = {
-  ip: "IP", cidr: "IP range", domain: "Domain", "domain+subdomains": "Domain + subdomains",
+  ip: "IP", cidr: "IP range", domain: "Domain", "domain+exact": "Domain (exact)", "domain+subdomains": "Domain + subdomains",
   md5: "MD5", sha1: "SHA-1", sha256: "SHA-256",
 };
 const TYPE_CHOICES = ["ip", "domain", "md5", "sha1", "sha256"];
@@ -202,7 +202,7 @@ const TYPE_WORDS = {
 const COMMENT_WORDS = ["comment", "comments", "note", "notes", "description", "context"];
 const plain = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
 const typeNamed = (text) => TYPE_WORDS[plain(text)] ?? "";
-/// "*.bad.example" is a row for bad.example that includes subdomains
+/// "*.bad.example" is a row for bad.example, which includes subdomains unless Exact is chosen
 const bare = (ioc) => ioc.replace(/^\*\./, "");
 
 let standardFields = {}; // type -> its fields, learned from the server
@@ -218,7 +218,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
       el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
     el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
-      el("option", { value: "exact", title: "Also finds subdomains in data that has registered domain fields" }, "Exact"), el("option", { value: "subdomains" }, "With subdomains")),
+      el("option", { value: "subdomains" }, "With subdomains"), el("option", { value: "exact" }, "Exact")),
       el("span", { className: "fixed" })),
     el("td", {}, el("button", { type: "button", name: "fields", hidden: true })),
     el("td", {}, text("comment", comment, "Comment")),
@@ -233,7 +233,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
 function rowRecord(row) {
   const { match, fields } = row.chosen;
   const type = cell(row, "type").value;
-  const domain = ["", "domain"].includes(type) && { exact: "domain", subdomains: "domain+subdomains" }[match];
+  const domain = ["", "domain"].includes(type) && { exact: "domain+exact", subdomains: "domain+subdomains" }[match];
   return { ioc: cell(row, "ioc").value.trim(), type: domain || type, fields: fields ?? [], comment: cell(row, "comment").value.trim() };
 }
 const isBlank = ({ ioc, comment }) => !ioc && !comment;
@@ -273,7 +273,10 @@ async function checkIocs() {
   $("ioc-count").textContent = [
     plural(reply.iocs.length, "IOC"), same && plural(same, "duplicate"), reasons.size && plural(reasons.size, "problem"),
   ].filter(Boolean).join(", ");
-  $("add-subdomains").hidden = !reply.lines.some((line) => line.ioc_type === "domain");
+  const wide = reply.lines.some((line) => line.ioc_type === "domain+subdomains");
+  $("match-all").hidden = !reply.lines.some((line) => bareType(line) === "domain");
+  $("match-all").value = wide ? "exact" : "subdomains";
+  $("match-all").textContent = wide ? "Match all domains exactly" : "Include subdomains of all domains";
   $("remove-problems").hidden = !reasons.size;
   $("clear-iocs").hidden = records.every(isBlank);
   return reasons.size;
@@ -287,13 +290,15 @@ function drawRow(row, line, reason, earlier) {
   ioc.title = line?.ioc.length > 40 ? line.ioc : "";
   row.querySelector(".note").textContent =
     reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
-      : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched." : "");
-  row.classList.toggle("unmapped", Boolean(line && isUnmapped(line)));
+      : line && findsMore(line) ? `Not exact: ${findsMore(line)} also finds subdomains.`
+      : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched."
+      : line && $("message").checked && !inText(line) ? `Not searched in raw message text${bareType(line) === "domain" ? ". Choose Exact for that" : ""}.` : "");
+  row.classList.toggle("unmapped", Boolean(line && (findsMore(line) || isUnmapped(line))));
   cell(row, "type").options[0].textContent = line ? `${TYPES[bareType(line)]} (auto)` : "Auto";
   const domain = Boolean(line?.ioc_type.startsWith("domain"));
   const match = cell(row, "match");
   match.hidden = !domain;
-  if (domain) match.value = line.ioc_type === "domain" ? "exact" : "subdomains";
+  if (domain) match.value = line.ioc_type === "domain+exact" ? "exact" : "subdomains";
   row.querySelector(".fixed").textContent = !line || domain ? "" : line.ioc_type === "cidr" ? "Whole range" : "Exact";
   const fields = cell(row, "fields");
   fields.hidden = !line;
@@ -303,12 +308,13 @@ function drawRow(row, line, reason, earlier) {
   fields.classList.toggle("changed", !line.standard_fields);
   // Tidy up what was typed, but never under the hunter's hands
   if (!row.contains(document.activeElement)) {
-    if (line.ioc.startsWith("*.")) row.chosen.match = "subdomains";
     ioc.value = bare(line.ioc);
     cell(row, "comment").value = line.comment;
   }
 }
-const bareType = ({ ioc_type }) => (ioc_type === "domain+subdomains" ? "domain" : ioc_type);
+const bareType = ({ ioc_type }) => ioc_type.replace(/^domain\+.*/, "domain");
+/// The server looks for these in raw message text, if asked to
+const inText = ({ ioc_type }) => !["cidr", "domain+subdomains"].includes(ioc_type);
 function fieldsText({ fields, standard_fields, ioc_type }) {
   if (standard_fields) return `${fields.length} standard`;
   const standard = standardFields[ioc_type] ?? [];
@@ -317,8 +323,12 @@ function fieldsText({ fields, standard_fields, ioc_type }) {
   if (standard.length - left.length < 4) return `Only ${fields.join(", ")}`;
   return ["Standard", left.length && `without ${left.join(", ")}`, added.length && `plus ${added.join(", ")}`].filter(Boolean).join(", ");
 }
+/// A registered domain field holds the parent of the name that was seen
+const findsMore = ({ ioc_type, fields }) =>
+  (ioc_type === "domain+exact" ? fields.filter((name) => name.endsWith("registered_domain")).join(" and ") : "");
 /// Nothing can be found in fields the data does not have, so warn before the hunt.
-const isUnmapped = ({ fields }) => known.fields && !$("message").checked && !fields.some((name) => known.fields[name]);
+const isUnmapped = (line) =>
+  known.fields && !($("message").checked && inText(line)) && !line.fields.some((name) => known.fields[name]);
 
 function removeRows(rows) {
   rows.forEach((row) => row.remove());
@@ -432,8 +442,8 @@ $("iocs").addEventListener("paste", (event) => {
   showError(null);
   pasteCells(cells, event.target.closest("tr")).catch(showError);
 });
-$("add-subdomains").addEventListener("click", () => {
-  for (const row of iocRows()) if (row.found?.ioc_type === "domain") row.chosen.match = "subdomains";
+$("match-all").addEventListener("click", () => {
+  for (const row of iocRows()) if (row.found && bareType(row.found) === "domain") row.chosen.match = $("match-all").value;
   iocsChanged();
 });
 $("remove-problems").addEventListener("click", () => removeRows(iocRows().filter((row) => row.className === "bad")));
@@ -610,7 +620,7 @@ function readRange() {
 function huntAgain(moreFilters = []) {
   $("iocs").replaceChildren(...hunt.iocs.map(({ ioc, ioc_type, fields, standard_fields, comment }) => iocRow({
     ioc: bare(ioc), comment, fields: standard_fields ? null : fields,
-    match: { domain: "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
+    match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
   })));
   iocsChanged();
   $("pasted").textContent = "";
@@ -969,6 +979,12 @@ function coverage(report) {
   }
   if (user) out.push(el("p", { className: "sub" }, `Covers only the data that ${user} can read in Elasticsearch.`));
   if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
+  else {
+    const domains = hunt.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;
+    const ranges = hunt.iocs.filter((ioc) => ioc.ioc_type === "cidr").length;
+    const left = [domains && `${plural(domains, "domain")} with subdomains`, ranges && plural(ranges, "IP range")].filter(Boolean);
+    if (left.length) out.push(el("p", { className: "sub" }, `Raw message text was not searched for ${left.join(" and ")}.`));
+  }
   if (report.undated_events) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }

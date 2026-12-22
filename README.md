@@ -60,8 +60,8 @@ bad[.]example[.]com
 ```
 
 IPs, IP ranges, domains, MD5, SHA-1 and SHA-256 are supported. `bad.example`
-matches that exact name. `*.bad.example` also matches every subdomain, which is
-heavier to search.
+also matches every subdomain, and means the same as `*.bad.example`. To match only
+that exact name, which is lighter to search, write `bad.example,domain+exact`.
 
 lauger works out each type. A type and a comment can follow the IOC, after commas:
 `setup.exe,domain,from a report`. Without the type, names that end like a file are
@@ -190,14 +190,14 @@ that the API key or signed-in hunter can see. Check these before relying on it:
   `dns.question.name` and `file.hash.sha256`. The full list is in
   [src/ioc.rs](src/ioc.rs). An IOC that is only in a custom field or in raw text
   is not found. `--search-message` adds the `message` field. It does not apply to
-  IP ranges or `*.` domains, which can't be looked up in text.
+  IP ranges or domains with subdomains, which can't be looked up in text. Domains
+  with the type `domain+exact` are looked up there.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
   `is` or `exists`.
-- **Subdomains.** `example.com` is matched exactly, and finds a subdomain only
-  where a registered domain field was filled in. Use `*.example.com` to search for
-  all of them.
+- **Subdomains of exact domains.** With the type `domain+exact`, only that exact
+  name is found.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns
   if any of them match an IOC, but leaves them out of the results.
 - **New events.** A hunt covers what was indexed when it started.

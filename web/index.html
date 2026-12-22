@@ -52,7 +52,7 @@
       </div>
       <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256.</p>
       <p class="buttons sheet-buttons">
-        <button id="add-subdomains" type="button" hidden>Include subdomains of all domains</button>
+        <button id="match-all" type="button" hidden></button>
         <button id="remove-problems" type="button" hidden>Remove rows with problems</button>
         <button id="clear-iocs" type="button" hidden>Clear table</button>
       </p>
@@ -81,7 +81,7 @@
         <div class="label"><span>Filters</span><span>Optional. Search only some of the events.</span></div>
         <div id="filters"></div>
       </section>
-      <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and not for IP ranges or subdomains)</span></span></label>
+      <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>
     </div>
     <p class="actions"><button id="check" class="primary">Check coverage</button>
       <span class="hint">Shows what the hunt would search. Nothing is searched for IOCs yet.</span></p>
