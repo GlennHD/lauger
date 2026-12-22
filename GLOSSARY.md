@@ -60,6 +60,7 @@ out without searching, which is not a gap.
 |---|---|
 | admin * | An analyst who has the Elasticsearch role that `--admin-role` names. Can stop any search and set limits, but reads no more data than before. |
 | linked name * | An old user name whose searches and templates belong to a new one, because an admin said they are the same person. Gives no access to results. |
+| frozen hours * | The hours, in UTC, in which frozen data may be searched. An admin sets them. |
 | low priority * | An admin decided that all other searches go before this one. |
 | filter | A condition that events must pass to be searched, as in Kibana. "No match" says nothing about events that a filter leaves out. |
 | exact * | The whole value is the same, apart from upper and lower case. For a domain, subdomains don't count. |

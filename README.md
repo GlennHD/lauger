@@ -252,6 +252,10 @@ admin can:
 - **Limit searches and requests at once,** for each analyst and for the whole team.
   Searches above a limit wait and begin by themselves. Requests can't go above
   `--parallel` and `--parallel-frozen`.
+- **Set hours for frozen data,** in UTC, for example from 20:00 to 06:00. Searches do all
+  other data at any hour, then wait and go on by themselves. Those that wait like this
+  don't count towards the limits, so more than the limit can be running when the hours
+  begin. Restarting the server stops them, like all searches.
 - **Pause new searches,** for example during an upgrade. Those that are running go on.
 
 - **Link an old user name to a new one.** lauger names owners by realm, so someone who
