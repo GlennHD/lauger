@@ -1,0 +1,45 @@
+# lauger
+
+lauger ("log auger") is a Rust command line tool for IOC threat hunting in
+Elasticsearch over long time ranges. It sits beside Kibana, where hunters
+otherwise split long ranges into many separate queries. Enrichment is out of scope.
+
+## Rules
+
+- Elasticsearch is read-only. Get approval before anything that changes it.
+- Never present partial results as complete. If a request times out, a shard
+  fails or an index is not searched, say the result is incomplete and exit
+  with an error.
+- Never report "not found" for data that was not searched.
+- Get time ranges from `@timestamp`, never from index names.
+- Support both data streams and standalone indices.
+- Never print or commit `.env` or the API key. Use the lab key only.
+- Do not run `src/bin/generate.rs` or `src/bin/generate_ds.rs`: they write the
+  lab test data.
+- Keep code simple.
+- Show the diff and get approval before committing.
+
+## Build and run
+
+`.env` in the project root must set `ELASTIC_URL` and `ELASTIC_API_KEY`.
+
+    cargo build
+    cargo test
+    cargo clippy --all-targets
+    cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
+    cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
+
+Each target holds 36,000 test events, in 26 and 180 indices.
+
+## Good to know
+
+- ILM renames indices when they reach cold (`restored-`) and frozen
+  (`partial-`). The old name stays as an alias for standalone indices.
+- `plan` lists indices before and after its search and retries if they changed.
+- Event counts and times cover only events inside `--last`.
+- Events without an `@timestamp` cannot match a time range, so `plan` does not
+  count them.
+
+## Build order
+
+plan, hunt, retries and checkpoints, web API (axum), web page.
