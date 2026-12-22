@@ -527,6 +527,7 @@ tier needs a choice or there is no data in the range, and `message` says so.
 
 - `target`: data streams, indices or patterns, separated by commas.
 - Range: either `last` in days, or `from` and `to` (`to` defaults to now).
+  `last` starts at midnight UTC of that day. The reply has the exact `from` and `to`.
 - `iocs`: text or rows, as above.
 - `filters`: optional. Only events that pass all of them are searched, such as
   `[{"field": "host.name", "operator": "is", "values": ["web-1", "web-2"]}]`.

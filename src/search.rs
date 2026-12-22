@@ -922,10 +922,10 @@ fn without_fields<W>(results: &Results<W>) -> BTreeMap<Group, usize> {
 fn new_search(options: &Options) -> Result<(Scope, Journal)> {
     let path = options.iocs.as_ref().context("no IOC list given")?;
     let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
-    let end = Utc::now();
+    let (start, end) = plan::last_days(options.days.context("no time range given")?, Utc::now());
     let scope = Scope {
         target: options.target.clone().context("no target given")?,
-        start: end - TimeDelta::days(options.days.context("no time range given")?),
+        start,
         end,
         iocs: ioc::parse_list(&text)?,
         rules: options.rules.clone(),

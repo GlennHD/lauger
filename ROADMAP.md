@@ -48,9 +48,10 @@ metrics took up to 0.4 seconds, and grow with the number of searches.
   by its own fields, which it now does.
 - **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The guide for analysts lists these as
   not found.
-- **"Last 180 days" in an investigation.** Two searches made minutes apart start minutes apart,
-  so an IOC that is only in the later one is partial. Starting such ranges at midnight UTC
-  would fix this for searches of the same day. Until then, use fixed dates.
+- **"Last 180 days" in an investigation.** Searches of the same day start together, at midnight
+  UTC, but each ends when it was made. If events arrived between two of them, an IOC that is only in
+  the earlier one is partial. The report could say until when each IOC had no match. Until then, use
+  fixed dates with an end that has passed.
 - **Shared IOC lists** with versions, so that a search says which one it used.
 - **Scheduled searches.** These need credentials that work while nobody is signed in. See
   [the options](#options-for-scheduled-searches).

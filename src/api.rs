@@ -1467,8 +1467,7 @@ impl NewSearch {
         match (&self.last, &self.from) {
             (Some(last), None) => {
                 ensure!(self.to.is_none(), "use either \"last\", or \"from\" and \"to\"");
-                let end = Utc::now();
-                Ok((end - TimeDelta::days(parse_days(last).map_err(anyhow::Error::msg)?), end))
+                Ok(plan::last_days(parse_days(last).map_err(anyhow::Error::msg)?, Utc::now()))
             }
             (None, Some(from)) => {
                 let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Utc::now()), time)?);

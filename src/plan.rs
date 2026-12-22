@@ -4,7 +4,7 @@ use crate::request::{self, Slice, is_timeout};
 use crate::reuse::Version;
 use crate::{Elastic, is_busy, is_one_index};
 use anyhow::{Context, Error, Result, bail, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -109,10 +109,16 @@ pub struct Failed {
     pub timed_out: bool,
 }
 
+/// The range of "last N days". It starts at midnight UTC, so that searches made on the
+/// same day start at the same moment and add up in an investigation.
+pub fn last_days(days: i64, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = (now - TimeDelta::days(days)).date_naive().and_time(NaiveTime::MIN).and_utc();
+    (start, now)
+}
+
 pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) -> Result<()> {
     // Fixed once, so a retry covers exactly the same range
-    let end = Utc::now();
-    let start = end - TimeDelta::days(days);
+    let (start, end) = last_days(days, Utc::now());
 
     check_patterns(elastic, target, limits).await?;
     let plan = fetch(elastic, target, start, end, limits).await?;
@@ -595,6 +601,19 @@ mod tests {
     use std::sync::Mutex;
 
     const DAY: &str = "lauger-fakedata-2026.07.01";
+
+    #[test]
+    fn last_days_start_at_midnight() {
+        let range = |now: &str| last_days(180, now.parse().unwrap());
+        let (start, end) = range("2026-12-22T10:44:54.123Z");
+        assert_eq!(
+            (start.to_rfc3339(), end.to_rfc3339()),
+            ("2026-06-25T00:00:00+00:00".into(), "2026-12-22T10:44:54.123+00:00".into())
+        );
+        assert_eq!(range("2026-12-22T00:00:00Z").0, start);
+        assert_eq!(range("2026-12-22T23:59:59.999Z").0, start);
+        assert_ne!(range("2026-12-23T00:00:00Z").0, start);
+    }
 
     fn settings(names: &[&str], tier: &str) -> Value {
         let index = json!({ "settings": {
