@@ -152,10 +152,10 @@ impl Earlier {
         let mut lines = BufReader::new(File::open(path)?).split(b'\n');
         let first = lines.next().context("the file is empty")??;
         let old = Scope::read(&serde_json::from_slice(&first)?)?;
-        let asked = |scope: &Scope| {
-            (scope.iocs.clone(), scope.rules.clone(), scope.filters.clone(), scope.search_message, scope.owner.clone())
-        };
+        let asked =
+            |scope: &Scope| (scope.iocs.clone(), scope.rules.clone(), scope.filters.clone(), scope.search_message);
         ensure!(asked(&old) == asked(scope), "it did not search for the same");
+        ensure!(old.owner == scope.owner, "it was made under another user name");
         let mut earlier =
             Self { path: path.into(), name: name.into(), scope: old, indices: HashMap::new(), none_undated: false };
         for line in lines {

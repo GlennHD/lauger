@@ -11,6 +11,7 @@ mod history;
 mod import;
 mod ioc;
 mod journal;
+mod links;
 mod metrics;
 mod page;
 mod plan;

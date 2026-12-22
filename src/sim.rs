@@ -68,7 +68,7 @@ pub struct Index {
     /// Different for every index ever made
     id: usize,
     /// The shards that got an event after the index was filled
-    writes: Vec<usize>,
+    pub writes: Vec<usize>,
     /// ILM copies it before mounting it, so its creation date is lost
     pub copied: bool,
 }

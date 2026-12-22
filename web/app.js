@@ -1117,6 +1117,7 @@ let drawn = "";
 let choices = {}; // tier -> true to search it
 let gapsOpen = false;
 let fieldsOpen = false;
+let earlierOpen = false;
 
 const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
 
@@ -1137,7 +1138,7 @@ function drawSearch(latest) {
   drawReport();
 }
 
-const startable = () => search.yours !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
+const startable = () => search.can_start !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
 
 const downloadLink = (name, tip, href = "") =>
   el("a", { href, download: "", className: "button icon-only", ariaLabel: tip, data: { tip } }, icon(name));
@@ -1151,6 +1152,13 @@ function drawHead() {
       await refresh();
     }),
   }, icon("square"), "Stop");
+  const again = el("button", {
+    data: { tip: "The same IOCs and data, up to now. Only what is new or has changed is searched." },
+    onclick: () => act(again, async () => {
+      const { id } = await api(`searches/${search.id}/again`, {});
+      location.hash = `#/search/${id}`;
+    }),
+  }, icon("search-check"), "Search new data");
   const query = iconButton("code", "Show query", () => act(query, openQuery));
   parts.head.replaceChildren(
     el("div", { className: "head" },
@@ -1160,6 +1168,7 @@ function drawHead() {
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. `,
           el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
       el("div", { className: "buttons" },
+        search.can_start !== false && ["stopped", "partial", "complete", "failed"].includes(search.state) && again,
         iconButton("repeat", "Change and search again", () => searchAgain()),
         query,
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
@@ -1202,9 +1211,9 @@ function codeBlock(text) {
 }
 
 
-/// The tiers in this search. An index can be spread over two, such as cold+frozen.
+/// The tiers left to search. An index can be spread over two, such as cold+frozen.
 function planTiers() {
-  const names = new Set((search.plan?.tiers ?? []).flatMap(({ tier }) => tier.split("+")));
+  const names = new Set((search.plan?.left ?? search.plan)?.tiers.flatMap(({ tier }) => tier.split("+")));
   return TIERS.filter((tier) => names.has(tier));
 }
 
@@ -1263,13 +1272,19 @@ function drawChoices() {
   }, icon("play"), state === "ready" ? "Start search" : "Search what is missing");
   const picture = el("div");
   const warning = el("p");
+  // What an earlier search covered is not searched again
+  const { left = plan } = plan ?? {};
+  const leftOn = (name) => left.tiers.find(({ tier }) => tier === name) ?? { indices: 0, events: 0, bytes: 0 };
   const draw = () => {
-    const out = plan.tiers.filter(({ tier }) => isOut(tier));
+    const out = left.tiers.filter(({ tier }) => isOut(tier));
     const sum = (tiers) => size(tiers.reduce((total, { bytes }) => total + bytes, 0));
-    picture.replaceChildren(core(plan.tiers, ({ tier }) => [[isOut(tier) ? "out" : "", 1]]));
+    picture.replaceChildren(core(plan.tiers, ({ tier, bytes }) =>
+      [["todo", bytes - leftOn(tier).bytes], [isOut(tier) ? "out" : "", leftOn(tier).bytes]].filter(([, share]) => share || !bytes)));
     warning.textContent = out.length
       ? `${sum(out)} on ${out.map(({ tier }) => tier).join(", ")} will be excluded. IOCs without matches will show as partial.`
-      : "Everything in scope will be searched.";
+      : state !== "ready" || !plan.earlier?.indices ? "Everything in scope will be searched."
+      : left.total.indices ? "Everything that is new or has changed will be searched."
+      : "Nothing is left to search. Start it to get the results up to now.";
     start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length;
   };
   const box = (tier) => el("label", { className: "check" },
@@ -1286,8 +1301,12 @@ function drawChoices() {
     if (state === "ready") parts.choose.append(
       el("h2", {}, "What this search covers"),
       picture,
-      table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
-        [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]),
+      plan.earlier?.indices
+        ? table(["Tier", num("Indices", "th"), num("Not changed", "th"), num("To search", "th"), num("Events to search", "th"), num("Size to search", "th")],
+          [...plan.tiers.map((t) => [tierName(t.tier), t, leftOn(t.tier)]), ["Total", total, left.total]].map(([name, all, t]) =>
+            [name, ...[count(all.indices), count(all.indices - t.indices), count(t.indices), count(t.events), size(t.bytes)].map((text) => num(text))]))
+        : table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
+          [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]),
       ...fieldsFound(plan.fields, true));
     parts.choose.append(
       el("div", { className: "notice buttons" }, planTiers().map(box), start),
@@ -1350,6 +1369,27 @@ function resultCell({ result, reasons }) {
     why && el("span", { className: "why" }, result === "match" ? `There may be more: ${why}` : `${why[0].toUpperCase()}${why.slice(1)}`));
 }
 
+/// What this search took from an earlier one, and why that is right
+function comparedWith(earlier, total) {
+  if (!earlier) return [];
+  if (earlier.problem) {
+    return [el("div", { className: "notice" }, el("p", {}, `Everything is searched, because the results of the earlier search can't be used: ${earlier.problem}.`))];
+  }
+  const link = ({ search, created }) => el("a", { href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
+  const from = earlier.from.flatMap((search, i) => [i > 0 && ", ", link(search), earlier.from.length > 1 && ` (${count(search.indices)})`]);
+  const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
+  const details = el("details", { open: earlierOpen, ontoggle: () => { earlierOpen = details.open; } },
+    el("summary", {}, "How lauger knows what has not changed"),
+    el("p", {}, "Elasticsearch numbers every write to an index. Results are used again only if those numbers, the searched fields, the number of events in this range, and your user name and roles are the same as then. So an event that arrives late is found, however old it is."),
+    el("p", {}, "Two changes can go unnoticed: another script in a runtime field, and a role that now shows other events, but as many. To read everything again, use Change and search again."));
+  return [el("div", { className: "notice" },
+    el("p", {}, el("strong", {}, `${count(earlier.indices)} of ${plural(total, "index", "indices")} not searched again. `),
+      ...(earlier.indices ? ["They have not changed, so their results come from the search of ", ...from, ". "] : []),
+      parts.length ? `The rest (${count(parts.reduce((sum, [n]) => sum + n, 0))}): ${parts.map(([n, what]) => `${count(n)} ${what}`).join("; ")}.` : ""),
+    earlier.gone > 0 && el("p", {}, `${plural(earlier.gone, "index", "indices")} of the earlier search ${earlier.gone === 1 ? "has" : "have"} no data in this range any more. This search says nothing about ${earlier.gone === 1 ? "it" : "them"}, but the earlier one still does.`),
+    details)];
+}
+
 const STATES = { failed: "r-bad", partial: "r-partial" };
 
 function drawReport() {
@@ -1367,10 +1407,13 @@ function drawReport() {
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
-  const { stopped_by, low_priority, yours } = search;
+  const { stopped_by, low_priority, yours, can_start } = search;
+  if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
+    add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use Change and search again.`)));
+  }
   if (stopped_by) {
     add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
-      yours && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
+      can_start && el("p", {}, "What was found so far is kept. You can carry on with the rest below.")));
   }
   if (low_priority && state !== "complete") {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
@@ -1388,6 +1431,7 @@ function drawReport() {
     add(el("div", { className: "notice warn" },
       el("p", {}, `No data before ${utc(noDataBefore)} UTC. This search says nothing about earlier times.`)));
   }
+  add(...comparedWith(report?.earlier ?? plan?.earlier, report?.progress.total ?? plan?.total.indices ?? 0));
   parts.notes.replaceChildren(...out.splice(0));
   if (report) {
     if (state === "searching") {
@@ -1415,7 +1459,7 @@ const find = el("input", { type: "search", placeholder: "Find in results", ariaL
 find.addEventListener("input", () => drawReport());
 
 const COLUMNS = [
-  ["result", "Result", (row) => ORDER[row.result]],
+  ["result", "Result", (row) => ORDER[row.result] - (row.new_events > 0 ? 0.5 : 0)],
   ["ioc", "IOC", (row) => bare(row.ioc)],
   ["type", "Type", (row) => TYPES[row.ioc_type]],
   ["fields", "Found in", (row) => Object.keys(row.matched_fields).join(", ")],
@@ -1469,7 +1513,8 @@ function results(report) {
     type: TYPES[row.ioc_type],
     fields: foundIn(row, report),
     comment: el("td", { className: "comment" }, row.comment),
-    events: num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
+    events: num([row.events ? count(row.events) + (row.events_minimum ? "+" : "") : "",
+      row.new_events > 0 && el("span", { className: "why new" }, `${count(row.new_events)} new`)]),
     first: time(row.first_match),
     last: time(row.last_match),
   });
@@ -1721,7 +1766,7 @@ function route() {
   } else if (page === "search") {
     search = null;
     drawn = "";
-    gapsOpen = fieldsOpen = false;
+    gapsOpen = fieldsOpen = earlierOpen = false;
     view.result = null;
     find.value = "";
     Object.values(parts).forEach((part) => part.replaceChildren());

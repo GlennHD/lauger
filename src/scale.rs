@@ -537,6 +537,8 @@ async fn searching_again_covers_what_is_new_and_nothing_twice() {
         world.arrive(&now[69].original, hit(&now[69], 2));
         // One that was written before, but could not be found yet
         world.appear(&now[4].original, hit(&now[4], 3));
+        // One that was changed in place, so there are as many as before
+        world.indices[2].writes.push(0);
         // Made again under the same name, with as many events
         world.indices[5] = Index::new(&now[5].original, now[5].tier, now[5].first, now[5].last);
         let again = hit(&now[5], 4);
@@ -554,14 +556,14 @@ async fn searching_again_covers_what_is_new_and_nothing_twice() {
     let second = first.follow("second", END + DAY - 1);
     let ready = second.plan(&elastic).await.unwrap();
     let left: Vec<String> = ready.left().iter().map(|row| row.name.clone()).collect();
-    assert_eq!(left.len(), 5, "{left:?}");
+    assert_eq!(left.len(), 6, "{left:?}");
     let report = second.search_ready(&elastic, ready, &[]).await.unwrap();
     let world = sim.lock().unwrap();
     second.check(&world, &report, &all);
     assert_eq!(report["coverage"], "complete");
     let earlier = &report["earlier"];
     let numbers = ["indices", "new", "changed", "unfinished", "gone"].map(|name| earlier[name].as_u64().unwrap());
-    assert_eq!(numbers, [156, 1, 4, 0, 0]);
+    assert_eq!(numbers, [155, 1, 5, 0, 0]);
     // Finding an event takes a few requests
     assert!(world.frozen_searches <= 4, "only the index that changed before it was frozen");
     let found = |ioc| (result(&report, &ip(ioc))["events"].clone(), result(&report, &ip(ioc))["new_events"].clone());
@@ -572,7 +574,7 @@ async fn searching_again_covers_what_is_new_and_nothing_twice() {
     // Work counts for the search that did it
     let indices =
         |work: &Value| work.as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum::<u64>();
-    assert_eq!((indices(&report["work"]["tiers"]), indices(&report["work"]["reused"])), (5, 156));
+    assert_eq!((indices(&report["work"]["tiers"]), indices(&report["work"]["reused"])), (6, 155));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -656,7 +658,9 @@ async fn noisy_iocs_are_cut_to_fit_in_memory() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn big_cluster_server() {
-    let mut indices = sim::big_cluster(200, 90, Utc::now().timestamp_millis());
+    // LAUGER_STREAMS=3 makes a small one, as the browser test does
+    let streams = std::env::var("LAUGER_STREAMS").map_or(200, |text| text.parse().unwrap());
+    let mut indices = sim::big_cluster(streams, 90, Utc::now().timestamp_millis());
     for (n, index) in indices.iter_mut().enumerate() {
         // Products that name their fields in their own way
         let (field, fields) = match n / 90 % 5 {
