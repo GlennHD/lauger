@@ -35,8 +35,12 @@ type Change = fn(&Transaction, &Path) -> Result<()>;
 
 /// Every change since the first version, in order. The version of a database is
 /// how many of these it has had.
-const STEPS: &[(&str, Change)] =
-    &[("settings", make_settings), ("templates", templates::make_table), ("history", history::make_table)];
+const STEPS: &[(&str, Change)] = &[
+    ("settings", make_settings),
+    ("templates", templates::make_table),
+    ("history", history::make_table),
+    ("history lists", history::add_lists),
+];
 
 pub struct Store {
     db: Mutex<Connection>,

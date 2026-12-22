@@ -3,7 +3,7 @@
 //!
 //! Each running search is its own task. They share one limit on requests, so many
 //! analysts can't overload the cluster. The results files are the only storage:
-//! after a restart, finished searches are read back and unfinished ones can resume.
+//! `history` is an index of them, and a search that nobody uses is not in memory.
 //! Everyone sees every search, but its results only if Elasticsearch lets them
 //! read the data (`Server::check_access`).
 
@@ -11,10 +11,10 @@ use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Web};
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
-use crate::history::{self, Live};
+use crate::history::{self, Listing, Live};
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
-use crate::metrics::{self, Past, Setting, Totals};
+use crate::metrics::{self, Setting, Totals};
 use crate::page;
 use crate::plan::{self, Limits};
 use crate::search::{self, Progress, Ready, Tiers};
@@ -36,7 +36,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
@@ -54,6 +54,8 @@ const MAX_REPORT: u64 = 16 * 1024 * 1024;
 const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
+/// How long a search stays in memory after someone used it
+const KEPT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum State {
@@ -88,6 +90,8 @@ struct Entry {
     ready: Option<(Instant, Ready)>,
     plan: Value,
     report: Progress,
+    /// When someone last asked for it
+    used: Instant,
     /// Sending on this stops the search
     stop: Option<oneshot::Sender<()>>,
 }
@@ -97,6 +101,8 @@ struct Server {
     /// Tiers the analyst must choose to search or exclude
     confirm: Vec<String>,
     dir: PathBuf,
+    /// Those that are running or planned, or were used just now. `history` knows them
+    /// all, and `open_search` reads one from its file.
     searches: Mutex<BTreeMap<String, Entry>>,
     /// Templates and settings
     store: Store,
@@ -246,35 +252,27 @@ impl Server {
     fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
         // This also makes sure that no other server uses the folder
         let store = Store::open(&dir)?;
-        let mut searches = BTreeMap::new();
         let mut files = Vec::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
             let Some(id) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".ndjson")) else {
                 continue;
             };
-            if !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+            if !is_id(id) {
                 eprintln!("Ignoring {}: unexpected characters in its name", path.display());
                 continue;
             }
-            match load(&path) {
-                Ok(entry) => {
-                    files.push(id.to_string());
-                    searches.insert(id.to_string(), entry);
-                }
-                Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
-            }
+            files.push(id.to_string());
         }
         files.sort();
         history::catch_up(&store, &dir, &files).context("could not read the saved searches")?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
-        let searches = Mutex::new(searches);
         Ok(Self {
             audit,
             limits,
             confirm,
             dir,
-            searches,
+            searches: Mutex::default(),
             store,
             unread: Mutex::default(),
             checking: Default::default(),
@@ -301,8 +299,25 @@ impl Server {
 
     /// The states that are newer than what the files say
     fn live(&self) -> Live {
-        let live = |entry: &Entry| matches!(entry.state, State::Planning | State::Ready | State::Searching);
-        self.searches().iter().filter(|(_, entry)| live(entry)).map(|(id, entry)| (id.clone(), entry.state)).collect()
+        let searches = self.searches();
+        searches.iter().filter(|(_, entry)| entry.is_live()).map(|(id, entry)| (id.clone(), entry.state)).collect()
+    }
+
+    /// Read a search from its file, unless it is in memory. This comes before `find`.
+    async fn open_search(&self, id: &str) -> Reply<()> {
+        if let Some(entry) = self.searches().get_mut(id) {
+            entry.used = Instant::now();
+            return Ok(());
+        }
+        let path = self.path(id);
+        if !is_id(id) || !path.exists() {
+            return Err(failure(StatusCode::NOT_FOUND, "no such search"));
+        }
+        let entry = blocking(move || load(&path).context("could not read this search")).await?;
+        let mut searches = self.searches();
+        searches.retain(|_, entry| entry.is_live() || entry.used.elapsed() < KEPT);
+        searches.entry(id.into()).or_insert(entry);
+        Ok(())
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -337,7 +352,7 @@ impl Server {
     /// Everything that returns matches or events must call this first. It also
     /// writes the audit log.
     async fn check_access(&self, id: &str, caller: &Caller, action: Action) -> Reply<()> {
-        self.learn(Some(id), caller).await;
+        self.learn(id, caller).await?;
         let (can_read, details) = {
             let mut searches = self.searches();
             let entry = self.find(&mut searches, id)?;
@@ -366,14 +381,16 @@ impl Server {
         shown.iter().try_for_each(|(id, owner)| self.record(caller, Action::OpenHistory, audit_details(id, owner)))
     }
 
-    /// Find out what the analyst can read, for one search or for all of them.
-    async fn learn(&self, id: Option<&str>, analyst: &Analyst) {
-        let sources: BTreeSet<String> = {
-            let searches = self.searches();
-            let wanted = searches.iter().filter(|(name, _)| id.is_none_or(|id| id == *name)).map(|(_, entry)| entry);
-            wanted.filter(|entry| entry.scope.owner != analyst.owner).flat_map(Entry::sources).collect()
+    /// Read a search if needed, and find out whether the analyst can read its data.
+    async fn learn(&self, id: &str, analyst: &Analyst) -> Reply<()> {
+        self.open_search(id).await?;
+        let sources = {
+            let mut searches = self.searches();
+            let entry = self.find(&mut searches, id)?;
+            if entry.scope.owner == analyst.owner { BTreeSet::new() } else { entry.sources() }
         };
         analyst.learn(sources).await;
+        Ok(())
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -442,6 +459,7 @@ impl Server {
             if let Some(entry) = server.searches().get_mut(&id) {
                 entry.state = state;
                 entry.message = message;
+                entry.used = Instant::now();
                 entry.stop = None;
             }
         });
@@ -533,7 +551,17 @@ pub fn read_end(path: &Path) -> Result<(Scope, State, Option<String>, Value)> {
     Ok((scope, state, message, report))
 }
 
+/// Whether this can be the id of a search. It becomes part of a path.
+fn is_id(id: &str) -> bool {
+    id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 impl Entry {
+    /// Whether it knows more than its file
+    fn is_live(&self) -> bool {
+        matches!(self.state, State::Planning | State::Ready | State::Searching)
+    }
+
     fn new(scope: Scope) -> Self {
         Self {
             scope,
@@ -542,6 +570,7 @@ impl Entry {
             ready: None,
             plan: Value::Null,
             report: Progress::default(),
+            used: Instant::now(),
             stop: None,
         }
     }
@@ -751,8 +780,8 @@ struct Period {
     days: Option<u32>,
 }
 
-/// Team totals. What was found counts only searches that the analyst is known
-/// to have access to. This never asks Elasticsearch, so that it stays quick.
+/// Totals of all the saved searches. What was found counts only where the analyst can
+/// read the data, and that is all this asks Elasticsearch.
 async fn show_metrics(
     Shared(server): Shared<Arc<Server>>,
     Extension(analyst): Extension<Arc<Analyst>>,
@@ -763,21 +792,21 @@ async fn show_metrics(
         return Err(bad("days must be from 1 to 36500"));
     }
     let setting: Setting = server.store.setting(metrics::SETTING).map_err(broken)?;
-    let searches = server.searches();
-    let mut totals = Totals::new(Utc::now().date_naive(), days);
-    for (id, entry) in searches.iter() {
-        let can_read = entry.can_read(&analyst);
-        let report = entry.report.lock().unwrap_or_else(PoisonError::into_inner);
-        totals.add(Past {
-            created: metrics::created(id).map(|time| time.date()),
-            owner: entry.scope.owner.as_deref(),
-            iocs: &entry.scope.iocs,
-            filtered: !entry.scope.filters.is_empty(),
-            report: &report,
-            can_read,
-        });
-    }
-    Ok(Json(totals.record(&setting)))
+    let (this, owner) = (server.clone(), analyst.owner.clone());
+    let (totals, sources) = blocking(move || {
+        this.read_unread()?;
+        let totals = Totals::new(Utc::now().date_naive(), days);
+        let sources = history::sources_of_others(&this.store, &totals, &owner)?;
+        Ok((totals, sources))
+    })
+    .await?;
+    analyst.learn(sources.names()).await;
+    let reply = blocking(move || {
+        let mut totals = totals;
+        let different = history::add_up(&server.store, &mut totals, &analyst, &sources)?;
+        Ok(totals.record(&setting, &different))
+    });
+    Ok(Json(reply.await?))
 }
 
 #[derive(Deserialize)]
@@ -965,16 +994,7 @@ async fn ioc_history(
     query: Result<Query<OneIoc>, QueryRejection>,
 ) -> Reply<Json<Value>> {
     let Query(OneIoc { ioc, ioc_type, before, limit }) = query?;
-    let limit = limit.unwrap_or(50);
-    if !(1..=200).contains(&limit) {
-        return Err(bad("\"limit\" must be between 1 and 200"));
-    }
-    let before = match before {
-        Some(text) => {
-            Some(history::parse_before(&text).ok_or_else(|| bad("\"before\" must be the \"next\" of another page"))?)
-        }
-        None => None,
-    };
+    let (limit, before) = page_of(limit, before)?;
     let live = server.live();
     let (this, owner) = (server.clone(), caller.owner.clone());
     let page = blocking(move || {
@@ -1085,12 +1105,18 @@ async fn create(
     details["search"]["iocs"] = json!(iocs.len());
     details["search"]["filters"] = json!(filters.len());
     details["search"]["search_message"] = json!(search_message);
-    if let Err(refused) = server.record(&caller, Action::CreateSearch, details) {
+    // A search that is not in the index would be missing from the list
+    let saved = history::save(&server.store, &id, &path)
+        .map_err(|error| broken(error.context("could not save the search")))
+        .and_then(|()| server.record(&caller, Action::CreateSearch, details));
+    if let Err(refused) = saved {
         let _ = std::fs::remove_file(&path);
+        if let Err(error) = history::forget(&server.store, &HashSet::from([id.as_str()])) {
+            eprintln!("Could not forget {id}, which was not made: {error:#}");
+        }
         return Err(refused);
     }
     let entry = searches.entry(id.clone()).or_insert(entry);
-    server.remember(&id);
     server.run(&caller, &id, entry, None);
     Ok((StatusCode::CREATED, Json(entry.record(&id, &caller))))
 }
@@ -1100,6 +1126,23 @@ async fn create(
 struct Listed {
     /// Only searches with this in one of their IOCs or comments
     ioc: Option<String>,
+    /// The same, or in their data, analyst, state or filters
+    find: Option<String>,
+    /// Only the analyst's own
+    #[serde(default)]
+    mine: bool,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Read the `limit` and `before` of a page of searches.
+fn page_of(limit: Option<usize>, before: Option<String>) -> Reply<(usize, Option<history::Before>)> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(bad("\"limit\" must be between 1 and 200"));
+    }
+    let wrong = || bad("\"before\" must be the \"next\" of another page");
+    Ok((limit, before.map(|text| history::parse_before(&text).ok_or_else(wrong)).transpose()?))
 }
 
 async fn list(
@@ -1107,15 +1150,39 @@ async fn list(
     Extension(analyst): Extension<Arc<Analyst>>,
     listed: Result<Query<Listed>, QueryRejection>,
 ) -> Reply<Json<Value>> {
-    let wanted = listed?.0.ioc.map(|text| ioc::refang(text.trim()).to_lowercase());
-    server.learn(None, &analyst).await;
+    let Query(Listed { ioc, find, mine, before, limit }) = listed?;
+    let (limit, before) = page_of(limit, before)?;
+    let owner = mine.then(|| analyst.owner.clone());
+    let (this, live, caller) = (server.clone(), server.live(), analyst.owner.clone());
+    let list = blocking(move || {
+        this.read_unread()?;
+        history::list(&this.store, &Listing { ioc, find, owner, before, limit }, &live, &caller)
+    })
+    .await?;
+    let mut sources = list.sources().names();
+    {
+        // The index doesn't know yet what a running search has touched
+        let searches = server.searches();
+        let running = list.lines.iter().filter_map(|line| searches.get(&line.id)).filter(|entry| entry.is_live());
+        sources.extend(running.filter(|entry| entry.scope.owner != analyst.owner).flat_map(Entry::sources));
+    }
+    analyst.learn(sources).await;
     let searches = server.searches();
-    let shown = searches
-        .iter()
-        .rev()
-        .filter(|(_, entry)| wanted.as_ref().is_none_or(|text| entry.scope.iocs.iter().any(|ioc| ioc.mentions(text))));
-    let shown: Vec<Value> = shown.map(|(id, entry)| entry.summary(id, &analyst)).collect();
-    Ok(Json(json!({ "searches": shown })))
+    let shown = list.lines.iter().map(|line| {
+        if let Some(entry) = searches.get(&line.id).filter(|entry| entry.is_live()) {
+            return entry.summary(&line.id, &analyst);
+        }
+        let can_read = list.can_read(&analyst, line);
+        let mut record = line.record.clone();
+        record["yours"] = json!(line.owner == analyst.owner);
+        record["can_read"] = json!(can_read);
+        if !can_read {
+            record["message"] = Value::Null; // can hold names of data
+            record["matches"] = Value::Null;
+        }
+        record
+    });
+    Ok(Json(json!({ "searches": shown.collect::<Vec<_>>(), "next": list.next })))
 }
 
 async fn show(
@@ -1123,7 +1190,7 @@ async fn show(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
-    server.learn(Some(&id), &caller).await;
+    server.learn(&id, &caller).await?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     let record = entry.record(&id, &caller);
@@ -1160,6 +1227,7 @@ async fn start(
     if let Some(tier) = choices.keys().find(|tier| !["hot", "warm", "cold", "frozen"].contains(&tier.as_str())) {
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
+    server.open_search(&id).await?;
     let mut searches = server.searches();
     let entry = server.find_own(&mut searches, &id, &caller, Action::StartSearch)?;
     if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
@@ -1182,6 +1250,7 @@ async fn stop(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
+    server.open_search(&id).await?;
     let mut searches = server.searches();
     let entry = server.find_own(&mut searches, &id, &caller, Action::StopSearch)?;
     if !matches!(entry.state, State::Planning | State::Searching) {
@@ -1371,6 +1440,7 @@ async fn whole_query(
     Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
+    server.learn(&id, &analyst).await?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     let scope = &entry.scope;

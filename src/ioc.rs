@@ -416,11 +416,6 @@ fn is_domain(text: &str) -> bool {
 }
 
 impl Ioc {
-    /// Is this text part of the IOC or its comment? Expects lower case.
-    pub fn mentions(&self, text: &str) -> bool {
-        self.value.contains(text) || self.comment.to_lowercase().contains(text)
-    }
-
     /// Matches events holding this IOC in any of the given fields. None if none of
     /// them can match it, because an empty query would match every event.
     pub fn query(&self, fields: &[Field]) -> Option<Value> {
