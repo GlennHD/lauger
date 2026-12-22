@@ -1,9 +1,12 @@
+mod hunt;
+mod ioc;
 mod plan;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// IOC threat hunting over long time ranges in Elasticsearch.
@@ -23,6 +26,40 @@ enum Command {
         /// How far back to look, in days, such as 365d
         #[arg(long, value_name = "DAYS", value_parser = parse_days)]
         last: i64,
+    },
+    /// Search for IOCs, and report anything that could not be searched
+    Hunt {
+        /// Data stream or index pattern (quote patterns: "logs-*")
+        #[arg(value_parser = parse_target)]
+        target: String,
+        /// File of IPs, IP ranges, domains and file hashes, one per line
+        #[arg(long, value_name = "FILE")]
+        iocs: PathBuf,
+        /// How far back to look, in days, such as 180d
+        #[arg(long, value_name = "DAYS", value_parser = parse_days)]
+        last: i64,
+        /// Where to save matching events [default: lauger-hunt-<time>.ndjson]
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// How many indices to search at once
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=32))]
+        parallel: u8,
+        /// Seconds to wait for one search before cutting its time range in half
+        #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=170))]
+        timeout: u64,
+        /// Tiers to ask about before searching, such as cold,frozen
+        #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
+              value_parser = ["hot", "warm", "cold", "frozen", "none"])]
+        confirm: Vec<String>,
+        /// Also search the raw message text (very heavy)
+        #[arg(long)]
+        search_message: bool,
+        /// Search those tiers without asking first
+        #[arg(long, conflicts_with = "no")]
+        yes: bool,
+        /// Leave those tiers out without asking, and report them as not searched
+        #[arg(long)]
+        no: bool,
     },
 }
 
@@ -49,6 +86,21 @@ fn parse_target(text: &str) -> Result<String, String> {
         None => Ok(text.to_string()),
     }
 }
+
+/// An error reply from Elasticsearch
+#[derive(Debug)]
+struct HttpError {
+    status: u16,
+    reason: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Elasticsearch returned {}: {}", self.status, self.reason)
+    }
+}
+
+impl std::error::Error for HttpError {}
 
 /// A small Elasticsearch client. lauger only reads, so it has no write methods.
 struct Elastic {
@@ -94,7 +146,8 @@ impl Elastic {
             .map_err(|e| e.without_url())
             .with_context(|| format!("unreadable reply from Elasticsearch (HTTP {status})"))?;
         if !status.is_success() {
-            bail!("Elasticsearch returned {status}: {}", body["error"]["reason"]);
+            let reason = body["error"]["reason"].to_string();
+            return Err(HttpError { status: status.as_u16(), reason }.into());
         }
         Ok(body)
     }
@@ -108,6 +161,23 @@ async fn main() -> Result<()> {
         Command::Plan { target, last } => plan::run(&elastic, &target, last)
             .await
             .context("PLAN INCOMPLETE: do not treat this target as covered"),
+        Command::Hunt { target, iocs, last, out, parallel, timeout, confirm, search_message, yes, no } => {
+            let options = hunt::Options {
+                target,
+                iocs,
+                days: last,
+                out,
+                parallel: parallel.into(),
+                timeout,
+                confirm,
+                search_message,
+                yes,
+                no,
+            };
+            hunt::run(&elastic, &options)
+                .await
+                .context("HUNT INCOMPLETE: do not treat missing IOCs as absent")
+        }
     }
 }
 

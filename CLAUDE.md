@@ -28,8 +28,10 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo clippy --all-targets
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
+    cargo run --bin lauger -- hunt logs-lauger.fake-default --iocs iocs.txt --last 365d
 
 Each target holds 36,000 test events, in 26 and 180 indices.
+`lauger-planted-iocs` holds a few planted domains and hashes.
 
 ## Good to know
 
@@ -42,6 +44,15 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   local store size.
 - Events without an `@timestamp` cannot match a time range, so `plan` does not
   count them.
+
+- `hunt` searches one index at a time (`--parallel` raises this) and halves any
+  time slice that times out. Anything it cannot search becomes a gap, and an
+  IOC with a gap is "unknown", never "not found". Indices without a field for
+  an IOC type are only counted, unless no index has one.
+- `hunt` searches cheaper tiers first and asks before frozen (`--confirm` changes
+  which tiers). Tiers left out are reported as not searched.
+- `hunt` covers events that were indexed when it started.
+- Raw message text is only searched with `--search-message`, because it is heavy.
 
 ## Build order
 

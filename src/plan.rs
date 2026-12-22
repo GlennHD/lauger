@@ -10,21 +10,34 @@ const MAX_ATTEMPTS: u32 = 3;
 
 /// One index that has events in the time range.
 #[derive(Debug)]
-struct Row {
-    name: String,
-    requested: String,
-    actual: String,
-    first: DateTime<Utc>,
-    last: DateTime<Utc>,
-    events: u64,
-    shards: usize,
+pub struct Row {
+    pub name: String,
+    pub requested: String,
+    pub actual: String,
+    pub first: DateTime<Utc>,
+    pub last: DateTime<Utc>,
+    pub events: u64,
+    pub shards: usize,
     /// Size of the primary shards, including data kept only in a snapshot
-    bytes: u64,
+    pub bytes: u64,
+}
+
+impl Row {
+    /// Cheaper tiers sort first.
+    pub fn cost(&self) -> usize {
+        ["frozen", "cold", "warm"].iter().position(|tier| self.is_on(tier)).map_or(0, |i| 3 - i)
+    }
+
+    /// Is any of this index on the given tier?
+    pub fn is_on(&self, tier: &str) -> bool {
+        self.actual.split(['+', '/']).any(|actual| actual == tier)
+            || (tier == "frozen" && self.name.starts_with("partial-"))
+    }
 }
 
 #[derive(Debug)]
-struct Plan {
-    rows: Vec<Row>,
+pub struct Plan {
+    pub rows: Vec<Row>,
     /// Indices that were searched and had nothing in the time range
     empty: usize,
 }
@@ -42,7 +55,7 @@ pub async fn run(elastic: &Elastic, target: &str, days: i64) -> Result<()> {
 
 /// ILM can rename an index at any moment. List the indices before and after
 /// the search, and only trust the answer if both lists match.
-async fn fetch(
+pub async fn fetch(
     elastic: &Elastic,
     target: &str,
     start: DateTime<Utc>,
@@ -150,7 +163,7 @@ fn build(settings: &Value, shards: &Value, stats: &Value, result: &Value) -> Res
     Ok(Plan { rows, empty })
 }
 
-fn check_complete(result: &Value) -> Result<()> {
+pub fn check_complete(result: &Value) -> Result<()> {
     ensure!(result["timed_out"] == json!(false), "the search timed out");
     let shards = &result["_shards"];
     // A shard with no live copy can be missing from "successful" without
@@ -197,7 +210,7 @@ fn data_size(index: &Value) -> Option<u64> {
 }
 
 /// 1536 becomes "1.5 KB", counting in 1024s like Kibana does.
-fn show_size(bytes: u64) -> String {
+pub fn show_size(bytes: u64) -> String {
     let mut size = bytes as f64;
     for unit in ["B", "KB", "MB", "GB"] {
         if size < 1024.0 {
@@ -243,7 +256,7 @@ fn timestamp(agg: &Value) -> Result<DateTime<Utc>> {
         .context("no @timestamp in search reply")
 }
 
-fn show(time: DateTime<Utc>) -> String {
+pub fn show(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%MZ").to_string()
 }
 
@@ -280,8 +293,6 @@ fn print(plan: &Plan) {
         "{:<14} {:<8} {:<17}  {:<17} {:>10} {:>6} {:>10}  INDEX",
         "REQUESTED", "ACTUAL", "FIRST EVENT", "LAST EVENT", "EVENTS", "SHARDS", "SIZE"
     );
-    let mut tiers: BTreeMap<&str, Total> = BTreeMap::new();
-    let mut all = Total::default();
     for row in &plan.rows {
         println!(
             "{:<14} {:<8} {:<17}  {:<17} {:>10} {:>6} {:>10}  {}",
@@ -294,11 +305,19 @@ fn print(plan: &Plan) {
             show_size(row.bytes),
             row.name
         );
+    }
+    println!();
+    print_totals(plan);
+}
+
+pub fn print_totals(plan: &Plan) {
+    let mut tiers: BTreeMap<&str, Total> = BTreeMap::new();
+    let mut all = Total::default();
+    for row in &plan.rows {
         tiers.entry(&row.actual).or_default().add(row);
         all.add(row);
     }
-
-    println!("\nTotals by actual tier (size is the whole index, primary shards only)");
+    println!("Totals by actual tier (size is the whole index, primary shards only)");
     println!("{:<10} {:>8} {:>8} {:>12} {:>10}", "TIER", "INDICES", "SHARDS", "EVENTS", "SIZE");
     for (tier, total) in &tiers {
         total.print(tier);
