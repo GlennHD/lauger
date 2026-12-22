@@ -35,7 +35,7 @@ page has. The shared files should only gain a line or two.
 saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
 
 - The server starts in 0.1 seconds. The first start after an upgrade reads every file, which
-  took almost 2 minutes.
+  took 18 seconds for each 5,000 of them.
 - Pages took up to 0.1 seconds while all of them searched.
 - A results file is about 13 MB, because it lists every index. Carrying on adds the list again.
 - Carrying on after a restart plans each search again first: about 2,700 requests for each.

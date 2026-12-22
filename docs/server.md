@@ -56,7 +56,7 @@ Only one server can use a data folder. Never run two copies, or let something st
 
 Plan for how many indices people search at once. In a test with 18,000 indices:
 
-- Each running search took up to 90 MB of memory, so 40 at once needed 3.7 GB.
+- Each running search took about 40 MB of memory, so 44 at once needed less than 2 GB.
 - Each search left a file of about 13 MB, because it lists every index and how it was searched. 10,000 such searches
   take 130 GB. [Expiry](#expiry) only removes the events in them. A search over 100 indices takes about 0.1 MB.
 

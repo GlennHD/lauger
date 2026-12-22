@@ -35,7 +35,7 @@ use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
 use anyhow::{Context, Result, ensure};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, State as Shared};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -1654,11 +1654,15 @@ impl Server {
 /// Search for the same again, up to now, without the data that has not changed since. Whoever
 /// can read the results of someone else's search can carry on with it like this. The new
 /// search is theirs, and runs with their access.
+///
+/// It needs no body, but some scripts send one. If it wasn't read, the connection could
+/// close, and the script's next request would fail.
 async fn again(
     Shared(server): Shared<Arc<Server>>,
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
+    _: Bytes,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let repeat = Repeat::new(&headers, &caller.owner, &("again", &id))?;
     let find = || {
@@ -1790,6 +1794,7 @@ async fn stop(
     Shared(server): Shared<Arc<Server>>,
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
+    _: Bytes, // as in `again`
 ) -> Reply<(StatusCode, Json<Value>)> {
     server.open_search(&id).await?;
     {
@@ -2659,6 +2664,29 @@ pub mod tests {
         let found =
             async |text: &str| again.get(&format!("searches?ioc={text}")).await["searches"].as_array().unwrap().len();
         assert_eq!((found("198.51.100%5B.%5D2").await, found("192.0.2.1").await), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_needed_keeps_the_connection_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let test = Test::new("body", fake(|path, body| (200, answer(path, body))).await).await;
+        let address = test.url.strip_prefix("http://").unwrap().strip_suffix("/api").unwrap();
+        for action in ["again", "stop"] {
+            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+            for _ in 0..2 {
+                let headers = format!(
+                    "POST /api/searches/20260101T000000000Z/{action} HTTP/1.1\r\nHost: {address}\r\n\
+                     Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+                );
+                connection.write_all(headers.as_bytes()).await.unwrap();
+                // Many clients send the body on its own
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                connection.write_all(b"{}").await.unwrap();
+                let mut reply = [0; 4096];
+                let size = connection.read(&mut reply).await.unwrap();
+                assert!(reply[..size].starts_with(b"HTTP/1.1 404"), "{action}: {:?}", str::from_utf8(&reply[..size]));
+            }
+        }
     }
 
     /// A results file can be gigabytes, and many searches can end at once.

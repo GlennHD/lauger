@@ -205,6 +205,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   takes a while, so run it after changing what the server does for many searches at once.
 - While `Server::searches` or the database is held, everyone waits. Read files and do
   other slow work before taking them, and look up one search by its index.
+- A handler that takes no body still reads one (`_: Bytes`), or the connection can close.
 - Times are a `Time` (`src/time.rs`), in whole milliseconds. jiff's own `Timestamp` ends a day
   before the year 9999 does, which is often used for "never".
 

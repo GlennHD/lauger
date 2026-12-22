@@ -294,7 +294,7 @@ def main():
             pass
         cluster.process.wait()
         show_times()
-        for problem in problems[:20]:
+        for problem in list(dict.fromkeys(problems))[:40]:
             print("PROBLEM:", problem)
         if options.keep:
             print(work)
@@ -370,6 +370,9 @@ def run(options, cluster, server, folder, stop):
     watch(options.only_start or (5 if options.quick else 60))
     if options.only_start:
         say(f"every search had a match after {max(work.first or 9999 for work in works):.1f} s")
+        together(works, lambda work: work.person.ask(f"searches/{work.id}/stop", {}))
+        time.sleep(30)
+        say(f"{server.memory()} MB of memory after stopping them")
         return
 
     phase = "trouble"

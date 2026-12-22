@@ -53,6 +53,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// Large searches come and go. The usual allocator of Linux keeps their memory for itself.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// IOC searches over long time ranges in Elasticsearch.
 #[derive(Parser)]
 struct Cli {
