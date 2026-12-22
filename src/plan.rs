@@ -654,7 +654,7 @@ mod tests {
             let name = format!("{prefix}{DAY}");
             let listed = name.clone();
             let elastic =
-                fake_text(move |path, body| (200, answer_on(&format!("data_{tier}"), path, body, &[&listed]))).await;
+                fake_text(move |_, path, body| (200, answer_on(&format!("data_{tier}"), path, body, &[&listed]))).await;
             let plan = plan(&elastic).await.unwrap();
             let row = &plan.rows[0];
             assert_eq!((row.name.as_str(), row.actual.as_str(), row.requested.as_str()), (name.as_str(), tier, "warm,hot"));
@@ -665,7 +665,7 @@ mod tests {
     #[tokio::test]
     async fn broken_indices_are_set_apart() {
         // One is closed, one has no size and one times out
-        let elastic = fake_text(|path, body| {
+        let elastic = fake_text(|_, path, body| {
             let all = ["a", "b", "closed", "sizeless", "slow", "z"];
             if path.contains("_settings") {
                 return (200, answer(path, body, &all));
@@ -705,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn indices_that_move_are_looked_up_again() {
         let lists = Mutex::new(0);
-        let elastic = fake_text(move |path, body| {
+        let elastic = fake_text(move |_, path, body| {
             if path.contains("_settings") {
                 let mut lists = lists.lock().unwrap();
                 *lists += 1;
@@ -725,7 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plan_with_nothing_but_failures_is_an_error() {
-        let elastic = fake_text(|path, body| {
+        let elastic = fake_text(|_, path, body| {
             let mut reply = answer(path, body, &["a"]);
             if path.contains("_stats") {
                 reply["_shards"]["failed"] = json!(1);

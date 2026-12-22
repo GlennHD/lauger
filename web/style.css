@@ -28,6 +28,10 @@ a { color: var(--accent); }
 nav { display: flex; gap: 18px; }
 nav a { text-decoration: none; }
 nav a[aria-current] { color: var(--text); font-weight: 600; }
+.user { margin-left: auto; color: var(--dim); overflow-wrap: anywhere; }
+.user button { margin-left: 8px; padding: 2px 10px; }
+.narrow { max-width: 460px; }
+.ways { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 20px 0; }
 .error { margin: 0; padding: 10px 20px; background: var(--match); color: light-dark(#fff, #2b0b08); overflow-wrap: anywhere; }
 
 #form { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; }
@@ -38,7 +42,7 @@ nav a[aria-current] { color: var(--text); font-weight: 600; }
 .hint { margin: 6px 0 0; }
 .actions .hint { margin: 0; }
 input, textarea, button, select { font: inherit; color: inherit; }
-input[type=text], input[type=number], input[type=date], select, textarea { width: 100%; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+input[type=text], input[type=password], input[type=number], input[type=date], select, textarea { width: 100%; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 textarea { font: 13.5px/1.55 var(--mono); resize: vertical; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 button { padding: 7px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }

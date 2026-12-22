@@ -1,13 +1,30 @@
 # Web API
 
 `lauger serve` runs hunts on the server, so they carry on when a browser closes.
-It listens on `http://127.0.0.1:8080` only, because there is no sign-in yet, and
-refuses requests that come from other websites.
+It listens on `http://127.0.0.1:8080` by default, and refuses requests that come
+from other websites. Listening beyond this computer needs sign-in and HTTPS.
 
 Requests and replies are JSON. Errors look like `{"error": "..."}` with status
-400 (bad request), 404 (no such hunt), 409 (not possible in the hunt's current
+400 (bad request), 401 (sign in first), 404 (no such hunt), 409 (not possible in the hunt's current
 state) or 502 (Elasticsearch failed). Times are RFC 3339 in UTC. Results use the
 terms in [GLOSSARY.md](GLOSSARY.md).
+
+## Sign-in
+
+Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
+With it, everything except these three requests replies 401 until the hunter has
+signed in. Hunts of other hunters reply 404.
+
+- `GET /api/session` replies `{"sign_in": true, "user": "bob"}`. `sign_in` says
+  whether the server uses sign-in. `user` is null if nobody is signed in.
+- `POST /api/sign-in` takes `{"username": "...", "password": "..."}` or
+  `{"api_key": "..."}` (encoded, or as `id:key`). It replies like `session` and sets
+  a cookie. Refused credentials reply 401, and too many failures 429 with
+  `Retry-After`.
+- `POST /api/sign-out` ends the session. Running hunts carry on.
+
+If Elasticsearch stops accepting the credentials of a running hunt, the hunt
+becomes `failed`. After signing in again, `start` searches what is missing.
 
 ## States
 
@@ -24,7 +41,9 @@ terms in [GLOSSARY.md](GLOSSARY.md).
 `start` on a stopped, partial or failed hunt searches only what is missing.
 
 There are no queue positions. All running hunts share one limit on searches
-(`--parallel`) and take turns, one search at a time.
+(`--parallel`, 8 unless changed). The hunt with the fewest searches running goes
+next. Searches of frozen data only get some of the slots (`--parallel-frozen`,
+half unless changed), so hunts of faster data don't wait behind them.
 
 ## GET /api/targets
 
@@ -62,7 +81,7 @@ Types are `ip`, `cidr`, `domain`, `md5`, `sha1` and `sha256`.
 
 ## POST /api/hunts
 
-Create a hunt and plan it. Nothing is searched for IOCs until `start`.
+Create a hunt and plan it, as the hunter who is signed in. Nothing is searched for IOCs until `start`.
 
 ```json
 {
@@ -106,6 +125,7 @@ Poll this while the hunt is `planning` or `searching`.
     "tiers": [{ "tier": "frozen", "indices": 90, "shards": 90, "events": 18000, "bytes": 5242880 }],
     "total": { "indices": 180, "shards": 180, "events": 36000, "bytes": 10485760 },
     "empty_indices": 0,
+    "failed_indices": 0,
     "first_event": "2026-06-26T00:00:00+00:00",
     "no_data_before": null,
     "needs_choice": ["frozen"]
@@ -141,6 +161,8 @@ Poll this while the hunt is `planning` or `searching`.
 - `plan` is null until planning is done, and after a server restart.
 - `plan.tiers[].tier` is where the data really is. It can be a mix, such as
   `cold+frozen`. Sizes and shard counts are for primary shards.
+- `plan.failed_indices`: indices that could not be looked up, for example because
+  they are closed. The hunt goes on without them and reports them as not searched.
 - `plan.no_data_before`: set if the data starts more than a day after `from`. The
   hunt says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.
@@ -155,9 +177,10 @@ Poll this while the hunt is `planning` or `searching`.
   a stopped hunt after a server restart.
 - `report.no_data_before`: the same as in `plan`, but kept after a server restart.
 - `reason` is `timed out`, `failed`, `excluded` or `not searchable`.
-- `not_searched` holds the first 1,000. `not_searched_count` counts all of them.
+- `not_searched` holds the first 200, with excluded ones last.
+  `not_searched_count` counts all of them.
 - `undated_events`: matching events without an `@timestamp`, which are not in the
-  results. Null if they have not been checked.
+  results. If there are any, coverage is partial. Null if they have not been checked.
 
 ## POST /api/hunts/{id}/start
 

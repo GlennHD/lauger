@@ -50,7 +50,7 @@ impl Case {
         let path = std::env::temp_dir().join(format!("lauger-scale-{}-{name}.ndjson", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let scope =
-            Scope { target: ".ds-logs-*".into(), start: time(END - days * DAY), end: time(END - 1), iocs, search_message: false };
+            Scope { target: ".ds-logs-*".into(), start: time(END - days * DAY), end: time(END - 1), iocs, search_message: false, owner: None };
         Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 } }
     }
 
@@ -257,7 +257,7 @@ async fn chaos(seed: u64) {
     let world = World { indices, moves, busy_every: 5 + random.below(20), ..Default::default() };
     let (sim, elastic) = sim::start(world).await;
     let case = Case::new(&format!("chaos{seed}"), hundred(), 40);
-    let exclude: &[&str] = if seed % 3 == 0 { &["frozen"] } else { &[] };
+    let exclude: &[&str] = if seed.is_multiple_of(3) { &["frozen"] } else { &[] };
     let ready = case.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
     // What is deleted before a plan is finished was never in scope
     let all = sim.lock().unwrap().indices.clone();
@@ -345,5 +345,6 @@ async fn big_server() {
     let (_sim, elastic) = sim::start(World { indices, frozen_delay, ..Default::default() }).await;
     let dir = std::env::temp_dir().join(format!("lauger-big-server-{}", std::process::id()));
     let limits = Limits { parallel: 8, frozen: 4, timeout: 60 };
-    crate::api::serve(elastic, 8099, dir, limits, vec!["frozen".into()]).await.unwrap();
+    let web = crate::auth::Web { listen: ([127, 0, 0, 1], 8099).into(), sign_in: false, tls: None };
+    crate::api::serve(elastic, web, dir, limits, vec!["frozen".into()]).await.unwrap();
 }

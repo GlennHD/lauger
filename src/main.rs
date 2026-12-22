@@ -1,4 +1,5 @@
 mod api;
+mod auth;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
@@ -19,9 +20,11 @@ use queue::{Member, Queue};
 use reqwest::{Client, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// IOC threat hunting over long time ranges in Elasticsearch.
 #[derive(Parser)]
@@ -77,10 +80,22 @@ enum Command {
         #[arg(long)]
         no: bool,
     },
-    /// Run the web API, on this computer only (see API.md)
+    /// Run the web page and API, on this computer only unless told otherwise (see API.md)
     Serve {
+        /// Address to listen on. Others than this computer need sign-in and HTTPS.
+        #[arg(long, value_name = "ADDRESS", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+        listen: IpAddr,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Hunters sign in with their own Elasticsearch access, and see only their own hunts
+        #[arg(long)]
+        sign_in: bool,
+        /// HTTPS certificate, with its chain (PEM)
+        #[arg(long, value_name = "FILE", requires_all = ["tls_key", "sign_in"])]
+        tls_cert: Option<PathBuf>,
+        /// Private key of the certificate (PEM)
+        #[arg(long, value_name = "FILE", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
         /// Folder for results files
         #[arg(long, value_name = "FOLDER", default_value = "hunts")]
         dir: PathBuf,
@@ -186,37 +201,64 @@ struct Elastic {
     down: AtomicBool,
     /// Limits how many requests run at once, and shares them out between hunts
     queue: Member,
+    /// Told when Elasticsearch stops accepting the credentials
+    refused: Notify,
 }
 
 impl Elastic {
     fn from_env(limits: &plan::Limits) -> Result<Self> {
-        dotenvy::dotenv().context("could not load .env")?;
-        let url = std::env::var("ELASTIC_URL").context("ELASTIC_URL not set")?;
+        let elastic = Self::without_key(limits)?;
         let key = std::env::var("ELASTIC_API_KEY").context("ELASTIC_API_KEY not set")?;
-        // Longer than the search's own timeout, so Elasticsearch answers first
-        let client = Client::builder().timeout(Duration::from_secs(180)).build()?;
-        Ok(Self::new(client, &url, format!("ApiKey {key}"), Duration::from_secs(1), Queue::start(limits.parallel, limits.frozen)))
+        Ok(elastic.with_auth(format!("ApiKey {key}")))
+    }
+
+    /// For a server where hunters bring their own credentials.
+    fn without_key(limits: &plan::Limits) -> Result<Self> {
+        match dotenvy::dotenv() {
+            Err(error) if !error.not_found() => return Err(error).context("could not load .env"),
+            _ => {} // without a file, the settings can come from the environment
+        }
+        let url = std::env::var("ELASTIC_URL").context("ELASTIC_URL not set")?;
+        let client = Client::builder()
+            // Longer than the search's own timeout, so Elasticsearch answers first
+            .timeout(Duration::from_secs(180))
+            // Credentials must not follow a redirect to somewhere else
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let queue = Queue::start(limits.parallel, limits.frozen);
+        Ok(Self::new(client, &url, String::new(), Duration::from_secs(1), queue))
     }
 
     fn new(client: Client, url: &str, auth: String, first_wait: Duration, queue: Member) -> Self {
         let url = url.trim_end_matches('/').to_string();
-        Self { client, url, auth, first_wait, down: AtomicBool::new(false), queue }
+        Self { client, url, auth, first_wait, down: AtomicBool::new(false), queue, refused: Notify::new() }
     }
 
     /// A client for another hunt, sharing the same limit.
     fn share(&self) -> Self {
+        self.with_auth(self.auth.clone())
+    }
+
+    /// The same, but with someone else's credentials.
+    fn with_auth(&self, auth: String) -> Self {
         Self {
             client: self.client.clone(),
             url: self.url.clone(),
-            auth: self.auth.clone(),
+            auth,
             first_wait: self.first_wait,
             down: AtomicBool::new(false),
             queue: self.queue.join(),
+            refused: Notify::new(),
         }
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
         self.send(self.client.get(format!("{}/{path}", self.url)), false).await
+    }
+
+    /// Without trying again if the cluster is busy.
+    async fn get_once(&self, path: &str) -> Result<Value> {
+        self.send_once(self.client.get(format!("{}/{path}", self.url)), false).await
     }
 
     /// Search an index, or only one of its shards.
@@ -314,6 +356,9 @@ impl Elastic {
             .map_err(|e| e.without_url())
             .with_context(|| format!("the reply from Elasticsearch was cut off (HTTP {status})"))?;
         if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                self.refused.notify_one();
+            }
             let body = serde_json::from_slice(&body).unwrap_or_default();
             return Err(HttpError::new(status.as_u16(), &body).into());
         }
@@ -370,10 +415,11 @@ async fn main() -> Result<()> {
                 .await
                 .context("HUNT INCOMPLETE: only \"match\" results can be relied on")
         }
-        Command::Serve { port, dir, limits, confirm } => {
+        Command::Serve { listen, port, sign_in, tls_cert, tls_key, dir, limits, confirm } => {
             let limits = limits.limits(8);
-            let elastic = Elastic::from_env(&limits)?;
-            api::serve(elastic, port, dir, limits, confirm).await
+            let web = auth::Web { listen: SocketAddr::new(listen, port), sign_in, tls: tls_cert.zip(tls_key) };
+            let elastic = if sign_in { Elastic::without_key(&limits) } else { Elastic::from_env(&limits) }?;
+            api::serve(elastic, web, dir, limits, confirm).await
         }
     }
 }
@@ -458,6 +504,15 @@ mod tests {
         assert!(parse(&search[..5]).is_err());
         assert!(parse(&["lauger", "hunt", "--resume", "r.ndjson"]).is_ok());
         assert!(parse(&["lauger", "hunt", "--resume", "r.ndjson", "--last", "7d"]).is_err());
+    }
+
+    #[test]
+    fn https_needs_a_certificate_a_key_and_sign_in() {
+        let all = ["lauger", "serve", "--sign-in", "--tls-cert", "c.pem", "--tls-key", "k.pem"];
+        assert!(parse(&all).is_ok());
+        assert!(parse(&all[..5]).is_err());
+        assert!(parse(&["lauger", "serve", "--tls-key", "k.pem"]).is_err());
+        assert!(parse(&["lauger", "serve", "--tls-cert", "c.pem", "--tls-key", "k.pem"]).is_err());
     }
 
     #[test]

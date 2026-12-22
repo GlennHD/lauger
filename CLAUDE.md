@@ -17,7 +17,6 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 - Do not run `src/bin/generate.rs` or `src/bin/generate_ds.rs`: they write the
   lab test data.
 - Keep code simple.
-- Commit and push to a branch without asking while the repository is private.
 
 ## Build and run
 
@@ -30,6 +29,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- hunt logs-lauger.fake-default --iocs iocs.txt --last 365d
     cargo run --bin lauger -- serve
+    cargo run --bin lauger -- serve --sign-in
 
 Each target holds 36,000 test events, in 26 and 180 indices.
 `lauger-planted-iocs` holds a few planted domains and hashes.
@@ -39,8 +39,12 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Use the terms in `GLOSSARY.md` in code, output and saved files.
 - ILM renames indices when they reach cold (`restored-`) and frozen
   (`partial-`). The old name stays as an alias for standalone indices.
-- `plan` looks up indices in small groups, halving any that time out, then lists
-  them again and looks up whatever ILM renamed or created meanwhile.
+- `plan` looks up indices in small groups, then lists them again and looks up
+  whatever ILM renamed or created meanwhile. An index that can't be looked up is
+  set apart, and a hunt reports it as not searched.
+- `plan` must not read events, because frozen data is expensive to read. Counts
+  and the first and last time come from what Elasticsearch already knows. Adding a
+  query or a parent aggregation to the min and max makes it read every event.
 - Event counts and times cover only events inside `--last`.
 - Sizes are for the whole index (primary shards) and use
   `total_data_set_size_in_bytes`, because frozen indices report almost no
@@ -52,6 +56,12 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   time slice that times out. Anything it cannot search becomes a gap, and an
   IOC with a gap is "partial", never "no match". Indices where an IOC type's
   fields are unmapped are only counted, unless they are unmapped everywhere.
+- `hunt` remembers how large a search each tier can manage. If even the smallest
+  slice times out, it stops cutting up its neighbours, or one stuck index could
+  take days.
+- The results file lists the indices in scope ("plan" record), so a resumed hunt
+  can tell if one was deleted before it was searched.
+- If ILM moves an index to a tier that the hunter excluded, it is left alone.
 - If shards fail, `hunt` asks each shard on its own and keeps what works.
   Requests to a busy or unreachable cluster are retried with growing waits, and
   what still fails is tried once more at the end.
@@ -60,12 +70,21 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `hunt` searches cheaper tiers first and asks before frozen (`--confirm` changes
   which tiers). Tiers left out are reported as excluded.
 - `hunt` covers events that were indexed when it started.
-- `serve` runs the web page and the API in `API.md`, on 127.0.0.1 only because
-  there is no sign-in. Each hunt is a task (`src/api.rs`) around the same code
-  as `hunt`, and all of them share one limit on searches (`Elastic::slots`).
+- `serve` runs the web page and the API in `API.md`. It refuses to listen beyond
+  this computer without `--sign-in` and HTTPS. Each hunt is a task (`src/api.rs`) around the same code
+  as `hunt`, and all of them share one limit on searches (`src/queue.rs`).
+- With `--sign-in` (`src/auth.rs`), hunters use their own Elasticsearch access and
+  lauger searches as them. Credentials and sessions are only in memory: never
+  write them to disk, logs or errors. Each hunt has an owner in its results file,
+  and handlers must reach hunts through `Server::find`.
 - Results files in `hunts/` are the server's only storage. A finished one ends
   with a "report" record; one without it was cut off and can be resumed.
 - Raw message text is only searched with `--search-message`, because it is heavy.
+
+- `src/sim.rs` is a simulated large cluster that knows what each search really
+  covered, and `src/scale.rs` uses it. `LAUGER_SEEDS=0..200 cargo test
+  no_false_claims` tries more random failures. `cargo test big_server -- --ignored
+  --nocapture` serves the page with 18,000 indices behind it.
 
 ## Build order
 

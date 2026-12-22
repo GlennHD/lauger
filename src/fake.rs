@@ -12,10 +12,18 @@ pub async fn fake<F>(answer: F) -> Elastic
 where
     F: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
 {
-    fake_text(move |path, body| {
+    fake_with_auth(move |_, path, body| answer(path, body)).await
+}
+
+/// The same, but `answer` gets the Authorization header first.
+pub async fn fake_with_auth<F>(answer: F) -> Elastic
+where
+    F: Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
+{
+    fake_text(move |auth, path, body| {
         // _msearch sends one JSON value per line
-        let mut lines: Vec<Value> = body.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        answer(path, &if lines.len() == 1 { lines.remove(0) } else { lines.into() })
+        let mut lines: Vec<Value> = body.lines().map(|line| serde_json::from_str(line).unwrap_or_default()).collect();
+        answer(auth, path, &if lines.len() == 1 { lines.remove(0) } else { lines.into() })
     })
     .await
 }
@@ -23,7 +31,7 @@ where
 /// The same, with the body as text.
 pub async fn fake_text<F>(answer: F) -> Elastic
 where
-    F: Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
+    F: Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -57,7 +65,9 @@ where
                 }
                 let body = String::from_utf8_lossy(&data[body_start..]);
                 let path = head.split(' ').nth(1).unwrap();
-                let (status, reply) = answer(path, &body);
+                let mut headers = head.lines().filter_map(|line| line.split_once(": "));
+                let auth = headers.find(|(name, _)| name.eq_ignore_ascii_case("authorization")).map(|(_, value)| value);
+                let (status, reply) = answer(auth.unwrap_or_default(), path, &body);
                 let reply = reply.to_string();
                 let text = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",

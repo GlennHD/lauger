@@ -26,6 +26,8 @@ pub struct Scope {
     pub end: DateTime<Utc>,
     pub iocs: Vec<Ioc>,
     pub search_message: bool,
+    /// Who may see the hunt on a server with sign-in
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -80,7 +82,7 @@ impl Scope {
         json!({
             "type": "hunt", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
-            "search_message": self.search_message,
+            "search_message": self.search_message, "owner": self.owner,
             "iocs": self.iocs.iter().map(|ioc| [ioc.kind.name(), &ioc.value]).collect::<Vec<_>>()
         })
     }
@@ -101,6 +103,7 @@ impl Scope {
             end: date("end")?,
             iocs: iocs.collect::<Result<_>>()?,
             search_message: record["search_message"].as_bool().context("a setting is missing")?,
+            owner: record["owner"].as_str().map(String::from),
         })
     }
 }
@@ -244,6 +247,7 @@ mod tests {
             end: DateTime::from_timestamp_millis(9_000).unwrap(),
             iocs: vec![Ioc { kind: Kind::Ip, value: "198.51.100.1".into() }],
             search_message: false,
+            owner: Some("native1/bob".into()),
         }
     }
 
