@@ -1102,8 +1102,9 @@ async function drawSearches() {
   };
   const mine = searches.filter(({ yours, state }) => yours && ["planning", "waiting", "searching"].includes(state));
   const waiting = mine.filter(({ state }) => state === "waiting").length;
+  const cut = await interruptedNotice(searches, drawSearches);
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
-    ? [...(waiting ? [el("p", { className: "notice" }, `${count(mine.length - waiting)} of your ${plural(mine.length, "active search", "active searches")} ${mine.length - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`)] : []),
+    ? [...(cut ? [cut] : []), ...(waiting ? [el("p", { className: "notice" }, `${count(mine.length - waiting)} of your ${plural(mine.length, "active search", "active searches")} ${mine.length - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`)] : []),
       el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
     : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
   draw();

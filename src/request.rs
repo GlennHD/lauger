@@ -66,6 +66,7 @@ pub async fn complete(
 
 pub fn check_complete(result: &Value) -> Result<()> {
     if result["timed_out"] == json!(true) {
+        crate::monitor::timed_out();
         return Err(SearchTimedOut.into());
     }
     ensure!(result["timed_out"] == json!(false), "unexpected search reply");

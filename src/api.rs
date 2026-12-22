@@ -25,6 +25,7 @@ use crate::sso::Realm;
 use crate::store::Store;
 use crate::templates::{self, Refusal, Template};
 use crate::{Elastic, parse_days, parse_target};
+use crate::{monitor, restart};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -45,6 +46,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -129,6 +131,10 @@ pub struct Server {
     pub links: Arc<Links>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
+    /// Bytes that must stay free for a new search
+    pub min_free: u64,
+    /// Told to stop, so no new work is taken
+    pub stopping: AtomicBool,
 }
 
 /// An error reply
@@ -173,6 +179,14 @@ pub fn owner_name(owner: &str) -> Option<String> {
     Some(if realm == "_es_api_key" { format!("API key {name}") } else { name.into() })
 }
 
+/// What the one who runs the server wants to know, and when to refuse work
+pub struct Watching {
+    /// Where to serve counters for a monitoring system
+    pub monitor: Option<SocketAddr>,
+    /// Bytes that must stay free for a new search
+    pub min_free: u64,
+}
+
 pub async fn serve(
     elastic: Elastic,
     web: Web,
@@ -180,6 +194,7 @@ pub async fn serve(
     dir: PathBuf,
     limits: Limits,
     confirm: Vec<String>,
+    watching: Watching,
 ) -> Result<()> {
     web.check(&elastic.url)?;
     let tls = match &web.tls {
@@ -196,22 +211,42 @@ pub async fn serve(
     let access =
         if web.sign_in { Access::sign_in(elastic, tls.is_some(), web.proxy, sso)? } else { Access::local(elastic) };
     let access = access.with_admins(web.admin_role);
-    let server = Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
-    let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
-    println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
-    match tls {
-        Some(tls) => {
-            // Connections that never ask for anything must not pile up
-            let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?;
-            server.first_request_timeout(Duration::from_secs(30)).serve(app).await?
-        }
-        None => axum::serve(listener, app).await?,
+    let mut server =
+        Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
+    server.min_free = watching.min_free;
+    let server = Arc::new(server);
+    if let Some(address) = watching.monitor {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .with_context(|| format!("could not listen on {address} for monitoring"))?;
+        let app = monitor::router(server.clone()).merge(monitor::checks(server.clone()));
+        tokio::spawn(async move { axum::serve(listener, app).await });
     }
-    Ok(())
+    let app = router(server.clone(), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
+    println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
+    let serving = async {
+        match tls {
+            Some(tls) => {
+                // Connections that never ask for anything must not pile up
+                let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?;
+                server.first_request_timeout(Duration::from_secs(30)).serve(app).await?
+            }
+            None => axum::serve(listener, app).await?,
+        }
+        Ok(())
+    };
+    tokio::select! {
+        ended = serving => ended,
+        () = restart::stop_signal() => {
+            println!("Stopping: writing what running searches have found");
+            restart::shut_down(&server).await;
+            Ok(())
+        }
+    }
 }
 
 fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
-    let ready = get(ready).with_state(server.clone());
+    let checks = monitor::checks(server.clone());
     let audit = server.audit.clone();
     let sign_in = Router::new()
         .route("/api/session", get(auth::session))
@@ -240,7 +275,8 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}/events.csv", get(events_csv))
         .route("/api/searches/{id}/file", get(results_file))
         .with_state(server.clone())
-        .merge(admin::router(server))
+        .merge(admin::router(server.clone()))
+        .merge(restart::router(server))
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
@@ -249,21 +285,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .layer(Extension(audit))
         .layer(middleware::from_fn_with_state(access, auth::guard))
         // For load balancers, which ask without the right host name
-        .route("/health", get(|| async { "ok" }))
-        .route("/ready", ready)
-}
-
-/// Whether searches can be saved. If only Elasticsearch is down, the page is
-/// still useful, so that doesn't count.
-async fn ready(Shared(server): Shared<Arc<Server>>) -> (StatusCode, &'static str) {
-    let path = server.dir.join("ready.tmp");
-    // A full disk can still have room for a few bytes
-    let check = move || std::fs::write(&path, [0; CHUNK]).and_then(|()| std::fs::remove_file(&path));
-    let _one_at_a_time = server.checking.lock().await;
-    match tokio::task::spawn_blocking(check).await {
-        Ok(Ok(())) => (StatusCode::OK, "ok"),
-        _ => (StatusCode::SERVICE_UNAVAILABLE, "the results folder can't be written"),
-    }
+        .merge(checks)
 }
 
 // Planning and searching
@@ -297,7 +319,21 @@ impl Server {
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::new(searches);
         let (unread, queue, team_limits, links, checking) = Default::default();
-        Ok(Self { limits, confirm, dir, searches, store, unread, audit, queue, team_limits, links, checking })
+        Ok(Self {
+            limits,
+            confirm,
+            dir,
+            searches,
+            store,
+            unread,
+            audit,
+            queue,
+            team_limits,
+            links,
+            checking,
+            min_free: 0,
+            stopping: AtomicBool::new(false),
+        })
     }
 
     /// Bring what `history` knows about a search up to date with its file. If that
@@ -356,7 +392,7 @@ impl Server {
         Ok(())
     }
 
-    fn begin_waiting(&self, searches: &mut BTreeMap<String, Entry>) {
+    pub fn begin_waiting(&self, searches: &mut BTreeMap<String, Entry>) {
         admin::begin_waiting(&self.team_limits.lock().unwrap_or_else(PoisonError::into_inner), searches);
     }
 
@@ -375,7 +411,7 @@ impl Server {
 
     /// Find a search to change it, which only its owner may do. It runs with their
     /// access, so someone else's could add results they aren't allowed to see.
-    fn find_own<'a>(
+    pub fn find_own<'a>(
         &self,
         searches: &'a mut BTreeMap<String, Entry>,
         id: &str,
@@ -446,6 +482,41 @@ impl Server {
         analyst.learn(sources).await;
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether the results folder and the database can be written
+    pub async fn can_save(self: &Arc<Self>) -> bool {
+        let server = self.clone();
+        let check = move || -> anyhow::Result<()> {
+            let path = server.dir.join("ready.tmp");
+            // A full disk can still have room for a few bytes
+            std::fs::write(&path, [0; CHUNK])?;
+            std::fs::remove_file(&path)?;
+            server.store.change_setting("ready", &Utc::now().timestamp())
+        };
+        let _one_at_a_time = self.checking.lock().await;
+        matches!(tokio::task::spawn_blocking(check).await, Ok(Ok(())))
+    }
+
+    pub fn disk_is_low(&self) -> bool {
+        // If the free space can't be read, `/ready` still finds a disk that is full
+        self.min_free > 0 && monitor::disk(self).is_ok_and(|(free, _)| free < self.min_free)
+    }
+
+    /// Refuse to start anything while stopping, or when the disk is nearly full.
+    pub fn check_new_work(&self) -> Reply<()> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(failure(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping: try again in a minute"));
+        }
+        if self.disk_is_low() {
+            let error = "the server's disk is nearly full, so it starts no searches: ask whoever runs it to free space";
+            return Err(failure(StatusCode::INSUFFICIENT_STORAGE, error));
+        }
+        Ok(())
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.ndjson"))
     }
@@ -471,7 +542,7 @@ impl Server {
     /// choices, only plan it. With them it waits for its turn first, so call
     /// `begin_waiting` afterwards. The caller has checked that it isn't running.
     /// The task keeps the analyst's access until it ends, even if they sign out.
-    fn run(self: &Arc<Self>, analyst: &Analyst, id: &str, entry: &mut Entry, choices: Option<Choices>) {
+    pub fn run(self: &Arc<Self>, analyst: &Analyst, id: &str, entry: &mut Entry, choices: Option<Choices>) {
         let (stop, stopped) = oneshot::channel();
         entry.stop = Some(stop);
         entry.state = State::Planning;
@@ -485,6 +556,7 @@ impl Server {
         let ready = entry.ready.take();
 
         let (server, id, elastic) = (self.clone(), id.to_string(), analyst.elastic.share());
+        restart::note(self, &id, Some(&choices));
         let watch = elastic.queue.watch();
         watch.set_low(entry.low_priority.is_some());
         entry.watch = Some(watch);
@@ -525,14 +597,21 @@ impl Server {
                 let (server, id) = (server.clone(), id.clone());
                 let _ = tokio::task::spawn_blocking(move || server.remember(&id)).await;
             }
+            let stopping = server.stopping.load(Ordering::SeqCst);
             let mut searches = server.searches();
+            // One that the server's own stop cut off stays on the list
+            if !(stopping && state == State::Stopped) {
+                restart::note(&server, &id, None);
+            }
             if let Some(entry) = searches.get_mut(&id) {
                 entry.state = state;
                 entry.message = message;
                 (entry.stop, entry.waiting, entry.watch) = (None, None, None);
                 entry.has_turn = false;
             }
-            server.begin_waiting(&mut searches);
+            if !stopping {
+                server.begin_waiting(&mut searches);
+            }
         });
     }
 
@@ -1162,6 +1241,7 @@ async fn create(
     body: Result<Json<NewSearch>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
+    server.check_new_work()?;
     let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
     let checked = new.iocs.check();
     let rejected = rejected_records(&checked);
@@ -1262,15 +1342,15 @@ async fn show(
     Ok(Json(record))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Choice {
+pub enum Choice {
     Search,
     Exclude,
 }
 
 /// What to do with each tier
-type Choices = BTreeMap<String, Choice>;
+pub type Choices = BTreeMap<String, Choice>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1286,6 +1366,7 @@ async fn start(
     body: Result<Json<Start>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let choices = body?.0.tiers;
+    server.check_new_work()?;
     if let Some(tier) = choices.keys().find(|tier| !["hot", "warm", "cold", "frozen"].contains(&tier.as_str())) {
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
@@ -1613,6 +1694,7 @@ where
 mod tests {
     use super::*;
     use crate::fake::{fake, fake_with_auth};
+    use crate::store::TestDir;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const HOUR: i64 = 3_600_000;
@@ -1825,6 +1907,109 @@ mod tests {
         );
         let file = test.text(&format!("{search}/file")).await;
         assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
+    }
+
+    /// A search of the frozen index never finishes while `stuck` is set.
+    async fn elastic_that_sticks(stuck: Arc<AtomicBool>) -> Elastic {
+        let elastic = fake(move |path, body| {
+            if path == "/partial-old/_search" && stuck.load(Ordering::Relaxed) {
+                return (429, Value::Null);
+            }
+            (200, answer(path, body))
+        })
+        .await;
+        Elastic { first_wait: Duration::from_secs(60), ..elastic }
+    }
+
+    /// Start a search, and wait until only the stuck index is left.
+    async fn start_and_stick(test: &Test) -> String {
+        let search = test.create().await;
+        test.wait(&search, "ready").await;
+        test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        while test.get(&search).await["report"]["progress"]["done"] != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        search
+    }
+
+    #[tokio::test]
+    async fn searches_cut_off_by_a_crash_can_all_be_carried_on_with() {
+        let stuck = Arc::new(AtomicBool::new(true));
+        let test = Test::new("crash", elastic_that_sticks(stuck.clone()).await).await;
+        // One that its owner stopped is not offered again
+        let stopped = start_and_stick(&test).await;
+        test.post(&format!("{stopped}/stop"), json!({})).await;
+        test.wait(&stopped, "stopped").await;
+        let cut = start_and_stick(&test).await;
+
+        // As after a crash: the files of a server whose search was still running
+        let again = test.restarted(Access::local(elastic_that_sticks(Arc::default()).await)).await;
+        let listed = again.get("interrupted").await["ids"].clone();
+        assert_eq!(listed, json!([cut.trim_start_matches("searches/")]));
+        assert_eq!(again.post("interrupted", json!({ "action": "resume" })).await.0, 200);
+        // With the choice about frozen data that was made before
+        again.wait(&cut, "complete").await;
+        assert!(again.audited().iter().any(|line| line["event"]["action"] == "start-search"));
+        assert_eq!(again.get("interrupted").await["ids"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_server_told_to_stop_takes_no_new_work_and_keeps_the_list() {
+        let stuck = Arc::new(AtomicBool::new(true));
+        let dir = std::env::temp_dir().join(format!("lauger-test-{}-shutdown", std::process::id()));
+        let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
+        let server = Arc::new(Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        let access = Access::local(elastic_that_sticks(stuck).await);
+        let app = router(server.clone(), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let test = Test { url, dir, client: reqwest::Client::new() };
+        let search = start_and_stick(&test).await;
+
+        restart::shut_down(&server).await;
+        assert_eq!(test.get(&search).await["state"], "stopped");
+        let body = json!({ "target": "logs", "iocs": "198.51.100.1", "from": "1970-01-01T00:00:00Z" });
+        assert_eq!(test.post("searches", body).await.0, 503);
+        assert_eq!(test.post(&format!("{search}/start"), json!({})).await.0, 503);
+        assert_eq!(test.get("interrupted").await["ids"].as_array().unwrap().len(), 1);
+        assert_eq!(test.post("interrupted", json!({ "action": "dismiss" })).await.0, 200);
+        assert_eq!(test.get("interrupted").await["ids"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_nearly_full_disk_stops_new_searches_and_counters_name_nothing() {
+        let dir = std::env::temp_dir().join(format!("lauger-test-{}-disk", std::process::id()));
+        let open = |dir: &Path| {
+            let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
+            Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap()
+        };
+        let elastic = fake(|path, body| (200, answer(path, body))).await;
+        let test = Test { url: serve(open(&dir), Access::local(elastic)).await, dir, client: reqwest::Client::new() };
+        let search = test.create().await;
+        test.wait(&search, "ready").await;
+
+        let other = TestDir::new("full");
+        let mut full = open(&other.0);
+        full.min_free = u64::MAX;
+        let full = Arc::new(full);
+        assert_eq!(full.check_new_work().unwrap_err().0, StatusCode::INSUFFICIENT_STORAGE);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = monitor::router(full.clone()).merge(monitor::checks(full));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let page = |path: &'static str| reqwest::get(format!("{url}/{path}"));
+        assert_eq!(page("ready").await.unwrap().status(), 200, "results can still be read");
+        let text = page("metrics").await.unwrap().text().await.unwrap();
+        for line in
+            ["lauger_disk_low 1", "lauger_requests_total{data=\"other\"} ", "lauger_searches{state=\"ready\"} 0"]
+        {
+            assert!(text.contains(line), "no {line} in {text}");
+        }
+        for name in ["198.51.100", "logs", "partial-old", "source.ip"] {
+            assert!(!text.contains(name), "{name} is in {text}");
+        }
     }
 
     #[tokio::test]
@@ -2545,7 +2730,7 @@ mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 34] = [
+    const AUDITED: [(&str, &str); 36] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -2589,6 +2774,10 @@ mod tests {
         ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
+        // Which of the caller's own searches a restart cut off
+        ("GET /api/interrupted", ""),
+        // Carrying on with them. Taking them off the list starts nothing
+        ("POST /api/interrupted", "start-search"),
     ];
 
     /// The requests in the program's source, except for the page's own files
@@ -2808,6 +2997,12 @@ mod tests {
         eve.get(&search).await;
         assert_eq!(eve.get(history).await["searches"][0]["can_read"], false);
         assert_eq!(test.new_actions(&mut seen), [""; 0]);
+
+        // With nothing cut off by a restart, these start nothing
+        assert_eq!(bob.status("interrupted").await, 200);
+        assert_eq!(bob.post("interrupted", json!({ "action": "resume" })).await.0, 200);
+        assert_eq!(test.new_actions(&mut seen), [""; 0]);
+        called.extend(["GET /api/interrupted", "POST /api/interrupted"]);
 
         assert_eq!(bob.post("sign-out", json!({})).await.0, 200);
         assert_eq!(test.new_actions(&mut seen), ["bob sign-out success"]);
