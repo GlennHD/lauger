@@ -29,6 +29,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- hunt logs-lauger.fake-default --iocs iocs.txt --last 365d
+    cargo run --bin lauger -- serve
 
 Each target holds 36,000 test events, in 26 and 180 indices.
 `lauger-planted-iocs` holds a few planted domains and hashes.
@@ -59,6 +60,11 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `hunt` searches cheaper tiers first and asks before frozen (`--confirm` changes
   which tiers). Tiers left out are reported as excluded.
 - `hunt` covers events that were indexed when it started.
+- `serve` runs the web page and the API in `API.md`, on 127.0.0.1 only because
+  there is no sign-in. Each hunt is a task (`src/api.rs`) around the same code
+  as `hunt`, and all of them share one limit on searches (`Elastic::slots`).
+- Results files in `hunts/` are the server's only storage. A finished one ends
+  with a "report" record; one without it was cut off and can be resumed.
 - Raw message text is only searched with `--search-message`, because it is heavy.
 
 ## Build order

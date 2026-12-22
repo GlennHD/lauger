@@ -9,10 +9,10 @@
 
 use crate::ioc::{self, Ioc, Kind};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
-use crate::plan::{self, Row};
+use crate::plan::{self, Limits, Plan, Row};
 use crate::search::{self, ShardsFailed, Slice, halve, is_timeout, millis};
 use crate::{Elastic, HttpError};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde_json::{Value, json};
@@ -30,6 +30,8 @@ const MAX_SAVED: u64 = 10_000;
 const MAX_RENAMES: u32 = 3;
 /// Gaps listed on screen. The results file always has all of them.
 const GAPS_SHOWN: usize = 20;
+/// Gaps listed in a report for the web API
+const GAPS_REPORTED: usize = 1_000;
 
 pub struct Options {
     /// The results file of a hunt to carry on with. Otherwise, the next three
@@ -39,9 +41,7 @@ pub struct Options {
     pub iocs: Option<PathBuf>,
     pub days: Option<i64>,
     pub out: Option<PathBuf>,
-    pub parallel: usize,
-    /// Seconds before a search is cut in half
-    pub timeout: u64,
+    pub limits: Limits,
     /// Tiers the hunter must agree to search
     pub confirm: Vec<String>,
     pub search_message: bool,
@@ -108,7 +108,7 @@ struct Match {
 }
 
 /// Results so far, shared by the searches running side by side
-struct Results<W> {
+pub struct Results<W> {
     found: Vec<Found>,
     gaps: Vec<Gap>,
     /// Kinds of IOC that at least one index had a field for
@@ -122,7 +122,8 @@ struct Results<W> {
     /// that a resumed hunt drops them and finds them again.
     late_events: String,
     out: W,
-    done: usize,
+    /// Original names of the indices gone through so far
+    done: BTreeSet<String>,
 }
 
 struct Hunt<'a, W> {
@@ -130,11 +131,14 @@ struct Hunt<'a, W> {
     target: &'a str,
     iocs: &'a [Ioc],
     search_message: bool,
-    /// Work an earlier run finished in indices it did not
-    earlier: HashMap<(String, usize), Searched>,
+    earlier: Earlier,
     timeout: u64,
     parallel: usize,
+    /// Indices to search, including those finished earlier
     total: usize,
+    /// The tier of each index in the plan, by original name
+    tiers: BTreeMap<String, String>,
+    progress: Option<Progress>,
     results: Mutex<Results<W>>,
 }
 
@@ -156,103 +160,290 @@ impl Verdict {
     }
 }
 
-pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
-    let (scope, journal) = match &options.resume {
-        Some(path) => journal::read(BufReader::new(open(path)?))
-            .with_context(|| format!("could not resume from {}", path.display()))?,
-        None => new_hunt(options)?,
-    };
-    let Scope { target, start, end, iocs, .. } = &scope;
-    let limits = plan::Limits { parallel: options.parallel, timeout: options.timeout };
-    let plan = plan::fetch(elastic, target, *start, *end, &limits).await?;
-    println!(
-        "Hunt for {} IOCs in {}, {} to {}\n",
-        iocs.len(),
-        target,
-        plan::show(*start),
-        plan::show(*end)
-    );
-    plan::print_totals(&plan);
-    print_data_start(&plan.rows, *start);
-    // Cheap tiers first, so the hunter has results before the slow part starts
-    let total = plan.rows.len();
-    let planned: Vec<String> = plan.rows.iter().map(|row| row.name.clone()).collect();
-    let mut rows = plan.rows;
-    rows.retain(|row| !journal.done.contains_key(original_name(&row.name)));
-    let done = total - rows.len();
-    if options.resume.is_some() {
-        println!("\nResuming: {done} of {total} indices are already done.");
-    }
-    rows.sort_by_key(Row::cost);
-    let (heavy, light): (Vec<Row>, Vec<Row>) =
-        rows.into_iter().partition(|row| options.confirm.iter().any(|tier| row.is_on(tier)));
-    let search_heavy = confirm_tiers(&heavy, options)?;
+/// A hunt that is planned and ready to search
+pub struct Ready {
+    pub scope: Scope,
+    journal: Journal,
+    pub plan: Plan,
+}
 
-    let path = options.resume.clone().or(options.out.clone()).unwrap_or_else(|| {
-        PathBuf::from(format!("lauger-hunt-{}.ndjson", end.format("%Y%m%dT%H%M%SZ")))
-    });
-    let mut file = match &options.resume {
-        Some(path) => {
-            let mut file = open(path)?;
-            // Cut off unfinished work and the old report
-            file.set_len(journal.length)?;
-            file.seek(SeekFrom::End(0))?;
-            file
-        }
-        // create_new refuses to overwrite the results of an earlier hunt
-        None => File::create_new(&path).with_context(|| format!("could not create {}", path.display()))?,
-    };
-    if options.resume.is_none() {
-        writeln!(file, "{}", scope.record())?;
+/// What a finished hunt has to say
+pub struct Finished {
+    iocs: Vec<Ioc>,
+    results: Results<File>,
+    undated: Result<u64>,
+    /// The same report as in the results file
+    pub report: Value,
+}
+
+/// The latest report of a hunt that is still running, shared with the web API
+pub type Progress = Arc<Mutex<Value>>;
+
+/// Look up where the data in scope is now.
+pub async fn prepare(elastic: &Elastic, scope: Scope, journal: Journal, limits: &Limits) -> Result<Ready> {
+    let plan = plan::fetch(elastic, &scope.target, scope.start, scope.end, limits).await?;
+    Ok(Ready { scope, journal, plan })
+}
+
+impl Ready {
+    /// Indices that still need searching. Cheap tiers come first, so the hunter
+    /// has results before the slow part starts.
+    pub fn left(&self) -> Vec<Row> {
+        let done = &self.journal.done;
+        let mut rows: Vec<Row> =
+            self.plan.rows.iter().filter(|row| !done.contains_key(original_name(&row.name))).cloned().collect();
+        rows.sort_by_key(Row::cost);
+        rows
     }
+}
+
+/// What to do with each tier. The rest are searched first.
+#[derive(Default)]
+pub struct Tiers<'a> {
+    pub exclude: &'a [String],
+    pub last: &'a [String],
+}
+
+/// Search everything that is left, except for the excluded tiers. `before_last`
+/// is called with the results so far, just before the last tiers.
+pub async fn search(
+    elastic: &Elastic,
+    ready: Ready,
+    path: &Path,
+    limits: &Limits,
+    tiers: Tiers<'_>,
+    progress: Option<Progress>,
+    before_last: impl Fn(&[Ioc], &Results<File>),
+) -> Result<Finished> {
+    let Tiers { exclude, last } = tiers;
+    let rows = ready.left();
+    let Ready { scope, journal, plan } = ready;
+    let file = open_results(path, &scope, &journal)?;
+    let (excluded, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, exclude));
+    let (last, first): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, last));
 
     // If the hunter excluded tiers, leave them alone in every later search too
-    let mut check_undated: BTreeSet<String> = planned.into_iter().collect();
-    if !search_heavy {
-        for row in &heavy {
-            check_undated.remove(&row.name);
-        }
+    let mut check_undated: BTreeSet<String> = plan.rows.iter().map(|row| row.name.clone()).collect();
+    for row in &excluded {
+        check_undated.remove(&row.name);
     }
     check_undated.extend(
         plan.empty
             .iter()
-            .filter(|index| search_heavy || !options.confirm.iter().any(|tier| index.is_on(tier)))
+            .filter(|index| !exclude.iter().any(|tier| index.is_on(tier)))
             .map(|index| index.name.clone()),
     );
 
-    let mut hunt = Hunt::new(elastic, options, &scope, journal, file);
-    hunt.results.get_mut().expect("a search panicked").done = done;
-    hunt.total = done + light.len() + if search_heavy { heavy.len() } else { 0 };
-    hunt.search_all(light).await?;
-    if search_heavy && !heavy.is_empty() {
-        println!("\nRESULTS SO FAR, before searching {}:", options.confirm.join("/"));
-        print(iocs, &hunt.results.lock().expect("a search panicked"), false);
-        hunt.search_all(heavy).await?;
-    } else {
-        hunt.exclude(&heavy);
+    let mut hunt = Hunt::new(elastic, limits, &scope, journal, file);
+    hunt.progress = progress;
+    hunt.total = plan.rows.len() - excluded.len();
+    hunt.tiers =
+        plan.rows.iter().map(|row| (original_name(&row.name).to_string(), row.actual.clone())).collect();
+    // Indices finished earlier may have been deleted since
+    let tiers = &hunt.tiers;
+    hunt.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
+    hunt.exclude(&excluded);
+    hunt.publish(&hunt.results.lock().expect("a search panicked"));
+    hunt.search_all(first).await?;
+    if !last.is_empty() {
+        before_last(&scope.iocs, &hunt.results.lock().expect("a search panicked"));
+        hunt.search_all(last).await?;
     }
+    let (total, tiers) = (hunt.total, hunt.tiers.clone());
     let (results, undated) = hunt.finish(&check_undated).await?;
+    let report = report(&scope.iocs, &results, total, &tiers, Some(&undated));
+    Ok(Finished { iocs: scope.iocs, results, undated, report })
+}
 
-    print(iocs, &results, true);
-    if !scope.search_message {
+fn is_on_any(row: &Row, tiers: &[String]) -> bool {
+    tiers.iter().any(|tier| row.is_on(tier))
+}
+
+/// Create the results file, or carry on with an earlier one.
+fn open_results(path: &Path, scope: &Scope, journal: &Journal) -> Result<File> {
+    if journal.length > 0 {
+        let mut file = open(path)?;
+        // Cut off unfinished work and the old report
+        file.set_len(journal.length)?;
+        file.seek(SeekFrom::End(0))?;
+        return Ok(file);
+    }
+    // create_new refuses to overwrite the results of an earlier hunt
+    let mut file =
+        File::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
+    writeln!(file, "{}", scope.record())?;
+    Ok(file)
+}
+
+/// Read the results file of an earlier hunt.
+pub fn read_results(path: &Path) -> Result<(Scope, Journal)> {
+    journal::read(BufReader::new(open(path)?))
+        .with_context(|| format!("could not resume from {}", path.display()))
+}
+
+/// The report of a hunt that was cut off, from its results file. Which tiers
+/// its indices are on is not known.
+pub fn cut_off_report(scope: &Scope, journal: Journal) -> Value {
+    let results = Results::new(scope, journal, std::io::sink()).0;
+    report(&scope.iocs, &results, results.done.len(), &BTreeMap::new(), None)
+}
+
+pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
+    let (scope, journal) = match &options.resume {
+        Some(path) => read_results(path)?,
+        None => new_hunt(options)?,
+    };
+    let ready = prepare(elastic, scope, journal, &options.limits).await?;
+    let (scope, plan) = (&ready.scope, &ready.plan);
+    println!(
+        "Hunt for {} IOCs in {}, {} to {}\n",
+        scope.iocs.len(),
+        scope.target,
+        plan::show(scope.start),
+        plan::show(scope.end)
+    );
+    plan::print_totals(plan);
+    print_data_start(&plan.rows, scope.start);
+    let left = ready.left();
+    if options.resume.is_some() {
+        let total = plan.rows.len();
+        println!("\nResuming: {} of {total} indices are already done.", total - left.len());
+    }
+    let heavy: Vec<Row> = left.into_iter().filter(|row| is_on_any(row, &options.confirm)).collect();
+    let search_heavy = confirm_tiers(&heavy, options)?;
+
+    let path = options.resume.clone().or(options.out.clone()).unwrap_or_else(|| {
+        PathBuf::from(format!("lauger-hunt-{}.ndjson", scope.end.format("%Y%m%dT%H%M%SZ")))
+    });
+    let search_message = scope.search_message;
+    let tiers =
+        Tiers { exclude: if search_heavy { &[] } else { &options.confirm }, last: &options.confirm };
+    let Finished { iocs, results, undated, .. } =
+        search(elastic, ready, &path, &options.limits, tiers, None, |iocs, results| {
+            println!("\nRESULTS SO FAR, before searching {}:", options.confirm.join("/"));
+            print(iocs, results, false);
+        })
+        .await?;
+
+    print(&iocs, &results, true);
+    if !search_message {
         println!("\nRaw message text was not searched. Add --search-message to include it (very heavy).");
     }
-    let undated_ok = print_undated(&undated);
+    print_undated(&undated);
     println!("\nResults, matching events and gaps are saved in {}", path.display());
     if !results.gaps.is_empty() {
         println!("To search only what is missing: lauger hunt --resume \"{}\"", path.display());
     }
-    ensure!(
-        results.gaps.is_empty(),
-        "{} parts of the data in scope were not searched",
-        results.gaps.len()
-    );
-    ensure!(
-        iocs.iter().all(|ioc| results.searched.contains(&ioc.kind)),
-        "the fields for some of the IOCs are unmapped in every index searched"
-    );
-    ensure!(undated_ok, "events without an @timestamp were not checked");
-    Ok(())
+    match problem(&iocs, &results, &undated) {
+        Some(problem) => bail!(problem),
+        None => Ok(()),
+    }
+}
+
+/// Why a finished hunt is not complete, if it isn't
+fn problem<W>(iocs: &[Ioc], results: &Results<W>, undated: &Result<u64>) -> Option<String> {
+    if !results.gaps.is_empty() {
+        Some(format!("{} parts of the data in scope were not searched", results.gaps.len()))
+    } else if !iocs.iter().all(|ioc| results.searched.contains(&ioc.kind)) {
+        Some("the fields for some of the IOCs are unmapped in every index searched".into())
+    } else if undated.is_err() {
+        Some("events without an @timestamp were not checked".into())
+    } else {
+        None
+    }
+}
+
+/// Everything the web API says about a hunt's results (see API.md). `finished`
+/// is None while the hunt is running.
+fn report<W>(
+    iocs: &[Ioc],
+    results: &Results<W>,
+    total: usize,
+    tiers: &BTreeMap<String, String>,
+    finished: Option<&Result<u64>>,
+) -> Value {
+    let problem = match finished {
+        Some(undated) => problem(iocs, results, undated),
+        None => Some("the hunt is not finished".into()),
+    };
+    let found: Vec<Value> = iocs
+        .iter()
+        .zip(&results.found)
+        .map(|(ioc, found)| result_record(ioc, found, results, finished.is_some()))
+        .collect();
+
+    let mut excluded: BTreeSet<&str> = BTreeSet::new();
+    let mut partial: BTreeSet<&str> = BTreeSet::new();
+    for gap in &results.gaps {
+        let group = if gap.why == Why::Excluded { &mut excluded } else { &mut partial };
+        group.insert(original_name(&gap.index));
+    }
+    let waiting: BTreeSet<&str> = results
+        .failed_pieces
+        .iter()
+        .map(|piece| original_name(&piece.index))
+        .collect();
+    let mut by_tier: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
+    for (index, tier) in tiers {
+        let counts = by_tier.entry(tier).or_default();
+        counts[0] += 1;
+        if excluded.contains(index.as_str()) {
+            counts[3] += 1;
+        } else if partial.contains(index.as_str()) {
+            counts[2] += 1;
+        } else if results.done.contains(index) && !waiting.contains(index.as_str()) {
+            counts[1] += 1;
+        }
+    }
+    let tiers: Vec<Value> = by_tier
+        .iter()
+        .map(|(tier, [indices, searched, partial, excluded])| json!({
+            "tier": tier, "indices": indices, "searched": searched, "partial": partial, "excluded": excluded
+        }))
+        .collect();
+    let unmapped: Vec<Value> = unmapped_counts(results)
+        .iter()
+        .map(|(fields, indices)| json!({ "fields": fields, "indices": indices }))
+        .collect();
+    json!({
+        "coverage": if problem.is_none() { "complete" } else { "partial" },
+        "problem": problem,
+        "progress": { "done": results.done.len(), "total": total },
+        "results": found,
+        "tiers": tiers,
+        "not_searched": results.gaps.iter().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
+        "not_searched_count": results.gaps.len(),
+        "unmapped": unmapped,
+        "undated_events": finished.and_then(|undated| undated.as_ref().ok())
+    })
+}
+
+fn result_record<W>(ioc: &Ioc, found: &Found, results: &Results<W>, finished: bool) -> Value {
+    let verdict = verdict(ioc, found, results, finished);
+    let covered = finished && covered(ioc, results);
+    let mut record = json!({
+        "ioc": ioc.value, "ioc_type": ioc.kind.name(),
+        "result": verdict.name(), "coverage": if covered { "complete" } else { "partial" },
+        "events": found.count, "events_minimum": verdict == Verdict::Match && !covered,
+        "events_saved": found.saved
+    });
+    if verdict == Verdict::Match {
+        record["first_match"] = json!(iso(found.first));
+        record["last_match"] = json!(iso(found.last));
+    }
+    record
+}
+
+/// How many indices have none of the fields for each kind of IOC
+fn unmapped_counts<W>(results: &Results<W>) -> BTreeMap<&'static str, usize> {
+    let mut counts = BTreeMap::new();
+    for (_, kinds) in &results.unmapped {
+        let labels: BTreeSet<&str> = kinds.iter().map(|kind| kind.label()).collect();
+        for label in labels {
+            *counts.entry(label).or_default() += 1;
+        }
+    }
+    counts
 }
 
 fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
@@ -267,7 +458,7 @@ fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
         iocs: ioc::parse_list(&text)?,
         search_message: options.search_message,
     };
-    let journal = Journal { found: vec![Found::default(); scope.iocs.len()], ..Default::default() };
+    let journal = Journal::new(&scope);
     Ok((scope, journal))
 }
 
@@ -279,15 +470,20 @@ fn open(path: &Path) -> Result<File> {
 /// Retention may have deleted the start of the range. Say so, because a hunt
 /// can't find anything there.
 fn print_data_start(rows: &[Row], start: DateTime<Utc>) {
-    match rows.iter().map(|row| row.first).min() {
-        Some(first) if first - start > TimeDelta::days(1) => println!(
+    if rows.is_empty() {
+        println!("\nNO DATA in this range: the hunt cannot say anything about it.");
+    } else if let Some(first) = no_data_before(rows, start) {
+        println!(
             "\nNO DATA before {}: the hunt cannot say anything about {} to then.",
             plan::show(first),
             plan::show(start)
-        ),
-        Some(_) => {}
-        None => println!("\nNO DATA in this range: the hunt cannot say anything about it."),
+        );
     }
+}
+
+/// When the data starts, if that is well after the start of the range
+pub fn no_data_before(rows: &[Row], start: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    rows.iter().map(|row| row.first).min().filter(|first| *first - start > TimeDelta::days(1))
 }
 
 /// Some tiers are slow and heavy to search, so the hunter chooses. False means
@@ -315,18 +511,24 @@ fn confirm_tiers(heavy: &[Row], options: &Options) -> Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-impl<'a, W: Write> Hunt<'a, W> {
-    fn new(elastic: &'a Elastic, options: &Options, scope: &'a Scope, journal: Journal, out: W) -> Self {
-        let Journal { done, searched: earlier, found, .. } = journal;
+/// Work an earlier run finished in indices it did not
+type Earlier = HashMap<(String, usize), Searched>;
+
+impl<W> Results<W> {
+    /// Start from what an earlier run found.
+    fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
+        let Journal { done: finished, searched: earlier, found, .. } = journal;
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
-        for (index, absent) in done {
+        let mut done = BTreeSet::new();
+        for (index, absent) in finished {
             searched.extend(scope.iocs.iter().map(|ioc| ioc.kind).filter(|kind| !absent.contains(kind)));
+            done.insert(index.clone());
             if !absent.is_empty() {
                 unmapped.push((index, absent));
             }
         }
-        let results = Mutex::new(Results {
+        let results = Self {
             found,
             gaps: Vec::new(),
             searched,
@@ -335,18 +537,45 @@ impl<'a, W: Write> Hunt<'a, W> {
             failed_pieces: Vec::new(),
             late_events: String::new(),
             out,
-            done: 0,
-        });
+            done,
+        };
+        (results, earlier)
+    }
+}
+
+impl Gap {
+    fn record(&self) -> Value {
+        json!({
+            "index": self.index, "reason": self.why.name(), "detail": self.detail,
+            "ioc_types": self.kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(),
+            "from": iso(self.slice.from), "to": iso(self.slice.to)
+        })
+    }
+}
+
+impl<'a, W: Write> Hunt<'a, W> {
+    fn new(elastic: &'a Elastic, limits: &Limits, scope: &'a Scope, journal: Journal, out: W) -> Self {
+        let (results, earlier) = Results::new(scope, journal, out);
         Self {
             elastic,
             target: &scope.target,
             iocs: &scope.iocs,
             search_message: scope.search_message,
             earlier,
-            timeout: options.timeout,
-            parallel: options.parallel,
+            timeout: limits.timeout,
+            parallel: limits.parallel,
             total: 0,
-            results,
+            tiers: BTreeMap::new(),
+            progress: None,
+            results: Mutex::new(results),
+        }
+    }
+
+    /// Share a report of the results so far.
+    fn publish(&self, results: &Results<W>) {
+        if let Some(progress) = &self.progress {
+            let report = report(self.iocs, results, self.total, &self.tiers, None);
+            *progress.lock().expect("a report panicked") = report;
         }
     }
 
@@ -399,11 +628,8 @@ impl<'a, W: Write> Hunt<'a, W> {
         let mut results = self.results.into_inner().expect("a search panicked");
         write!(results.out, "{}", results.late_events)?;
         for gap in &results.gaps {
-            let record = json!({
-                "type": "not_searched", "index": gap.index, "reason": gap.why.name(), "detail": gap.detail,
-                "ioc_types": gap.kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(),
-                "from": iso(gap.slice.from), "to": iso(gap.slice.to)
-            });
+            let mut record = gap.record();
+            record["type"] = json!("not_searched");
             writeln!(results.out, "{record}")?;
         }
         for (index, kinds) in &results.unmapped {
@@ -412,18 +638,12 @@ impl<'a, W: Write> Hunt<'a, W> {
             writeln!(results.out, "{record}")?;
         }
         for (ioc, found) in self.iocs.iter().zip(&results.found) {
-            let verdict = verdict(ioc, found, &results);
-            let mut record = json!({
-                "type": "result", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
-                "result": verdict.name(), "coverage": if covered(ioc, &results) { "complete" } else { "partial" },
-                "events": found.count, "events_saved": found.saved
-            });
-            if verdict == Verdict::Match {
-                record["first_match"] = json!(iso(found.first));
-                record["last_match"] = json!(iso(found.last));
-            }
+            let mut record = result_record(ioc, found, &results, true);
+            record["type"] = json!("result");
             writeln!(results.out, "{record}")?;
         }
+        let report = report(self.iocs, &results, self.total, &self.tiers, Some(&undated));
+        writeln!(results.out, "{}", json!({ "type": "report", "report": report }))?;
         results.out.flush()?;
         Ok((results, undated))
     }
@@ -508,8 +728,9 @@ impl<'a, W: Write> Hunt<'a, W> {
             let record = json!({ "type": "index_done", "index": original, "unmapped": absent });
             writeln!(results.out, "{record}").context("could not save results")?;
         }
-        results.done += 1;
-        eprintln!("[{}/{}] {index}", results.done, self.total);
+        results.done.insert(original.to_string());
+        eprintln!("[{}/{}] {index}", results.done.len(), self.total);
+        self.publish(&results);
         Ok(())
     }
 
@@ -691,6 +912,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             results.late_events.push_str(&events);
             return Ok(());
         }
+        let summary_is_empty = summary.is_empty();
         let kinds: BTreeSet<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
         let record = json!({
             "type": "searched", "index": original_name(&piece.index), "batch": piece.batch_number,
@@ -698,7 +920,11 @@ impl<'a, W: Write> Hunt<'a, W> {
             "from": iso(piece.slice.from), "to": iso(piece.slice.to), "matches": summary
         });
         events.push_str(&format!("{record}\n"));
-        results.out.write_all(events.as_bytes()).context("could not save results")
+        results.out.write_all(events.as_bytes()).context("could not save results")?;
+        if !summary_is_empty {
+            self.publish(&results);
+        }
+        Ok(())
     }
 
     fn add_gap(&self, index: &str, kinds: Vec<Kind>, slice: Slice, why: Why, detail: String) {
@@ -853,7 +1079,7 @@ fn whole(row: &Row) -> Slice {
     Slice { from: row.first.timestamp_millis(), to: row.last.timestamp_millis() + 1 }
 }
 
-fn original_name(index: &str) -> &str {
+pub fn original_name(index: &str) -> &str {
     let index = index.strip_prefix("partial-").unwrap_or(index);
     index.strip_prefix("restored-").unwrap_or(index)
 }
@@ -872,10 +1098,11 @@ fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
         && !results.gaps.iter().any(|gap| gap.kinds.contains(&ioc.kind))
 }
 
-fn verdict<W>(ioc: &Ioc, found: &Found, results: &Results<W>) -> Verdict {
+/// Until the hunt is finished, there is always more to search.
+fn verdict<W>(ioc: &Ioc, found: &Found, results: &Results<W>, finished: bool) -> Verdict {
     if found.count > 0 {
         Verdict::Match
-    } else if !covered(ioc, results) {
+    } else if !finished || !covered(ioc, results) {
         Verdict::Partial
     } else {
         Verdict::NoMatch
@@ -885,11 +1112,7 @@ fn verdict<W>(ioc: &Ioc, found: &Found, results: &Results<W>) -> Verdict {
 fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     println!("\n{:<10} {:>10}  {:<17}  {:<17}  IOC", "RESULT", "EVENTS", "FIRST MATCH", "LAST MATCH");
     for (ioc, found) in iocs.iter().zip(&results.found) {
-        // Until the hunt is finished, there is always more to search
-        let verdict = match verdict(ioc, found, results) {
-            Verdict::NoMatch if !finished => Verdict::Partial,
-            verdict => verdict,
-        };
+        let verdict = verdict(ioc, found, results, finished);
         let (first, last) = match verdict {
             Verdict::Match => (show(found.first), show(found.last)),
             _ => Default::default(),
@@ -910,15 +1133,8 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     }
     let covered = results.gaps.is_empty() && iocs.iter().all(|ioc| results.searched.contains(&ioc.kind));
     println!("\nCoverage: {}", if covered { "complete" } else { "partial" });
-    let mut unmapped: BTreeMap<&str, usize> = BTreeMap::new();
-    for (_, kinds) in &results.unmapped {
-        let labels: BTreeSet<&str> = kinds.iter().map(|kind| kind.label()).collect();
-        for label in labels {
-            *unmapped.entry(label).or_default() += 1;
-        }
-    }
-    for (label, count) in unmapped {
-        println!("  {label} fields are unmapped in {count} of {} indices.", results.done);
+    for (label, count) in unmapped_counts(results) {
+        println!("  {label} fields are unmapped in {count} of {} indices.", results.done.len());
     }
     if results.gaps.is_empty() {
         return;
@@ -936,8 +1152,7 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     }
 }
 
-/// Returns false if these events could not be checked.
-fn print_undated(undated: &Result<u64>) -> bool {
+fn print_undated(undated: &Result<u64>) {
     match undated {
         Ok(0) => {}
         Ok(count) => println!(
@@ -945,7 +1160,6 @@ fn print_undated(undated: &Result<u64>) -> bool {
         ),
         Err(error) => println!("\nWARNING: events without an @timestamp were not checked: {error:#}"),
     }
-    undated.is_ok()
 }
 
 #[cfg(test)]
@@ -1001,11 +1215,11 @@ mod tests {
         let iocs = ioc::parse_list(list).unwrap();
         let options = options();
         let scope = scope(&iocs);
-        let hunt = Hunt::new(elastic, &options, &scope, journal(&scope), Vec::new());
+        let hunt = Hunt::new(elastic, &options.limits, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
         let (results, undated) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         let verdicts =
-            iocs.iter().zip(&results.found).map(|(ioc, found)| verdict(ioc, found, &results)).collect();
+            iocs.iter().zip(&results.found).map(|(ioc, found)| verdict(ioc, found, &results, true)).collect();
         (verdicts, results, undated)
     }
 
@@ -1020,7 +1234,7 @@ mod tests {
     }
 
     fn journal(scope: &Scope) -> Journal {
-        Journal { found: vec![Found::default(); scope.iocs.len()], ..Default::default() }
+        Journal::new(scope)
     }
 
     fn options() -> Options {
@@ -1030,8 +1244,7 @@ mod tests {
             iocs: None,
             days: None,
             out: None,
-            parallel: 2,
-            timeout: 60,
+            limits: Limits { parallel: 2, timeout: 60 },
             confirm: Vec::new(),
             search_message: false,
             yes: true,
@@ -1056,7 +1269,7 @@ mod tests {
         let (verdicts, results, undated) = hunt(&elastic, TWO_IPS).await;
         assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
         assert_eq!(results.found[0], Found { count: 1, first: HOUR, last: HOUR, saved: 1 });
-        assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 5); // event, searched, index done, two results
+        assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 6); // event, searched, index done, two results, report
         assert_eq!(undated.unwrap(), 0);
     }
 
@@ -1128,7 +1341,7 @@ mod tests {
         let iocs = ioc::parse_list(TWO_IPS).unwrap();
         let options = options();
         let scope = scope(&iocs);
-        let hunt = Hunt::new(elastic, &options, &scope, journal(&scope), Vec::new());
+        let hunt = Hunt::new(elastic, &options.limits, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![Row { shards: 3, ..row("day") }]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::new()).await.unwrap();
         (iocs, results)
@@ -1150,9 +1363,9 @@ mod tests {
         .await;
         let (iocs, results) = hunt_three_shards(&elastic).await;
         assert_eq!(results.found[0].count, 1);
-        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::Match);
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::Match);
         assert!(!covered(&iocs[0], &results));
-        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::Partial);
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
         assert_eq!(results.gaps.len(), 1);
         assert!(results.gaps[0].detail.starts_with("shard 2"));
     }
@@ -1180,7 +1393,7 @@ mod tests {
         let (iocs, results) = hunt_three_shards(&elastic).await;
         assert!(results.gaps.is_empty());
         assert_eq!(results.found[0].count, 1);
-        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::NoMatch);
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::NoMatch);
     }
 
     #[tokio::test]
@@ -1230,7 +1443,7 @@ mod tests {
         })
         .await;
         let options = options();
-        let hunt = Hunt::new(&second, &options, &scope, journal, file);
+        let hunt = Hunt::new(&second, &options.limits, &scope, journal, file);
         hunt.search_all(vec![Row { shards: 3, ..row("partial-day") }]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::new()).await.unwrap();
         assert!(results.gaps.is_empty());
@@ -1301,10 +1514,10 @@ mod tests {
         let iocs = ioc::parse_list("bad.example").unwrap();
         let options = options();
         let scope = scope(&iocs);
-        let hunt = Hunt::new(&elastic, &options, &scope, journal(&scope), Vec::new());
+        let hunt = Hunt::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
-        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::NoMatch);
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
         assert_eq!(results.unmapped, [("day".to_string(), vec![Kind::Domain])]);
     }
 
@@ -1347,11 +1560,11 @@ mod tests {
         let iocs = ioc::parse_list(TWO_IPS).unwrap();
         let options = options();
         let scope = scope(&iocs);
-        let hunt = Hunt::new(&elastic, &options, &scope, journal(&scope), Vec::new());
+        let hunt = Hunt::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
         hunt.exclude(&[row("partial-day")]);
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
-        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::Match);
-        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::Partial);
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::Match);
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
     }
 }

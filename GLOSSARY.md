@@ -22,6 +22,17 @@ minimum, shown with a plus sign, such as `4+`.
 | partial | Something in scope was not searched. |
 | unmapped | The index has none of the fields that hold this type of IOC. This makes a result partial only if it is true of every index searched. |
 
+## State of a hunt
+
+| Term | Meaning |
+|---|---|
+| planning * | Looking up indices, tiers and sizes. |
+| ready * | Planned, and waiting for the hunter to start it. |
+| searching * | Running. Results so far are partial. |
+| stopped * | Cut off part way. It can carry on. |
+| partial, complete | Finished, with that coverage. |
+| failed | Could not go on, and the message says why. |
+
 ## Why something was not searched
 
 | Term | Meaning |

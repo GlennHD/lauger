@@ -72,7 +72,7 @@ impl Scope {
         })
     }
 
-    fn read(record: &Value) -> Result<Self> {
+    pub fn read(record: &Value) -> Result<Self> {
         ensure!(record["type"] == "hunt", "this is not a lauger results file that can be resumed");
         ensure!(record["version"] == json!(VERSION), "this file is from another version of lauger");
         let iocs = record["iocs"].as_array().context("no IOCs in the file")?.iter().map(|ioc| {
@@ -98,11 +98,7 @@ pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
     let mut position = file.read_until(b'\n', &mut line)? as u64;
     let header = serde_json::from_slice(&line).context("the file has no complete first line")?;
     let scope = Scope::read(&header)?;
-    let mut journal = Journal {
-        found: vec![Found::default(); scope.iocs.len()],
-        length: position,
-        ..Default::default()
-    };
+    let mut journal = Journal { length: position, ..Journal::new(&scope) };
 
     let mut broken = None;
     loop {
@@ -127,6 +123,11 @@ pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
 }
 
 impl Journal {
+    /// For a hunt that has not started
+    pub fn new(scope: &Scope) -> Self {
+        Self { found: vec![Found::default(); scope.iocs.len()], ..Default::default() }
+    }
+
     /// Returns true if everything up to this record can be trusted.
     fn add(&mut self, record: &Value) -> Result<bool> {
         let index = || Ok::<_, anyhow::Error>(record["index"].as_str().context("no index")?.to_string());

@@ -37,7 +37,7 @@ impl Row {
 }
 
 /// An index that was searched and had nothing in the time range
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Empty {
     pub name: String,
     actual: String,
@@ -55,6 +55,7 @@ fn is_on(name: &str, actual: &str, tier: &str) -> bool {
 }
 
 /// How hard to lean on the cluster
+#[derive(Debug, Clone)]
 pub struct Limits {
     /// Searches running at once
     pub parallel: usize,
@@ -70,7 +71,7 @@ struct Events {
     last: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub rows: Vec<Row>,
     pub empty: Vec<Empty>,
@@ -91,14 +92,28 @@ pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) ->
 pub async fn list(elastic: &Elastic, target: &str) -> Result<Map<String, Value>> {
     // Elasticsearch follows aliases here and replies with current index names,
     // so restored- and partial- indices are found under their old names.
-    let path = format!(
-        "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference\
-         ?flat_settings=true&expand_wildcards=open,closed"
-    );
-    match elastic.get(&path).await? {
-        Value::Object(indices) => Ok(indices),
-        _ => bail!("no index list in reply"),
+    let mut all = Map::new();
+    for target in split_target(target) {
+        let path = format!(
+            "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference\
+             ?flat_settings=true&expand_wildcards=open,closed"
+        );
+        match elastic.get(&path).await? {
+            Value::Object(indices) => all.extend(indices),
+            _ => bail!("no index list in reply"),
+        }
     }
+    Ok(all)
+}
+
+/// Split a long target so that each part fits in a request. Every part keeps
+/// all the exclusions, such as "-logs-old".
+fn split_target(target: &str) -> Vec<String> {
+    let (excluded, wanted): (Vec<&str>, Vec<&str>) = target.split(',').partition(|name| name.starts_with('-'));
+    search::groups(wanted.into_iter().map(String::from))
+        .into_iter()
+        .map(|group| group.iter().map(String::as_str).chain(excluded.iter().copied()).collect::<Vec<_>>().join(","))
+        .collect()
 }
 
 /// Look up the indices in small groups. ILM can rename, create or delete an
@@ -413,6 +428,12 @@ impl Total {
         self.bytes += row.bytes;
     }
 
+    fn record(&self) -> Value {
+        json!({
+            "indices": self.indices, "shards": self.shards, "events": self.events, "bytes": self.bytes
+        })
+    }
+
     fn print(&self, label: &str) {
         println!(
             "{label:<10} {:>8} {:>8} {:>12} {:>10}",
@@ -446,13 +467,33 @@ fn print(plan: &Plan) {
     print_totals(plan);
 }
 
-pub fn print_totals(plan: &Plan) {
+/// Totals by actual tier, and for all of them
+fn totals(plan: &Plan) -> (BTreeMap<&str, Total>, Total) {
     let mut tiers: BTreeMap<&str, Total> = BTreeMap::new();
     let mut all = Total::default();
     for row in &plan.rows {
         tiers.entry(&row.actual).or_default().add(row);
         all.add(row);
     }
+    (tiers, all)
+}
+
+/// The totals as JSON, for the web API.
+pub fn summary(plan: &Plan) -> Value {
+    let (tiers, all) = totals(plan);
+    let tiers: Vec<Value> = tiers
+        .iter()
+        .map(|(tier, total)| {
+            let mut record = total.record();
+            record["tier"] = json!(tier);
+            record
+        })
+        .collect();
+    json!({ "tiers": tiers, "total": all.record(), "empty_indices": plan.empty.len() })
+}
+
+pub fn print_totals(plan: &Plan) {
+    let (tiers, all) = totals(plan);
     println!("Totals by actual tier (size is the whole index, primary shards only)");
     println!("{:<10} {:>8} {:>8} {:>12} {:>10}", "TIER", "INDICES", "SHARDS", "EVENTS", "SIZE");
     for (tier, total) in &tiers {
@@ -630,6 +671,16 @@ mod tests {
         let end = DateTime::from_timestamp_millis(4 * 3_600_000).unwrap();
         let limits = Limits { parallel: 2, timeout: 60 };
         fetch(elastic, "logs", end - TimeDelta::hours(4), end, &limits).await
+    }
+
+    #[test]
+    fn long_targets_are_split_and_keep_their_exclusions() {
+        assert_eq!(split_target("a-*,-a-old"), ["a-*,-a-old"]);
+        let names: Vec<String> = (0..200).map(|n| format!("logs-example.stream-{n:04}")).collect();
+        let parts = split_target(&format!("{},-logs-old", names.join(",")));
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| part.len() < 3_100 && part.ends_with(",-logs-old")));
+        assert_eq!(parts.iter().map(|part| part.split(',').count() - 1).sum::<usize>(), 200);
     }
 
     #[tokio::test]

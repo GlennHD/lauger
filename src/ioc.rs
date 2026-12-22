@@ -1,6 +1,6 @@
 //! Reading an IOC list, and turning each IOC into an Elasticsearch query.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -111,19 +111,41 @@ impl Kind {
     }
 }
 
+/// A line of an IOC list that was not understood
+pub struct Rejected {
+    pub line: usize,
+    pub text: String,
+    pub error: anyhow::Error,
+}
+
 /// One IOC per line. Blank lines and lines starting with # are ignored.
-/// Anything not understood is an error, so no IOC is ever silently dropped.
-pub fn parse_list(text: &str) -> Result<Vec<Ioc>> {
+pub fn check_list(text: &str) -> (Vec<Ioc>, Vec<Rejected>) {
     let mut iocs = BTreeSet::new(); // also removes duplicates
+    let mut rejected = Vec::new();
     for (number, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        iocs.insert(parse(line).with_context(|| format!("IOC list, line {}", number + 1))?);
+        match parse(line) {
+            Ok(ioc) => {
+                iocs.insert(ioc);
+            }
+            Err(error) => rejected.push(Rejected { line: number + 1, text: line.to_string(), error }),
+        }
+    }
+    (iocs.into_iter().collect(), rejected)
+}
+
+/// Like `check_list`, but anything not understood is an error, so no IOC is
+/// ever silently dropped.
+pub fn parse_list(text: &str) -> Result<Vec<Ioc>> {
+    let (iocs, rejected) = check_list(text);
+    if let Some(bad) = rejected.into_iter().next() {
+        return Err(bad.error.context(format!("IOC list, line {}", bad.line)));
     }
     ensure!(!iocs.is_empty(), "the IOC list is empty");
-    Ok(iocs.into_iter().collect())
+    Ok(iocs)
 }
 
 fn parse(text: &str) -> Result<Ioc> {

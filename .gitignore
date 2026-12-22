@@ -5,3 +5,4 @@
 
 # Hunt results hold real event data
 lauger-hunt-*.ndjson
+/hunts

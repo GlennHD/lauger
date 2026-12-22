@@ -1,8 +1,10 @@
+mod api;
 #[cfg(test)]
 mod fake;
 mod hunt;
 mod ioc;
 mod journal;
+mod page;
 mod plan;
 mod search;
 
@@ -11,8 +13,10 @@ use clap::{Parser, Subcommand};
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// IOC threat hunting over long time ranges in Elasticsearch.
 #[derive(Parser)]
@@ -68,6 +72,21 @@ enum Command {
         #[arg(long)]
         no: bool,
     },
+    /// Run the web API, on this computer only (see API.md)
+    Serve {
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Folder for results files
+        #[arg(long, value_name = "FOLDER", default_value = "hunts")]
+        dir: PathBuf,
+        /// Shared by all hunts
+        #[command(flatten)]
+        limits: LimitArgs,
+        /// Tiers that hunters must choose to search or exclude, such as cold,frozen
+        #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
+              value_parser = ["hot", "warm", "cold", "frozen", "none"])]
+        confirm: Vec<String>,
+    },
 }
 
 /// How hard to lean on the cluster
@@ -79,6 +98,12 @@ struct LimitArgs {
     /// Seconds to wait for one search before cutting it in half
     #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=170))]
     timeout: u64,
+}
+
+impl From<LimitArgs> for plan::Limits {
+    fn from(args: LimitArgs) -> Self {
+        Self { parallel: args.parallel.into(), timeout: args.timeout }
+    }
 }
 
 /// Turn "365d" into 365.
@@ -131,21 +156,37 @@ struct Elastic {
     first_wait: Duration,
     /// Set when retries ran out, so that later requests fail fast until one works
     down: AtomicBool,
+    /// Limits how many requests run at once. Those waiting are served in order,
+    /// so hunts that share it take turns.
+    slots: Arc<Semaphore>,
 }
 
 impl Elastic {
-    fn from_env() -> Result<Self> {
+    fn from_env(parallel: usize) -> Result<Self> {
         dotenvy::dotenv().context("could not load .env")?;
         let url = std::env::var("ELASTIC_URL").context("ELASTIC_URL not set")?;
         let key = std::env::var("ELASTIC_API_KEY").context("ELASTIC_API_KEY not set")?;
         // Longer than the search's own timeout, so Elasticsearch answers first
         let client = Client::builder().timeout(Duration::from_secs(180)).build()?;
-        Ok(Self::new(client, &url, format!("ApiKey {key}"), Duration::from_secs(1)))
+        Ok(Self::new(client, &url, format!("ApiKey {key}"), Duration::from_secs(1), parallel))
     }
 
-    fn new(client: Client, url: &str, auth: String, first_wait: Duration) -> Self {
+    fn new(client: Client, url: &str, auth: String, first_wait: Duration, parallel: usize) -> Self {
         let url = url.trim_end_matches('/').to_string();
-        Self { client, url, auth, first_wait, down: AtomicBool::new(false) }
+        let slots = Arc::new(Semaphore::new(parallel));
+        Self { client, url, auth, first_wait, down: AtomicBool::new(false), slots }
+    }
+
+    /// A client for another hunt, sharing the same limit.
+    fn share(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            url: self.url.clone(),
+            auth: self.auth.clone(),
+            first_wait: self.first_wait,
+            down: AtomicBool::new(false),
+            slots: self.slots.clone(),
+        }
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
@@ -193,6 +234,7 @@ impl Elastic {
     }
 
     async fn send_once(&self, request: RequestBuilder) -> Result<Value> {
+        let _slot = self.slots.acquire().await?; // given back when this function ends
         // without_url keeps the cluster address out of error messages
         let response = request
             .header("Authorization", &self.auth)
@@ -228,23 +270,24 @@ fn is_busy(error: &anyhow::Error) -> bool {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let elastic = Elastic::from_env()?;
     match cli.command {
         Command::Plan { target, last, limits } => {
-            let limits = plan::Limits { parallel: limits.parallel.into(), timeout: limits.timeout };
+            let limits = plan::Limits::from(limits);
+            let elastic = Elastic::from_env(limits.parallel)?;
             plan::run(&elastic, &target, last, &limits)
                 .await
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
         Command::Hunt { resume, target, iocs, last, out, limits, confirm, search_message, yes, no } => {
+            let limits = plan::Limits::from(limits);
+            let elastic = Elastic::from_env(limits.parallel)?;
             let options = hunt::Options {
                 resume,
                 target,
                 iocs,
                 days: last,
                 out,
-                parallel: limits.parallel.into(),
-                timeout: limits.timeout,
+                limits,
                 confirm,
                 search_message,
                 yes,
@@ -253,6 +296,11 @@ async fn main() -> Result<()> {
             hunt::run(&elastic, &options)
                 .await
                 .context("HUNT INCOMPLETE: only \"match\" results can be relied on")
+        }
+        Command::Serve { port, dir, limits, confirm } => {
+            let limits = plan::Limits::from(limits);
+            let elastic = Elastic::from_env(limits.parallel)?;
+            api::serve(elastic, port, dir, limits, confirm).await
         }
     }
 }

@@ -1,0 +1,1042 @@
+//! The web API: the same hunts as the command line, run by a server. API.md
+//! describes the requests and replies.
+//!
+//! Each running hunt is its own task. They share one limit on searches, so many
+//! hunters can't overload the cluster. The results files are the only storage:
+//! after a restart, finished hunts are read back and unfinished ones can resume.
+
+use crate::hunt::{self, Progress, Ready, Tiers};
+use crate::ioc::{self, Ioc};
+use crate::journal::{Journal, Scope, iso};
+use crate::page;
+use crate::plan::{self, Limits};
+use crate::{Elastic, parse_days, parse_target};
+use anyhow::{Context, Result, ensure};
+use axum::body::Body;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path as UrlPath, Query, Request, State as Shared};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::{FutureExt, stream};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+
+/// ILM moves indices, so an older plan is made again before searching
+const PLAN_LIFETIME: Duration = Duration::from_secs(600);
+/// Where to look for the report at the end of a results file
+const MAX_REPORT: u64 = 16 * 1024 * 1024;
+/// Bytes sent at a time in a download
+const CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum State {
+    Planning,
+    Ready,
+    Searching,
+    Stopped,
+    Partial,
+    Complete,
+    Failed,
+}
+
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            State::Planning => "planning",
+            State::Ready => "ready",
+            State::Searching => "searching",
+            State::Stopped => "stopped",
+            State::Partial => "partial",
+            State::Complete => "complete",
+            State::Failed => "failed",
+        }
+    }
+}
+
+struct Entry {
+    scope: Scope,
+    state: State,
+    message: Option<String>,
+    /// Waiting for the hunter to start it, and when it was planned
+    ready: Option<(Instant, Ready)>,
+    plan: Value,
+    report: Progress,
+    /// Sending on this stops the hunt
+    stop: Option<oneshot::Sender<()>>,
+}
+
+struct Server {
+    elastic: Elastic,
+    limits: Limits,
+    /// Tiers the hunter must choose to search or exclude
+    confirm: Vec<String>,
+    dir: PathBuf,
+    hunts: Mutex<BTreeMap<String, Entry>>,
+}
+
+/// An error reply
+struct Failure(StatusCode, Value);
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+impl From<JsonRejection> for Failure {
+    fn from(error: JsonRejection) -> Self {
+        bad(error.body_text())
+    }
+}
+
+impl From<QueryRejection> for Failure {
+    fn from(error: QueryRejection) -> Self {
+        bad(error.body_text())
+    }
+}
+
+fn failure(status: StatusCode, error: impl std::fmt::Display) -> Failure {
+    Failure(status, json!({ "error": error.to_string() }))
+}
+
+fn bad(error: impl std::fmt::Display) -> Failure {
+    failure(StatusCode::BAD_REQUEST, error)
+}
+
+type Reply<T> = Result<T, Failure>;
+
+pub async fn serve(elastic: Elastic, port: u16, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<()> {
+    // Taking the port first keeps two servers from sharing a folder by accident
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("could not listen on port {port}"))?;
+    let server = Server::open(elastic, dir, limits, confirm)?;
+    println!("lauger is running at http://{}", listener.local_addr()?);
+    axum::serve(listener, router(Arc::new(server))).await?;
+    Ok(())
+}
+
+fn router(server: Arc<Server>) -> Router {
+    Router::new()
+        .route("/api/targets", get(targets))
+        .route("/api/iocs", post(check_iocs))
+        .route("/api/hunts", get(list).post(create))
+        .route("/api/hunts/{id}", get(show))
+        .route("/api/hunts/{id}/start", post(start))
+        .route("/api/hunts/{id}/stop", post(stop))
+        .route("/api/hunts/{id}/events", get(events))
+        .route("/api/hunts/{id}/events.csv", get(events_csv))
+        .route("/api/hunts/{id}/file", get(results_file))
+        .with_state(server)
+        .merge(page::router())
+        .layer(middleware::from_fn(local_only))
+}
+
+/// There is no sign-in, so refuse requests that another website makes through
+/// the hunter's browser, either directly (wrong Origin) or by pointing its own
+/// name at this computer (wrong Host).
+async fn local_only(headers: HeaderMap, request: Request, next: Next) -> Response {
+    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let host = text(header::HOST).unwrap_or_default();
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    let same_origin =
+        !headers.contains_key(header::ORIGIN) || text(header::ORIGIN) == Some(&format!("http://{host}"));
+    if !["127.0.0.1", "localhost"].contains(&name) || !same_origin {
+        return failure(StatusCode::FORBIDDEN, "only requests from this computer are allowed").into_response();
+    }
+    next.run(request).await
+}
+
+// Planning and searching
+
+impl Server {
+    fn open(elastic: Elastic, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
+        std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        let mut hunts = BTreeMap::new();
+        for file in std::fs::read_dir(&dir)? {
+            let path = file?.path();
+            let Some(id) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".ndjson")) else {
+                continue;
+            };
+            if !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                eprintln!("Ignoring {}: unexpected characters in its name", path.display());
+                continue;
+            }
+            match load(&path) {
+                Ok(entry) => {
+                    hunts.insert(id.to_string(), entry);
+                }
+                Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
+            }
+        }
+        Ok(Self { elastic, limits, confirm, dir, hunts: Mutex::new(hunts) })
+    }
+
+    fn hunts(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+        self.hunts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.ndjson"))
+    }
+
+    /// The tiers still to search that the hunter must choose about
+    fn needs_choice(&self, ready: &Ready) -> Vec<String> {
+        let left = ready.left();
+        self.confirm.iter().filter(|tier| left.iter().any(|row| row.is_on(tier))).cloned().collect()
+    }
+
+    fn plan_record(&self, ready: &Ready) -> Value {
+        let rows = &ready.plan.rows;
+        let mut plan = plan::summary(&ready.plan);
+        let time = |time: Option<DateTime<Utc>>| time.map(|time| iso(time.timestamp_millis()));
+        plan["first_event"] = json!(time(rows.iter().map(|row| row.first).min()));
+        plan["no_data_before"] = json!(time(hunt::no_data_before(rows, ready.scope.start)));
+        plan["needs_choice"] = json!(self.needs_choice(ready));
+        plan
+    }
+
+    /// Run a hunt in the background, until it ends or is stopped. Without
+    /// choices, only plan it. The caller has checked that it isn't running.
+    fn run(self: &Arc<Self>, id: &str, entry: &mut Entry, choices: Option<Choices>) {
+        let (stop, stopped) = oneshot::channel();
+        entry.stop = Some(stop);
+        entry.state = State::Planning;
+        entry.message = None;
+        let ready = entry.ready.take().filter(|(planned, _)| planned.elapsed() < PLAN_LIFETIME);
+
+        let (server, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move {
+            let work = AssertUnwindSafe(server.work(&id, ready.map(|(_, ready)| ready), choices)).catch_unwind();
+            // Whichever finishes first wins, and the other is dropped. A dropped
+            // hunt closes its connections, so Elasticsearch cancels the searches.
+            let (state, message) = tokio::select! {
+                result = work => match result {
+                    Ok(Ok(end)) => end,
+                    Ok(Err(error)) => (State::Failed, Some(format!("{error:#}"))),
+                    Err(_) => (State::Failed, Some("lauger hit a bug; see the server's output".into())),
+                },
+                Ok(()) = stopped => (State::Stopped, None),
+            };
+            if let Some(entry) = server.hunts().get_mut(&id) {
+                entry.state = state;
+                entry.message = message;
+                entry.stop = None;
+            }
+        });
+    }
+
+    async fn work(&self, id: &str, ready: Option<Ready>, choices: Option<Choices>) -> Result<(State, Option<String>)> {
+        let elastic = self.elastic.share();
+        let path = self.path(id);
+        let ready = match ready {
+            Some(ready) => ready,
+            None => {
+                let (scope, journal) = if path.exists() {
+                    let path = path.clone();
+                    // Files can be large, so read them where waiting is allowed
+                    tokio::task::spawn_blocking(move || hunt::read_results(&path)).await??
+                } else {
+                    let scope = self.hunts().get(id).context("the hunt is gone")?.scope.clone();
+                    let journal = Journal::new(&scope);
+                    (scope, journal)
+                };
+                hunt::prepare(&elastic, scope, journal, &self.limits).await?
+            }
+        };
+
+        let missing: Vec<String> = match &choices {
+            Some(choices) => {
+                self.needs_choice(&ready).into_iter().filter(|tier| !choices.contains_key(tier)).collect()
+            }
+            None => Vec::new(),
+        };
+        let plan = self.plan_record(&ready);
+        let progress = {
+            let mut hunts = self.hunts();
+            let entry = hunts.get_mut(id).context("the hunt is gone")?;
+            entry.plan = plan;
+            if choices.is_none() || !missing.is_empty() {
+                entry.ready = Some((Instant::now(), ready));
+                let message = (!missing.is_empty())
+                    .then(|| format!("some data is now on {}: choose to search or exclude it", missing.join("/")));
+                return Ok((State::Ready, message));
+            }
+            entry.state = State::Searching;
+            entry.report.clone()
+        };
+
+        let choices = choices.unwrap_or_default();
+        let mut exclude: Vec<String> =
+            choices.iter().filter(|(_, choice)| **choice == Choice::Exclude).map(|(tier, _)| tier.clone()).collect();
+        // Nothing in the plan is on these, but leave them alone in every other search too
+        exclude.extend(self.confirm.iter().filter(|tier| !choices.contains_key(*tier)).cloned());
+        let tiers = Tiers { exclude: &exclude, ..Default::default() };
+        let finished =
+            hunt::search(&elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}).await?;
+        let state = state_of(&finished.report);
+        *progress.lock().unwrap_or_else(PoisonError::into_inner) = finished.report;
+        Ok((state, None))
+    }
+}
+
+fn state_of(report: &Value) -> State {
+    if report["coverage"] == "complete" { State::Complete } else { State::Partial }
+}
+
+/// Read back a hunt from an earlier run of the server.
+fn load(path: &Path) -> Result<Entry> {
+    let mut file = File::open(path)?;
+    let mut line = Vec::new();
+    BufReader::new(&file).read_until(b'\n', &mut line)?;
+    let scope = Scope::read(&serde_json::from_slice(&line).context("no hunt in its first line")?)?;
+
+    // A finished hunt has its report on the last line
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(MAX_REPORT)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    let last = end.strip_suffix(b"\n").and_then(|end| end.rsplit(|&byte| byte == b'\n').next());
+    let last: Value = last.and_then(|line| serde_json::from_slice(line).ok()).unwrap_or_default();
+    let (state, report) = if last["type"] == "report" {
+        (state_of(&last["report"]), last["report"].clone())
+    } else {
+        (State::Stopped, hunt::cut_off_report(&scope, hunt::read_results(path)?.1))
+    };
+    Ok(Entry { state, report: Arc::new(Mutex::new(report)), ..Entry::new(scope) })
+}
+
+impl Entry {
+    fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            state: State::Planning,
+            message: None,
+            ready: None,
+            plan: Value::Null,
+            report: Progress::default(),
+            stop: None,
+        }
+    }
+
+    fn summary(&self, id: &str) -> Value {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let matches = report["results"]
+            .as_array()
+            .map_or(0, |results| results.iter().filter(|record| record["result"] == "match").count());
+        json!({
+            "id": id, "state": self.state.name(), "message": self.message,
+            "target": self.scope.target,
+            "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
+            "search_message": self.scope.search_message,
+            "ioc_count": self.scope.iocs.len(), "matches": matches
+        })
+    }
+
+    fn record(&self, id: &str) -> Value {
+        let mut record = self.summary(id);
+        record["iocs"] = ioc_records(&self.scope.iocs);
+        record["plan"] = self.plan.clone();
+        record["report"] = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        record
+    }
+}
+
+fn ioc_records(iocs: &[Ioc]) -> Value {
+    iocs.iter().map(|ioc| json!({ "ioc": ioc.value, "ioc_type": ioc.kind.name() })).collect()
+}
+
+// Request handlers
+
+async fn targets(Shared(server): Shared<Arc<Server>>) -> Reply<Json<Value>> {
+    let reply = server
+        .elastic
+        .share()
+        .get("_resolve/index/*?expand_wildcards=open")
+        .await
+        .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    Ok(Json(group_targets(&reply)))
+}
+
+/// Data streams, and the standalone indices grouped into patterns.
+fn group_targets(reply: &Value) -> Value {
+    let list = |name: &str| reply[name].as_array().cloned().unwrap_or_default();
+    let streams: Vec<Value> = list("data_streams").iter().map(|stream| stream["name"].clone()).collect();
+    let mut patterns: BTreeMap<String, usize> = BTreeMap::new();
+    for index in list("indices") {
+        if let (Some(name), None) = (index["name"].as_str(), index["data_stream"].as_str()) {
+            *patterns.entry(pattern(hunt::original_name(name))).or_default() += 1;
+        }
+    }
+    let patterns: Vec<Value> =
+        patterns.iter().map(|(pattern, indices)| json!({ "pattern": pattern, "indices": indices })).collect();
+    json!({ "data_streams": streams, "patterns": patterns })
+}
+
+/// "logs-2026.07.01" becomes "logs-*". Names with no number at the end stay.
+fn pattern(name: &str) -> String {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || ".-_".contains(c));
+    let end = &name[base.len()..];
+    if base.is_empty() || !end.contains(|c: char| c.is_ascii_digit()) {
+        return name.to_string();
+    }
+    let separator = end.split(|c: char| c.is_ascii_digit()).next().unwrap_or_default();
+    format!("{base}{separator}*")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IocList {
+    iocs: String,
+}
+
+async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Value>> {
+    let (iocs, rejected) = ioc::check_list(&body?.0.iocs);
+    Ok(Json(json!({ "iocs": ioc_records(&iocs), "rejected": rejected_records(&rejected) })))
+}
+
+fn rejected_records(rejected: &[ioc::Rejected]) -> Value {
+    rejected
+        .iter()
+        .map(|bad| json!({ "line": bad.line, "text": bad.text, "reason": bad.error.to_string() }))
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewHunt {
+    target: String,
+    iocs: String,
+    last: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    #[serde(default)]
+    search_message: bool,
+}
+
+impl NewHunt {
+    fn range(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+        let time = |text: &str| -> Result<DateTime<Utc>> {
+            let time = DateTime::parse_from_rfc3339(text);
+            Ok(time.with_context(|| format!("{text:?} is not a time such as 2026-07-01T00:00:00Z"))?.into())
+        };
+        match (&self.last, &self.from) {
+            (Some(last), None) => {
+                ensure!(self.to.is_none(), "use either \"last\", or \"from\" and \"to\"");
+                let end = Utc::now();
+                Ok((end - TimeDelta::days(parse_days(last).map_err(anyhow::Error::msg)?), end))
+            }
+            (None, Some(from)) => {
+                let (from, to) = (time(from)?, self.to.as_deref().map_or(Ok(Utc::now()), time)?);
+                ensure!(from < to, "\"from\" must be before \"to\"");
+                Ok((from, to))
+            }
+            _ => anyhow::bail!("use either \"last\", or \"from\" and \"to\""),
+        }
+    }
+}
+
+async fn create(
+    Shared(server): Shared<Arc<Server>>,
+    body: Result<Json<NewHunt>, JsonRejection>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    let Json(new) = body?;
+    let (iocs, rejected) = ioc::check_list(&new.iocs);
+    if !rejected.is_empty() {
+        let error = format!("{} lines of the IOC list were not understood", rejected.len());
+        return Err(Failure(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": error, "rejected": rejected_records(&rejected) }),
+        ));
+    }
+    if iocs.is_empty() {
+        return Err(bad("the IOC list is empty"));
+    }
+    let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
+    let target = parse_target(&new.target).map_err(bad)?;
+    let scope = Scope { target, start, end, iocs, search_message: new.search_message };
+
+    let mut hunts = server.hunts();
+    let mut time = Utc::now();
+    let id = loop {
+        let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
+        if !hunts.contains_key(&id) && !server.path(&id).exists() {
+            break id;
+        }
+        time += TimeDelta::milliseconds(1);
+    };
+    let entry = hunts.entry(id.clone()).or_insert(Entry::new(scope));
+    server.run(&id, entry, None);
+    Ok((StatusCode::CREATED, Json(entry.record(&id))))
+}
+
+async fn list(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
+    let hunts: Vec<Value> = server.hunts().iter().rev().map(|(id, entry)| entry.summary(id)).collect();
+    Json(json!({ "hunts": hunts }))
+}
+
+fn no_hunt() -> Failure {
+    failure(StatusCode::NOT_FOUND, "no such hunt")
+}
+
+async fn show(Shared(server): Shared<Arc<Server>>, UrlPath(id): UrlPath<String>) -> Reply<Json<Value>> {
+    Ok(Json(server.hunts().get(&id).ok_or_else(no_hunt)?.record(&id)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Choice {
+    Search,
+    Exclude,
+}
+
+/// What to do with each tier
+type Choices = BTreeMap<String, Choice>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    #[serde(default)]
+    tiers: Choices,
+}
+
+async fn start(
+    Shared(server): Shared<Arc<Server>>,
+    UrlPath(id): UrlPath<String>,
+    body: Result<Json<Start>, JsonRejection>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    let choices = body?.0.tiers;
+    if let Some(tier) = choices.keys().find(|tier| !["hot", "warm", "cold", "frozen"].contains(&tier.as_str())) {
+        return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
+    }
+    let mut hunts = server.hunts();
+    let entry = hunts.get_mut(&id).ok_or_else(no_hunt)?;
+    if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
+        return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
+    }
+    let needed = entry.plan["needs_choice"].as_array().map_or(&[][..], |tiers| tiers);
+    if let Some(tier) = needed.iter().filter_map(Value::as_str).find(|tier| !choices.contains_key(*tier)) {
+        return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
+    }
+    server.run(&id, entry, Some(choices));
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
+}
+
+async fn stop(
+    Shared(server): Shared<Arc<Server>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    let mut hunts = server.hunts();
+    let entry = hunts.get_mut(&id).ok_or_else(no_hunt)?;
+    if !matches!(entry.state, State::Planning | State::Searching) {
+        return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
+    }
+    if let Some(stop) = entry.stop.take() {
+        let _ = stop.send(()); // an error means it has just finished
+    }
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
+}
+
+// Saved events
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    ioc: Option<String>,
+    #[serde(default)]
+    after: u64,
+    limit: Option<usize>,
+}
+
+/// The results file, or None if the hunt has not searched anything yet
+fn find_file(server: &Server, id: &str) -> Reply<Option<PathBuf>> {
+    if !server.hunts().contains_key(id) {
+        return Err(no_hunt());
+    }
+    let path = server.path(id);
+    Ok(path.exists().then_some(path))
+}
+
+async fn events(
+    Shared(server): Shared<Arc<Server>>,
+    UrlPath(id): UrlPath<String>,
+    page: Result<Query<Page>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(page) = page?;
+    let limit = page.limit.unwrap_or(100);
+    if !(1..=1000).contains(&limit) {
+        return Err(bad("\"limit\" must be between 1 and 1000"));
+    }
+    let Some(path) = find_file(&server, &id)? else {
+        return Ok(Json(json!({ "events": [], "next": null })));
+    };
+    let read = move || {
+        let mut events = Vec::new();
+        let next = read_events(&path, page.after, page.ioc.as_deref(), |mut record| {
+            if events.len() == limit {
+                return false;
+            }
+            if let Some(record) = record.as_object_mut() {
+                record.remove("type");
+            }
+            events.push(record);
+            true
+        })?;
+        Ok::<_, anyhow::Error>(json!({ "events": events, "next": next }))
+    };
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(page)) => Ok(Json(page)),
+        Ok(Err(error)) => Err(bad(format!("could not read events from there: {error:#}"))),
+        Err(error) => Err(failure(StatusCode::INTERNAL_SERVER_ERROR, error)),
+    }
+}
+
+/// Give each saved event from a position in the file onwards to `take`, until
+/// it returns false. Returns the position of the event it refused, if any.
+fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut file = BufReader::new(file);
+    let mut position = from;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = file.read_until(b'\n', &mut line)? as u64;
+        if !line.ends_with(b"\n") {
+            return Ok(None); // the end, or a line that is still being written
+        }
+        // Records are written with their keys in order, so "type" comes last.
+        // Checking that first saves reading the other records.
+        if line.ends_with(b"\"type\":\"event\"}\n") {
+            let record: Value = serde_json::from_slice(&line).context("not the start of a record")?;
+            if ioc.is_none_or(|ioc| record["ioc"] == ioc) && !take(record) {
+                return Ok(Some(position));
+            }
+        }
+        position += read;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Only {
+    ioc: Option<String>,
+}
+
+async fn events_csv(
+    Shared(server): Shared<Arc<Server>>,
+    UrlPath(id): UrlPath<String>,
+    only: Result<Query<Only>, QueryRejection>,
+) -> Reply<Response> {
+    let ioc = only?.0.ioc;
+    let path = find_file(&server, &id)?;
+    Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
+        let mut text = String::from("timestamp,ioc,ioc_type,index,id,event\r\n");
+        let mut open = true;
+        if let Some(path) = path {
+            read_events(&path, 0, ioc.as_deref(), |record| {
+                text.push_str(&csv_line(&record));
+                if text.len() >= CHUNK {
+                    open = send(std::mem::take(&mut text).into_bytes());
+                }
+                open
+            })?;
+        }
+        send(text.into_bytes());
+        Ok(())
+    }))
+}
+
+fn csv_line(record: &Value) -> String {
+    let event = &record["event"];
+    // Some sources send "@timestamp" as one key and others as a number
+    let cells = [&event["@timestamp"], &record["ioc"], &record["ioc_type"], &record["index"], &record["id"], event];
+    let cells: Vec<String> = cells
+        .into_iter()
+        .map(|value| {
+            let mut text = match value {
+                Value::Null => String::new(),
+                Value::String(text) => text.clone(),
+                value => value.to_string(),
+            };
+            // Events can hold an attacker's text. Spreadsheets run cells that
+            // start with these as formulas, and a quote mark prevents it.
+            if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                text.insert(0, '\'');
+            }
+            format!("\"{}\"", text.replace('"', "\"\""))
+        })
+        .collect();
+    format!("{}\r\n", cells.join(","))
+}
+
+async fn results_file(Shared(server): Shared<Arc<Server>>, UrlPath(id): UrlPath<String>) -> Reply<Response> {
+    let path = find_file(&server, &id)?
+        .ok_or_else(|| failure(StatusCode::CONFLICT, "the hunt has not searched anything yet"))?;
+    Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
+        let mut file = File::open(path)?;
+        loop {
+            let mut chunk = vec![0; CHUNK];
+            let read = file.read(&mut chunk)?;
+            chunk.truncate(read);
+            if read == 0 || !send(chunk) {
+                return Ok(());
+            }
+        }
+    }))
+}
+
+/// Send a file while it is being made, so it never has to fit in memory.
+/// `make` gets a function that sends some bytes, and returns false once the
+/// hunter has gone. If `make` fails, the download breaks off with an error.
+fn download<F>(name: &str, kind: &'static str, make: F) -> Response
+where
+    F: FnOnce(&dyn Fn(Vec<u8>) -> bool) -> Result<()> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = make(&|bytes| sender.blocking_send(Ok(bytes)).is_ok()) {
+            eprintln!("Download failed: {error:#}");
+            let _ = sender.blocking_send(Err(std::io::Error::other("download failed")));
+        }
+    });
+    let chunks = stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|chunk| (chunk, receiver))
+    });
+    let headers = [
+        (header::CONTENT_TYPE, kind.to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+    ];
+    (headers, Body::from_stream(chunks)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::fake;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const HOUR: i64 = 3_600_000;
+
+    /// Two indices, "day" on hot and "partial-old" on frozen. Each has one
+    /// event, matching the first IOC.
+    fn answer(path: &str, body: &Value) -> Value {
+        let settings = json!({ "settings": { "index.number_of_shards": "1" } });
+        let all = ["day", "partial-old"];
+        let names: Vec<&str> = path[1..].split('/').next().unwrap().split(',').filter(|n| all.contains(n)).collect();
+        if path.contains("_settings") {
+            return json!({ "day": settings, "partial-old": settings });
+        }
+        if path.contains("_field_caps") {
+            return json!({ "fields": { "source.ip": { "ip": { "searchable": true } } } });
+        }
+        if path.contains("_search_shards") {
+            let shards: Vec<Value> = names
+                .iter()
+                .map(|name| json!([{ "primary": true, "index": name, "node": name }]))
+                .collect();
+            let nodes = json!({
+                "day": { "roles": ["data_hot"] }, "partial-old": { "roles": ["data_frozen"] }
+            });
+            return json!({ "nodes": nodes, "shards": shards });
+        }
+        if path.contains("_stats") {
+            let size = json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 10 } } });
+            let indices: Value = names.iter().map(|name| (name.to_string(), size.clone())).collect();
+            return json!({ "_shards": { "failed": 0 }, "indices": indices });
+        }
+        // The search for events without a date finds nothing
+        let undated = !body["query"]["bool"]["must_not"].is_null();
+        let count = if undated { 0 } else { names.len() };
+        let time = json!({ "value": HOUR });
+        let by_index: Vec<Value> =
+            names.iter().map(|name| json!({ "key": name, "doc_count": 1, "first": time, "last": time })).collect();
+        let hit = json!({ "_index": names[0], "_id": "1", "_source": { "@timestamp": "t", "note": "say \"hi\"" } });
+        json!({
+            "timed_out": false,
+            "_shards": { "total": 1, "successful": 1, "failed": 0 },
+            "hits": { "total": { "value": count }, "hits": [hit] },
+            "aggregations": {
+                "by_index": { "buckets": by_index },
+                "iocs": { "buckets": {
+                    "0": { "doc_count": 1, "first": time, "last": time }, "1": { "doc_count": 0 }
+                }}
+            }
+        })
+    }
+
+    struct Test {
+        url: String,
+        dir: PathBuf,
+        client: reqwest::Client,
+    }
+
+    impl Drop for Test {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn listen(elastic: Elastic, dir: &Path) -> String {
+        let limits = Limits { parallel: 4, timeout: 60 };
+        let server = Server::open(elastic, dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(server))).await });
+        url
+    }
+
+    impl Test {
+        async fn new(name: &str, elastic: Elastic) -> Self {
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
+            Self { url: listen(elastic, &dir).await, dir, client: reqwest::Client::new() }
+        }
+
+        async fn get(&self, path: &str) -> Value {
+            self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().json().await.unwrap()
+        }
+
+        async fn text(&self, path: &str) -> String {
+            self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().text().await.unwrap()
+        }
+
+        async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+            let reply = self.client.post(format!("{}/{path}", self.url)).json(&body).send().await.unwrap();
+            (reply.status().as_u16(), reply.json().await.unwrap())
+        }
+
+        async fn create(&self) -> String {
+            let body = json!({ "target": "logs", "iocs": "198.51.100.1\n198.51.100.2", "from": "1970-01-01T00:00:00Z" });
+            let (status, hunt) = self.post("hunts", body).await;
+            assert_eq!(status, 201, "{hunt}");
+            format!("hunts/{}", hunt["id"].as_str().unwrap())
+        }
+
+        /// Wait for a hunt to get to a state.
+        async fn wait(&self, hunt: &str, state: &str) -> Value {
+            for _ in 0..500 {
+                let record = self.get(hunt).await;
+                if record["state"] == state {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never {state}: {}", self.get(hunt).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn frozen_waits_for_a_choice_and_can_be_added_later() {
+        let test = Test::new("frozen", fake(|path, body| (200, answer(path, body))).await).await;
+        let hunt = test.create().await;
+        let planned = test.wait(&hunt, "ready").await;
+        assert_eq!(planned["plan"]["needs_choice"], json!(["frozen"]));
+        assert_eq!(planned["plan"]["total"]["indices"], 2);
+        assert_eq!(planned["report"], Value::Null);
+        assert_eq!(test.post(&format!("{hunt}/start"), json!({})).await.0, 409);
+        assert_eq!(test.post(&format!("{hunt}/start"), json!({ "tiers": { "icy": "search" } })).await.0, 400);
+
+        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
+        let report = test.wait(&hunt, "partial").await["report"].clone();
+        assert_eq!(report["results"][0]["result"], "match");
+        assert_eq!(report["results"][0]["events_minimum"], true);
+        assert_eq!(report["results"][1]["result"], "partial");
+        assert_eq!(report["not_searched"][0]["reason"], "excluded");
+        assert_eq!(
+            report["tiers"],
+            json!([
+                { "tier": "frozen", "indices": 1, "searched": 0, "partial": 0, "excluded": 1 },
+                { "tier": "hot", "indices": 1, "searched": 1, "partial": 0, "excluded": 0 }
+            ])
+        );
+
+        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = test.wait(&hunt, "complete").await;
+        assert_eq!(done["report"]["results"][0]["events"], 2);
+        assert_eq!(done["report"]["results"][1]["result"], "no match");
+        assert_eq!(done["report"]["progress"], json!({ "done": 2, "total": 2 }));
+        assert_eq!(test.post(&format!("{hunt}/start"), json!({})).await.0, 409);
+
+        // Another server reads the same report back from the folder
+        let url = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
+        let again: Value =
+            test.client.get(format!("{url}/{hunt}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&again["state"], &again["report"]), (&done["state"], &done["report"]));
+    }
+
+    #[tokio::test]
+    async fn events_come_in_pages_and_as_csv() {
+        let test = Test::new("events", fake(|path, body| (200, answer(path, body))).await).await;
+        let hunt = test.create().await;
+        test.wait(&hunt, "ready").await;
+        assert_eq!(test.get(&format!("{hunt}/events")).await, json!({ "events": [], "next": null }));
+        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        test.wait(&hunt, "complete").await;
+
+        let first = test.get(&format!("{hunt}/events?limit=1")).await;
+        assert_eq!(first["events"].as_array().unwrap().len(), 1);
+        let second = test.get(&format!("{hunt}/events?limit=1&after={}", first["next"])).await;
+        assert_ne!(first["events"], second["events"]);
+        assert_eq!(second["next"], Value::Null);
+        let other = test.get(&format!("{hunt}/events?ioc=198.51.100.2")).await;
+        assert_eq!(other["events"], json!([]));
+
+        let csv = test.text(&format!("{hunt}/events.csv")).await;
+        assert_eq!(csv.lines().count(), 3);
+        assert!(csv.contains(r#""t","198.51.100.1","ip","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
+        let file = test.text(&format!("{hunt}/file")).await;
+        assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
+    }
+
+    #[tokio::test]
+    async fn stopped_hunts_keep_their_work_and_resume() {
+        let stuck = Arc::new(AtomicBool::new(true));
+        let flag = stuck.clone();
+        let elastic = fake(move |path, body| {
+            // Busy until told otherwise, so the frozen index never finishes
+            if path == "/partial-old/_search" && flag.load(Ordering::Relaxed) {
+                return (429, Value::Null);
+            }
+            (200, answer(path, body))
+        })
+        .await;
+        let elastic = Elastic { first_wait: Duration::from_secs(60), ..elastic };
+        let test = Test::new("stop", elastic).await;
+        let hunt = test.create().await;
+        test.wait(&hunt, "ready").await;
+        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        while test.get(&hunt).await["report"]["progress"]["done"] != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let running = test.get(&hunt).await;
+        assert_eq!((&running["matches"], &running["report"]["results"][1]["result"]), (&json!(1), &json!("partial")));
+        assert_eq!(test.post(&format!("{hunt}/start"), json!({})).await.0, 409);
+        assert_eq!(test.post(&format!("{hunt}/stop"), json!({})).await.0, 202);
+        test.wait(&hunt, "stopped").await;
+
+        // A new server finds it stopped, with the match so far, and carries on
+        stuck.store(false, Ordering::Relaxed);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let elastic = fake(move |path, body| {
+            if path == "/day/_search" {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            (200, answer(path, body))
+        })
+        .await;
+        let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
+        let stopped = again.get(&hunt).await;
+        assert_eq!((&stopped["state"], &stopped["matches"]), (&json!("stopped"), &json!(1)));
+
+        // It has no plan yet, so it asks about frozen before going on
+        assert_eq!(again.post(&format!("{hunt}/start"), json!({})).await.0, 202);
+        assert!(again.wait(&hunt, "ready").await["message"].as_str().unwrap().contains("frozen"));
+        again.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = again.wait(&hunt, "complete").await;
+        assert_eq!(done["report"]["results"][0]["events"], 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "finished work was searched again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn hunts_share_one_limit() {
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let highest = most.clone();
+        let elastic = fake(move |path, body| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            now.fetch_sub(1, Ordering::SeqCst);
+            (200, answer(path, body))
+        })
+        .await;
+        let elastic = Elastic { slots: Arc::new(tokio::sync::Semaphore::new(2)), ..elastic };
+        let test = Test::new("limit", elastic).await;
+        let mut hunts = Vec::new();
+        for _ in 0..6 {
+            hunts.push(test.create().await);
+        }
+        for hunt in &hunts {
+            test.wait(hunt, "ready").await;
+        }
+        assert_eq!(highest.load(Ordering::SeqCst), 2);
+        assert_eq!(test.get("hunts").await["hunts"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_explained() {
+        let test = Test::new("bad", fake(|_, _| (500, Value::Null)).await).await;
+        let hunt = |change: Value| {
+            let mut body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
+            body.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            body
+        };
+        for change in [
+            json!({ "target": "a/_doc" }),
+            json!({ "iocs": "# nothing" }),
+            json!({ "last": "7" }),
+            json!({ "from": "2026-01-01T00:00:00Z" }),
+            json!({ "last": null }),
+            json!({ "surprise": 1 }),
+        ] {
+            let (status, reply) = test.post("hunts", hunt(change.clone())).await;
+            assert_eq!(status, 400, "{change}");
+            assert!(reply["error"].is_string());
+        }
+        let (_, reply) = test.post("hunts", hunt(json!({ "iocs": "198.51.100.1\nnonsense" }))).await;
+        assert_eq!(reply["rejected"][0]["line"], 2);
+        assert_eq!(test.post("hunts/none/start", json!({})).await.0, 404);
+        assert_eq!(test.get("hunts/none").await, json!({ "error": "no such hunt" }));
+    }
+
+    #[tokio::test]
+    async fn other_websites_are_refused() {
+        let test = Test::new("origin", fake(|_, _| (500, Value::Null)).await).await;
+        let url = format!("{}/hunts", test.url);
+        let host = test.url.trim_start_matches("http://").trim_end_matches("/api").to_string();
+        for (name, value, status) in [
+            ("origin", "http://evil.example".to_string(), 403),
+            ("origin", "null".to_string(), 403),
+            ("host", "evil.example".to_string(), 403),
+            ("origin", format!("http://{host}"), 200),
+        ] {
+            let reply = test.client.get(&url).header(name, &value).send().await.unwrap();
+            assert_eq!(reply.status().as_u16(), status, "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn standalone_indices_are_grouped() {
+        let reply = json!({
+            "data_streams": [{ "name": "logs-a" }],
+            "indices": [
+                { "name": ".ds-logs-a-000001", "data_stream": "logs-a" },
+                { "name": "web-2026.07.01" }, { "name": "partial-web-2026.06.01" }, { "name": "plain" }
+            ]
+        });
+        assert_eq!(
+            group_targets(&reply),
+            json!({
+                "data_streams": ["logs-a"],
+                "patterns": [{ "pattern": "plain", "indices": 1 }, { "pattern": "web-*", "indices": 2 }]
+            })
+        );
+    }
+
+    #[test]
+    fn formulas_in_events_are_defused() {
+        let line = csv_line(&json!({ "event": { "@timestamp": "=1+1" }, "ioc": "a.example" }));
+        assert!(line.starts_with("\"'=1+1\",\"a.example\",\"\""));
+    }
+}

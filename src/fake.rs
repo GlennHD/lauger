@@ -54,5 +54,5 @@ where
             });
         }
     });
-    Elastic::new(reqwest::Client::new(), &url, "test".into(), std::time::Duration::from_millis(1))
+    Elastic::new(reqwest::Client::new(), &url, "test".into(), std::time::Duration::from_millis(1), 4)
 }
