@@ -1,0 +1,28 @@
+//! The web page. Its files are built into the program, so there is nothing
+//! else to install or serve.
+
+use axum::Router;
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::routing::get;
+
+pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new()
+        .route("/", get(|| async { file("text/html", include_str!("../web/index.html")) }))
+        .route("/app.js", get(|| async { file("text/javascript", include_str!("../web/app.js")) }))
+        .route("/style.css", get(|| async { file("text/css", include_str!("../web/style.css")) }))
+}
+
+fn file(kind: &str, text: &'static str) -> impl IntoResponse + use<> {
+    let headers = [
+        (header::CONTENT_TYPE, format!("{kind}; charset=utf-8")),
+        // After an update, the browser must not keep the old page
+        (header::CACHE_CONTROL, "no-cache".into()),
+        // Log data is untrusted. Only our own files may run or load.
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".into(),
+        ),
+    ];
+    (headers, text)
+}

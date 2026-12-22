@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lauger</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/">lauger</a>
+  <nav><a href="#/">New hunt</a><a href="#/hunts">Hunts</a></nav>
+</header>
+<p id="error" class="error" role="alert" hidden></p>
+
+<main id="new" hidden>
+  <h1>New hunt</h1>
+  <form id="form">
+    <section class="field">
+      <div class="label"><label for="iocs">IOCs, one per line</label><span id="ioc-count" aria-live="polite"></span></div>
+      <textarea id="iocs" rows="14" spellcheck="false" autocomplete="off"
+        placeholder="203.0.113.7&#10;198.51.100.0/24&#10;bad[.]example[.]com&#10;44d88612fea8a8f36de82e1278abb02f"></textarea>
+      <p class="hint">IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. Defanged dots like [.] are fine.</p>
+      <ul id="rejected" class="rejected"></ul>
+    </section>
+    <div>
+      <section class="field">
+        <div class="label"><label for="find">Data streams and indices</label><span id="target-count"></span></div>
+        <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
+        <div id="picked" class="chips"></div>
+        <div id="targets" class="targets"></div>
+      </section>
+      <section class="field">
+        <div class="label"><label for="range">Time range</label></div>
+        <div class="range">
+          <select id="range">
+            <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
+            <option value="90">Last 90 days</option><option value="180">Last 180 days</option>
+            <option value="365">Last 365 days</option>
+            <option value="days">Other number of days</option><option value="dates">Between dates (UTC)</option>
+          </select>
+          <input id="days" type="number" min="1" max="36500" value="60" aria-label="Days back">
+          <span id="dates"><input id="from" type="date" aria-label="From"> to <input id="to" type="date" aria-label="To"></span>
+        </div>
+      </section>
+      <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy)</span></span></label>
+    </div>
+    <p class="actions"><button id="check" class="primary">Check coverage</button>
+      <span class="hint">Shows what the hunt would search. Nothing is searched for IOCs yet.</span></p>
+  </form>
+</main>
+
+<main id="hunts" hidden></main>
+<main id="hunt" hidden></main>
+</body>
+</html>
