@@ -670,8 +670,8 @@ impl World {
                 .into_iter()
                 .flatten()
                 .filter(|part| part.shard.is_none_or(|n| n == shard))
-                .filter(|part| part.terms.contains(&term))
                 .filter(|part| self.only == 0 || self.only >> part.search & 1 == 1)
+                .filter(|part| part.terms.contains(&term)) // the slowest, so it goes last
                 .map(|part| (part.from, part.to))
                 .collect();
             parts.sort();
