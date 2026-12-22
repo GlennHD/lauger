@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_ROUNDS: u32 = 10;
 
 /// One index that has events in the time range.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Row {
     pub name: String,
     pub requested: String,
@@ -199,7 +199,7 @@ async fn count_events(
     let mut all: BTreeMap<String, Events> = BTreeMap::new();
     let mut queue = vec![(names, whole)];
     while let Some((names, slice)) = queue.pop() {
-        let reply = search::complete(elastic, &names.join(","), query(slice, names.len()), timeout).await;
+        let reply = search::complete(elastic, &names.join(","), None, query(slice, names.len()), timeout).await;
         match reply {
             Ok(reply) => {
                 for (name, new) in events_by_index(&reply)? {

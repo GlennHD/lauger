@@ -51,6 +51,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   time slice that times out. Anything it cannot search becomes a gap, and an
   IOC with a gap is "partial", never "no match". Indices where an IOC type's
   fields are unmapped are only counted, unless they are unmapped everywhere.
+- If shards fail, `hunt` asks each shard on its own and keeps what works.
+  Requests to a busy or unreachable cluster are retried with growing waits, and
+  what still fails is tried once more at the end.
 - `hunt` searches cheaper tiers first and asks before frozen (`--confirm` changes
   which tiers). Tiers left out are reported as excluded.
 - `hunt` covers events that were indexed when it started.

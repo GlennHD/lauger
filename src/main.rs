@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// IOC threat hunting over long time ranges in Elasticsearch.
@@ -114,11 +115,17 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+/// Waits between tries double from one second: 1, 2, 4, 8, 16, 32
+const MAX_RETRIES: u32 = 6;
+
 /// A small Elasticsearch client. lauger only reads, so it has no write methods.
 struct Elastic {
     client: Client,
     url: String,
     auth: String,
+    first_wait: Duration,
+    /// Set when retries ran out, so that later requests fail fast until one works
+    down: AtomicBool,
 }
 
 impl Elastic {
@@ -126,24 +133,61 @@ impl Elastic {
         dotenvy::dotenv().context("could not load .env")?;
         let url = std::env::var("ELASTIC_URL").context("ELASTIC_URL not set")?;
         let key = std::env::var("ELASTIC_API_KEY").context("ELASTIC_API_KEY not set")?;
-        Ok(Self {
-            // Longer than the search's own timeout, so Elasticsearch answers first
-            client: Client::builder().timeout(Duration::from_secs(180)).build()?,
-            url: url.trim_end_matches('/').to_string(),
-            auth: format!("ApiKey {key}"),
-        })
+        // Longer than the search's own timeout, so Elasticsearch answers first
+        let client = Client::builder().timeout(Duration::from_secs(180)).build()?;
+        Ok(Self::new(client, &url, format!("ApiKey {key}"), Duration::from_secs(1)))
+    }
+
+    fn new(client: Client, url: &str, auth: String, first_wait: Duration) -> Self {
+        let url = url.trim_end_matches('/').to_string();
+        Self { client, url, auth, first_wait, down: AtomicBool::new(false) }
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
         self.send(self.client.get(format!("{}/{path}", self.url))).await
     }
 
-    async fn search(&self, target: &str, query: &Value) -> Result<Value> {
-        let url = format!("{}/{target}/_search", self.url);
+    /// Search an index, or only one of its shards.
+    async fn search(&self, target: &str, shard: Option<usize>, query: &Value) -> Result<Value> {
+        let only = shard.map_or(String::new(), |shard| format!("?preference=_shards:{shard}"));
+        let url = format!("{}/{target}/_search{only}", self.url);
         self.send(self.client.post(url).json(query)).await
     }
 
+    /// Send a request, waiting and trying again if the cluster is busy or
+    /// unreachable. This is safe because lauger's requests only read.
     async fn send(&self, request: RequestBuilder) -> Result<Value> {
+        let mut tries = 0;
+        loop {
+            let request = request.try_clone().context("request can't be repeated")?;
+            match self.send_once(request).await {
+                Err(error) if is_busy(&error) => {
+                    if !self.wait(tries, &error).await {
+                        return Err(error);
+                    }
+                    tries += 1;
+                }
+                reply => {
+                    self.down.store(false, Ordering::Relaxed);
+                    return reply;
+                }
+            }
+        }
+    }
+
+    /// Wait before another try. Returns false if there have been enough.
+    async fn wait(&self, tries: u32, error: &anyhow::Error) -> bool {
+        if tries >= MAX_RETRIES || self.down.load(Ordering::Relaxed) {
+            self.down.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let wait = self.first_wait * 2_u32.pow(tries);
+        eprintln!("{error:#}; trying again in {}s", wait.as_secs());
+        tokio::time::sleep(wait).await;
+        true
+    }
+
+    async fn send_once(&self, request: RequestBuilder) -> Result<Value> {
         // without_url keeps the cluster address out of error messages
         let response = request
             .header("Authorization", &self.auth)
@@ -152,17 +196,28 @@ impl Elastic {
             .map_err(|e| e.without_url())
             .context("request to Elasticsearch failed")?;
         let status = response.status();
-        let body: Value = response
-            .json()
+        let body = response
+            .bytes()
             .await
             .map_err(|e| e.without_url())
-            .with_context(|| format!("unreadable reply from Elasticsearch (HTTP {status})"))?;
+            .with_context(|| format!("the reply from Elasticsearch was cut off (HTTP {status})"))?;
+        let body: Result<Value, _> = serde_json::from_slice(&body);
         if !status.is_success() {
-            let reason = body["error"]["reason"].to_string();
+            // A proxy in front of Elasticsearch may not answer in JSON
+            let reason = body.map_or("no details".into(), |body| body["error"]["reason"].to_string());
             return Err(HttpError { status: status.as_u16(), reason }.into());
         }
-        Ok(body)
+        body.context("unreadable reply from Elasticsearch")
     }
+}
+
+/// Could the same request work a little later? Timeouts are not included,
+/// because those need a smaller search.
+fn is_busy(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<HttpError>() {
+        return error.status == 429 || (error.status >= 500 && error.status != 504);
+    }
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_timeout() && !e.is_builder())
 }
 
 #[tokio::main]
@@ -199,9 +254,40 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     fn parse(args: &[&str]) -> Result<Command, clap::Error> {
         Cli::try_parse_from(args).map(|cli| cli.command)
+    }
+
+    #[tokio::test]
+    async fn busy_clusters_are_tried_again() {
+        let calls = AtomicU32::new(0);
+        let elastic = fake::fake(move |_, _| match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => (429, Value::Null),
+            1 => (503, Value::Null),
+            _ => (200, serde_json::json!({ "ok": true })),
+        })
+        .await;
+        assert_eq!(elastic.get("x").await.unwrap()["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn retries_end_and_bad_requests_get_none() {
+        let calls = std::sync::Arc::new(AtomicU32::new(0));
+        let counter = calls.clone();
+        let elastic = fake::fake(move |path, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            (if path == "/bad" { 400 } else { 429 }, Value::Null)
+        })
+        .await;
+        assert!(elastic.get("bad").await.is_err());
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+        assert!(elastic.get("busy").await.is_err());
+        assert_eq!(calls.swap(0, Ordering::Relaxed), MAX_RETRIES + 1);
+        // Still down, so the next request doesn't wait
+        assert!(elastic.get("busy").await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -10,7 +10,8 @@ lauger uses Elastic's words where they exist. Terms marked * are lauger's own.
 | no match * | No events matched, and everything in scope was searched. |
 | partial | No events have matched so far, but not everything in scope was searched. |
 
-A match stays a match when coverage is partial, but its event count may be too low.
+A match stays a match when coverage is partial. Its event count is then a
+minimum, shown with a plus sign, such as `4+`.
 
 ## Coverage
 

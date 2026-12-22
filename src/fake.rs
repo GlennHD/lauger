@@ -54,5 +54,5 @@ where
             });
         }
     });
-    Elastic { client: reqwest::Client::new(), url, auth: "test".into() }
+    Elastic::new(reqwest::Client::new(), &url, "test".into(), std::time::Duration::from_millis(1))
 }

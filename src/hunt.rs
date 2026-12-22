@@ -1,13 +1,15 @@
 //! The `hunt` command: search for IOCs, and account for everything not searched.
 //!
 //! Each index is searched on its own, over a slice of time. A slice that times
-//! out is cut in half and tried again. A slice that cannot be searched is
+//! out is cut in half and tried again. If some shards fail, each shard is asked
+//! on its own, so the ones that work still count. What fails is tried once more
+//! at the end of the hunt. A slice that still cannot be searched is
 //! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
 use crate::ioc::{self, Ioc, Kind};
 use crate::plan::{self, Row};
-use crate::search::{self, Slice, halve, is_timeout, millis};
+use crate::search::{self, ShardsFailed, Slice, halve, is_timeout, millis};
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -17,7 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 /// IOCs checked by one search
 const BATCH: usize = 250;
@@ -66,6 +69,18 @@ impl Why {
     }
 }
 
+/// One search to do: a slice of time in one index, or in one of its shards
+#[derive(Clone)]
+struct Piece {
+    index: String,
+    /// How many shards the index has
+    shards: usize,
+    shard: Option<usize>,
+    slice: Slice,
+    /// Each IOC's position in the list, and its query for this index
+    batch: Arc<Vec<(usize, Value)>>,
+}
+
 /// Something in scope that was not searched
 #[derive(Debug, Clone, PartialEq)]
 struct Gap {
@@ -102,6 +117,9 @@ struct Results<W> {
     searched: BTreeSet<Kind>,
     /// Indices where the fields for some kinds of IOC are unmapped
     unmapped: Vec<(String, Vec<Kind>)>,
+    /// Work that failed, to try again at the end
+    failed_rows: Vec<Row>,
+    failed_pieces: Vec<Piece>,
     out: W,
     done: usize,
 }
@@ -257,6 +275,8 @@ impl<'a, W: Write> Hunt<'a, W> {
             gaps: Vec::new(),
             searched: BTreeSet::new(),
             unmapped: Vec::new(),
+            failed_rows: Vec::new(),
+            failed_pieces: Vec::new(),
             out,
             done: 0,
         });
@@ -274,10 +294,30 @@ impl<'a, W: Write> Hunt<'a, W> {
 
     async fn search_all(&self, rows: Vec<Row>) -> Result<()> {
         stream::iter(rows)
-            .map(|row| async move { self.search_index(&row).await })
+            .map(|row| async move { self.search_index(&row, false).await })
             .buffer_unordered(self.parallel)
             .try_collect::<Vec<()>>()
             .await?;
+        Ok(())
+    }
+
+    /// Give everything that failed one more try. What fails again is a gap.
+    async fn retry_failed(&self) -> Result<()> {
+        let (rows, pieces) = {
+            let mut results = self.results.lock().expect("a search panicked");
+            (std::mem::take(&mut results.failed_rows), std::mem::take(&mut results.failed_pieces))
+        };
+        if rows.is_empty() && pieces.is_empty() {
+            return Ok(());
+        }
+        eprintln!("Trying again: {} indices and {} smaller pieces", rows.len(), pieces.len());
+        self.elastic.down.store(false, Ordering::Relaxed);
+        for row in rows {
+            self.search_index(&row, true).await?;
+        }
+        for piece in pieces {
+            self.search_pieces(vec![piece], true).await?;
+        }
         Ok(())
     }
 
@@ -296,6 +336,7 @@ impl<'a, W: Write> Hunt<'a, W> {
 
     /// Look for matches that have no @timestamp, then save the list of gaps.
     async fn finish(self, check_undated: &BTreeSet<String>) -> Result<(Results<W>, Result<u64>)> {
+        self.retry_failed().await?;
         let undated = self.count_undated(check_undated).await;
         let mut results = self.results.into_inner().expect("a search panicked");
         for gap in &results.gaps {
@@ -315,7 +356,8 @@ impl<'a, W: Write> Hunt<'a, W> {
             let verdict = verdict(ioc, found, &results);
             let mut record = json!({
                 "type": "result", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
-                "result": verdict.name(), "events": found.count, "events_saved": found.saved
+                "result": verdict.name(), "coverage": if covered(ioc, &results) { "complete" } else { "partial" },
+                "events": found.count, "events_saved": found.saved
             });
             if verdict == Verdict::Match {
                 record["first_match"] = json!(iso(found.first));
@@ -329,7 +371,7 @@ impl<'a, W: Write> Hunt<'a, W> {
 
     /// Search one index for every IOC. Problems become gaps; only a failure to
     /// save results stops the hunt.
-    async fn search_index(&self, row: &Row) -> Result<()> {
+    async fn search_index(&self, row: &Row, last_try: bool) -> Result<()> {
         let whole = whole(row);
         let mut index = row.name.clone();
 
@@ -339,6 +381,10 @@ impl<'a, W: Write> Hunt<'a, W> {
         {
             index = name;
             caps = self.field_caps(&index).await;
+        }
+        if caps.is_err() && !last_try {
+            self.results.lock().expect("a search panicked").failed_rows.push(row.clone());
+            return Ok(());
         }
         let mut fields = BTreeMap::new();
         let mut absent = Vec::new();
@@ -372,9 +418,17 @@ impl<'a, W: Write> Hunt<'a, W> {
             .enumerate()
             .filter_map(|(i, ioc)| fields.get(&ioc.kind).map(|fields| (i, ioc.query(fields))))
             .collect();
-        for batch in queries.chunks(BATCH) {
-            self.search_batch(&mut index, whole, batch).await?;
-        }
+        let pieces = queries
+            .chunks(BATCH)
+            .map(|batch| Piece {
+                index: index.clone(),
+                shards: row.shards,
+                shard: None,
+                slice: whole,
+                batch: Arc::new(batch.to_vec()),
+            })
+            .collect();
+        self.search_pieces(pieces, last_try).await?;
 
         let mut results = self.results.lock().expect("a search panicked");
         results.done += 1;
@@ -382,54 +436,72 @@ impl<'a, W: Write> Hunt<'a, W> {
         Ok(())
     }
 
-    async fn search_batch(&self, index: &mut String, whole: Slice, batch: &[(usize, Value)]) -> Result<()> {
+    /// Work through pieces, cutting up the ones that fail. On the last try, what
+    /// still fails is a gap. Before that, it is put aside for the last try.
+    async fn search_pieces(&self, pieces: Vec<Piece>, last_try: bool) -> Result<()> {
         let mut renames = 0;
-        let mut queue = vec![whole];
-        while let Some(slice) = queue.pop() {
-            let error = match self.search_slice(index, slice, batch).await {
+        let mut queue: Vec<(Piece, u32)> = pieces.into_iter().map(|piece| (piece, 0)).collect();
+        while let Some((mut piece, tries)) = queue.pop() {
+            let error = match self.search_piece(&piece).await {
                 Ok(matches) => {
                     self.save(matches)?;
                     continue;
                 }
                 Err(error) => error,
             };
+            let Piece { index, slice, .. } = &piece;
+            let failed = error.downcast_ref::<ShardsFailed>();
+            let shards_left = piece.shard.is_none() && piece.shards > 1;
+
             if is_timeout(&error)
-                && let Some((older, newer)) = halve(slice)
+                && let Some((older, newer)) = halve(*slice)
             {
                 eprintln!("{index}: timed out, cutting {} to {} in half", show(slice.from), show(slice.to));
-                queue.push(newer);
-                queue.push(older); // popped first
-                continue;
-            }
-            if is_missing(&error)
+                queue.push((Piece { slice: newer, ..piece.clone() }, 0));
+                queue.push((Piece { slice: older, ..piece }, 0)); // popped first
+            } else if (is_timeout(&error) || failed.is_some()) && shards_left {
+                // The reply doesn't reliably say which shards worked, so ask each one
+                eprintln!("{index}: {error:#}, asking each shard");
+                let shards = 0..piece.shards;
+                queue.extend(shards.map(|n| (Piece { shard: Some(n), ..piece.clone() }, 0)));
+            } else if failed.is_some_and(|failed| !failed.permanent)
+                && self.elastic.wait(tries, &error).await
+            {
+                queue.push((piece, tries + 1));
+            } else if is_missing(&error)
                 && renames < MAX_RENAMES
                 && let Ok(name) = self.find_renamed(index).await
             {
                 renames += 1;
-                *index = name;
-                queue.push(slice);
-                continue;
+                piece.index = name;
+                queue.push((piece, 0));
+            } else if last_try {
+                if is_timeout(&error) {
+                    self.salvage(&piece).await?;
+                }
+                let mut kinds: Vec<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
+                kinds.dedup();
+                let detail = match piece.shard {
+                    Some(shard) => format!("shard {shard}: {error:#}"),
+                    None => format!("{error:#}"),
+                };
+                self.add_gap(index, kinds, *slice, Why::from(&error), detail);
+            } else {
+                self.results.lock().expect("a search panicked").failed_pieces.push(piece);
             }
-            let mut kinds: Vec<Kind> = batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
-            kinds.dedup();
-            self.add_gap(index, kinds, slice, Why::from(&error), format!("{error:#}"));
         }
         Ok(())
     }
 
-    /// Search one slice of one index. All of it succeeds, or none of it counts.
-    async fn search_slice(&self, index: &str, slice: Slice, batch: &[(usize, Value)]) -> Result<Vec<Match>> {
-        let range = json!({ "range": { "@timestamp": {
-            "gte": slice.from, "lt": slice.to, "format": "epoch_millis"
-        }}});
-        let any: Vec<&Value> = batch.iter().map(|(_, query)| query).collect();
-        let filter = json!({ "bool": {
-            "filter": [range, { "bool": { "should": any, "minimum_should_match": 1 } }]
-        }});
+    /// Search one piece. All of it succeeds, or none of it counts.
+    async fn search_piece(&self, piece: &Piece) -> Result<Vec<Match>> {
+        let Piece { slice, batch, .. } = piece;
+        let range = range(*slice);
+        let filter = any_ioc(&range, batch);
 
         // Most slices have no hits, so ask the cheapest question first
         let reply = self
-            .search(index, json!({ "size": 0, "track_total_hits": true, "query": filter }))
+            .search(&piece.index, piece.shard, json!({ "size": 0, "track_total_hits": true, "query": filter }))
             .await?;
         let total = reply["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
         if total == 0 {
@@ -437,36 +509,22 @@ impl<'a, W: Write> Hunt<'a, W> {
         }
 
         // Something matched: find out which IOCs, and when
-        let filters: Value =
-            batch.iter().map(|(i, query)| (i.to_string(), query.clone())).collect();
-        let reply = self
-            .search(index, json!({
-                "size": 0, "query": filter,
-                "aggs": { "iocs": {
-                    "filters": { "filters": filters },
-                    "aggs": {
-                        "first": { "min": { "field": "@timestamp" } },
-                        "last":  { "max": { "field": "@timestamp" } }
-                    }
-                }}
-            }))
-            .await?;
+        let reply = self.search(&piece.index, piece.shard, count_each(&filter, batch)).await?;
         let buckets = &reply["aggregations"]["iocs"]["buckets"];
         let mut matches = Vec::new();
-        for (i, query) in batch {
+        for (i, query) in batch.iter() {
             let bucket = &buckets[i.to_string()];
             let count = bucket["doc_count"].as_u64().context("no count for an IOC")?;
             if count == 0 {
                 continue;
             }
-            let saved = self.results.lock().expect("a search panicked").found[*i].saved;
-            let wanted = count.min(MAX_SAVED.saturating_sub(saved));
+            let wanted = count.min(self.room(*i));
             matches.push(Match {
                 ioc: *i,
                 count,
                 first: millis(&bucket["first"])?,
                 last: millis(&bucket["last"])?,
-                events: self.fetch_events(index, &range, query, wanted).await?,
+                events: self.fetch_events(piece, &range, query, wanted).await?,
             });
         }
         let counted: u64 = matches.iter().map(|found| found.count).sum();
@@ -474,23 +532,52 @@ impl<'a, W: Write> Hunt<'a, W> {
         Ok(matches)
     }
 
-    async fn fetch_events(&self, index: &str, range: &Value, query: &Value, wanted: u64) -> Result<Vec<Value>> {
+    async fn fetch_events(&self, piece: &Piece, range: &Value, query: &Value, wanted: u64) -> Result<Vec<Value>> {
         if wanted == 0 {
             return Ok(Vec::new());
         }
-        let reply = self
-            .search(index, json!({
-                "size": wanted, "sort": [{ "@timestamp": "asc" }],
-                "query": { "bool": { "filter": [range, query] } }
-            }))
-            .await?;
+        let body = events_of(range, query, wanted);
+        let reply = self.search(&piece.index, piece.shard, body).await?;
         let hits = reply["hits"]["hits"].as_array().context("no hits in search reply")?;
         ensure!(hits.len() as u64 >= wanted, "only {} of {wanted} events came back", hits.len());
         Ok(hits.clone())
     }
 
-    async fn search(&self, index: &str, body: Value) -> Result<Value> {
-        search::complete(self.elastic, index, body, self.timeout).await
+    async fn search(&self, index: &str, shard: Option<usize>, body: Value) -> Result<Value> {
+        search::complete(self.elastic, index, shard, body, self.timeout).await
+    }
+
+    /// How many more events may be saved for this IOC
+    fn room(&self, ioc: usize) -> u64 {
+        MAX_SAVED.saturating_sub(self.results.lock().expect("a search panicked").found[ioc].saved)
+    }
+
+    /// A search that times out may still have seen matches. Save those, because
+    /// a hunter wants to know. The piece stays a gap, so counts are minimums.
+    async fn salvage(&self, piece: &Piece) -> Result<()> {
+        let range = range(piece.slice);
+        let mut body = count_each(&any_ioc(&range, &piece.batch), &piece.batch);
+        body["timeout"] = json!(format!("{}s", self.timeout));
+        let Ok(reply) = self.elastic.search(&piece.index, piece.shard, &body).await else {
+            return Ok(());
+        };
+        let mut matches = Vec::new();
+        for (i, query) in piece.batch.iter() {
+            let bucket = &reply["aggregations"]["iocs"]["buckets"][i.to_string()];
+            let (Some(count), Ok(first), Ok(last)) =
+                (bucket["doc_count"].as_u64(), millis(&bucket["first"]), millis(&bucket["last"]))
+            else {
+                continue; // no matches seen for this IOC
+            };
+            let mut body = events_of(&range, query, count.min(self.room(*i)));
+            body["timeout"] = json!(format!("{}s", self.timeout));
+            let events = match self.elastic.search(&piece.index, piece.shard, &body).await {
+                Ok(reply) => reply["hits"]["hits"].as_array().cloned().unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            matches.push(Match { ioc: *i, count, first, last, events });
+        }
+        self.save(matches)
     }
 
     fn save(&self, matches: Vec<Match>) -> Result<()> {
@@ -581,7 +668,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             });
             let mut queue = search::groups(names.clone());
             while let Some(mut group) = queue.pop() {
-                match self.search(&group.join(","), body.clone()).await {
+                match self.search(&group.join(","), None, body.clone()).await {
                     Ok(reply) => {
                         total += reply["hits"]["total"]["value"]
                             .as_u64()
@@ -597,6 +684,39 @@ impl<'a, W: Write> Hunt<'a, W> {
         }
         Ok(total)
     }
+}
+
+fn range(slice: Slice) -> Value {
+    json!({ "range": { "@timestamp": {
+        "gte": slice.from, "lt": slice.to, "format": "epoch_millis"
+    }}})
+}
+
+fn any_ioc(range: &Value, batch: &[(usize, Value)]) -> Value {
+    let any: Vec<&Value> = batch.iter().map(|(_, query)| query).collect();
+    json!({ "bool": { "filter": [range, { "bool": { "should": any, "minimum_should_match": 1 } }] } })
+}
+
+/// Count each IOC's matches, with the first and last time.
+fn count_each(filter: &Value, batch: &[(usize, Value)]) -> Value {
+    let filters: Value = batch.iter().map(|(i, query)| (i.to_string(), query.clone())).collect();
+    json!({
+        "size": 0, "query": filter,
+        "aggs": { "iocs": {
+            "filters": { "filters": filters },
+            "aggs": {
+                "first": { "min": { "field": "@timestamp" } },
+                "last":  { "max": { "field": "@timestamp" } }
+            }
+        }}
+    })
+}
+
+fn events_of(range: &Value, query: &Value, size: u64) -> Value {
+    json!({
+        "size": size, "sort": [{ "@timestamp": "asc" }],
+        "query": { "bool": { "filter": [range, query] } }
+    })
 }
 
 /// Which of a kind's fields this index can search, and what is wrong if it
@@ -653,12 +773,16 @@ fn iso(millis: i64) -> String {
     DateTime::from_timestamp_millis(millis).map_or("?".into(), |time| time.to_rfc3339())
 }
 
+/// Was everything in scope searched for this IOC?
+fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
+    results.searched.contains(&ioc.kind)
+        && !results.gaps.iter().any(|gap| gap.kinds.contains(&ioc.kind))
+}
+
 fn verdict<W>(ioc: &Ioc, found: &Found, results: &Results<W>) -> Verdict {
     if found.count > 0 {
         Verdict::Match
-    } else if !results.searched.contains(&ioc.kind)
-        || results.gaps.iter().any(|gap| gap.kinds.contains(&ioc.kind))
-    {
+    } else if !covered(ioc, results) {
         Verdict::Partial
     } else {
         Verdict::NoMatch
@@ -682,7 +806,11 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
         } else {
             String::new()
         };
-        println!("{:<10} {:>10}  {first:<17}  {last:<17}  {}{capped}", verdict.name(), found.count, ioc.value);
+        let mut count = found.count.to_string();
+        if verdict == Verdict::Match && !covered(ioc, results) {
+            count.push('+');
+        }
+        println!("{:<10} {count:>10}  {first:<17}  {last:<17}  {}{capped}", verdict.name(), ioc.value);
     }
     if !finished {
         return;
@@ -702,7 +830,7 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     if results.gaps.is_empty() {
         return;
     }
-    println!("\nNot searched (event counts above may be too low)");
+    println!("\nNot searched (a count with a + is a minimum)");
     for gap in results.gaps.iter().take(GAPS_SHOWN) {
         let kinds: Vec<&str> = gap.kinds.iter().map(|kind| kind.name()).collect();
         println!(
@@ -880,6 +1008,88 @@ mod tests {
         let (verdicts, _, undated) = hunt(&elastic, TWO_IPS).await;
         assert_eq!(verdicts, [Verdict::Partial, Verdict::Partial]);
         assert!(undated.is_err());
+    }
+
+    /// Which shard a request is for
+    fn shard(path: &str) -> Option<&str> {
+        path.split_once("_shards:").map(|(_, shard)| shard)
+    }
+
+    async fn hunt_three_shards(elastic: &Elastic) -> (Vec<Ioc>, Results<Vec<u8>>) {
+        let iocs = ioc::parse_list(TWO_IPS).unwrap();
+        let options = options();
+        let hunt = Hunt::new(elastic, &options, &iocs, Vec::new());
+        hunt.search_all(vec![Row { shards: 3, ..row("day") }]).await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::new()).await.unwrap();
+        (iocs, results)
+    }
+
+    #[tokio::test]
+    async fn matches_from_working_shards_are_kept() {
+        // Shard 1 holds the match, and shard 2 never works
+        let elastic = fake(|path, body| {
+            if path.contains("_field_caps") {
+                return (200, ip_caps());
+            }
+            let mut reply = search_reply(body, if shard(path) == Some("1") { HOUR } else { -1 });
+            if matches!(shard(path), None | Some("2")) {
+                reply["_shards"] = json!({ "total": 3, "successful": 2, "failed": 1 });
+            }
+            (200, reply)
+        })
+        .await;
+        let (iocs, results) = hunt_three_shards(&elastic).await;
+        assert_eq!(results.found[0].count, 1);
+        assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::Match);
+        assert!(!covered(&iocs[0], &results));
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::Partial);
+        assert_eq!(results.gaps.len(), 1);
+        assert!(results.gaps[0].detail.starts_with("shard 2"));
+    }
+
+    #[tokio::test]
+    async fn shards_that_recover_leave_no_gap() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let elastic = fake(move |path, body| {
+            if path.contains("_field_caps") {
+                return (200, ip_caps());
+            }
+            let mut reply = search_reply(body, if shard(path) == Some("1") { HOUR } else { -1 });
+            let broken = match shard(path) {
+                None => true,
+                // Longer than the waits last, so only the last try at the end works
+                Some("1") => calls.fetch_add(1, Ordering::Relaxed) < 8,
+                _ => false,
+            };
+            if broken {
+                reply["_shards"] = json!({ "total": 3, "successful": 2, "failed": 1 });
+            }
+            (200, reply)
+        })
+        .await;
+        let (iocs, results) = hunt_three_shards(&elastic).await;
+        assert!(results.gaps.is_empty());
+        assert_eq!(results.found[0].count, 1);
+        assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::NoMatch);
+    }
+
+    #[tokio::test]
+    async fn matches_seen_before_a_timeout_are_shown() {
+        let elastic = fake(|path, body| {
+            if path.contains("_field_caps") {
+                return (200, ip_caps());
+            }
+            let mut reply = search_reply(body, HOUR);
+            reply["timed_out"] = reply["hits"]["total"]["value"].as_u64().map(|n| n > 0).into();
+            (200, reply)
+        })
+        .await;
+        let iocs = ioc::parse_list(TWO_IPS).unwrap();
+        let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
+        assert_eq!(verdicts, [Verdict::Match, Verdict::Partial]);
+        assert_eq!((results.found[0].count, results.found[0].saved), (1, 1));
+        assert!(!covered(&iocs[0], &results));
+        assert_eq!(results.gaps.len(), 1);
     }
 
     #[tokio::test]

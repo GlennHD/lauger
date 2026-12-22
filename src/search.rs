@@ -28,32 +28,70 @@ impl std::fmt::Display for SearchTimedOut {
 
 impl std::error::Error for SearchTimedOut {}
 
-/// Run a search and refuse the reply if any of the data was skipped.
-pub async fn complete(elastic: &Elastic, index: &str, mut body: Value, timeout: u64) -> Result<Value> {
-    body["timeout"] = json!(format!("{timeout}s"));
-    let reply = elastic.search(index, &body).await?;
-    if reply["timed_out"] == json!(true) {
-        return Err(SearchTimedOut.into());
+/// Some shards answered and some did not
+#[derive(Debug)]
+pub struct ShardsFailed {
+    message: String,
+    /// The query itself is at fault, so trying again won't help
+    pub permanent: bool,
+}
+
+impl std::fmt::Display for ShardsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.message)
     }
+}
+
+impl std::error::Error for ShardsFailed {}
+
+/// Run a search and refuse the reply if any of the data was skipped.
+pub async fn complete(
+    elastic: &Elastic,
+    index: &str,
+    shard: Option<usize>,
+    mut body: Value,
+    timeout: u64,
+) -> Result<Value> {
+    body["timeout"] = json!(format!("{timeout}s"));
+    let reply = elastic.search(index, shard, &body).await?;
     check_complete(&reply)?;
+    // Asking for a shard that doesn't exist is not an error in Elasticsearch
+    ensure!(
+        shard.is_none() || reply["_shards"]["total"] == json!(1),
+        "shard {} was not found",
+        shard.unwrap_or_default()
+    );
     Ok(reply)
 }
 
 pub fn check_complete(result: &Value) -> Result<()> {
-    ensure!(result["timed_out"] == json!(false), "the search timed out");
+    if result["timed_out"] == json!(true) {
+        return Err(SearchTimedOut.into());
+    }
+    ensure!(result["timed_out"] == json!(false), "unexpected search reply");
     let shards = &result["_shards"];
     // A shard with no live copy can be missing from "successful" without
     // being counted as "failed", so check both.
-    ensure!(
-        shards["failed"] == json!(0)
-            && shards["total"].is_u64()
-            && shards["successful"] == shards["total"],
+    if shards["failed"] == json!(0)
+        && shards["total"].as_u64().is_some_and(|total| total > 0)
+        && shards["successful"] == shards["total"]
+    {
+        return Ok(());
+    }
+    let failures = shards["failures"].as_array().map_or(&[][..], |failures| failures);
+    let mut message = format!(
         "only {} of {} shards were searched ({} failed)",
-        shards["successful"],
-        shards["total"],
-        shards["failed"]
+        shards["successful"], shards["total"], shards["failed"]
     );
-    Ok(())
+    if let Some(reason) = failures.first().and_then(|failure| failure["reason"]["reason"].as_str()) {
+        message.push_str(&format!(": {reason}"));
+    }
+    let permanent = !failures.is_empty()
+        && failures.iter().all(|failure| {
+            ["illegal_argument_exception", "query_shard_exception"]
+                .contains(&failure["reason"]["type"].as_str().unwrap_or_default())
+        });
+    Err(ShardsFailed { message, permanent }.into())
 }
 
 pub fn is_timeout(error: &anyhow::Error) -> bool {
