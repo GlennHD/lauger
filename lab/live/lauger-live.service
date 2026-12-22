@@ -1,0 +1,34 @@
+# Sends made-up events to a lab Elasticsearch. See README.md in this folder.
+[Unit]
+Description=Made-up log events for testing lauger
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+# ELASTIC_URL and ELASTIC_API_KEY
+EnvironmentFile=/etc/lauger-live/env
+# EVENTS_PER_MINUTE and MAX_MB_PER_DAY
+EnvironmentFile=/etc/lauger-live/settings
+ExecStart=/usr/bin/python3 -I /usr/local/lib/lauger-live/live.py run
+StateDirectory=lauger-live
+Restart=on-failure
+RestartSec=60
+# It ends with 2 if trying again would not help, such as after its key was revoked
+RestartPreventExitStatus=2
+
+# lauger runs on the same small server and goes first
+Nice=10
+MemoryMax=64M
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

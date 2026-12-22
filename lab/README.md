@@ -25,7 +25,7 @@ node, indices that ILM renames during a search, and the web API with users who h
 different access, and with admins. `schemas.py` covers field types: IPs stored as text, nested and
 flattened objects, aliases, runtime fields, values that are not indexed and more.
 `team.py` covers analysts who carry on with each other's searches, investigations, and losing access. `keys.py`
-covers scripts with API keys: limited, revoked and expired ones too. The scripts only ever talk to this computer. `again` and `renamed_during_search`
+covers scripts with API keys: limited, revoked and expired ones too. These scripts only ever talk to this computer. `again` and `renamed_during_search`
 move a few indices for good, so after some runs it needs a new lab.
 
 ## A large team
@@ -36,6 +36,11 @@ long each page took:
 
     cargo build --release
     python3 load.py --history 20000    # needs 30 GB of disk and 8 GB of memory
+
+## Fresh events in a shared lab
+
+[`live/`](live/README.md) keeps sending made-up events with planted IOCs to a lab that testers share. It is separate from
+the Elasticsearch above, and the only thing here that writes to another computer.
 
 ## Single sign-on
 

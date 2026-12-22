@@ -147,3 +147,4 @@ A second program on this VM must leave ports 8080 and 9100 to lauger.
   are kept. A package without the program `lauger` leaves the one on the VM as it is.
 - **Look at the log:** `journalctl -u lauger -n 50`. See also [When something breaks](../docs/server.md#when-something-breaks).
 - **Back up:** see [Back up and restore](../docs/server.md#back-up-and-restore). Nothing is copied off this VM by itself.
+- **New events to search:** [`lab/live/`](../lab/live/README.md) keeps adding made-up ones to the lab, from this same VM.
