@@ -31,6 +31,7 @@ never deletes it.
 |---|---|
 | `sign-in` | Someone signed in, or was refused |
 | `sign-out` | Someone signed out |
+| `use-api-key` | A script sent an API key with a request, or one was refused |
 | `create-search` | A search was made, with its data, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out |
 | `stop-search` | A search was stopped by its owner |
@@ -58,6 +59,11 @@ never deletes it.
 
 `event.outcome` is `failure` if lauger refused it, for example because the person has no
 access to the data.
+
+A script sends its key with every request, so `use-api-key` is written once an hour for each
+key and address, and once an hour for each address with refused ones. Its `user.id` is
+`_es_api_key/` and the key's id, and `user.name` has its user and the key's name, such as
+`bob (API key nightly)`. Looking for `bob` on the page finds both.
 
 A page that stays open asks again every few seconds. So `open-results`, `open-history`
 and `open-events` are written once an hour for each person, address and search,

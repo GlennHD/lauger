@@ -4,6 +4,7 @@
 const ACTIONS = {
   "sign-in": "Signed in",
   "sign-out": "Signed out",
+  "use-api-key": "Used an API key",
   "create-search": "Made a search",
   "start-search": "Started a search",
   "stop-search": "Stopped a search",
@@ -43,14 +44,14 @@ function detailText(value) {
     }).join(", ");
 }
 
-function auditRow({ time, user, address, action, refused, details }) {
+function auditRow({ time, user, user_name: name, address, action, refused, details }) {
   const { search, investigation, ...others } = details;
   const rest = investigation ? { ...others, ...investigation, id: undefined } : others;
   const { id, owner, target, from, to, ...more } = search ?? {};
   const about = [id && owner && `made by ${owner}`, from && to && `${day(from)} to ${day(to)}`, detailText({ ...more, ...rest })].filter(Boolean).join(", ");
   return [
     utc(time),
-    user ?? "",
+    (user?.startsWith("_es_api_key/") ? name : user) ?? "",
     el("td", {}, ACTIONS[action] ?? action, refused && el("span", {}, " ", el("span", { className: "r-bad" }, "refused"))),
     el("td", {},
       investigation && el("a", { className: "in-text", href: `#/investigation/${encodeURIComponent(investigation.id)}` }, `Investigation ${investigation.id}`),

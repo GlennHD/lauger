@@ -36,6 +36,8 @@ pub enum Action {
     StartServer,
     SignIn,
     SignOut,
+    /// By a script, which sends its key with each request instead of signing in
+    UseKey,
     CreateSearch,
     StartSearch,
     StopSearch,
@@ -71,6 +73,7 @@ impl Action {
             Action::StartServer => ("start-server", "process", "start"),
             Action::SignIn => ("sign-in", "authentication", "start"),
             Action::SignOut => ("sign-out", "authentication", "end"),
+            Action::UseKey => ("use-api-key", "authentication", "start"),
             Action::CreateSearch => ("create-search", "database", "info"),
             Action::StartSearch => ("start-search", "database", "access"),
             Action::StopSearch => ("stop-search", "database", "info"),
@@ -102,7 +105,8 @@ impl Action {
     fn is_repeated_by_pages(self) -> bool {
         matches!(
             self,
-            Action::OpenResults
+            Action::UseKey
+                | Action::OpenResults
                 | Action::OpenHistory
                 | Action::OpenEvents
                 | Action::OpenInvestigation
@@ -296,7 +300,7 @@ pub struct Wanted {
     /// Only entries with a lower number, for the next page
     #[serde(skip_serializing)]
     pub before: Option<u64>,
-    /// Part of "<realm>/<user name>"
+    /// Part of "<realm>/<user name>", or of the name, which for an API key has its user
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,10 +319,12 @@ pub struct Wanted {
 impl Wanted {
     fn includes(&self, line: &Value) -> bool {
         let is = |wanted: &Option<String>, found: &Value| wanted.as_ref().is_none_or(|wanted| found == wanted);
-        let user = line["user"]["id"].as_str().unwrap_or_default().to_lowercase();
+        let user = |name: &str| line["user"][name].as_str().unwrap_or_default().to_lowercase();
         // The time starts with the day, so that text can be compared
         let day = line["@timestamp"].as_str().and_then(|time| time.get(..10)).unwrap_or_default();
-        self.user.as_ref().is_none_or(|part| user.contains(&part.to_lowercase()))
+        self.user
+            .as_ref()
+            .is_none_or(|part| ["id", "name"].iter().any(|name| user(name).contains(&part.to_lowercase())))
             && is(&self.action, &line["event"]["action"])
             && is(&self.outcome, &line["event"]["outcome"])
             && is(&self.search, &line["lauger"]["search"]["id"])

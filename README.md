@@ -254,7 +254,8 @@ extra queries that the same searches would have taken by hand, times the minutes
 each one. Anyone can set the minutes. Searches from older versions don't have all of
 these numbers, and are left out where they don't.
 
-The page uses a JSON API, described in [API.md](API.md).
+The page uses a JSON API, described in [API.md](API.md). Scripts can use it too, with an
+Elasticsearch API key on each request: see [Scripts](API.md#scripts).
 
 ### Share it with a team
 
