@@ -28,6 +28,15 @@ flattened objects, aliases, runtime fields, values that are not indexed and more
 covers scripts with API keys: limited, revoked and expired ones too. The scripts only ever talk to this computer. `again` and `renamed_during_search`
 move a few indices for good, so after some runs it needs a new lab.
 
+## A large team
+
+`load.py` needs no Docker. It runs a real lauger server for 40 analysts and 4 scripts
+at once, on a simulated cluster of 18,000 indices that fails now and then, and shows how
+long each page took:
+
+    cargo build --release
+    python3 load.py --history 20000    # needs 30 GB of disk and 8 GB of memory
+
 ## Single sign-on
 
 This adds Keycloak, and SAML and OpenID Connect realms that use it:

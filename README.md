@@ -444,6 +444,9 @@ The results folder holds one file for each search, and `lauger.db` with what the
 saves, such as templates, investigations and settings.
 
 - **One server for each folder.** A second one refuses to start.
+- **A search over many indices has a large file,** because it lists each one and how it was
+  searched: about 0.7 MB for every 1,000 indices, plus the events it saves. So 10,000 searches
+  of 18,000 indices take about 130 GB. Deleting old events does not make that part smaller.
 - **Use a local or block disk,** such as AWS EBS. The database is not safe on a network
   file system such as EFS or NFS.
 - **Only the account that runs lauger can read the files,** on Linux and macOS. On

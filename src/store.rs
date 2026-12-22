@@ -19,16 +19,17 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 pub const DATABASE: &str = "lauger.db";
 pub const LOCK: &str = "lauger.lock";
 /// There while a backup is being restored
 pub const RESTORING: &str = "restore-not-finished";
+
+/// How many connections to keep for reading. More are made when needed.
+const MOST_READERS: usize = 8;
 
 /// Changes the database. The folder is for older files to take over.
 type Change = fn(&Transaction, &Path) -> Result<()>;
@@ -52,7 +53,11 @@ const STEPS: &[(&str, Change)] = &[
 ];
 
 pub struct Store {
+    /// For changes, one at a time
     db: Mutex<Connection>,
+    path: PathBuf,
+    /// Connections that nobody is reading with now
+    readers: Mutex<Vec<Connection>>,
     /// Kept open, because closing it lets another server use the folder
     _lock: File,
 }
@@ -88,16 +93,21 @@ impl Store {
         })()
         .with_context(|| format!("could not use {}", path.display()))?;
         warn_about_old_files(&db, dir)?;
-        Ok(Self { db: Mutex::new(db), _lock: lock })
+        Ok(Self { db: Mutex::new(db), path, readers: Mutex::default(), _lock: lock })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
-        // A panic undoes its transaction, so the database is still sound
-        self.db.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn read<T, E>(&self, read: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E> {
-        read(&self.db())
+    /// Reads all of it as of one moment. Neither waits for changes nor holds them up, so
+    /// that a page with years of searches doesn't stop everyone else.
+    pub fn read<T, E: From<rusqlite::Error>>(&self, read: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E> {
+        let readers = || self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = readers().pop();
+        let mut db = free.map_or_else(|| open_to_read(&self.path), Ok)?;
+        let found = read(&*db.transaction()?)?;
+        let mut readers = readers();
+        if readers.len() < MOST_READERS {
+            readers.push(db);
+        }
+        Ok(found)
     }
 
     /// All of the changes are saved, or none if there is an error.
@@ -105,7 +115,8 @@ impl Store {
         &self,
         change: impl FnOnce(&Transaction) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut db = self.db();
+        // A panic undoes its transaction, so the database is still sound
+        let mut db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let transaction = db.transaction()?;
         let done = change(&transaction)?;
         transaction.commit()?;
@@ -208,7 +219,7 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
     copy_from(&open_to_read(from)?, to)
 }
 
-fn open_to_read(path: &Path) -> Result<Connection> {
+fn open_to_read(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(10))?;
     Ok(db)
@@ -372,6 +383,34 @@ mod tests {
         add_notes(db, dir)?;
         db.execute_batch("DROP TABLE template; nonsense")?;
         Ok(())
+    }
+
+    #[test]
+    fn reads_and_changes_do_not_wait_for_each_other() {
+        let dir = TestDir::new("readers");
+        let store = Store::open(&dir.0).unwrap();
+        let days = || store.setting::<Option<u32>>("days").unwrap();
+        store.change_setting("days", &1).unwrap();
+        let change = |days: u32| store.write(|db| save_setting(db, "days", &days)).unwrap();
+        store
+            .read(|db| {
+                let read = || db.query_row("SELECT value FROM setting WHERE name = 'days'", [], |row| row.get(0));
+                let before: String = read().unwrap();
+                change(2);
+                assert_eq!(days(), Some(2), "a new read sees what was saved");
+                assert_eq!((before, read().unwrap()), ("1".to_string(), "1".to_string()), "one read is of one moment");
+                anyhow::Ok(())
+            })
+            .unwrap();
+        store
+            .write(|db| {
+                save_setting(db, "days", &3)?;
+                assert_eq!(days(), Some(2), "not saved yet");
+                anyhow::Ok(())
+            })
+            .unwrap();
+        assert_eq!(days(), Some(3));
+        assert!(store.read(|db| db.execute("DELETE FROM setting", [])).is_err());
     }
 
     #[test]
