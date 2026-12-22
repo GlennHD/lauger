@@ -876,11 +876,14 @@ pub fn read_end(path: &Path) -> Result<(Scope, State, Option<String>, Value)> {
     file.read_to_end(&mut end)?;
     let last = end.strip_suffix(b"\n").and_then(|end| end.rsplit(|&byte| byte == b'\n').next());
     let last: Value = last.and_then(|line| serde_json::from_slice(line).ok()).unwrap_or_default();
-    let (state, report) = if last["type"] == "report" {
-        (state_of(&last["report"]), last["report"].clone())
-    } else {
-        let state = if last["type"] == "failed" { State::Failed } else { State::Stopped };
-        (state, search::cut_off_report(&scope, search::read_results(path)?.1))
+    let finished = last["type"] == "report";
+    let mut report =
+        if finished { last["report"].clone() } else { search::cut_off_report(&scope, search::read_results(path)?.1) };
+    search::mark_outdated(&mut report);
+    let state = match last["type"].as_str() {
+        Some("report") => state_of(&report),
+        Some("failed") => State::Failed,
+        _ => State::Stopped,
     };
     let message = last["message"].as_str().map(String::from);
     Ok((scope, state, message, report))
@@ -924,6 +927,11 @@ impl Entry {
             self.message = None;
             let _ = turn.send(()); // an error means it was just stopped
         }
+    }
+
+    /// An older lauger missed something, so this one can't carry on with it.
+    pub fn is_outdated(&self) -> bool {
+        self.report.lock().unwrap_or_else(PoisonError::into_inner)["outdated"] == json!(true)
     }
 
     /// Only these can be stopped.
@@ -1011,6 +1019,7 @@ impl Entry {
 
     pub fn summary(&self, id: &str, analyst: &Analyst) -> Value {
         let can_read = self.can_read(analyst);
+        let can_start = analyst.trusts(&self.scope.owner) && !self.is_outdated();
         let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         let count = |results: &Vec<Value>| results.iter().filter(|record| record["result"] == "match").count();
         // None if nothing was searched, because 0 would look like nothing was found
@@ -1019,7 +1028,7 @@ impl Entry {
             "id": id, "created": metrics::created(id).map(|time| iso(time.and_utc().timestamp_millis())),
             "state": self.state.name(), "coverage": report["coverage"],
             "owner": self.owner_name(), "yours": analyst.owns(&self.scope.owner), "can_read": can_read,
-            "can_start": analyst.trusts(&self.scope.owner),
+            "can_start": can_start,
             // Can hold names of data
             "message": self.message.as_ref().filter(|_| can_read),
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
@@ -1732,6 +1741,9 @@ async fn start(
     let entry = server.find_own(&mut searches, &id, &caller, Action::StartSearch)?;
     if entry.state.is_active() || entry.state == State::Complete {
         return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
+    }
+    if entry.is_outdated() {
+        return Err(failure(StatusCode::CONFLICT, search::OUTDATED));
     }
     let needed = entry.plan["needs_choice"].as_array().map_or(&[][..], |tiers| tiers);
     if let Some(tier) = needed.iter().filter_map(Value::as_str).find(|tier| !choices.contains_key(*tier)) {
@@ -3295,6 +3307,79 @@ pub mod tests {
                 assert_eq!(bob.get(&report).await.to_string().contains("\"match\""), status == 200);
                 assert_eq!(bob.get("metrics").await["found"]["hidden_searches"] == json!(0), status == 200);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_lauger_did_not_rule_out_domains() {
+        let test = Test::new("older", fake(|path, body| (200, answer(path, body))).await).await;
+        let body = json!({ "target": "logs", "iocs": "198.51.100.1\n198.51.100.2", "from": "1970-01-01T00:00:00Z" });
+        let (_, search) = test.post("searches", body).await;
+        let id = search["id"].as_str().unwrap();
+        let search = format!("searches/{id}");
+        test.wait(&search, "ready").await;
+        test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        test.wait(&search, "complete").await;
+
+        // The same file as if it was for a domain, now and from before lauger looked for a dot at the end
+        let now = std::fs::read_to_string(test.dir.join(format!("{id}.ndjson"))).unwrap();
+        let now = now.replace("198.51.100.2", "*.bad.example");
+        let mut lines: Vec<Value> = now.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let ip = lines[0]["iocs"][1][0].as_str().unwrap().to_string();
+        let domain = ip.replace("ip", "domain+subdomains");
+        lines[0]["iocs"][1][0] = json!(domain);
+        for line in &mut lines {
+            if line["type"] == "searched" {
+                line["ioc_types"] = json!([ip, domain]);
+            }
+            if line["type"] == "report" {
+                line["report"]["results"][1]["ioc_type"] = json!("domain+subdomains");
+            }
+        }
+        let write = |id: &str, lines: &[Value]| {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(test.dir.join(format!("{id}.ndjson")), text).unwrap();
+        };
+        let (new, old, cut) = ("20260101T000000000Z", "20260102T000000000Z", "20260103T000000000Z");
+        write(new, &lines);
+        for line in &mut lines {
+            line.as_object_mut().unwrap().remove("searches_like");
+            if line["type"] == "report" {
+                line["report"].as_object_mut().unwrap().remove("searches_like");
+            }
+        }
+        write(old, &lines);
+        lines.pop();
+        write(cut, &lines);
+
+        let test = test.restarted(Access::local(fake(|path, body| (200, answer(path, body))).await)).await;
+        let shown = test.get(&format!("searches/{new}")).await;
+        assert_eq!(
+            (&shown["state"], &shown["report"]["results"][1]["result"]),
+            (&json!("complete"), &json!("no match"))
+        );
+        let shown = test.get(&format!("searches/{old}")).await;
+        assert_eq!((&shown["state"], &shown["can_start"]), (&json!("partial"), &json!(false)), "{shown}");
+        let results = &shown["report"]["results"];
+        assert_eq!((&results[0]["result"], &results[0]["coverage"]), (&json!("match"), &json!("complete")));
+        assert_eq!((&results[1]["result"], &results[1]["reasons"]), (&json!("partial"), &json!(["older version"])));
+        for id in [old, cut] {
+            let (status, reply) = test.post(&format!("searches/{id}/start"), json!({})).await;
+            assert!(status == 409 && reply["error"].as_str().unwrap().contains("dot at the end"), "{reply}");
+        }
+        let history = test.get("history?ioc=*.bad.example&ioc_type=domain%2Bsubdomains").await;
+        let known: Vec<_> = history["searches"].as_array().unwrap().iter().map(|look| &look["result"]).collect();
+        assert_eq!(known, ["partial", "partial", "no match"], "{history}");
+        // IPs are as sure as before
+        let history = test.get("history?ioc=198.51.100.1&ioc_type=ip").await;
+        assert_eq!(history["searches"][2]["coverage"], "complete", "{history}");
+        // Together, only the new one counts
+        for (searches, result) in [(vec![old], "partial"), (vec![old, new], "no match")] {
+            let (_, made) = test.post("investigations", json!({ "title": "A", "searches": searches })).await;
+            let report = test.get(&format!("investigations/{}/report", made["id"])).await;
+            let rows = report["results"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["ioc"] == "*.bad.example").unwrap();
+            assert_eq!(row["result"], result, "{row}");
         }
     }
 

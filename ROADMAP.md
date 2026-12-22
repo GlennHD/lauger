@@ -46,8 +46,8 @@ metrics took up to 0.4 seconds, and grow with the number of searches.
   that results were removed, never "no match".
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
-- **More ways to write a value:** domains with a dot at the end, and IPv4 addresses as
-  `::ffff:198.51.100.7` in text fields. The README lists these as not found.
+- **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The README lists these as
+  not found.
 - **Shared IOC lists** with versions, so that a search says which one it used.
 - **Scheduled searches.** These need credentials that work while nobody is signed in. See
   [the options](#options-for-scheduled-searches).

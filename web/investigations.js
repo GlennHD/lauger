@@ -11,12 +11,14 @@ const WHY = {
   "limited by a role": "a role hid events or fields from whoever searched",
   "not checked": "events without a time were not checked", "no @timestamp": "a matching event has no time",
   unmapped: "the data has no fields for it", "no data": "there was no data to search",
+  "older version": "an older version of lauger missed some ways to log this",
   hidden: "some searches are hidden from you", running: "a search is still running",
   "nothing searched": "a search did not search anything", lost: "the results of a search are gone",
 };
 /// The reasons as text. The more exact ones make "not searched" needless.
 function whyText({ reasons }) {
-  const exact = reasons.some((reason) => ["timed out", "failed", "excluded", "not searchable", "limited by a role"].includes(reason));
+  const exact = reasons.some((reason) =>
+    ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version"].includes(reason));
   return reasons.filter((reason) => !(exact && reason === "not searched")).map((reason) => WHY[reason] ?? reason).join("; ");
 }
 const ACTIVE = ["planning", "waiting", "searching"];

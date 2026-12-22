@@ -120,12 +120,14 @@ def planted(name):
     }
 
 
-def events(name, rng, start):
+def events(name, rng, start, dot):
     write = SCHEMAS[name][1]
     values = {kind: value for kind, (_, value) in planted(name).items()}
     # One event per IOC, so that each has to be found on its own
     plants = {}
     for kind, value in values.items():
+        if dot and kind.startswith("domain"):
+            value += "."  # as DNS servers write it
         parts = ["10.9.9.9", "b.good.example", "1" * 64]
         parts[0 if kind in ("ip", "cidr") else 2 if kind == "sha256" else 1] = value
         plants[100 + 50 * len(plants)] = parts
@@ -158,7 +160,7 @@ def seed():
                 "mappings": {**mapping, "properties": {"@timestamp": {"type": "date"}, **properties}}}})
         for n, tier in enumerate(lab.TIERS[::-1]):
             lab.call("PUT", f"_data_stream/{stream}") if n == 0 else lab.call("POST", f"{stream}/_rollover")
-            lab.fill(stream, events(name, rng, first + dt.timedelta(days=30 * n)))
+            lab.fill(stream, events(name, rng, first + dt.timedelta(days=30 * n), dot=n % 2 == 1))
             indices = lab.call("GET", f"_data_stream/{stream}")["data_streams"][0]["indices"]
             wanted[indices[-1]["index_name"]] = tier
     lab.call("POST", "_refresh")

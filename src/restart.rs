@@ -61,7 +61,8 @@ async fn interrupted(server: &Server, caller: &Caller) -> Reply<Unfinished> {
     let searches = server.searches();
     list.retain(|id, _| {
         searches.get(id).is_some_and(|entry| {
-            caller.trusts(&entry.scope.owner) && matches!(entry.state, State::Stopped | State::Ready)
+            let can_start = caller.trusts(&entry.scope.owner) && !entry.is_outdated();
+            can_start && matches!(entry.state, State::Stopped | State::Ready)
         })
     });
     Ok(list)

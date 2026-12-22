@@ -85,7 +85,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - If ILM moves an index to a tier that the analyst excluded, it is left alone.
 - After ILM renames an index of a data stream, someone who can only read the stream
   gets 403 for the old name, not 404.
-- A wildcard such as `*.bad.example` makes Elasticsearch read every distinct value in
+- Looking below a domain (`*.bad.example`) makes Elasticsearch read every distinct value in
   the index, however short the time slice. So `any_of` puts all domains in one
   pattern, and `narrow` halves the list to find which ones matched.
 - If shards fail, `search` asks each shard on its own and keeps what works.
@@ -144,7 +144,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
   records have `reused` or `partly_reused`. The earlier search can be a colleague's, so
   `Server::earlier` checks the access each time. If a change to lauger makes it find other
-  events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now.
+  events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now. The
+  comment there says what else to do, so that "no match" from before isn't trusted either:
+  `search::mark_outdated` and `history::indices` turn it into "partial".
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and
   `Server::remember` when a search is made or ends. Never write there what a file doesn't
