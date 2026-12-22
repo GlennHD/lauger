@@ -40,7 +40,10 @@ const askToStop = ({ id, owner }, after) =>
 async function openAdmin() {
   adminState = null;
   adminParts = { load: el("div"), limits: el("div"), names: el("div") };
-  $("admin").replaceChildren(el("h1", {}, "Admin"), adminParts.load, adminParts.limits, adminParts.names);
+  $("admin").replaceChildren(
+    el("div", { className: "head" }, el("h1", {}, "Admin"),
+      el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("list"), "Audit log"))),
+    adminParts.load, adminParts.limits, adminParts.names);
   await refreshAdmin();
 }
 

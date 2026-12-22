@@ -29,6 +29,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- search logs-lauger.fake-default --iocs iocs.txt --last 365d
+    cargo run --bin lauger -- search --again results.ndjson
     cargo run --bin lauger -- import report.json --out iocs.txt
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
@@ -123,17 +124,26 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
   To add tables, add a step to the end of `STEPS`. Never change a step that is in
   main. Don't keep anything there about coverage that the results files can't confirm.
+- `src/reuse.rs` decides what a repeated search (`--again`, "Search new data") can take from
+  the earlier one, which `earlier` in its first record names. An index counts as unchanged by
+  its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
+  records have `reused` or `partly_reused`. If a change to lauger makes it find other
+  events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now.
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and
   `Server::remember` when a search is made or ends. Never write there what a file doesn't
-  confirm. To change its tables, add a step that drops and makes them again, because
-  they fill themselves. `history::indices` says what became of every index in a file.
+  confirm. To change its tables, add a step that also sets `modified` to -1, so that every
+  file is read again. `history::indices` says what became of every index in a file.
+- `Server.searches` holds only searches that are running or planned, or were used in the last
+  minutes. Call `Server::open_search` before `find`, and ask `src/history.rs` for
+  anything about all searches.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
   it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search
-  recorded in its report under "work", and never asks Elasticsearch. The results
+  recorded in its report under "work", and only asks Elasticsearch what the
+  analyst can read. It covers all saved searches, through `src/history.rs`. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that
   was too large. Leave out what was not recorded, and never count work twice.
 - `src/import.rs` reads CSV, MISP and STIX files. Everything that could be an IOC ends

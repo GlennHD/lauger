@@ -13,7 +13,10 @@ Signing out and stopping a search always work.
 - **On the server:** only the account that runs lauger, and administrators of that
   computer. On Linux the folder has mode 700 and the files 600. On Windows they get
   the access rights of the results folder.
-- **In lauger:** nobody. No page or API request shows it.
+- **In lauger:** admins, on **Admin**, **Audit log**. Whoever has the role in
+  `--admin-role` can see what their colleagues did, and that they looked is in the log
+  too. Without `--admin-role` nobody can. The page does not check the log for changes:
+  `lauger audit` does.
 - **Where you send it:** whoever can read the place you choose. Analysts often have
   access to `logs-*`, so give it a data stream that this doesn't cover, or they can
   read what their colleagues did.
@@ -28,7 +31,7 @@ never deletes it.
 |---|---|
 | `sign-in` | Someone signed in, or was refused |
 | `sign-out` | Someone signed out |
-| `create-search` | A search was made, with its data, range, and number of IOCs and filters |
+| `create-search` | A search was made, with its data, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out |
 | `stop-search` | A search was stopped by its owner |
 | `admin-stop-search` | An admin stopped a search, with the reason |
@@ -43,13 +46,15 @@ never deletes it.
 | `export-file` | Someone downloaded the results file |
 | `create-template`, `change-template`, `delete-template` | A template was changed |
 | `change-setting` | A setting for the whole team was changed |
+| `open-audit-log` | An admin read this log, with what they looked for |
 | `start-server` | lauger started |
 
 `event.outcome` is `failure` if lauger refused it, for example because the person has no
 access to the data.
 
 A page that stays open asks again every few seconds. So `open-results`, `open-history`
-and `open-events` are written once an hour for each person, address and search. Every
+and `open-events` are written once an hour for each person, address and search, and
+`open-audit-log` once an hour for each filter. Every
 export is written.
 
 One entry, on several lines here:

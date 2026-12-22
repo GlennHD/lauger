@@ -46,6 +46,14 @@ minimum, shown with a plus sign, such as `4+`.
 lauger does not say "skipped", because Elasticsearch uses it for shards it ruled
 out without searching, which is not a gap.
 
+## Searching new data
+
+| Term | Meaning |
+|---|---|
+| earlier search * | The search that this one repeats, up to a later time. |
+| not changed * | Nothing was written to the index since the earlier search, and it would be searched in the same way. So its results are used again. |
+| new events * | Matching events that the earlier search did not have. Their `@timestamp` can be old. |
+
 ## Metrics
 
 | Term | Meaning |

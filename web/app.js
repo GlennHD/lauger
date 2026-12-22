@@ -1062,17 +1062,29 @@ function matchedCell({ matches, coverage }) {
 }
 
 async function drawSearches() {
-  const { searches } = await api("searches");
-  // On a server with sign-in, searches have owners
-  const shared = searches.some((search) => search.owner);
+  const visited = visit;
+  let asked = 0;
+  // Null if something else was asked for since, or the analyst has moved on
+  const load = async (before) => {
+    const mine = ++asked;
+    const find = findSearch.value.trim();
+    const page = await api(`searches?${new URLSearchParams({ ...(find && { find }), ...(user && onlyMine.checked && { mine: true }), ...(before && { before }) })}`);
+    return mine === asked && visited === visit ? page : null;
+  };
   const list = el("div");
-  let holdsIoc = new Set(); // searches where the text is in an IOC, which only the server knows
-  let findTimer;
+  let searches = [];
+  let next = null;
+  const more = iconButton("chevrons-down", "Load more searches", () => act(more, async () => {
+    const page = await load(next);
+    if (!page) return;
+    searches = [...searches, ...page.searches];
+    next = page.next;
+    draw();
+  }));
   const draw = () => {
-    const text = findSearch.value.trim().toLowerCase();
-    const shown = searches.filter((search) => (!shared || !onlyMine.checked || search.yours)
-      && (holdsIoc.has(search.id) || [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text))));
-    const rows = shown.map((search) => [
+    // On a server with sign-in, searches have owners
+    const shared = Boolean(user) || searches.some((search) => search.owner);
+    const rows = searches.map((search) => [
       time(search.created),
       el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
@@ -1085,29 +1097,30 @@ async function drawSearches() {
     list.replaceChildren(rows.length
       ? table(["Made (UTC)", "Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
       : el("p", { className: "sub" }, "No searches fit this view."));
+    more.hidden = !next;
   };
-  const findIoc = async () => {
-    const text = findSearch.value.trim();
-    const found = text ? (await api(`searches?ioc=${encodeURIComponent(text)}`)).searches : [];
-    if (text !== findSearch.value.trim()) return; // typed on since
-    holdsIoc = new Set(found.map(({ id }) => id));
-    draw();
+  const start = async () => {
+    const page = await load();
+    if (page) ({ searches, next } = page);
+    if (page) draw();
+    return page;
   };
-  onlyMine.onchange = draw;
+  let findTimer;
+  const change = () => start().then(() => showError(null)).catch(showError);
+  onlyMine.onchange = change;
   findSearch.oninput = () => {
-    holdsIoc = new Set();
-    draw();
     clearTimeout(findTimer);
-    findTimer = setTimeout(() => findIoc().catch(showError), 250);
+    findTimer = setTimeout(change, 250);
   };
-  const mine = searches.filter(({ yours, state }) => yours && ["planning", "waiting", "searching"].includes(state));
-  const waiting = mine.filter(({ state }) => state === "waiting").length;
-  $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
-    ? [...(waiting ? [el("p", { className: "notice" }, `${count(mine.length - waiting)} of your ${plural(mine.length, "active search", "active searches")} ${mine.length - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`)] : []),
-      el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
-    : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
-  draw();
-  if (findSearch.value.trim()) await findIoc();
+  const page = await start();
+  if (!page) return;
+  const none = !searches.length && !findSearch.value.trim() && !(user && onlyMine.checked);
+  const { active, waiting } = page.yours;
+  $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
+    ? [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]
+    : [waiting > 0 && el("p", { className: "notice" }, `${count(active - waiting)} of your ${plural(active, "active search", "active searches")} ${active - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`),
+      el("div", { className: "tools-row" }, findSearch, user && el("label", { className: "check" }, onlyMine, "Only mine")),
+      list, more].filter(Boolean)));
 }
 
 // ---- One search ----
@@ -1173,6 +1186,7 @@ function drawHead() {
         query,
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
+        admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button icon-only", ariaLabel: "Audit log", data: { tip: "Audit log: who did what with this search" } }, icon("list")),
         ["planning", "waiting", "searching"].includes(search.state) && (search.yours !== false ? stop
           : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")))));
 }
@@ -1380,7 +1394,7 @@ function comparedWith(earlier, total) {
   if (earlier.problem) {
     return [el("div", { className: "notice" }, el("p", {}, `Everything is searched, because the results of the earlier search can't be used: ${earlier.problem}.`))];
   }
-  const link = ({ search, created }) => el("a", { href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
+  const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
   const from = earlier.from.flatMap((search, i) => [i > 0 && ", ", link(search), earlier.from.length > 1 && ` (${count(search.indices)})`]);
   const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
   const details = el("details", { open: earlierOpen, ontoggle: () => { earlierOpen = details.open; } },
@@ -1770,7 +1784,7 @@ function route() {
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
   } else if (page === "admin") {
-    openAdmin().catch(showError);
+    (location.hash.startsWith("#/admin/audit") ? drawAudit : openAdmin)().catch(showError);
   } else if (page === "search") {
     search = null;
     drawn = "";

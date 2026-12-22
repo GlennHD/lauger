@@ -11,58 +11,26 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 5 | [Searched before](#5-searched-before) | L | | now |
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
 | 7 | [Investigations](#7-investigations) | L | | now |
-| 8 | [Search only new data](#8-search-only-new-data) | M | 5 | after 5 |
 | 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 5, 7 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
+**Building at the same time.** 7, 8 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
 ## Known limits
 
-With 10,000 small saved searches the server started in 1.8 seconds and used 590 MB of
-memory. The list was one 2.5 MB reply without pages. It works, but memory grows with
-every search ever made.
+With 30,000 made-up saved searches (964 MB) the server starts in 0.1 seconds and uses 60 MB
+of memory. The first start after an upgrade reads every file, which took a minute. The
+metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
-
-### 5. Searched before
-
-**Problem.** Forty analysts get the same report and search for the same IOCs, over the
-same frozen data. This is the most expensive waste left, and nobody can answer
-"have we looked for this?"
-
-**What the analyst sees.** While filling in the table: "Searched by bob on 3 May,
-1 Jan to 1 May, 12 of 40 data streams, complete". A page for each IOC lists every
-search of it. The list of searches comes in pages.
-
-**Design.** Index the results files in the database. It must be possible to delete the
-index and build it again from the files. It has each IOC with its search, target, range, fields, filters and coverage.
-TheHive shows where else an [observable was seen](https://docs.strangebee.com/thehive/user-guides/analyst-corner/cases/observables/about-observables/)
-in a similar way, but does not track coverage, which matters most here.
-
-- Never call an IOC clean. Say what was searched, and what was not.
-- A search with filters, other fields or partial coverage is shown as such, and never
-  counts as covering the data.
-- Everyone sees that a search was made. Matches need `Server::check_access`, and
-  someone without access is told that they are hidden, not that there are none.
-- It only informs. Skipping data because a colleague searched it is not
-  safe: they may have had less access, and events may have arrived since.
-- Keep reports on disk instead of in memory, now that the index has the summary.
-
-**Files.** New `src/history.rs` and `web/history.js`. `src/api.rs` (list),
-`web/app.js` (list, and one line for each IOC).
-
-**Test.** Compare with a simple scan of all results files, for random searches. Two
-users with different access. 50,000 searches in under a second.
 
 ### 6. Admins and fair limits
 
@@ -71,8 +39,6 @@ Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
 - **Carry on for someone else** makes a new search for what is missing, with the new
   analyst's access, linked to the old one. Until then, **Change and search again** starts
   from the beginning.
-- **A page to read the audit log.** Decide first whether every admin should see what
-  their colleagues did.
 
 ### 7. Investigations
 
@@ -98,28 +64,6 @@ the page of a search.
 
 **Test.** Two people editing at once. Hidden matches must not show in counts, tables or
 exports. Combined coverage compared with the simulated cluster.
-
-### 8. Search only new data
-
-**Problem.** Checking the same IOCs again next month searches all the old data again.
-
-**What the analyst sees.** **Search new data** on a finished search. The new one
-starts where the last ended, and the page shows both ranges together.
-
-**Design.** A new search, linked to the old one, with its IOCs, fields and filters.
-
-- Events can arrive late, with an `@timestamp` in the range already searched. So start
-  3 days before the old end by default, adjustable, and say that events later than that
-  are missed.
-- Gaps in the old search are offered too, and stay gaps until they are searched.
-- Overlapping events count once, by index and id. Where saved events are capped, show
-  the two counts apart instead of adding them.
-- Indices that data streams gained since are included.
-
-**Files.** `src/api.rs`, `src/journal.rs` (a link in the first record), `web/app.js`.
-
-**Test.** On the simulated cluster, add events between the searches, some late. The
-combined claim must never cover more than what was read.
 
 ### 9. Packaging and monitoring
 
@@ -211,7 +155,10 @@ websites are still refused.
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
 - **Shared IOC lists** with versions, so that a search says which one it used.
-- **Scheduled searches.** These need stored credentials. See the decisions below.
+- **Scheduled searches.** These need credentials that work while nobody is signed in. See
+  [the options](#options-for-scheduled-searches).
+- **Results of an earlier search for other IOCs.** Searching again needs the same IOCs. With
+  one more in the list, only that one would have to be searched in old data.
 - **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
   answer. Elasticsearch can leave one out without an error.
 - **Known-harmless values:** warn before searching for `8.8.8.8` or a private range, from
@@ -229,10 +176,28 @@ Each has a default, so nothing waits for an answer.
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
-| Whether lauger may hold a key for scheduled searches | Team lead, Elastic admins | No: the page shows what is due, and an analyst starts it |
+| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search new data** |
 | Where messages may be sent | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |
-| How late events can arrive | Elastic admins | 3 days |
+
+### Options for scheduled searches
+
+A search that starts by itself needs access to the data while nobody is signed in. Now
+lauger only has credentials in memory, so someone who steals its disk or a backup gets
+results, but no way into Elasticsearch. Every option but the first gives that up.
+
+| Option | What it gives | What it costs |
+|---|---|---|
+| **1. Remind, don't run** | An analyst chooses "every week". The page shows what is due, and one click runs it with **Search new data**. | No stored credentials. Someone has to click, so nothing runs in a holiday. |
+| **2. One key for lauger** | The Elastic admins make a read-only API key for scheduled searches. It comes from the server's environment or a secret store, not from lauger's database. | Whoever takes over the server can read all that the key can, until it is revoked. Elasticsearch's audit log shows the key, not the person. lauger must check that whoever made the schedule may read the data, or the key becomes a way around access rules. |
+| **3. A key for each analyst** | lauger makes an API key as the analyst, with read access to only the data in that schedule and an end date. | Many keys to protect, encrypted on disk with a secret that is kept elsewhere. A key keeps the access that the analyst had when it was made, also after they change jobs or leave, until it ends or is revoked. Analysts need `manage_own_api_key`. |
+| **4. Store passwords or refresh tokens** | Nothing that 3 does not do better. | A stolen password works everywhere. Don't. |
+
+**Advice:** build 1 first. It is small, and since only new data is read, a click a week costs
+little. If searches must run unattended, choose 2 with a key limited to the data streams
+that scheduled searches need, and let only [admins](README.md#admins-and-limits) make
+schedules. That is one key to watch and to replace. Choose 3 only if analysts have very
+different access.
 
 ## What this is based on
 

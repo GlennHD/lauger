@@ -41,6 +41,7 @@ const STEPS: &[(&str, Change)] = &[
     ("history", history::make_table),
     ("admin notices", admin::make_table),
     ("owner links", links::make_table),
+    ("history lists", history::add_lists),
 ];
 
 pub struct Store {

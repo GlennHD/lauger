@@ -2,10 +2,9 @@
 //! many smaller queries nobody had to run by hand.
 //!
 //! Each search keeps a record of its own work in its results file. The totals
-//! are added up from those in memory, without asking Elasticsearch anything.
+//! are added up from the index of those files (`src/history.rs`), without searching.
 //! Whatever an older file doesn't say is left out, never guessed.
 
-use crate::ioc::Ioc;
 use crate::plan::Row;
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -120,13 +119,33 @@ impl Sum {
     }
 }
 
-/// A saved or running search
-pub struct Past<'a, 'r> {
+/// Which IOCs a search has checked, in order. One that is partial counts if some data
+/// was searched that has fields for it.
+pub fn checked(report: &Value) -> Vec<bool> {
+    let number = |value: &Value| value.as_u64().unwrap_or(0);
+    let tiers = [&report["work"]["tiers"], &report["tiers"]].into_iter().filter_map(Value::as_array).flatten();
+    // An older report counts searched indices by tier. A new one has both.
+    let searched_any = tiers.into_iter().any(|tier| number(&tier["searched"]) > 0 || number(&tier["events"]) > 0);
+    let results = report["results"].as_array().into_iter().flatten();
+    results
+        .map(|result| {
+            let unmapped = result["reasons"].as_array().is_some_and(|reasons| reasons.contains(&json!("unmapped")));
+            result["result"] != "partial" || (searched_any && !unmapped)
+        })
+        .collect()
+}
+
+/// A search that has ended, or an earlier run of one that is running again
+pub struct Past<'a> {
     pub created: Option<NaiveDate>,
     pub owner: Option<&'a str>,
-    pub iocs: &'a [Ioc],
     pub filtered: bool,
-    pub report: &'r Value,
+    /// The "work" part of its report. Null in older files.
+    pub work: &'a Value,
+    /// How many IOCs it checked, how many of them matched, and in how many events
+    pub iocs: u64,
+    pub matches: u64,
+    pub events: u64,
     /// May whoever asks see its results?
     pub can_read: bool,
 }
@@ -150,13 +169,12 @@ struct Step {
     queries_avoided: u64,
 }
 
-pub struct Totals<'a> {
+pub struct Totals {
     today: NaiveDate,
     first: Option<NaiveDate>,
     searches: u64,
-    analysts: HashSet<&'a str>,
+    analysts: HashSet<String>,
     iocs: u64,
-    different_iocs: HashSet<&'a str>,
     tiers: BTreeMap<String, Sum>,
     timeouts: u64,
     queries: u64,
@@ -164,14 +182,20 @@ pub struct Totals<'a> {
     too_old: u64,
     filtered: u64,
     undated: u64,
-    matched: HashSet<&'a str>,
     matching_events: u64,
     matching_searches: u64,
     hidden: u64,
     days: BTreeMap<NaiveDate, Step>,
 }
 
-impl<'a> Totals<'a> {
+/// IOCs that several searches had in common count once here
+#[derive(Default)]
+pub struct Different {
+    pub iocs: u64,
+    pub matched: u64,
+}
+
+impl Totals {
     /// For the last so many days, or for all time
     pub fn new(today: NaiveDate, days: Option<u32>) -> Self {
         Self {
@@ -180,14 +204,12 @@ impl<'a> Totals<'a> {
             searches: 0,
             analysts: HashSet::new(),
             iocs: 0,
-            different_iocs: HashSet::new(),
             tiers: BTreeMap::new(),
             timeouts: 0,
             queries: 0,
             too_old: 0,
             filtered: 0,
             undated: 0,
-            matched: HashSet::new(),
             matching_events: 0,
             matching_searches: 0,
             hidden: 0,
@@ -195,18 +217,22 @@ impl<'a> Totals<'a> {
         }
     }
 
-    pub fn add(&mut self, past: Past<'a, '_>) {
-        let Past { created, owner, iocs, filtered, report, can_read } = past;
-        // Planned only, or too long ago
-        if report.is_null() || self.first.is_some_and(|first| created.is_none_or(|created| created < first)) {
+    /// The first day that counts, if not all do
+    pub fn first(&self) -> Option<NaiveDate> {
+        self.first
+    }
+
+    pub fn add(&mut self, past: Past) {
+        let Past { created, owner, filtered, work, iocs, matches, events, can_read } = past;
+        // Too long ago
+        if self.first.is_some_and(|first| created.is_none_or(|created| created < first)) {
             return;
         }
         let number = |value: &Value| value.as_u64().unwrap_or(0);
         let list = |value: &'_ Value| value.as_array().cloned().unwrap_or_default();
-        let mut step = Step { searches: 1, ..Default::default() };
-        self.analysts.extend(owner);
+        let mut step = Step { searches: 1, iocs, ..Default::default() };
+        self.analysts.extend(owner.map(String::from));
 
-        let work = &report["work"];
         if work.is_null() {
             self.too_old += 1;
         } else {
@@ -222,24 +248,10 @@ impl<'a> Totals<'a> {
             }
         }
 
-        let searched_any = list(&work["tiers"]).iter().chain(&list(&report["tiers"])).any(|tier| {
-            // An older report counts searched indices by tier. A new one has both.
-            number(&tier["searched"]) > 0 || number(&tier["events"]) > 0
-        });
-        let mut matches = 0;
-        for (ioc, result) in iocs.iter().zip(report["results"].as_array().into_iter().flatten()) {
-            let unmapped = result["reasons"].as_array().is_some_and(|reasons| reasons.contains(&json!("unmapped")));
-            if result["result"] != "partial" || (searched_any && !unmapped) {
-                step.iocs += 1;
-                self.different_iocs.insert(&ioc.value);
-            }
-            if can_read && result["result"] == "match" {
-                matches += 1;
-                self.matched.insert(&ioc.value);
-                self.matching_events += number(&result["events"]);
-            }
+        if can_read {
+            self.matching_searches += u64::from(matches > 0);
+            self.matching_events += events;
         }
-        self.matching_searches += u64::from(matches > 0);
         self.hidden += u64::from(!can_read);
 
         self.searches += 1;
@@ -256,7 +268,7 @@ impl<'a> Totals<'a> {
         day.queries_avoided += step.queries_avoided;
     }
 
-    pub fn record(mut self, setting: &Setting) -> Value {
+    pub fn record(mut self, setting: &Setting, different: &Different) -> Value {
         let mut all = Sum::default();
         for sum in self.tiers.values() {
             all.add(sum.indices, sum.events, sum.bytes);
@@ -266,12 +278,12 @@ impl<'a> Totals<'a> {
             "searches": self.searches,
             "analysts": self.analysts.len(),
             "searched": {
-                "iocs": self.iocs, "different_iocs": self.different_iocs.len(),
+                "iocs": self.iocs, "different_iocs": different.iocs,
                 "events": all.events, "bytes": all.bytes, "indices": all.indices,
                 "tiers": self.tiers.iter().map(|(tier, sum)| sum.record(tier)).collect::<Vec<_>>()
             },
             "found": {
-                "iocs": self.matched.len(), "events": self.matching_events, "searches": self.matching_searches,
+                "iocs": different.matched, "events": self.matching_events, "searches": self.matching_searches,
                 "hidden_searches": self.hidden
             },
             "saved": {
@@ -404,10 +416,6 @@ mod tests {
         }
     }
 
-    fn iocs() -> Vec<Ioc> {
-        crate::ioc::parse_list("198.51.100.1\n198.51.100.2\nbad.example").unwrap()
-    }
-
     fn report(events: u64) -> Value {
         json!({
             "results": [
@@ -422,18 +430,26 @@ mod tests {
         })
     }
 
-    #[test]
-    fn gaps_and_hidden_searches_are_left_out() {
-        let (iocs, new, mut old) = (iocs(), report(100), report(0));
-        old.as_object_mut().unwrap().remove("work");
-        let past = |day: &str, report| Past {
+    fn past<'a>(day: &str, report: &'a Value) -> Past<'a> {
+        Past {
             created: Some(date(day)),
             owner: Some("a/ann"),
-            iocs: &iocs,
             filtered: false,
-            report,
+            work: &report["work"],
+            iocs: checked(report).iter().filter(|checked| **checked).count() as u64,
+            matches: 1,
+            events: 4,
             can_read: true,
-        };
+        }
+    }
+
+    #[test]
+    fn gaps_and_hidden_searches_are_left_out() {
+        let (new, mut old) = (report(100), report(0));
+        old.as_object_mut().unwrap().remove("work");
+        // An IOC that no index has a field for was not checked, and the old
+        // report doesn't say that anything was searched
+        assert_eq!((checked(&new), checked(&old)), (vec![true, true, false], vec![true, false, false]));
         let mut totals = Totals::new(date("2026-12-22"), Some(7));
         totals.add(past("2026-12-22", &new));
         totals.add(Past { can_read: false, owner: Some("a/bob"), ..past("2026-12-20", &new) });
@@ -441,13 +457,11 @@ mod tests {
         totals.add(past("2026-12-16", &old));
         totals.add(past("2026-12-15", &new)); // too long ago
         totals.add(Past { created: None, ..past("2026-12-22", &new) });
-        totals.add(past("2026-12-22", &Value::Null)); // never started
-        let record = totals.record(&Setting { minutes_per_query: 5, ..Default::default() });
+        let different = Different { iocs: 2, matched: 1 };
+        let record = totals.record(&Setting { minutes_per_query: 5, ..Default::default() }, &different);
 
         assert_eq!((&record["searches"], &record["analysts"]), (&json!(4), &json!(2)));
         assert_eq!(record["searched"]["events"], 200);
-        // An IOC that no index has a field for was not checked, and the old
-        // report doesn't say that anything was searched
         assert_eq!((&record["searched"]["iocs"], &record["searched"]["different_iocs"]), (&json!(7), &json!(2)));
         assert_eq!(record["found"], json!({ "iocs": 1, "events": 12, "searches": 3, "hidden_searches": 1 }));
         assert_eq!((&record["saved"]["queries"], &record["saved"]["minutes"]), (&json!(6), &json!(30)));
@@ -462,22 +476,15 @@ mod tests {
 
     #[test]
     fn long_ranges_have_wider_steps() {
-        let (iocs, report) = (iocs(), report(1));
+        let report = report(1);
         for (days, first, unit, count) in [
             (Some(30), "2026-12-01", "day", 30),
             (Some(90), "2026-12-01", "week", 14),
             (None, "2025-01-31", "month", 24),
         ] {
             let mut totals = Totals::new(date("2026-12-22"), days);
-            totals.add(Past {
-                created: Some(date(first)),
-                owner: None,
-                iocs: &iocs,
-                filtered: false,
-                report: &report,
-                can_read: true,
-            });
-            let record = totals.record(&Setting::default());
+            totals.add(past(first, &report));
+            let record = totals.record(&Setting::default(), &Different::default());
             let steps = record["steps"].as_array().unwrap();
             assert_eq!((&record["unit"], steps.len()), (&json!(unit), count));
             assert_eq!(steps.iter().filter(|step| step["searches"] == 1).count(), 1);

@@ -63,7 +63,7 @@ half unless changed), so those for faster data don't wait behind them.
 
 Requests that show results or change something are written to the [audit
 log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
-No request reads the log.
+Only admins can read the log, see below.
 
 ## Admins
 
@@ -88,6 +88,13 @@ matches or events that they have no access to.
 - `POST /api/admin/searches/{id}/priority` takes `{"low": true, "reason": "..."}`, or
   `{"low": false}`.
 
+- `GET /api/admin/audit?user=bob&action=export-events&outcome=failure&search=<id>&to=2026-12-31&before=<number>`
+  reads the audit log, newest first. All of these are optional, and `user` can be a part
+  of the name. Replies `{"entries": [{"number": 42, "time": "...", "user": "native1/bob",
+  "address": "...", "action": "export-events", "refused": false, "details": {...}}],
+  "next": 17, "back_to": "...", "damaged": 0}`. With a `next`, there is more to look at:
+  pass it as `before`, even if there are no entries. `back_to` is how far it looked,
+  and `damaged` counts lines that could not be read. AUDIT.md explains the actions.
 - `POST /api/admin/names` takes `{"old": "native1/bob", "new": "saml1/bob", "reason": "..."}`
   and links a user name that changed. `yours` is then true for the new one. Results under
   a linked name need read access from everyone, and its searches can't be started:
@@ -134,8 +141,9 @@ holds names only: searches still run with the analyst's own access.
 
 ## GET /api/metrics
 
-Totals for the whole team, for searches made in the last `days` (optional). They
-come from saved searches, and Elasticsearch is not asked anything.
+Totals for the whole team, for all saved searches made in the last `days` (optional).
+One that is running counts what it had searched before it was last started.
+Elasticsearch is only asked which data you can read.
 
 ```json
 {
@@ -158,8 +166,8 @@ come from saved searches, and Elasticsearch is not asked anything.
 - `searched`: only indices that were searched completely. Each counts once for
   each search, however often it was resumed. `bytes` is the share of an index that
   is in the time range, going by its events.
-- `found` leaves out searches whose data the analyst is not known to have access
-  to, and `hidden_searches` counts those. `GET /api/searches` checks their access.
+- `found` leaves out searches with data that Elasticsearch doesn't confirm the analyst
+  can read, and `hidden_searches` counts those.
 - `saved.queries` is the fewest extra queries it would take to cover the same time
   by hand, without repeating one that was too large for lauger. Slices of many
   indices that overlap in time count once. `minutes` is `queries` ×
@@ -356,13 +364,24 @@ rejected line is refused with 400, and `rejected` is added to the error.
 
 ## GET /api/searches
 
-All searches, newest first: `{"searches": [...]}`. Each is like the one below, without
+The searches of everyone, newest first, in pages: `{"searches": [...], "next":
+"1766373300123.42", "yours": {"active": 3, "waiting": 1}}`. Each is like the one below, without
 `iocs`, `plan` and `report`, and with `matches`, the number of IOCs that match so
 far. `matches` is null if nothing was searched yet, and then `coverage` is null too.
 With `coverage` `partial`, `matches` is a minimum. `created` is when the search was
 made, or null if its results file has another name.
 
-`?ioc=bad.example` lists only searches with that text in one of their IOCs or comments.
+Query, all optional:
+
+- `limit` (1 to 200, default 50) and `before` (the `next` of the page before). `next`
+  is null on the last page.
+- `find`: only searches with this text in an IOC, a comment, `target`, the name of the
+  owner, the state, or the field or values of a filter.
+- `ioc`: the same, but only in IOCs and comments.
+- `mine`: `true` for only your own.
+
+`yours` counts all your searches that are running or waiting for a turn, whatever the page
+shows.
 
 ## GET /api/searches/{id}
 
@@ -497,6 +516,44 @@ Excluded tiers can be searched later: call `start` again with `search`.
 Replies 202 with the search. If the data has moved since it was planned, it is
 planned again. If that brings up a tier that needs a choice, the search goes back
 to `ready`, and `message` says so.
+
+## POST /api/searches/{id}/again
+
+Search for the same again, from the same start up to now. No body. Only the owner can do
+this, once the search is `stopped`, `partial`, `complete` or `failed`. Otherwise the reply
+is 403 or 409.
+
+It makes and plans a new search, and replies 201 like `POST /api/searches`. Call `start`
+on that one. Results for indices that have not changed are copied from the earlier search,
+as described in the [README](README.md#search-only-new-data).
+
+The new search has the id of the old one in `earlier`, and its plan and report tell more:
+
+```json
+{
+  "earlier": {
+    "indices": 155,
+    "from": [{ "search": "20261122T031500123Z", "created": "2026-11-22T03:15:00+00:00", "indices": 155 }],
+    "problem": null, "earlier_to": "2026-11-22T03:15:00.123+00:00",
+    "new": 1, "changed": 5, "unfinished": 0, "gone": 0
+  }
+}
+```
+
+- `indices`: how many are not searched again, and `from` the searches that really read
+  them. That can be one before the earlier one.
+- `problem`: why nothing can be used again, such as another user name. Then the counts
+  after it are null.
+- The rest is searched: `new` indices, `changed` ones (or not certain to be the same), and
+  those that the earlier search left `unfinished`. Of these, parts that it did
+  search are used if nothing changed.
+- `gone`: indices of the earlier search without data in this range now. The new search
+  says nothing about them.
+- `plan.left`: `tiers` and `total` like those of the plan, for what is still to search.
+- `report.results[].new_events`: matching events that the earlier search did not have, once
+  the search is finished.
+- `report.work.reused`: like `work.tiers`, for indices that another search read. The metrics
+  leave them out.
 
 ## POST /api/searches/{id}/stop
 

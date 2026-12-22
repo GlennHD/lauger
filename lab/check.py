@@ -252,8 +252,8 @@ def check_again():
 
     now = sorted(lab.tiers_now().items())
     # Not the write index, because ILM can't move that one
-    warm = [name for name, nodes in now if nodes == {"warm"} and name.startswith(".ds-logs-")]
-    merged, moved = warm[0], warm[1]
+    merged = next(name for name, nodes in now if nodes == {"warm"} and name.startswith(".ds-logs-"))
+    moved = next(name for name, nodes in now if nodes == {"warm"} and name.startswith(".ds-logs-endpoint"))
     lab.call("POST", f"{merged}/_forcemerge?max_num_segments=1")
     lab.move(moved, "frozen")
     lab.wait_for(f"{moved} to move", lambda: lab.tiers_now().get(f"partial-{moved}") == {"frozen"})

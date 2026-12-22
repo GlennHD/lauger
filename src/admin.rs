@@ -5,24 +5,25 @@
 //! gives no access to data: matches still need `Server::check_access`. Without the
 //! role there are no admins and no limits but `--parallel`.
 
-use crate::api::{Entry, Failure, Reply, Server, State, bad, broken, failure};
-use crate::audit::{Action, Outcome};
+use crate::api::{Entry, Failure, Reply, Server, State, bad, blocking, broken, failure};
+use crate::audit::{self, Action, Outcome};
 use crate::auth::Caller;
+use crate::history;
 use crate::journal::iso;
 use crate::links::{self, Link};
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
 use anyhow::Result;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path as UrlPath, Request, State as Shared};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Extension, Path as UrlPath, Query, Request, State as Shared};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,6 +31,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const SETTING: &str = "limits";
+/// Entries of the audit log in one reply
+const AUDIT_PAGE: usize = 100;
 const MAX_REASON: usize = 300;
 const MAX_SEARCHES: usize = 1_000;
 
@@ -127,23 +130,16 @@ pub fn save(store: &Store, search: &str, kind: Kind, notice: Option<&Notice>) ->
     })
 }
 
-/// Give the searches of an earlier run their notices back.
-pub fn load(store: &Store, searches: &mut BTreeMap<String, Entry>) -> rusqlite::Result<()> {
+/// Who stopped a search, and who gave it low priority
+pub fn notices(store: &Store, search: &str) -> rusqlite::Result<(Option<Notice>, Option<Notice>)> {
     store.read(|db| {
-        let mut query = db.prepare("SELECT search, kind, by, reason, time FROM admin_notice")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let Some(entry) = searches.get_mut(&row.get::<_, String>(0)?) else {
-                continue; // its file was taken away
-            };
-            let notice = Notice { by: row.get(2)?, reason: row.get(3)?, time: row.get(4)? };
-            if row.get::<_, String>(1)? == Kind::Stopped.name() {
-                entry.stopped_by = Some(notice);
-            } else {
-                entry.low_priority = Some(notice);
-            }
-        }
-        Ok(())
+        let mut find =
+            db.prepare_cached("SELECT by, reason, time FROM admin_notice WHERE search = ?1 AND kind = ?2")?;
+        let mut one = |kind: Kind| {
+            let notice = |row: &Row| Ok(Notice { by: row.get(0)?, reason: row.get(1)?, time: row.get(2)? });
+            find.query_row([search, kind.name()], notice).optional()
+        };
+        Ok((one(Kind::Stopped)?, one(Kind::LowPriority)?))
     })
 }
 
@@ -196,12 +192,40 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/names", post(link_name))
         .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
         .with_state(server)
+}
+
+/// The audit log, newest first. Reading it is written down as well.
+async fn audit_log(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    wanted: Result<Query<audit::Wanted>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(wanted) = wanted?;
+    server.record(&caller, Action::OpenAudit, json!({ "looked_for": wanted }))?;
+    let dir = server.audit.dir.clone();
+    let audit::Page { lines, next, back_to, damaged } =
+        blocking(move || audit::read(&dir, &wanted, AUDIT_PAGE)).await?;
+    let entries: Vec<Value> = lines
+        .into_iter()
+        .map(|mut line| {
+            if let Some(details) = line["lauger"].as_object_mut() {
+                details.remove("previous_hash");
+            }
+            json!({
+                "number": line["event"]["sequence"], "time": line["@timestamp"], "user": line["user"]["id"],
+                "address": line["source"]["ip"], "action": line["event"]["action"],
+                "refused": line["event"]["outcome"] == "failure", "details": line["lauger"]
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "entries": entries, "next": next, "back_to": back_to, "damaged": damaged })))
 }
 
 /// Everything here is only for admins.
@@ -212,12 +236,13 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("priority") => Action::ChangePriority,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
+        Some("audit") => Action::OpenAudit,
         _ => Action::ChangeLimits,
     };
     let Some(caller) = caller else {
         return next.run(request).await;
     };
-    if request.method() == Method::POST {
+    if request.method() == Method::POST || action == Action::OpenAudit {
         let details = json!({ "request": request.uri().path() });
         server.audit.try_write(&caller.who, action, Outcome::Failure, details);
     }
@@ -225,14 +250,14 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
 }
 
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
-    server.learn(None, &caller).await;
+    server.learn_live(BTreeSet::new(), &caller).await;
     let setting: Setting = server.store.setting(SETTING).map_err(broken)?;
     let names = links::all(&server.store).map_err(broken)?;
     let templates = templates::all(&server.store).map_err(broken)?;
+    let mut owners = history::owners(&server.store).map_err(broken)?;
+    owners.extend(templates.into_iter().filter_map(|saved| saved.owner));
     let (load, frozen) = server.load();
     let searches = server.searches();
-    let owners = searches.values().map(|entry| &entry.scope.owner).chain(templates.iter().map(|saved| &saved.owner));
-    let owners: BTreeSet<&String> = owners.flatten().collect();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
     let active: Vec<Value> = active
         .map(|(id, entry)| {
@@ -354,6 +379,7 @@ async fn stop(
     body: Result<Json<Stop>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let notice = notice(&caller, &body?.0.reason)?;
+    server.open_search(&id).await?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     entry.check_active()?;
@@ -385,6 +411,7 @@ async fn change_priority(
 ) -> Reply<Json<Value>> {
     let Json(Priority { low, reason }) = body?;
     let notice = if low { Some(notice(&caller, &reason)?) } else { None };
+    server.open_search(&id).await?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     if low && entry.state == State::Complete {

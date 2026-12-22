@@ -93,8 +93,7 @@ function foundPanel({ iocs, events, searches, hidden_searches }) {
       stat(short(events), "Matching events", null, count(events)),
       stat(short(searches), "Searches with a match", null, count(searches))),
     hidden_searches > 0 && el("p", { className: "sub" },
-      `${plural(hidden_searches, "search is", "searches are")} left out here, because lauger has not confirmed that you can read the data. Opening `,
-      el("a", { href: "#/searches" }, "Searches"), " checks your access."));
+      `${plural(hidden_searches, "search is", "searches are")} left out here, because Elasticsearch has not confirmed that you can read all of their data.`));
 }
 
 const CHARTS = [
