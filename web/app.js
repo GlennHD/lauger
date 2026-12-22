@@ -1,0 +1,521 @@
+// The hunt page. It only talks to the lauger server that serves it.
+// Log data is untrusted: it is always added as text, never as HTML.
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const TIERS = ["hot", "warm", "cold", "frozen"];
+
+/// Make an element: el("a", { href: "#/" }, "text", child, ...)
+function el(tag, props = {}, ...children) {
+  const { data, ...rest } = props;
+  const node = Object.assign(document.createElement(tag), rest);
+  Object.assign(node.dataset, data);
+  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
+  return node;
+}
+
+function table(headings, rows) {
+  const cell = (tag) => (value) => {
+    if (value instanceof Node && /^T[DH]$/.test(value.nodeName)) return value;
+    return el(tag, {}, value);
+  };
+  return el("div", { className: "scroll" },
+    el("table", {},
+      el("thead", {}, el("tr", {}, headings.map(cell("th")))),
+      el("tbody", {}, rows.map((row) => el("tr", {}, row.map(cell("td")))))));
+}
+const num = (text, tag = "td") => el(tag, { className: "num" }, text);
+const mono = (text) => el("td", { className: "mono" }, text);
+const time = (text) => el("td", { className: "time" }, text ? utc(text) : "");
+
+const count = (n) => n.toLocaleString("en-US");
+const plural = (n, one, many = one + "s") => `${count(n)} ${n === 1 ? one : many}`;
+const utc = (text) => new Date(text).toISOString().slice(0, 19).replace("T", " ");
+const day = (text) => new Date(text).toISOString().slice(0, 10);
+
+function size(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i += 1; }
+  return `${i === 0 ? bytes : bytes.toFixed(1)} ${units[i]}`;
+}
+
+/// A hunt can cover hundreds of data streams, so name only the first few.
+function targetName(target) {
+  const names = target.split(",");
+  return names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
+}
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  };
+  let reply;
+  try {
+    reply = await fetch("/api/" + path, options);
+  } catch {
+    throw new Error("Can't reach the lauger server. Hunts carry on while it is running.");
+  }
+  const json = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw Object.assign(new Error(json.error || `The server replied ${reply.status}`), json);
+  return json;
+}
+
+function showError(error) {
+  $("error").textContent = error ? error.message : "";
+  $("error").hidden = !error;
+}
+
+/// Run something a button started, showing any error and blocking double clicks.
+async function act(button, work) {
+  button.disabled = true;
+  showError(null);
+  try { await work(); } catch (error) { showError(error); }
+  button.disabled = false;
+}
+
+// ---- New hunt ----
+
+let targets = [];
+const picked = new Set();
+let checkTimer;
+let checkNumber = 0;
+
+async function loadTargets() {
+  const found = await api("targets");
+  targets = [
+    ...found.data_streams.map((name) => ({ name, note: "" })),
+    ...found.patterns.map(({ pattern, indices }) => ({ name: pattern, note: plural(indices, "index", "indices") })),
+  ];
+  drawTargets();
+}
+
+function shownTargets() {
+  const find = $("find").value.trim().toLowerCase();
+  // With a * it is a pattern, otherwise any part of the name matches
+  const parts = find.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
+  const pattern = new RegExp(find.includes("*") ? `^${parts.join(".*")}$` : parts[0]);
+  return targets.filter((target) => pattern.test(target.name.toLowerCase()));
+}
+
+function drawTargets() {
+  const find = $("find").value.trim();
+  const shown = shownTargets();
+  const toggle = (name) => (event) => {
+    if (event.target.checked) picked.add(name); else picked.delete(name);
+    drawTargets();
+  };
+  const rows = shown.map(({ name, note }) => el("label", {},
+    el("input", { type: "checkbox", checked: picked.has(name), onchange: toggle(name) }),
+    el("span", {}, name), note && el("span", { className: "hint" }, note)));
+  const top = $("targets").scrollTop;
+  $("targets").replaceChildren(...(rows.length ? rows : [el("p", {}, "Nothing in the list matches.")]));
+  $("targets").scrollTop = top;
+
+  const chips = [...picked].map((name) => el("button", {
+    type: "button", title: "Remove", onclick: () => { picked.delete(name); drawTargets(); },
+  }, `${name} ×`));
+  if (find && !picked.has(find)) {
+    chips.push(el("button", { type: "button", onclick: addTyped }, `Add ${find}`));
+  }
+  $("picked").replaceChildren(...chips);
+  $("target-count").textContent = picked.size ? `${picked.size} chosen` : "";
+}
+
+function addTyped() {
+  for (const name of $("find").value.split(/[\s,]+/).filter(Boolean)) picked.add(name);
+  $("find").value = "";
+  drawTargets();
+}
+
+async function checkIocs() {
+  const number = ++checkNumber;
+  const text = $("iocs").value;
+  if (!text.trim()) {
+    $("ioc-count").textContent = "";
+    $("rejected").replaceChildren();
+    return;
+  }
+  const { iocs, rejected } = await api("iocs", { iocs: text });
+  if (number !== checkNumber) return; // an older reply arrived late
+  $("ioc-count").textContent = plural(iocs.length, "IOC");
+  drawRejected(rejected);
+}
+
+function drawRejected(rejected) {
+  $("rejected").replaceChildren(...rejected.map(({ line, reason }) => el("li", {}, `Line ${line}: ${reason}`)));
+}
+
+function drawRange() {
+  $("days").hidden = $("range").value !== "days";
+  $("dates").hidden = $("range").value !== "dates";
+}
+
+function readRange() {
+  const choice = $("range").value;
+  if (choice !== "dates") return { last: `${choice === "days" ? $("days").value : choice}d` };
+  if (!$("from").value) throw new Error("Choose a start date.");
+  const range = { from: `${$("from").value}T00:00:00Z` };
+  // The end day is included, so stop at the start of the next one
+  if ($("to").value) {
+    const end = new Date(Date.parse(`${$("to").value}T00:00:00Z`) + 86_400_000);
+    if (end < new Date()) range.to = end.toISOString();
+  }
+  return range;
+}
+
+async function createHunt() {
+  if ($("find").value.trim()) addTyped();
+  if (!$("iocs").value.trim()) throw new Error("Add at least one IOC.");
+  if (!picked.size) throw new Error("Choose at least one data stream or index.");
+  try {
+    const hunt = await api("hunts", {
+      target: [...picked].join(","), iocs: $("iocs").value, search_message: $("message").checked, ...readRange(),
+    });
+    location.hash = `#/hunt/${hunt.id}`;
+  } catch (error) {
+    if (error.rejected) drawRejected(error.rejected);
+    throw error;
+  }
+}
+
+// ---- List of hunts ----
+
+async function drawHunts() {
+  const { hunts } = await api("hunts");
+  const rows = hunts.map((hunt) => [
+    el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
+    el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
+    num(count(hunt.ioc_count)),
+    el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
+    hunt.state,
+  ]);
+  $("hunts").replaceChildren(el("h1", {}, "Hunts"), rows.length
+    ? table(["Searched", "Range (UTC)", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+    : el("p", {}, "No hunts yet. ", el("a", { href: "#/" }, "Start one.")));
+}
+
+// ---- One hunt ----
+
+let hunt = null;
+let drawn = "";
+let choices = {}; // tier -> true to search it
+let gapsOpen = false;
+
+const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
+
+function drawHunt(latest) {
+  // Leave the page alone when nothing changed, so it can be read and clicked
+  const text = JSON.stringify(latest);
+  if (text === drawn) return;
+  const newState = !hunt || hunt.id !== latest.id || hunt.state !== latest.state || !hunt.plan !== !latest.plan;
+  drawn = text;
+  hunt = latest;
+  if (newState) {
+    drawHead();
+    drawChoices();
+  }
+  drawReport();
+}
+
+const startable = () => ["ready", "stopped", "partial", "failed"].includes(hunt.state);
+
+function drawHead() {
+  const link = (path, text) => el("a", { href: `/api/hunts/${hunt.id}/${path}`, download: "" }, text);
+  const stop = el("button", {
+    onclick: () => act(stop, async () => {
+      await api(`hunts/${hunt.id}/stop`, {});
+      stop.textContent = "Stopping";
+      await refresh();
+    }),
+  }, "Stop");
+  parts.head.replaceChildren(
+    el("div", { className: "head" },
+      el("div", {},
+        el("h1", { title: hunt.target }, targetName(hunt.target)),
+        el("p", { className: "sub" },
+          `${plural(hunt.ioc_count, "IOC")}, ${utc(hunt.from)} to ${utc(hunt.to)} UTC. `,
+          el("strong", {}, `${hunt.state[0].toUpperCase()}${hunt.state.slice(1)}`))),
+      el("div", { className: "buttons" },
+        hunt.report && link("events.csv", "Matching events (CSV)"),
+        hunt.report && link("file", "Results file"),
+        ["planning", "searching"].includes(hunt.state) && stop)));
+}
+
+/// The tiers in this hunt. An index can be spread over two, such as cold+frozen.
+function planTiers() {
+  const names = new Set((hunt.plan?.tiers ?? []).flatMap(({ tier }) => tier.split("+")));
+  return TIERS.filter((tier) => names.has(tier));
+}
+
+const isOut = (tier) => tier.split("+").some((name) => choices[name] === false);
+
+function tierClass(tier) {
+  const names = tier.split("+").filter((name) => TIERS.includes(name));
+  return names.at(-1) ?? "other";
+}
+const tierName = (tier) => el("span", { className: `tier ${tierClass(tier)}` }, tier);
+
+/// One band per tier, as wide as its share of the data. Each band is split into
+/// what was searched, what was not, and what is still to do.
+function core(tiers, split) {
+  const all = tiers.reduce((sum, tier) => sum + tier.bytes, 0) || 1;
+  return el("div", { className: "core", ariaHidden: "true" }, tiers.map((tier) => {
+    const band = el("span", { className: tierClass(tier.tier) }, split(tier).map(([className, share]) => {
+      const part = el("i", { className });
+      part.style.flex = `${share} 1 0`;
+      return part;
+    }));
+    band.style.flex = `${tier.bytes / all} 1 0`;
+    return band;
+  }));
+}
+
+function drawChoices() {
+  const { plan, state } = hunt;
+  parts.choose.replaceChildren();
+  if (!startable()) return;
+  const excluded = new Set((hunt.report?.tiers ?? []).filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
+  const ask = plan?.needs_choice ?? [];
+  // Heavy tiers are left out unless the hunter ticks them
+  choices = Object.fromEntries(planTiers().map((tier) => [tier, !ask.includes(tier) && !excluded.has(tier)]));
+
+  const start = el("button", {
+    className: "primary",
+    onclick: () => act(start, async () => {
+      const tiers = Object.fromEntries(
+        Object.entries(choices).map(([tier, search]) => [tier, search ? "search" : "exclude"]));
+      await api(`hunts/${hunt.id}/start`, { tiers });
+      await refresh();
+    }),
+  }, state === "ready" ? "Start hunt" : "Search what is missing");
+  const picture = el("div");
+  const warning = el("p");
+  const draw = () => {
+    const out = plan.tiers.filter(({ tier }) => isOut(tier));
+    const sum = (tiers) => size(tiers.reduce((total, { bytes }) => total + bytes, 0));
+    picture.replaceChildren(core(plan.tiers, ({ tier }) => [[isOut(tier) ? "out" : "", 1]]));
+    warning.textContent = out.length
+      ? `${sum(out)} on ${out.map(({ tier }) => tier).join(", ")} will be excluded. IOCs without matches will show as partial.`
+      : "Everything in scope will be searched.";
+    start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length;
+  };
+  const box = (tier) => el("label", { className: "check" },
+    el("input", {
+      type: "checkbox", checked: choices[tier],
+      onchange: (event) => { choices[tier] = event.target.checked; draw(); },
+    }),
+    el("span", {}, `Search ${tier}`, ask.includes(tier) && el("span", { className: "hint" }, " (slow and heavy)")));
+
+  if (plan) {
+    draw();
+    const { total } = plan;
+    const row = (name, t) => [name, num(count(t.indices)), num(count(t.events)), num(size(t.bytes))];
+    if (state === "ready") parts.choose.append(
+      el("h2", {}, "What this hunt covers"),
+      picture,
+      table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
+        [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]));
+    parts.choose.append(
+      el("div", { className: "notice buttons" }, planTiers().map(box), start),
+      warning);
+  } else {
+    parts.choose.append(el("p", { className: "buttons" }, start));
+  }
+}
+
+function resultCell({ result }) {
+  const kind = { match: "r-match", "no match": "r-none" }[result];
+  // Still running, so "partial" is no cause for concern yet
+  return el("td", { className: kind ?? (hunt.state === "searching" ? "r-wait" : "r-partial") }, result);
+}
+
+function drawReport() {
+  const { plan, report, state, message } = hunt;
+  const focus = parts.report.contains(document.activeElement) ? document.activeElement.dataset.ioc : null;
+  const out = [];
+  const add = (...nodes) => out.push(...nodes);
+
+  if (message) add(el("div", { className: "notice warn" }, el("p", {}, message)));
+  if (state === "planning") add(el("p", {}, "Looking up indices, tiers and sizes."), el("progress"));
+  if (plan && plan.total.indices === 0) {
+    add(el("div", { className: "notice warn" }, el("p", {}, "No data in this time range, so there is nothing to search.")));
+  } else if (plan?.no_data_before) {
+    add(el("div", { className: "notice warn" },
+      el("p", {}, `No data before ${utc(plan.no_data_before)} UTC. This hunt says nothing about earlier times.`)));
+  }
+  parts.notes.replaceChildren(...out.splice(0));
+  if (report) {
+    if (state === "searching") {
+      const { done, total } = report.progress;
+      add(el("progress", { max: total || 1, value: done }),
+        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the hunt carries on.`));
+    }
+    add(...results(report), ...coverage(report));
+  }
+  parts.report.replaceChildren(...out);
+  if (focus) [...parts.report.querySelectorAll("button")].find((b) => b.dataset.ioc === focus)?.focus();
+}
+
+function results(report) {
+  const order = { match: 0, partial: 1, "no match": 2 };
+  const rows = [...report.results].sort((a, b) => order[a.result] - order[b.result]);
+  const tally = Object.keys(order)
+    .map((name) => [rows.filter((row) => row.result === name).length, name])
+    .filter(([n]) => n).map(([n, name]) => `${n} ${name}`).join(", ");
+  return [
+    el("h2", {}, `Results: ${tally}`),
+    table(["Result", "IOC", "Type", num("Events", "th"), "First match (UTC)", "Last match (UTC)", ""], rows.map((row) => [
+      resultCell(row), mono(row.ioc), row.ioc_type,
+      num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
+      time(row.first_match), time(row.last_match),
+      el("td", {}, row.events_saved > 0 && el("button", { data: { ioc: row.ioc }, onclick: () => openEvents(row) }, "Events")),
+    ])),
+  ];
+}
+
+function coverage(report) {
+  const out = [el("h2", {}, `Coverage: ${report.coverage}`)];
+  if (report.problem && hunt.state !== "searching") out.push(el("p", {}, `${report.problem[0].toUpperCase()}${report.problem.slice(1)}.`));
+  if (report.tiers.length) {
+    const bytes = Object.fromEntries((hunt.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
+    const tiers = report.tiers.map((t) => ({
+      ...t, bytes: bytes[t.tier] ?? 0, left: Math.max(0, t.indices - t.searched - t.partial - t.excluded),
+    }));
+    out.push(
+      core(tiers, (t) => [["", t.searched], ["out", t.partial + t.excluded], ["todo", t.left]].filter(([, n]) => n)),
+      table(["Tier", num("Indices", "th"), num("Searched", "th"), num("Partial", "th"), num("Excluded", "th"), num("Not reached", "th")],
+        tiers.map((t) => [tierName(t.tier), ...[t.indices, t.searched, t.partial, t.excluded, t.left].map((n) => num(count(n)))])));
+  }
+  for (const { fields, indices } of report.unmapped) {
+    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields.`));
+  }
+  if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
+  if (report.undated_events) {
+    out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
+  }
+  if (report.not_searched_count) {
+    const gaps = report.not_searched;
+    const details = el("details", { open: gapsOpen, ontoggle: () => { gapsOpen = details.open; } },
+      el("summary", {}, `Not searched: ${plural(report.not_searched_count, "part")}`),
+      table(["Reason", "Index", "From (UTC)", "To (UTC)", "IOC types", "Detail"], gaps.map((gap) =>
+        [gap.reason, mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.join(", "), gap.detail])),
+      gaps.length < report.not_searched_count
+        && el("p", { className: "sub" }, `Showing the first ${count(gaps.length)}. The results file has all of them.`));
+    out.push(details);
+  }
+  return out;
+}
+
+/// A field of an event, whether it was logged as a.b or as { a: { b } }
+function field(event, path) {
+  const value = event[path] ?? path.split(".").reduce((node, key) => node?.[key], event);
+  return Array.isArray(value) ? value.join(", ") : value;
+}
+
+const SUMMARY = ["event.action", "host.name", "user.name", "process.name", "source.ip", "destination.ip", "dns.question.name", "url.domain", "file.name"];
+
+function openEvents({ ioc, events, events_saved }) {
+  const id = hunt.id;
+  const query = `ioc=${encodeURIComponent(ioc)}`;
+  const list = el("tbody");
+  let after = null;
+  const more = el("button", {
+    onclick: () => act(more, async () => {
+      const page = await api(`hunts/${id}/events?${query}&limit=100${after === null ? "" : `&after=${after}`}`);
+      list.append(...page.events.map(({ index, event }) => {
+        const summary = SUMMARY.map((path) => [path, field(event, path)]).filter(([, value]) => value !== undefined && value !== null)
+          .map(([path, value]) => `${path}: ${value}`).join("  ");
+        const stamp = field(event, "@timestamp");
+        const when = Number.isNaN(Date.parse(stamp)) ? String(stamp ?? "") : utc(stamp);
+        return el("tr", {}, el("td", { className: "time" }, when), mono(index),
+          el("td", {}, el("details", {}, el("summary", { className: "mono" }, summary || "Event"),
+            el("pre", {}, JSON.stringify(event, null, 2)))));
+      }));
+      after = page.next;
+      more.hidden = after === null;
+    }),
+  }, "Load more");
+  const heading = el("h2", { tabIndex: -1 }, `Events matching ${ioc}`);
+  parts.events.replaceChildren(
+    heading,
+    el("p", { className: "buttons" },
+      el("a", { href: `/api/hunts/${id}/events.csv?${query}`, download: "" }, "Download as CSV"),
+      el("button", { onclick: () => parts.events.replaceChildren() }, "Close"),
+      events_saved < events && el("span", { className: "sub" }, `${count(events_saved)} of ${count(events)} matching events were saved.`)),
+    el("div", { className: "scroll" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["Time (UTC)", "Index", "Event"].map((text) => el("th", {}, text)))), list)),
+    el("p", {}, more));
+  more.click();
+  heading.focus();
+  heading.scrollIntoView();
+}
+
+// ---- Moving between views ----
+
+let pollTimer;
+let visit = 0;
+
+/// Fetch the open hunt, and keep doing so while it is running.
+async function refresh() {
+  clearTimeout(pollTimer);
+  const mine = ++visit;
+  const id = location.hash.split("/")[2];
+  let wait = 5000;
+  try {
+    const latest = await api(`hunts/${id}`);
+    if (mine !== visit) return; // the hunter moved on
+    if (lost) { lost = false; showError(null); }
+    drawHunt(latest);
+    if (!["planning", "searching"].includes(latest.state)) return;
+    wait = latest.state === "planning" ? 700 : 1500;
+  } catch (error) {
+    if (mine !== visit) return;
+    lost = true;
+    showError(error);
+  }
+  pollTimer = setTimeout(refresh, wait);
+}
+let lost = false;
+
+function route() {
+  clearTimeout(pollTimer);
+  visit += 1;
+  lost = false;
+  showError(null);
+  const [, page = ""] = location.hash.split("/");
+  for (const id of ["new", "hunts", "hunt"]) $(id).hidden = id !== (page || "new");
+  document.querySelectorAll("nav a").forEach((link) => {
+    if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
+  });
+  if (page === "hunts") {
+    drawHunts().catch(showError);
+  } else if (page === "hunt") {
+    hunt = null;
+    drawn = "";
+    gapsOpen = false;
+    Object.values(parts).forEach((part) => part.replaceChildren());
+    refresh();
+  } else if (!targets.length) {
+    loadTargets().catch(showError);
+  }
+}
+
+$("hunt").append(parts.head, parts.notes, parts.choose, parts.report, parts.events);
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  act($("check"), createHunt);
+});
+$("iocs").addEventListener("input", () => {
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => checkIocs().catch(showError), 400);
+});
+$("find").addEventListener("input", drawTargets);
+$("find").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); if ($("find").value.trim()) addTyped(); }
+});
+$("range").addEventListener("change", drawRange);
+window.addEventListener("hashchange", route);
+drawRange();
+drawTargets();
+route();
