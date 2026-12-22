@@ -79,7 +79,7 @@ pub struct Options {
 
 /// Why something in scope was not searched
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Ord, Eq)]
-enum Why {
+pub enum Why {
     TimedOut,
     Failed,
     Excluded,
@@ -87,7 +87,7 @@ enum Why {
 }
 
 impl Why {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Why::TimedOut => "timed out",
             Why::Failed => "failed",
@@ -522,7 +522,7 @@ fn journal_sources(journal: &Journal) -> BTreeSet<String> {
 
 /// The name that access to an index is granted by: its data stream, if it is
 /// part of one. Those are named ".ds-<data stream>-<yyyy.MM.dd>-<number>".
-fn source_name(index: &str) -> String {
+pub fn source_name(index: &str) -> String {
     let index = original_name(index);
     let stream = || {
         let (rest, number) = index.strip_prefix(".ds-")?.rsplit_once('-')?;

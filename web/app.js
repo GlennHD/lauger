@@ -154,7 +154,7 @@ let admin = false; // only decides what to show: the server checks each request
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
@@ -1042,6 +1042,7 @@ async function createSearch() {
     target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
     fields: rules, search_message: $("message").checked, ...readRange(),
   });
+  await joinInvestigation(search.id);
   location.hash = `#/search/${search.id}`;
 }
 
@@ -1116,6 +1117,7 @@ async function drawSearches() {
   if (!page) return;
   const none = !searches.length && !findSearch.value.trim() && !(user && onlyMine.checked);
   const { active, waiting } = page.yours;
+  const cut = await interruptedNotice(drawSearches);
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
     ? [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]
     : [waiting > 0 && el("p", { className: "notice" }, `${count(active - waiting)} of your ${plural(active, "active search", "active searches")} ${active - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`),
@@ -1132,7 +1134,7 @@ let gapsOpen = false;
 let fieldsOpen = false;
 let earlierOpen = false;
 
-const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
+const parts = { head: el("div"), part: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
 
 function drawSearch(latest) {
   // Leave the page alone when nothing changed, so it can be read and clicked
@@ -1184,6 +1186,7 @@ function drawHead() {
         search.can_start !== false && ["stopped", "partial", "complete", "failed"].includes(search.state) && again,
         iconButton("repeat", "Change and search again", () => searchAgain()),
         query,
+        investigationButton(search),
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
         admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button icon-only", ariaLabel: "Audit log", data: { tip: "Audit log: who did what with this search" } }, icon("list")),
@@ -1771,8 +1774,8 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches", "ioc", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
+  if (!["", "search", "searches", "ioc", "investigations", "investigation", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
+  for (const id of ["new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
@@ -1781,6 +1784,10 @@ function route() {
     drawSearches().catch(showError);
   } else if (page === "ioc") {
     drawHistory().catch(showError);
+  } else if (page === "investigations") {
+    openInvestigations().catch(showError);
+  } else if (page === "investigation") {
+    openInvestigation().catch(showError);
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
   } else if (page === "admin") {
@@ -1798,7 +1805,7 @@ function route() {
   }
 }
 
-$("search").append(parts.head, parts.notes, parts.choose, parts.report, parts.events);
+$("search").append(parts.head, parts.part, parts.notes, parts.choose, parts.report, parts.events);
 $("form").addEventListener("submit", (event) => {
   event.preventDefault();
   act($("check"), createSearch);

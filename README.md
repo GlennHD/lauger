@@ -227,6 +227,16 @@ Elasticsearch request for Kibana. **Change and search again** starts from the sa
 settings. Filters and changed fields narrow what was searched, so the results
 always show them.
 
+**Investigations** keep the searches about one incident together, with notes, tags,
+a lead and other people, and a link to the case in another tool. Add a search from its
+own page, or make a new one from the investigation. Its results are put into one table,
+which only says "no match" if the searches together covered the same data, times and
+fields for that IOC. **Search again** fills the search form with the IOCs that are still
+partial. The report downloads as a web page to read or print, and as CSV. Close an
+investigation with a conclusion, and it can still be found years later by its
+title, notes, tags, people or IOCs. If two people change the same thing, the second one
+sees the other version before anything is saved.
+
 **Metrics** shows what lauger has done for the team: events and data covered, IOCs
 checked, matches, and an estimate of the time saved. The estimate is the number of
 extra queries that the same searches would have taken by hand, times the minutes for
@@ -380,7 +390,7 @@ certificate is picked up when the server restarts.
 ## Stored data
 
 The results folder holds one file for each search, and `lauger.db` with what the team
-saves, such as templates and settings.
+saves, such as templates, investigations and settings.
 
 - **One server for each folder.** A second one refuses to start.
 - **Use a local or block disk,** such as AWS EBS. The database is not safe on a network
@@ -468,7 +478,9 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   name is found.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns
   if any of them match an IOC, but leaves them out of the results.
-- **New events.** A search covers what was indexed when it started.
+- **New events.** A search covers what was indexed when it started. An investigation
+  puts searches of different days together, and expects events to arrive within 3 days.
+  One that arrives later, after the search of its time, is missed.
 
 ## Limits
 

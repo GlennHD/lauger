@@ -52,6 +52,11 @@ pub enum Action {
     StopOther,
     ChangePriority,
     ChangeLimits,
+    CreateInvestigation,
+    ChangeInvestigation,
+    OpenInvestigation,
+    OpenReport,
+    ExportReport,
     LinkName,
     UnlinkName,
     OpenAudit,
@@ -79,6 +84,11 @@ impl Action {
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),
+            Action::CreateInvestigation => ("create-investigation", "database", "creation"),
+            Action::ChangeInvestigation => ("change-investigation", "database", "change"),
+            Action::OpenInvestigation => ("open-investigation", "database", "access"),
+            Action::OpenReport => ("open-report", "database", "access"),
+            Action::ExportReport => ("export-report", "database", "access"),
             Action::LinkName => ("link-user-name", "configuration", "creation"),
             Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
             Action::OpenAudit => ("open-audit-log", "database", "access"),
@@ -86,7 +96,15 @@ impl Action {
     }
 
     fn is_repeated_by_pages(self) -> bool {
-        matches!(self, Action::OpenResults | Action::OpenHistory | Action::OpenEvents | Action::OpenAudit)
+        matches!(
+            self,
+            Action::OpenResults
+                | Action::OpenHistory
+                | Action::OpenEvents
+                | Action::OpenInvestigation
+                | Action::OpenReport
+                | Action::OpenAudit
+        )
     }
 }
 
@@ -165,10 +183,9 @@ impl Audit {
     /// is an object, and must not hold credentials or anything from an event.
     pub fn write(&self, who: &Who, action: Action, outcome: Outcome, details: Value) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let opened = if action == Action::OpenAudit { &details } else { &details["search"]["id"] };
         let visit = action
             .is_repeated_by_pages()
-            .then(|| (who.owner.clone(), who.address, action, outcome, opened.to_string()));
+            .then(|| (who.owner.clone(), who.address, action, outcome, details.to_string()));
         if let Some(visit) = &visit {
             state.opened.retain(|_, opened| opened.elapsed() < SAME_VISIT);
             if state.opened.contains_key(visit) {

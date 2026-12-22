@@ -46,6 +46,11 @@ never deletes it.
 | `export-file` | Someone downloaded the results file |
 | `create-template`, `change-template`, `delete-template` | A template was changed |
 | `change-setting` | A setting for the whole team was changed |
+| `create-investigation` | An investigation was opened, with the searches put in it |
+| `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
+| `open-investigation` | Someone opened an investigation, or earlier versions of a note |
+| `open-report` | Someone was shown the combined results of an investigation, with the searches whose results they saw |
+| `export-report` | Someone downloaded that as a report or CSV, with the same |
 | `open-audit-log` | An admin read this log, with what they looked for |
 | `start-server` | lauger started |
 
@@ -53,9 +58,9 @@ never deletes it.
 access to the data.
 
 A page that stays open asks again every few seconds. So `open-results`, `open-history`
-and `open-events` are written once an hour for each person, address and search, and
-`open-audit-log` once an hour for each filter. Every
-export is written.
+and `open-events` are written once an hour for each person, address and search,
+`open-investigation` and `open-report` once an hour for each investigation and set of
+searches, and `open-audit-log` once an hour for each filter. Every export is written.
 
 One entry, on several lines here:
 
@@ -84,13 +89,15 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
 - **Passwords, API keys, tokens and cookies.**
 - **Anything from an event.** An entry names the search. Filters on events can hold
   values from them, so they are left out.
+- **What people write in an investigation,** such as notes, the title or the conclusion.
+  The entry has the investigation's number, and the page lists who changed what.
 - **The IOCs.** They are in the results file with the search's id.
 - **The user name of a refused sign-in,** because people type passwords into the wrong
   box. Elasticsearch's own audit log can have it.
 - **Sign-ins that never reached Elasticsearch,** because there were too many failures
   or Elasticsearch did not answer. The failures before them are there.
 - **Sessions that ran out.** Only signing out is written.
-- **The list of searches, metrics, templates and queries.** They show no events, though
+- **The lists of searches and investigations, metrics, templates and queries.** They show no events, though
   the list says how many IOCs matched, to those with access.
 - **Searches from the command line.**
 - **Who it was, without `--sign-in`.** Everyone is the same then, so there is no `user`.

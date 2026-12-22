@@ -19,6 +19,11 @@ const ACTIONS = {
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",
   "change-limits": "Changed the limits",
+  "create-investigation": "Opened an investigation",
+  "change-investigation": "Changed an investigation",
+  "open-investigation": "Read an investigation",
+  "open-report": "Saw an investigation's results",
+  "export-report": "Downloaded an investigation's report",
   "link-user-name": "Linked a user name",
   "unlink-user-name": "Removed a linked name",
   "open-audit-log": "Read the audit log",
@@ -28,8 +33,8 @@ const ACTIONS = {
 /// Details as short text, such as "reason: upgrade, low: true"
 function detailText(value) {
   if (Array.isArray(value)) return value.map(detailText).join(", ");
-  if (value === null || typeof value !== "object") return String(value);
-  return Object.entries(value).map(([name, part]) => [name, part, part === null ? "" : detailText(part)])
+  if (value === null || value === undefined || typeof value !== "object") return String(value);
+  return Object.entries(value).map(([name, part]) => [name, part, part === null || part === undefined ? "" : detailText(part)])
     .filter(([, , text]) => text)
     .map(([name, part, text]) => {
       return `${name.replaceAll("_", " ")}: ${typeof part === "object" && !Array.isArray(part) ? `(${text})` : text}`;
@@ -37,7 +42,8 @@ function detailText(value) {
 }
 
 function auditRow({ time, user, address, action, refused, details }) {
-  const { search, ...rest } = details;
+  const { search, investigation, ...others } = details;
+  const rest = investigation ? { ...others, ...investigation, id: undefined } : others;
   const { id, owner, target, from, to, ...more } = search ?? {};
   const about = [id && owner && `made by ${owner}`, from && to && `${day(from)} to ${day(to)}`, detailText({ ...more, ...rest })].filter(Boolean).join(", ");
   return [
@@ -45,8 +51,9 @@ function auditRow({ time, user, address, action, refused, details }) {
     user ?? "",
     el("td", {}, ACTIONS[action] ?? action, refused && el("span", {}, " ", el("span", { className: "r-bad" }, "refused"))),
     el("td", {},
+      investigation && el("a", { className: "in-text", href: `#/investigation/${encodeURIComponent(investigation.id)}` }, `Investigation ${investigation.id}`),
       id && el("a", { className: "in-text", href: `#/search/${encodeURIComponent(id)}` }, target ? targetName(target) : "Search"),
-      about && el("span", { className: id ? "why wide-why" : "" }, about)),
+      about && el("span", { className: id || investigation ? "why wide-why" : "" }, about)),
     address ?? "",
   ];
 }

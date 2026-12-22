@@ -51,6 +51,54 @@ async function accessible(page, name) {
   }
 }
 
+/// Put the search in an investigation, and work on that together with a colleague.
+async function investigate(page, id) {
+  await page.getByRole("button", { name: "Add to an investigation" }).click();
+  await page.getByRole("button", { name: "New investigation" }).click();
+  await page.getByLabel("Title").fill("Beacons from the test range");
+  await page.getByLabel("Tags").fill("phishing, test");
+  await accessible(page, "new investigation");
+  await page.getByRole("button", { name: "Create" }).click();
+  await page.getByRole("heading", { name: "Beacons from the test range" }).waitFor();
+  const investigation = `${site}/api/investigations/${page.url().split("/").at(-1)}`;
+  const results = page.locator("#investigation table").first();
+  await results.getByText("203.0.113.9").waitFor();
+  check(!(await results.innerText()).includes("no match"), "the investigation claims no match for data not searched");
+
+  await results.getByRole("button", { name: "Say what the match" }).click();
+  await page.getByRole("textbox", { name: "Reason", exact: true }).fill("Seen in a <b>real</b> attack");
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await results.getByText("Seen in a <b>real</b> attack").waitFor();
+
+  await page.getByLabel("New note").fill("First look");
+  await page.getByRole("button", { name: "Add note" }).click();
+  await page.locator(".note-card", { hasText: "First look" }).waitFor();
+  await page.getByRole("button", { name: "Change note" }).click();
+  await page.getByLabel("Note", { exact: true }).fill("My version");
+  // A colleague is faster, so nothing may be overwritten without asking
+  const { notes } = await (await fetch(investigation)).json();
+  await fetch(`${investigation}/notes/${notes[0].id}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ version: notes[0].version, text: "Their version" }),
+  });
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.locator("dialog").getByText("Their version").waitFor();
+  check((await page.getByLabel("Note", { exact: true }).inputValue()) === "My version", "the text being written was lost");
+  await accessible(page, "note changed by two people");
+  await page.getByRole("button", { name: "Save mine anyway" }).click();
+  await page.locator(".note-card", { hasText: "My version" }).waitFor();
+  await accessible(page, "investigation");
+
+  await page.goto(`${site}/#/search/${id}`);
+  await page.getByRole("link", { name: "Beacons from the test range" }).waitFor();
+  await page.goto(`${site}/#/investigations`);
+  await page.getByRole("link", { name: "Beacons from the test range" }).waitFor();
+  await accessible(page, "list of investigations");
+  const file = await fetch(`${investigation}/report.html`);
+  check(file.ok && !(await file.text()).includes("<b>real</b>"), "the report does not escape what people write");
+}
+
 async function run() {
   const build = spawnSync("cargo", ["build", "--locked", "--bin", "lauger"], { cwd: root, stdio: "inherit" });
   check(build.status === 0, "lauger did not build");
@@ -103,6 +151,9 @@ async function run() {
     check(result["198.51.100.3"] === "match", `the planted IP was ${result["198.51.100.3"]}`);
     check(result["203.0.113.9"] === "partial", `the other IP was ${result["203.0.113.9"]}, with data not searched`);
     await accessible(page, "results");
+
+    await investigate(page, id);
+    await page.goto(`${site}/#/search/${id}`);
 
     // Nothing has changed since, so the frozen tier needs no choice this time
     await page.getByRole("button", { name: "Search new data" }).click();
