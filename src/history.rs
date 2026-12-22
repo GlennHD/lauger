@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -406,8 +407,9 @@ fn forget(store: &Store, gone: &HashSet<&str>) -> Result<()> {
 
 // Looking up IOCs
 
-/// How an IOC that was searched for relates to the one asked about
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How an IOC that was searched for relates to the one asked about. If a search has
+/// several of these, the first says the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Relation {
     Same,
     /// It includes this one, such as a range that holds this IP. Its matches can be
@@ -477,8 +479,17 @@ fn related(wanted: &Wanted, ranges: &[(String, IpNet)]) -> Vec<(Kind, String, Re
     all
 }
 
-/// The place of one line in `past_ioc`, newest first
+/// The place of one line in `past_ioc`
 type Place = (i64, i64, i64); // created, search, value
+
+/// Newest first, with each search only once
+fn sort<T>(lines: &mut Vec<T>, key: impl Fn(&T) -> (Place, Relation)) {
+    lines.sort_by_key(|line| {
+        let ((created, search, _), relation) = key(line);
+        (Reverse((created, search)), relation)
+    });
+    lines.dedup_by_key(|line| key(line).0.1);
+}
 
 struct Line {
     place: Place,
@@ -583,8 +594,8 @@ pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<Stri
             if earlier.lines.is_empty() && earlier.running.is_empty() {
                 continue;
             }
-            earlier.lines.sort_by_key(|line| std::cmp::Reverse(line.place));
-            earlier.running.sort_by_key(|(place, _)| std::cmp::Reverse(*place));
+            sort(&mut earlier.lines, |line| (line.place, line.relation));
+            sort(&mut earlier.running, |line| *line);
             all.push(earlier);
         }
         let others = searches.values().filter(|(whose, _)| whose != owner).filter_map(|(_, sources)| *sources);
@@ -714,30 +725,33 @@ pub struct Page {
     next: Option<String>,
 }
 
+/// Where a page ended: when the last search on it was made, and its number
+pub type Before = (i64, i64);
+
 /// `before` is the `next` of the page before.
-pub fn page(store: &Store, wanted: &Wanted, before: Option<(i64, i64, i64)>, limit: usize, owner: &Option<String>) -> Result<Page> {
+pub fn page(store: &Store, wanted: &Wanted, before: Option<Before>, limit: usize, owner: &Option<String>) -> Result<Page> {
     store.read(|db| {
-        let before = before.unwrap_or((i64::MAX, i64::MAX, i64::MAX));
+        let before = before.unwrap_or((i64::MAX, i64::MAX));
         let mut places = Vec::new();
         for (kind, value, relation) in related(wanted, &ranges(db)?) {
             let Some(value) = find_value(db, kind.name(), &value)? else {
                 continue;
             };
             let mut find = db.prepare_cached(
-                "SELECT created, search, value FROM past_ioc WHERE value = ?1 AND (created, search, value) < (?2, ?3, ?4)
-                 ORDER BY created DESC, search DESC LIMIT ?5",
+                "SELECT created, search, value FROM past_ioc WHERE value = ?1 AND (created, search) < (?2, ?3)
+                 ORDER BY created DESC, search DESC LIMIT ?4",
             )?;
-            let rows = find.query_map((value, before.0, before.1, before.2, limit as i64 + 1), |row| {
+            let rows = find.query_map((value, before.0, before.1, limit as i64 + 1), |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
             for row in rows {
                 places.push((row?, relation));
             }
         }
-        places.sort_by_key(|(place, _): &(Place, _)| std::cmp::Reverse(*place));
+        sort(&mut places, |place| *place);
         let more = places.len() > limit;
         places.truncate(limit);
-        let next = places.last().filter(|_| more).map(|((created, search, value), _)| format!("{created}.{search}.{value}"));
+        let next = places.last().filter(|_| more).map(|((created, search, _), _)| format!("{created}.{search}"));
         let lines = places.into_iter().map(|(place, relation)| read_line(db, place, relation)).collect::<Result<Vec<_>>>()?;
         let others = lines.iter().filter(|line| line.owner != *owner).filter_map(|line| line.sources);
         Ok(Page { sources: Sources::read(db, others)?, lines, next })
@@ -745,10 +759,9 @@ pub fn page(store: &Store, wanted: &Wanted, before: Option<(i64, i64, i64)>, lim
 }
 
 /// Read a page's `next`.
-pub fn parse_place(text: &str) -> Option<Place> {
-    let mut numbers = text.split('.').map(|number| number.parse().ok());
-    let place = (numbers.next()??, numbers.next()??, numbers.next()??);
-    numbers.next().is_none().then_some(place)
+pub fn parse_before(text: &str) -> Option<Before> {
+    let (created, search) = text.split_once('.')?;
+    Some((created.parse().ok()?, search.parse().ok()?))
 }
 
 impl Page {
@@ -864,7 +877,7 @@ mod tests {
                 let text = |line: &Value, name: &str| line[name].as_str().unwrap().to_string();
                 all.extend(record["searches"].as_array().unwrap().iter().map(|line| (text(line, "id"), text(line, "relation"))));
                 match record["next"].as_str() {
-                    Some(next) => before = parse_place(next),
+                    Some(next) => before = parse_before(next),
                     None => return all,
                 }
             }
@@ -877,7 +890,7 @@ mod tests {
         let searched = [("logs-a", Status::Searched)];
         folder.write("20260101T000000000Z", &file("198.51.100.0/24\n*.bad.example", None, &searched, &["198.51.100.0/24"]));
         folder.write("20260102T000000000Z", &file("198.51.100.7\nbad.example,domain+exact", None, &searched, &[]));
-        folder.write("20260103T000000000Z", &file("198.51.100.70\n*.example.com", None, &searched, &[]));
+        folder.write("20260103T000000000Z", &file("198.51.100.70\n*.example.com\nboth.example\nboth.example,domain+exact", None, &searched, &[]));
         folder.catch_up();
         let line = |day: u32, relation: &str| (format!("2026010{day}T000000000Z"), relation.to_string());
         assert_eq!(folder.all("198.51.100.7", "ip"), [line(2, "same"), line(1, "wider")]);
@@ -886,6 +899,7 @@ mod tests {
         assert_eq!(folder.all("*.bad.example", "domain+subdomains"), [line(2, "narrower"), line(1, "same")]);
         assert_eq!(folder.all("a.bad.example", "domain+exact"), [line(1, "wider")]);
         assert_eq!(folder.all("notbad.example", "domain+exact"), []);
+        assert_eq!(folder.all("both.example", "domain+exact"), [line(3, "same")]);
         // The range matched, but that can have been another IP
         let found = folder.ask("198.51.100.7", "ip");
         assert_eq!((&found["searches"], &found["related_searches"]), (&json!(1), &json!(1)));

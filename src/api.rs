@@ -954,7 +954,7 @@ async fn ioc_history(
         return Err(bad("\"limit\" must be between 1 and 200"));
     }
     let before = match before {
-        Some(text) => Some(history::parse_place(&text).ok_or_else(|| bad("\"before\" must be the \"next\" of another page"))?),
+        Some(text) => Some(history::parse_before(&text).ok_or_else(|| bad("\"before\" must be the \"next\" of another page"))?),
         None => None,
     };
     let live = server.live();
