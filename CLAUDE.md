@@ -37,7 +37,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 
 - ILM renames indices when they reach cold (`restored-`) and frozen
   (`partial-`). The old name stays as an alias for standalone indices.
-- `plan` lists indices before and after its search and retries if they changed.
+- `plan` looks up indices in small groups, halving any that time out, then lists
+  them again and looks up whatever ILM renamed or created meanwhile.
 - Event counts and times cover only events inside `--last`.
 - Sizes are for the whole index (primary shards) and use
   `total_data_set_size_in_bytes`, because frozen indices report almost no

@@ -1,6 +1,9 @@
+#[cfg(test)]
+mod fake;
 mod hunt;
 mod ioc;
 mod plan;
+mod search;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -26,6 +29,8 @@ enum Command {
         /// How far back to look, in days, such as 365d
         #[arg(long, value_name = "DAYS", value_parser = parse_days)]
         last: i64,
+        #[command(flatten)]
+        limits: LimitArgs,
     },
     /// Search for IOCs, and report anything that could not be searched
     Hunt {
@@ -41,12 +46,8 @@ enum Command {
         /// Where to save matching events [default: lauger-hunt-<time>.ndjson]
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
-        /// How many indices to search at once
-        #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=32))]
-        parallel: u8,
-        /// Seconds to wait for one search before cutting its time range in half
-        #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=170))]
-        timeout: u64,
+        #[command(flatten)]
+        limits: LimitArgs,
         /// Tiers to ask about before searching, such as cold,frozen
         #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
               value_parser = ["hot", "warm", "cold", "frozen", "none"])]
@@ -61,6 +62,17 @@ enum Command {
         #[arg(long)]
         no: bool,
     },
+}
+
+/// How hard to lean on the cluster
+#[derive(clap::Args, Debug, PartialEq)]
+struct LimitArgs {
+    /// How many searches to run at once
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=32))]
+    parallel: u8,
+    /// Seconds to wait for one search before cutting it in half
+    #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=170))]
+    timeout: u64,
 }
 
 /// Turn "365d" into 365.
@@ -158,17 +170,20 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let elastic = Elastic::from_env()?;
     match cli.command {
-        Command::Plan { target, last } => plan::run(&elastic, &target, last)
-            .await
-            .context("PLAN INCOMPLETE: do not treat this target as covered"),
-        Command::Hunt { target, iocs, last, out, parallel, timeout, confirm, search_message, yes, no } => {
+        Command::Plan { target, last, limits } => {
+            let limits = plan::Limits { parallel: limits.parallel.into(), timeout: limits.timeout };
+            plan::run(&elastic, &target, last, &limits)
+                .await
+                .context("PLAN INCOMPLETE: do not treat this target as covered")
+        }
+        Command::Hunt { target, iocs, last, out, limits, confirm, search_message, yes, no } => {
             let options = hunt::Options {
                 target,
                 iocs,
                 days: last,
                 out,
-                parallel: parallel.into(),
-                timeout,
+                parallel: limits.parallel.into(),
+                timeout: limits.timeout,
                 confirm,
                 search_message,
                 yes,
@@ -193,7 +208,8 @@ mod tests {
     fn plan_accepts_streams_and_patterns() {
         for target in ["logs-lauger.fake-default", "lauger-fakedata-*", "a-*,-a-old"] {
             let command = parse(&["lauger", "plan", target, "--last", "365d"]).unwrap();
-            assert_eq!(command, Command::Plan { target: target.into(), last: 365 });
+            let limits = LimitArgs { parallel: 1, timeout: 60 };
+            assert_eq!(command, Command::Plan { target: target.into(), last: 365, limits });
         }
     }
 

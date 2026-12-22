@@ -6,7 +6,8 @@
 //! least one index had a field that could hold it.
 
 use crate::ioc::{self, Ioc, Kind};
-use crate::plan::{self, Row, check_complete};
+use crate::plan::{self, Row};
+use crate::search::{self, Slice, halve, is_timeout, millis};
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -22,8 +23,6 @@ use std::sync::Mutex;
 const BATCH: usize = 250;
 /// Events saved per IOC. Elasticsearch returns at most 10,000 per search.
 const MAX_SAVED: u64 = 10_000;
-/// Slices are not cut smaller than this
-const MIN_SLICE_MS: i64 = 60_000;
 const MAX_RENAMES: u32 = 3;
 /// Gaps listed on screen. The results file always has all of them.
 const GAPS_SHOWN: usize = 20;
@@ -41,13 +40,6 @@ pub struct Options {
     pub search_message: bool,
     pub yes: bool,
     pub no: bool,
-}
-
-/// A span of time in milliseconds since 1970. `to` is not included.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Slice {
-    from: i64,
-    to: i64,
 }
 
 /// Something that was asked for but not searched
@@ -107,17 +99,6 @@ enum Verdict {
     Unknown,
 }
 
-#[derive(Debug)]
-struct SearchTimedOut;
-
-impl std::fmt::Display for SearchTimedOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "the search timed out")
-    }
-}
-
-impl std::error::Error for SearchTimedOut {}
-
 pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     let text = std::fs::read_to_string(&options.iocs)
         .with_context(|| format!("could not read {}", options.iocs.display()))?;
@@ -125,7 +106,8 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
 
     let end = Utc::now();
     let start = end - TimeDelta::days(options.days);
-    let plan = plan::fetch(elastic, &options.target, start, end).await?;
+    let limits = plan::Limits { parallel: options.parallel, timeout: options.timeout };
+    let plan = plan::fetch(elastic, &options.target, start, end, &limits).await?;
     println!(
         "Hunt for {} IOCs in {}, {} to {}\n",
         iocs.len(),
@@ -149,6 +131,18 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     let file = File::create_new(&path)
         .with_context(|| format!("could not create {}", path.display()))?;
 
+    // If the hunter left tiers out, leave them alone in every later search too
+    let mut check_undated: BTreeSet<String> = light.iter().map(|row| row.name.clone()).collect();
+    if search_heavy {
+        check_undated.extend(heavy.iter().map(|row| row.name.clone()));
+    }
+    check_undated.extend(
+        plan.empty
+            .iter()
+            .filter(|index| search_heavy || !options.confirm.iter().any(|tier| index.is_on(tier)))
+            .map(|index| index.name.clone()),
+    );
+
     let mut hunt = Hunt::new(elastic, options, &iocs, file);
     hunt.total = light.len() + if search_heavy { heavy.len() } else { 0 };
     hunt.search_all(light).await?;
@@ -159,7 +153,7 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     } else {
         hunt.skip(&heavy);
     }
-    let (results, undated) = hunt.finish().await?;
+    let (results, undated) = hunt.finish(&check_undated).await?;
 
     print(&iocs, &results, true);
     if !options.search_message {
@@ -265,8 +259,8 @@ impl<'a, W: Write> Hunt<'a, W> {
     }
 
     /// Look for matches that have no @timestamp, then save the list of gaps.
-    async fn finish(self) -> Result<(Results<W>, Result<u64>)> {
-        let undated = self.count_undated().await;
+    async fn finish(self, check_undated: &BTreeSet<String>) -> Result<(Results<W>, Result<u64>)> {
+        let undated = self.count_undated(check_undated).await;
         let mut results = self.results.into_inner().expect("a search panicked");
         for gap in &results.gaps {
             let record = json!({
@@ -447,15 +441,8 @@ impl<'a, W: Write> Hunt<'a, W> {
         Ok(hits.clone())
     }
 
-    /// Run a search and refuse the reply if any of the data was skipped.
-    async fn search(&self, index: &str, mut body: Value) -> Result<Value> {
-        body["timeout"] = json!(format!("{}s", self.timeout));
-        let reply = self.elastic.search(index, &body).await?;
-        if reply["timed_out"] == json!(true) {
-            return Err(SearchTimedOut.into());
-        }
-        check_complete(&reply)?;
-        Ok(reply)
+    async fn search(&self, index: &str, body: Value) -> Result<Value> {
+        search::complete(self.elastic, index, body, self.timeout).await
     }
 
     fn save(&self, matches: Vec<Match>) -> Result<()> {
@@ -506,18 +493,25 @@ impl<'a, W: Write> Hunt<'a, W> {
     /// ILM adds a prefix when an index becomes cold or frozen. Find the index
     /// in the target that holds the same data under its new name.
     async fn find_renamed(&self, old: &str) -> Result<String> {
-        let settings = self.elastic.get(&format!("{}/_settings?flat_settings=true", self.target)).await?;
-        settings
-            .as_object()
-            .into_iter()
-            .flat_map(|indices| indices.keys())
+        plan::list(self.elastic, self.target)
+            .await?
+            .keys()
             .find(|name| name.as_str() != old && original_name(name) == original_name(old))
             .cloned()
             .with_context(|| format!("{old} is gone"))
     }
 
     /// Count matches that no date range can cover, because they have no date.
-    async fn count_undated(&self) -> Result<u64> {
+    /// `planned` holds the names of the indices to check.
+    async fn count_undated(&self, planned: &BTreeSet<String>) -> Result<u64> {
+        // The hunt may have taken hours, so look up what the indices are called now
+        let wanted: BTreeSet<&str> = planned.iter().map(|name| original_name(name)).collect();
+        let listed = plan::list(self.elastic, self.target).await?;
+        let names: Vec<String> =
+            listed.keys().filter(|name| wanted.contains(original_name(name))).cloned().collect();
+        let current: BTreeSet<&str> = names.iter().map(|name| original_name(name)).collect();
+        ensure!(current == wanted, "{} indices are gone", wanted.difference(&current).count());
+
         let mut total = 0;
         for batch in self.iocs.chunks(BATCH) {
             let any: Vec<Value> = batch
@@ -530,16 +524,28 @@ impl<'a, W: Write> Hunt<'a, W> {
                     ioc.query(&fields)
                 })
                 .collect();
-            let reply = self
-                .search(self.target, json!({
-                    "size": 0, "track_total_hits": true,
-                    "query": { "bool": {
-                        "must_not": { "exists": { "field": "@timestamp" } },
-                        "filter": { "bool": { "should": any, "minimum_should_match": 1 } }
-                    }}
-                }))
-                .await?;
-            total += reply["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
+            let body = json!({
+                "size": 0, "track_total_hits": true,
+                "query": { "bool": {
+                    "must_not": { "exists": { "field": "@timestamp" } },
+                    "filter": { "bool": { "should": any, "minimum_should_match": 1 } }
+                }}
+            });
+            let mut queue = search::groups(names.clone());
+            while let Some(mut group) = queue.pop() {
+                match self.search(&group.join(","), body.clone()).await {
+                    Ok(reply) => {
+                        total += reply["hits"]["total"]["value"]
+                            .as_u64()
+                            .context("no total in search reply")?;
+                    }
+                    Err(error) if is_timeout(&error) && group.len() > 1 => {
+                        queue.push(group.split_off(group.len() / 2));
+                        queue.push(group);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(total)
     }
@@ -581,33 +587,13 @@ fn whole(row: &Row) -> Slice {
     Slice { from: row.first.timestamp_millis(), to: row.last.timestamp_millis() + 1 }
 }
 
-fn halve(slice: Slice) -> Option<(Slice, Slice)> {
-    let length = slice.to - slice.from;
-    if length < 2 * MIN_SLICE_MS {
-        return None;
-    }
-    let middle = slice.from + length / 2;
-    Some((Slice { to: middle, ..slice }, Slice { from: middle, ..slice }))
-}
-
 fn original_name(index: &str) -> &str {
     let index = index.strip_prefix("partial-").unwrap_or(index);
     index.strip_prefix("restored-").unwrap_or(index)
 }
 
-fn is_timeout(error: &anyhow::Error) -> bool {
-    error.is::<SearchTimedOut>()
-        || error.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout())
-        || error.downcast_ref::<HttpError>().is_some_and(|e| e.status == 504)
-}
-
 fn is_missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<HttpError>().is_some_and(|e| e.status == 404)
-}
-
-/// min and max aggregations return milliseconds since 1970 as a float.
-fn millis(agg: &Value) -> Result<i64> {
-    Ok(agg["value"].as_f64().context("no @timestamp in search reply")? as i64)
 }
 
 fn show(millis: i64) -> String {
@@ -694,62 +680,9 @@ fn print_undated(undated: &Result<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::fake::fake;
 
     const HOUR: i64 = 3_600_000;
-
-    /// A stand-in for Elasticsearch: `answer` gets the path and body of each
-    /// request, and returns a status and a reply.
-    async fn fake<F>(answer: F) -> Elastic
-    where
-        F: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let answer = Arc::new(answer);
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let answer = answer.clone();
-                tokio::spawn(async move {
-                    let mut data = Vec::new();
-                    let (head, body_start, length) = loop {
-                        let mut buffer = [0; 4096];
-                        let n = socket.read(&mut buffer).await.unwrap();
-                        if n == 0 {
-                            return;
-                        }
-                        data.extend_from_slice(&buffer[..n]);
-                        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head = String::from_utf8(data[..end].to_vec()).unwrap();
-                            let length = head
-                                .lines()
-                                .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap()))
-                                .unwrap_or(0);
-                            break (head, end + 4, length);
-                        }
-                    };
-                    while data.len() < body_start + length {
-                        let mut buffer = [0; 4096];
-                        let n = socket.read(&mut buffer).await.unwrap();
-                        data.extend_from_slice(&buffer[..n]);
-                    }
-                    let body = serde_json::from_slice(&data[body_start..]).unwrap_or(Value::Null);
-                    let path = head.split(' ').nth(1).unwrap();
-                    let (status, reply) = answer(path, &body);
-                    let reply = reply.to_string();
-                    let text = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                        reply.len()
-                    );
-                    socket.write_all(text.as_bytes()).await.unwrap();
-                });
-            }
-        });
-        Elastic { client: reqwest::Client::new(), url, auth: "test".into() }
-    }
 
     fn row(name: &str) -> Row {
         let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
@@ -798,7 +731,7 @@ mod tests {
         let options = options();
         let hunt = Hunt::new(elastic, &options, &iocs, Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
-        let (results, undated) = hunt.finish().await.unwrap();
+        let (results, undated) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         let verdicts =
             iocs.iter().zip(&results.found).map(|(ioc, found)| verdict(ioc, found, &results)).collect();
         (verdicts, results, undated)
@@ -824,7 +757,13 @@ mod tests {
     #[tokio::test]
     async fn finds_and_saves_events() {
         let elastic = fake(|path, body| {
-            (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, HOUR) })
+            (200, if path.contains("_settings") {
+                json!({ "day": {} })
+            } else if path.contains("_field_caps") {
+                ip_caps()
+            } else {
+                search_reply(body, HOUR)
+            })
         })
         .await;
         let (verdicts, results, undated) = hunt(&elastic, TWO_IPS).await;
@@ -879,6 +818,9 @@ mod tests {
     #[tokio::test]
     async fn failed_shards_are_unknown() {
         let elastic = fake(|path, body| {
+            if path.contains("_settings") {
+                return (200, json!({ "day": {} }));
+            }
             let mut reply = search_reply(body, -1);
             reply["_shards"] = json!({ "total": 2, "successful": 1, "failed": 1 });
             (200, if path.contains("_field_caps") { ip_caps() } else { reply })
@@ -920,8 +862,9 @@ mod tests {
             }
         })
         .await;
-        let (verdicts, _, _) = hunt(&elastic, TWO_IPS).await;
+        let (verdicts, _, undated) = hunt(&elastic, TWO_IPS).await;
         assert_eq!(verdicts, [Verdict::Unknown, Verdict::Unknown]);
+        assert!(undated.is_err());
     }
 
     #[tokio::test]
@@ -950,7 +893,7 @@ mod tests {
         let options = options();
         let hunt = Hunt::new(&elastic, &options, &iocs, Vec::new());
         hunt.search_all(vec![row("day"), row("dns")]).await.unwrap();
-        let (results, _) = hunt.finish().await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::NotFound);
         assert_eq!(results.no_fields, [("day".to_string(), vec![Kind::Domain])]);
     }
@@ -970,13 +913,6 @@ mod tests {
         // Raw text is only searched when asked for, and never for IP ranges
         assert_eq!(usable_fields(&caps, Kind::Ip, true).0, ["source.ip", "message"]);
         assert_eq!(usable_fields(&caps, Kind::Cidr, true).0, ["source.ip"]);
-    }
-
-    #[test]
-    fn halves_cover_the_whole_slice() {
-        let (older, newer) = halve(Slice { from: 0, to: HOUR + 1 }).unwrap();
-        assert_eq!((older.from, older.to, newer.to), (0, newer.from, HOUR + 1));
-        assert!(halve(Slice { from: 0, to: MIN_SLICE_MS }).is_none());
     }
 
     #[test]
@@ -1003,7 +939,7 @@ mod tests {
         let hunt = Hunt::new(&elastic, &options, &iocs, Vec::new());
         hunt.search_all(vec![row("day")]).await.unwrap();
         hunt.skip(&[row("partial-day")]);
-        let (results, _) = hunt.finish().await.unwrap();
+        let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results), Verdict::Found);
         assert_eq!(verdict(&iocs[1], &results.found[1], &results), Verdict::Unknown);
     }

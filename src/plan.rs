@@ -1,12 +1,14 @@
 //! The `plan` command: which indices a hunt would cover, and where they live.
 
 use crate::Elastic;
-use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use serde_json::{json, Value};
+use crate::search::{self, Slice, halve, is_timeout};
+use anyhow::{Context, Error, Result, bail, ensure};
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::{StreamExt, stream};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_ATTEMPTS: u32 = 3;
+const MAX_ROUNDS: u32 = 10;
 
 /// One index that has events in the time range.
 #[derive(Debug)]
@@ -30,73 +32,208 @@ impl Row {
 
     /// Is any of this index on the given tier?
     pub fn is_on(&self, tier: &str) -> bool {
-        self.actual.split(['+', '/']).any(|actual| actual == tier)
-            || (tier == "frozen" && self.name.starts_with("partial-"))
+        is_on(&self.name, &self.actual, tier)
     }
 }
 
+/// An index that was searched and had nothing in the time range
 #[derive(Debug)]
-pub struct Plan {
-    pub rows: Vec<Row>,
-    /// Indices that were searched and had nothing in the time range
-    empty: usize,
+pub struct Empty {
+    pub name: String,
+    actual: String,
 }
 
-pub async fn run(elastic: &Elastic, target: &str, days: i64) -> Result<()> {
+impl Empty {
+    pub fn is_on(&self, tier: &str) -> bool {
+        is_on(&self.name, &self.actual, tier)
+    }
+}
+
+fn is_on(name: &str, actual: &str, tier: &str) -> bool {
+    actual.split(['+', '/']).any(|actual| actual == tier)
+        || (tier == "frozen" && name.starts_with("partial-"))
+}
+
+/// How hard to lean on the cluster
+pub struct Limits {
+    /// Searches running at once
+    pub parallel: usize,
+    /// Seconds before a search is cut in half
+    pub timeout: u64,
+}
+
+/// The events one index has in the time range
+#[derive(Debug, PartialEq)]
+struct Events {
+    count: u64,
+    first: i64,
+    last: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub rows: Vec<Row>,
+    pub empty: Vec<Empty>,
+}
+
+pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) -> Result<()> {
     // Fixed once, so a retry covers exactly the same range
     let end = Utc::now();
     let start = end - TimeDelta::days(days);
 
-    let plan = fetch(elastic, target, start, end).await?;
+    let plan = fetch(elastic, target, start, end, limits).await?;
     println!("Plan for {target}, {} to {}\n", show(start), show(end));
     print(&plan);
     Ok(())
 }
 
-/// ILM can rename an index at any moment. List the indices before and after
-/// the search, and only trust the answer if both lists match.
+/// List the indices in the target now, with the settings a plan needs.
+pub async fn list(elastic: &Elastic, target: &str) -> Result<Map<String, Value>> {
+    // Elasticsearch follows aliases here and replies with current index names,
+    // so restored- and partial- indices are found under their old names.
+    let path = format!(
+        "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference\
+         ?flat_settings=true&expand_wildcards=open,closed"
+    );
+    match elastic.get(&path).await? {
+        Value::Object(indices) => Ok(indices),
+        _ => bail!("no index list in reply"),
+    }
+}
+
+/// Look up the indices in small groups. ILM can rename, create or delete an
+/// index at any moment, so list them again after each round and look up
+/// whatever is new, until the list and the answers match.
 pub async fn fetch(
     elastic: &Elastic,
     target: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    limits: &Limits,
 ) -> Result<Plan> {
-    // Elasticsearch follows aliases here and replies with current index names,
-    // so restored- and partial- indices are found under their old names.
-    let settings_path =
-        format!("{target}/_settings?flat_settings=true&expand_wildcards=open,closed");
+    let whole = Slice { from: start.timestamp_millis(), to: end.timestamp_millis() + 1 };
+    let mut plan = Plan::default();
+    let mut failures: Vec<(Vec<String>, Error)> = Vec::new();
 
-    for attempt in 1..=MAX_ATTEMPTS {
-        let before = elastic.get(&settings_path).await?;
-        let count = before.as_object().map_or(0, |indices| indices.len());
-        ensure!(count > 0, "no indices match {target}");
+    for round in 1..=MAX_ROUNDS {
+        let listed = list(elastic, target).await?;
+        ensure!(!listed.is_empty(), "no indices match {target}");
 
-        let shards = elastic.get(&format!("{target}/_search_shards")).await?;
-        let stats = elastic.get(&format!("{target}/_stats/store")).await?;
-        let result = elastic.search(target, &query(start, end, count)).await?;
-        let after = elastic.get(&settings_path).await?;
-
-        if index_names(&before) == index_names(&after) {
-            return build(&before, &shards, &stats, &result);
+        // A failure is only forgiven if one of its indices has since moved
+        for (names, error) in failures.drain(..) {
+            if names.iter().all(|name| listed.contains_key(name)) {
+                return Err(error);
+            }
         }
-        eprintln!("Indices changed during the search (attempt {attempt} of {MAX_ATTEMPTS})");
+        plan.rows.retain(|row| listed.contains_key(&row.name));
+        plan.empty.retain(|index| listed.contains_key(&index.name));
+        let known: BTreeSet<&str> = plan
+            .rows
+            .iter()
+            .map(|row| row.name.as_str())
+            .chain(plan.empty.iter().map(|index| index.name.as_str()))
+            .collect();
+        let pending: Vec<String> =
+            listed.keys().filter(|name| !known.contains(name.as_str())).cloned().collect();
+        if pending.is_empty() {
+            plan.rows.sort_by(|a, b| (a.first, &a.name).cmp(&(b.first, &b.name)));
+            return Ok(plan);
+        }
+        if round > 1 {
+            eprintln!("Indices changed, looking up {} more", pending.len());
+        }
+
+        let total = pending.len();
+        let mut done = 0;
+        let mut replies = stream::iter(search::groups(pending))
+            .map(|names| {
+                let listed = &listed;
+                async move {
+                    let part = look_up(elastic, listed, &names, whole, limits.timeout).await;
+                    (names, part)
+                }
+            })
+            .buffer_unordered(limits.parallel);
+        while let Some((names, part)) = replies.next().await {
+            done += names.len();
+            if total > names.len() {
+                eprintln!("Looked up {done} of {total} indices");
+            }
+            match part {
+                Ok(part) => {
+                    plan.rows.extend(part.rows);
+                    plan.empty.extend(part.empty);
+                }
+                Err(error) => failures.push((names, error)),
+            }
+        }
     }
     bail!("the list of indices kept changing, probably because ILM is moving them; try again")
 }
 
-fn index_names(settings: &Value) -> BTreeSet<&String> {
-    settings.as_object().into_iter().flat_map(|indices| indices.keys()).collect()
+/// Plan one group of indices.
+async fn look_up(
+    elastic: &Elastic,
+    listed: &Map<String, Value>,
+    names: &[String],
+    whole: Slice,
+    timeout: u64,
+) -> Result<Plan> {
+    let target = names.join(",");
+    let shards = elastic.get(&format!("{target}/_search_shards")).await?;
+    let stats = elastic.get(&format!("{target}/_stats/store")).await?;
+    let events = count_events(elastic, names, whole, timeout).await?;
+    let settings: Vec<(&String, &Value)> =
+        names.iter().filter_map(|name| listed.get_key_value(name)).collect();
+    build(&settings, &shards, &stats, &events)
 }
 
-fn query(start: DateTime<Utc>, end: DateTime<Utc>, index_count: usize) -> Value {
+/// Count each index's events. A search that times out is cut in half: first
+/// into fewer indices, then into less time.
+async fn count_events(
+    elastic: &Elastic,
+    names: &[String],
+    whole: Slice,
+    timeout: u64,
+) -> Result<BTreeMap<String, Events>> {
+    let mut all: BTreeMap<String, Events> = BTreeMap::new();
+    let mut queue = vec![(names, whole)];
+    while let Some((names, slice)) = queue.pop() {
+        let reply = search::complete(elastic, &names.join(","), query(slice, names.len()), timeout).await;
+        match reply {
+            Ok(reply) => {
+                for (name, new) in events_by_index(&reply)? {
+                    all.entry(name)
+                        .and_modify(|events| {
+                            events.count += new.count;
+                            events.first = events.first.min(new.first);
+                            events.last = events.last.max(new.last);
+                        })
+                        .or_insert(new);
+                }
+            }
+            Err(error) if is_timeout(&error) => {
+                if names.len() > 1 {
+                    let (left, right) = names.split_at(names.len() / 2);
+                    queue.extend([(left, slice), (right, slice)]);
+                } else if let Some((older, newer)) = halve(slice) {
+                    queue.extend([(names, older), (names, newer)]);
+                } else {
+                    return Err(error.context(format!("{} is too slow to plan", names.join(","))));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(all)
+}
+
+fn query(slice: Slice, index_count: usize) -> Value {
     json!({
         "size": 0,
-        "timeout": "120s",
         "track_total_hits": true,
         "query": { "range": { "@timestamp": {
-            "gte": start.to_rfc3339_opts(SecondsFormat::Millis, true),
-            "lte": end.to_rfc3339_opts(SecondsFormat::Millis, true),
-            "format": "strict_date_optional_time"
+            "gte": slice.from, "lt": slice.to, "format": "epoch_millis"
         }}},
         "aggs": { "by_index": {
             "terms": { "field": "_index", "size": index_count },
@@ -108,18 +245,43 @@ fn query(start: DateTime<Utc>, end: DateTime<Utc>, index_count: usize) -> Value 
     })
 }
 
-/// Combine the four replies, refusing if anything was not searched.
-fn build(settings: &Value, shards: &Value, stats: &Value, result: &Value) -> Result<Plan> {
-    check_complete(result)?;
-    ensure!(stats["_shards"]["failed"] == json!(0), "some shards did not report their size");
-    let mut tiers = tiers_by_index(shards)?;
-    let buckets = result["aggregations"]["by_index"]["buckets"]
+fn events_by_index(reply: &Value) -> Result<BTreeMap<String, Events>> {
+    let buckets = reply["aggregations"]["by_index"]["buckets"]
         .as_array()
         .context("no buckets in search reply")?;
+    let mut events = BTreeMap::new();
+    for bucket in buckets {
+        events.insert(
+            bucket["key"].as_str().context("bucket without an index")?.to_string(),
+            Events {
+                count: bucket["doc_count"].as_u64().context("no event count")?,
+                first: search::millis(&bucket["first"])?,
+                last: search::millis(&bucket["last"])?,
+            },
+        );
+    }
+    // Every event must belong to an index we were told about
+    let listed: u64 = events.values().map(|events| events.count).sum();
+    let total = reply["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
+    ensure!(listed == total, "the search found {total} events but only {listed} are accounted for");
+    Ok(events)
+}
 
-    let mut rows = Vec::new();
-    let mut empty = 0;
-    for (name, index) in settings.as_object().context("no index settings in reply")? {
+/// Combine what is known about a group, refusing if anything was not searched.
+fn build(
+    settings: &[(&String, &Value)],
+    shards: &Value,
+    stats: &Value,
+    events: &BTreeMap<String, Events>,
+) -> Result<Plan> {
+    if let Some(name) = events.keys().find(|name| !settings.iter().any(|(listed, _)| listed == name)) {
+        bail!("the search found events in {name}, which was not listed");
+    }
+    ensure!(stats["_shards"]["failed"] == json!(0), "some shards did not report their size");
+    let mut tiers = tiers_by_index(shards)?;
+
+    let mut plan = Plan::default();
+    for &(name, index) in settings {
         let settings = &index["settings"];
         let shard_count: usize = settings["index.number_of_shards"]
             .as_str()
@@ -134,50 +296,28 @@ fn build(settings: &Value, shards: &Value, stats: &Value, result: &Value) -> Res
             shard_tiers.len()
         );
 
-        let Some(bucket) = buckets.iter().find(|b| b["key"] == name.as_str()) else {
-            empty += 1;
+        let distinct: BTreeSet<String> = shard_tiers.into_iter().collect();
+        let actual = distinct.into_iter().collect::<Vec<_>>().join("+");
+        let Some(events) = events.get(name) else {
+            plan.empty.push(Empty { name: name.clone(), actual });
             continue;
         };
-        let distinct: BTreeSet<String> = shard_tiers.into_iter().collect();
-        rows.push(Row {
+        plan.rows.push(Row {
             name: name.clone(),
             requested: requested_tier(
                 settings["index.routing.allocation.include._tier_preference"].as_str(),
             ),
-            actual: distinct.into_iter().collect::<Vec<_>>().join("+"),
-            first: timestamp(&bucket["first"])?,
-            last: timestamp(&bucket["last"])?,
-            events: bucket["doc_count"].as_u64().context("no event count")?,
+            actual,
+            first: date(events.first)?,
+            last: date(events.last)?,
+            events: events.count,
             shards: shard_count,
             bytes: data_size(&stats["indices"][name])
                 .with_context(|| format!("no data size for {name}"))?,
         });
     }
 
-    // Every event must belong to an index we listed
-    let listed: u64 = rows.iter().map(|row| row.events).sum();
-    let total = result["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
-    ensure!(listed == total, "the search found {total} events but only {listed} are accounted for");
-
-    rows.sort_by(|a, b| (a.first, &a.name).cmp(&(b.first, &b.name)));
-    Ok(Plan { rows, empty })
-}
-
-pub fn check_complete(result: &Value) -> Result<()> {
-    ensure!(result["timed_out"] == json!(false), "the search timed out");
-    let shards = &result["_shards"];
-    // A shard with no live copy can be missing from "successful" without
-    // being counted as "failed", so check both.
-    ensure!(
-        shards["failed"] == json!(0)
-            && shards["total"].is_u64()
-            && shards["successful"] == shards["total"],
-        "only {} of {} shards were searched ({} failed)",
-        shards["successful"],
-        shards["total"],
-        shards["failed"]
-    );
-    Ok(())
+    Ok(plan)
 }
 
 /// Map each index name to the tier of the node holding each of its primaries.
@@ -248,12 +388,8 @@ fn node_tier(roles: &[&str]) -> String {
     }
 }
 
-/// min and max aggregations return milliseconds since 1970 as a float.
-fn timestamp(agg: &Value) -> Result<DateTime<Utc>> {
-    agg["value"]
-        .as_f64()
-        .and_then(|ms| DateTime::from_timestamp_millis(ms as i64))
-        .context("no @timestamp in search reply")
+fn date(millis: i64) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(millis).context("an @timestamp is out of range")
 }
 
 pub fn show(time: DateTime<Utc>) -> String {
@@ -323,14 +459,24 @@ pub fn print_totals(plan: &Plan) {
         total.print(tier);
     }
     all.print("total");
-    if plan.empty > 0 {
-        println!("\n{} more indices were searched and had no events in this range.", plan.empty);
+    if !plan.empty.is_empty() {
+        println!("\n{} more indices were searched and had no events in this range.", plan.empty.len());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::fake::fake;
+    use std::sync::Mutex;
+
+    /// Like the real build, but from whole replies
+    fn build(settings: &Value, shards: &Value, stats: &Value, result: &Value) -> Result<Plan> {
+        search::check_complete(result)?;
+        let settings: Vec<_> = settings.as_object().unwrap().iter().collect();
+        super::build(&settings, shards, stats, &events_by_index(result)?)
+    }
 
     const DAY: &str = "lauger-fakedata-2026.07.01";
 
@@ -425,7 +571,7 @@ mod tests {
         let plan =
             build(&settings(&names, "data_hot"), &shards(&names, "data_hot"), &stats(&names), &result(&[DAY]))
                 .unwrap();
-        assert_eq!((plan.rows.len(), plan.empty), (1, 1));
+        assert_eq!((plan.rows.len(), plan.empty.len()), (1, 1));
     }
 
     #[test]
@@ -461,6 +607,83 @@ mod tests {
             let (settings, shards) = (settings(&[DAY], "data_hot"), shards(&[DAY], "data_hot"));
             assert!(build(&settings, &shards, &bad, &result(&[DAY])).is_err());
         }
+    }
+
+    fn names(path: &str) -> Vec<&str> {
+        path.trim_start_matches('/').split('/').next().unwrap().split(',').collect()
+    }
+
+    /// Answers any request for the given indices, which all hold 200 events
+    fn answer(path: &str, names: &[&str]) -> Value {
+        if path.contains("_settings") {
+            settings(names, "data_hot")
+        } else if path.contains("_search_shards") {
+            shards(names, "data_hot")
+        } else if path.contains("_stats") {
+            stats(names)
+        } else {
+            result(names)
+        }
+    }
+
+    async fn plan(elastic: &Elastic) -> Result<Plan> {
+        let end = DateTime::from_timestamp_millis(4 * 3_600_000).unwrap();
+        let limits = Limits { parallel: 2, timeout: 60 };
+        fetch(elastic, "logs", end - TimeDelta::hours(4), end, &limits).await
+    }
+
+    #[tokio::test]
+    async fn slow_groups_are_cut_by_index_then_by_time() {
+        let elastic = fake(|path, body| {
+            if path.contains("_settings") {
+                return (200, answer(path, &["a", "b", "c"]));
+            }
+            let mut reply = answer(path, &names(path));
+            let range = &body["query"]["range"]["@timestamp"];
+            if let (Some(from), Some(to)) = (range["gte"].as_i64(), range["lt"].as_i64()) {
+                // Only one index and two hours at a time is fast enough
+                reply["timed_out"] = json!(names(path).len() > 1 || to - from > 2 * 3_600_000 + 1);
+            }
+            (200, reply)
+        })
+        .await;
+        let plan = plan(&elastic).await.unwrap();
+        let events: Vec<u64> = plan.rows.iter().map(|row| row.events).collect();
+        assert_eq!(events, [400, 400, 400]); // 200 from each half of the range
+    }
+
+    #[tokio::test]
+    async fn indices_that_move_are_looked_up_again() {
+        let lists = Mutex::new(0);
+        let elastic = fake(move |path, _| {
+            if path.contains("_settings") {
+                let mut lists = lists.lock().unwrap();
+                *lists += 1;
+                let now: &[&str] = if *lists == 1 { &["a", "b"] } else { &["partial-a", "b", "new"] };
+                return (200, answer(path, now));
+            }
+            if names(path).contains(&"a") {
+                return (404, json!({ "error": { "reason": "no such index [a]" } }));
+            }
+            (200, answer(path, &names(path)))
+        })
+        .await;
+        let plan = plan(&elastic).await.unwrap();
+        let names: Vec<&str> = plan.rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["b", "new", "partial-a"]);
+    }
+
+    #[tokio::test]
+    async fn failures_with_no_move_stop_the_plan() {
+        let elastic = fake(|path, _| {
+            let mut reply = answer(path, &["a"]);
+            if path.ends_with("_search") {
+                reply["_shards"]["failed"] = json!(1);
+            }
+            (200, reply)
+        })
+        .await;
+        assert!(plan(&elastic).await.is_err());
     }
 
     #[test]
