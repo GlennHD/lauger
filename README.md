@@ -267,6 +267,9 @@ admin can:
   same person. A wrong link shows nobody any results, because results under a linked
   name need read access from everyone, and it can be removed.
 
+- **Read the [audit log](AUDIT.md),** to see who searched, opened or exported what. That
+  they looked is in the log too.
+
 Admins see no more data than other analysts: matches and events still need read access to
 all the data that a search covers. What they do is in the audit log.
 

@@ -1165,6 +1165,7 @@ function drawHead() {
         query,
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
+        admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button icon-only", ariaLabel: "Audit log", data: { tip: "Audit log: who did what with this search" } }, icon("list")),
         ["planning", "waiting", "searching"].includes(search.state) && (search.yours !== false ? stop
           : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")))));
 }
@@ -1729,7 +1730,7 @@ function route() {
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
   } else if (page === "admin") {
-    openAdmin().catch(showError);
+    (location.hash.startsWith("#/admin/audit") ? drawAudit : openAdmin)().catch(showError);
   } else if (page === "search") {
     search = null;
     drawn = "";
