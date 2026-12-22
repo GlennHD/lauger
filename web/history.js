@@ -126,7 +126,7 @@ async function drawHistory() {
     const noted = searches.some((look) => look.comment);
     const limited = searches.some((look) => pastLimits(look).length);
     list.replaceChildren(table(
-      ["Made", ...(shared ? ["Analyst"] : []), "Data", "Range (UTC)", "Result", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
+      ["Made (UTC)", ...(shared ? ["Analyst"] : []), "Data", "Range (UTC)", "Result", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
       searches.map((look) => historyRow(look, shared, noted, limited))));
     more.hidden = !next;
   };
@@ -143,7 +143,7 @@ async function drawHistory() {
     ...(searches.length ? [
       el("div", { className: "notice" }, el("p", {}, "This says what was searched, not that the IOC is harmless. Each search covers only its own data, dates, fields and filters, as far as its analyst could read them. Events that arrived later are not covered.")),
       list, el("p", {}, more),
-    ] : [el("p", {}, "Nobody has made a search for this IOC on this server.")]));
+    ] : [empty("Nobody has made a search for this IOC on this server.")]));
   draw();
 }
 
@@ -153,11 +153,11 @@ function historyRow(look, shared, noted, limited) {
   const why = look.can_read && look.searched ? (look.reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; ") : "";
   const { indices } = look;
   return [
-    el("td", { className: "time", data: { tip: look.created ? `${utc(look.created)} UTC` : "" } }, look.created ? day(look.created) : ""),
+    time(look.created),
     ...(shared ? [analystOf(look)] : []),
-    el("td", { className: "data" }, el("a", { href: `#/search/${look.id}`, className: "mono", data: { tip: look.target.replaceAll(",", "\n") } }, targetName(look.target))),
+    dataCell(look.id, look.target),
     el("td", { className: "time" }, `${day(look.from)} to ${day(look.to)}`),
-    el("td", { className }, result[0]?.toUpperCase() + result.slice(1), why && el("span", { className: "why" }, why[0].toUpperCase() + why.slice(1))),
+    el("td", { className }, result, why && el("span", { className: "why" }, why[0].toUpperCase() + why.slice(1))),
     num(!look.searched && !indices ? "" : indices ? `${count(indices.searched)} of ${count(indices.total)}` : "not known"),
     ...(limited ? [el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit)))] : []),
     ...(noted ? [el("td", { className: "comment" }, look.comment)] : []),

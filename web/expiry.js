@@ -7,7 +7,7 @@ function askToKeep(path, what, kept, after) {
   const date = (days) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
   const until = el("input", { type: "date", required: true, min: date(1), max: date(365), value: kept ? day(kept.until) : date(90) });
   const reason = el("input", { type: "text", maxLength: 300, required: true, autocomplete: "off", value: kept?.reason ?? "" });
-  formDialog(`Keep the events of ${what}`, "Keep them", [
+  formDialog(`Keep the events of ${what}`, "Keep them", "archive", [
     labelled("Until", until, "Up to 12 months. You can do this again later"),
     labelled("Reason", reason, "Admins see this, so don't write what was found"),
   ], async () => {
@@ -85,13 +85,13 @@ async function drawExpiry(part, days = null) {
       el("p", { className: "hint", id: "hint-expiry" }, "Counted from when lauger read them. Searches in open investigations, and those that someone chose to keep, are left alone.")),
     el("p", { className: "actions" }, look, state.days && off)),
     ...(days ? expiryPreview(preview, state, days, again) : []),
-    ...(kept.length ? [el("h3", { className: "kept" }, "Kept longer"), table(["What", "Until", "Reason", "By", el("th", {}, el("span", { className: "unseen" }, "Actions"))], kept.map((one) => {
+    ...(kept.length ? [el("h3", { className: "kept" }, "Kept longer"), table(["What", "Until (UTC)", "Reason", "By", actionsHead()], kept.map((one) => {
       const path = `${one.kind === "search" ? "searches" : "investigations"}/${one.id}`;
       const end = iconButton("trash-2", "Let its events expire as usual", () => act(end, async () => {
         await api(`${path}/keep`, { until: null });
         await again();
       }), { label: `Let the events of ${one.kind} ${one.id} expire as usual` });
-      return [el("a", { href: `#/${one.kind}/${one.id}` }, `${upper(one.kind)} ${one.id}`), time(one.until), one.reason, one.by ?? "", el("td", {}, end)];
+      return [el("a", { href: `#/${one.kind}/${one.id}` }, `${upper(one.kind)} ${one.id}`), time(one.until), one.reason, one.by ?? "", el("td", { className: "tools" }, end)];
     }))] : []),
   ].filter(Boolean));
 }
@@ -119,7 +119,7 @@ function expiryPreview(preview, state, days, again) {
     el("p", {}, "Removed events can't be brought back. ", Date.parse(preview.first_removal) - Date.now() > 3_600_000 && `Until ${day(preview.first_removal)} nothing is removed, so that analysts can keep what they need.`),
     oldest.length > 0 && el("details", {}, el("summary", {}, searches > oldest.length ? `The oldest ${oldest.length}` : "Which searches"),
       table(["Made (UTC)", "Analyst", "Data", num("Events", "th"), num("Size", "th")], oldest.map((one) => [
-        time(one.created), one.owner ?? "", el("td", {}, el("a", { href: `#/search/${one.id}`, className: "mono", data: { tip: one.target.replaceAll(",", "\n") } }, targetName(one.target))),
+        time(one.created), one.owner ?? "", dataCell(one.id, one.target),
         num(one.events === null ? "hidden" : count(one.events)), num(one.bytes === null ? "" : size(one.bytes))]))),
     problem, el("p", { className: "buttons" }, state.days === days ? el("span", { className: "hint" }, "This is the limit now.") : set))];
 }

@@ -2153,14 +2153,21 @@ pub mod tests {
         /// Another server that carries on from the same files, as after a crash. It
         /// gets a copy, because only one server can use a folder.
         pub async fn restarted(&self, access: Access) -> Self {
+            self.restarted_without(access, &[]).await
+        }
+
+        /// The same after some of the files were lost
+        async fn restarted_without(&self, access: Access, lost: &[&str]) -> Self {
             static COPIES: AtomicUsize = AtomicUsize::new(0);
             let name = format!("{}-{}", self.dir.display(), COPIES.fetch_add(1, Ordering::Relaxed));
             let dir = PathBuf::from(name);
+            let _ = std::fs::remove_dir_all(&dir); // left by an earlier run
             std::fs::create_dir(&dir).unwrap();
             for file in std::fs::read_dir(&self.dir).unwrap() {
                 let file = file.unwrap();
-                if file.path().is_dir() {
-                    continue; // the audit log, which starts again
+                // The audit log starts again
+                if file.path().is_dir() || lost.iter().any(|name| file.file_name() == *name) {
+                    continue;
                 }
                 std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
             }
@@ -2832,7 +2839,12 @@ pub mod tests {
                     folders.push(path);
                     continue;
                 }
-                let bytes = std::fs::read(&path).unwrap();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                // Locked on Windows. They hold positions and locks, no content.
+                if cfg!(windows) && (name.ends_with(".lock") || name.ends_with("-shm")) {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
                 for secret in ["YTE6eA", "a1:x"] {
                     let found = bytes.windows(secret.len()).any(|part| part == secret.as_bytes());
                     assert!(!found, "{}", path.display());
@@ -3443,11 +3455,8 @@ pub mod tests {
         // A server that lost its database, or kept it, says the same
         for lose in [false, true] {
             let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
-            if lose {
-                let _ = std::fs::remove_file(test.dir.join("lauger.db-wal"));
-                std::fs::remove_file(test.dir.join("lauger.db")).unwrap();
-            }
-            let again = test.restarted(access).await;
+            let lost: &[&str] = if lose { &["lauger.db", "lauger.db-wal", "lauger.db-shm"] } else { &[] };
+            let again = test.restarted_without(access, lost).await;
             assert_eq!(ask(&again.browser("ann").await).await, seen);
             assert_eq!(ask(&again.browser("eve").await).await, hidden);
         }

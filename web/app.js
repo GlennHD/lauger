@@ -108,6 +108,20 @@ function size(bytes) {
   return `${i === 0 ? bytes : bytes.toFixed(1)} ${units[i]}`;
 }
 
+/// The heading of a column of buttons, for screen readers only
+const actionsHead = () => el("th", {}, el("span", { className: "unseen" }, "Actions"));
+/// What a page or table says when it has nothing to show
+const empty = (...text) => el("p", { className: "sub" }, ...text);
+
+/// The data of a search in a table, linked to the search. Hover shows all of it.
+function dataCell(id, target) {
+  const names = target.split(",");
+  const shown = names.slice(0, names.length > 3 ? 2 : 3);
+  const more = names.length - shown.length;
+  return el("td", { className: "data" }, el("a", { href: `#/search/${id}`, className: "mono", data: { tip: names.join("\n") } },
+    shown.map((name, i) => el("span", {}, name, i < shown.length - 1 && ", ")), more > 0 && el("span", {}, ` and ${count(more)} more`)));
+}
+
 /// A search can cover hundreds of data streams, so name only the first few.
 function targetName(target) {
   const names = target.split(",");
@@ -140,11 +154,24 @@ function showError(error) {
 
 /// Run something a button started, showing any error and blocking double clicks.
 async function act(button, work) {
+  const focused = document.activeElement === button;
   button.disabled = true;
   showError(null);
   try { await work(); } catch (error) { showError(error); }
   button.disabled = false;
+  // A button loses the keyboard focus when it is blocked, so give it back
+  if (focused && $("dialog").open) returnTo = button; else if (focused) refocus(button);
 }
+let returnTo = null; // the button that opened the dialog
+function refocus(button) {
+  const at = document.activeElement;
+  // Just after closing, the browser can still name something in the dialog
+  if (at === document.body || at?.closest("dialog:not([open])")) button.focus({ preventScroll: true });
+}
+$("dialog").addEventListener("close", () => {
+  if (returnTo) refocus(returnTo);
+  returnTo = null;
+});
 
 // ---- Signing in ----
 
@@ -361,7 +388,7 @@ function useTemplate(id) {
 /// Make a template from the current selection, or change one.
 function editTemplate(old) {
   const name = el("input", { type: "text", id: "template-name", maxLength: 80, value: old?.name ?? "", autocomplete: "off" });
-  const list = el("textarea", { id: "template-target", rows: 8, spellcheck: false, value: (old ? old.target.split(",") : [...picked]).join("\n") });
+  const list = el("textarea", { id: "template-target", className: "mono", rows: 8, spellcheck: false, value: (old ? old.target.split(",") : [...picked]).join("\n") });
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   // Errors go in the dialog, because it covers the usual place
   const run = async (button, work) => {
@@ -1099,7 +1126,7 @@ async function drawSearches() {
     const shared = Boolean(user) || searches.some((search) => search.owner);
     const rows = searches.map((search) => [
       time(search.created),
-      el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
+      dataCell(search.id, search.target),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
       el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
       search.filters.map(filterText).join("; "),
@@ -1109,7 +1136,7 @@ async function drawSearches() {
     ]);
     list.replaceChildren(rows.length
       ? table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
-      : el("p", { className: "sub" }, "No searches fit this view."));
+      : empty("No searches fit this view."));
     more.hidden = !next;
   };
   const start = async () => {
@@ -1131,10 +1158,10 @@ async function drawSearches() {
   const { active, waiting } = page.yours;
   const cut = await interruptedNotice(drawSearches);
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
-    ? [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]
+    ? [empty("No searches yet. Make one to look for IOCs over a long time range."), el("p", {}, el("a", { href: "#/", className: "button primary" }, icon("search"), "New search"))]
     : [waiting > 0 && el("p", { className: "notice" }, `${count(active - waiting)} of your ${plural(active, "active search", "active searches")} ${active - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`),
       el("div", { className: "tools-row" }, findSearch, user && el("label", { className: "check" }, onlyMine, "Only mine")),
-      list, more].filter(Boolean)));
+      list, el("p", {}, more)].filter(Boolean)));
 }
 
 // ---- One search ----
@@ -1206,7 +1233,7 @@ function drawHead() {
         investigationButton(search),
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
-        admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button icon-only", ariaLabel: "Audit log", data: { tip: "Audit log: who did what with this search" } }, icon("list")),
+        admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button icon-only", ariaLabel: "Audit log", data: { tip: "Audit log: who did what with this search" } }, icon("shield")),
         ["planning", "waiting", "searching"].includes(search.state) && (search.yours !== false ? stop
           : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")))));
 }
@@ -1576,12 +1603,12 @@ function results(report) {
     el("div", { className: "tools-row" },
       el("div", { className: "segments" }, pick(null, `All ${all.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))),
       find, saved && iconButton("list", "Show all matching events", () => openEvents(null), { data: { ioc: "all events" } })),
-    rows.length ? table([...headings, el("th", {}, el("span", { className: "unseen" }, "Events"))], rows.map((row) => {
+    rows.length ? table([...headings, actionsHead()], rows.map((row) => {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
         el("td", { className: "tools" }, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }),
           el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history")))];
-    })) : el("p", { className: "sub" }, "No results fit this view."),
+    })) : empty("No results fit this view."),
   ];
 }
 
@@ -1737,7 +1764,10 @@ function openEvents(row) {
   const open = ["planning", "searching"].includes(search.state) || search.report.not_searched_count > 0;
   parts.events.replaceChildren(el("div", {},
     el("div", { className: "head" }, heading, el("div", { className: "buttons" }, again, csv,
-      iconButton("x", "Close", () => parts.events.replaceChildren()))),
+      iconButton("x", "Close", () => {
+        parts.events.replaceChildren();
+        [...parts.report.querySelectorAll("button")].find((button) => button.dataset.ioc === (row?.ioc ?? "all events"))?.focus();
+      }))),
     open && el("p", { className: "sub" }, "Not everything has been searched, so a gap in the chart does not mean that nothing happened."),
     !row && el("p", { className: "sub" }, "An event that matches several IOCs is listed once for each."),
     capped && el("p", { className: "sub" }, `${count(sum("events_saved") + removed)} of ${count(sum("events"))} matching events were saved. The chart, the filters and this list cover only those.`),
@@ -1807,7 +1837,9 @@ function route() {
   if (!["", "search", "searches", "ioc", "investigations", "investigation", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
   for (const id of ["new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
-    if (link.hash === `#/${{ search: "searches", ioc: "searches", investigation: "investigations" }[page] ?? page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
+    // The page of one search is under Searches, and so on
+    const part = { search: "searches", ioc: "searches", investigation: "investigations" }[page] ?? page;
+    if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === location.hash ? "page" : "true"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {
