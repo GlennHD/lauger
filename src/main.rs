@@ -7,13 +7,13 @@ mod scale;
 #[cfg(test)]
 mod sim;
 mod filter;
-mod hunt;
+mod search;
 mod ioc;
 mod journal;
 mod page;
 mod plan;
 mod queue;
-mod search;
+mod request;
 mod sso;
 mod templates;
 
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// IOC threat hunting over long time ranges in Elasticsearch.
+/// IOC searches over long time ranges in Elasticsearch.
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -38,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Command {
-    /// Show which indices a hunt would cover, and which tier each one is on
+    /// Show which indices a search would cover, and which tier each one is on
     Plan {
         /// Data stream or index pattern (quote patterns: "logs-*")
         #[arg(value_parser = parse_target)]
@@ -50,7 +50,7 @@ enum Command {
         limits: LimitArgs,
     },
     /// Search for IOCs, and report anything that was not searched
-    Hunt {
+    Search {
         /// Data stream or index pattern (quote patterns: "logs-*")
         #[arg(value_parser = parse_target, required_unless_present = "resume")]
         target: Option<String>,
@@ -60,11 +60,11 @@ enum Command {
         /// How far back to look, in days, such as 180d
         #[arg(long, value_name = "DAYS", value_parser = parse_days, required_unless_present = "resume")]
         last: Option<i64>,
-        /// Carry on with a stopped or partial hunt, using its results file
+        /// Carry on with a stopped or partial search, using its results file
         #[arg(long, value_name = "FILE",
               conflicts_with_all = ["target", "iocs", "last", "out", "search_message"])]
         resume: Option<PathBuf>,
-        /// Where to save matching events [default: lauger-hunt-<time>.ndjson]
+        /// Where to save matching events [default: lauger-search-<time>.ndjson]
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
         #[command(flatten)]
@@ -90,7 +90,7 @@ enum Command {
         listen: IpAddr,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Hunters sign in with their own Elasticsearch access. Everyone sees every hunt, but results need read access to its data
+        /// Analysts sign in with their own Elasticsearch access. Everyone sees every search, but results need read access to its data
         #[arg(long)]
         sign_in: bool,
         /// HTTPS certificate, with its chain (PEM)
@@ -99,7 +99,7 @@ enum Command {
         /// Private key of the certificate (PEM)
         #[arg(long, value_name = "FILE", requires = "tls_cert")]
         tls_key: Option<PathBuf>,
-        /// Address hunters open when a load balancer or proxy handles HTTPS
+        /// Address analysts open when a load balancer or proxy handles HTTPS
         #[arg(long, value_name = "URL", requires_all = ["proxy", "sign_in"])]
         public_url: Option<String>,
         /// Where that proxy's connections come from, such as 10.0.0.0/16
@@ -111,12 +111,12 @@ enum Command {
         #[arg(long, value_name = "REALM", requires = "sign_in", value_parser = sso::parse_realm)]
         sso: Vec<sso::Realm>,
         /// Folder for results files
-        #[arg(long, value_name = "FOLDER", default_value = "hunts")]
+        #[arg(long, value_name = "FOLDER", default_value = "searches")]
         dir: PathBuf,
-        /// Shared by all hunts
+        /// Shared by all searches
         #[command(flatten)]
         limits: LimitArgs,
-        /// Tiers that hunters must choose to search or exclude, such as cold,frozen
+        /// Tiers that analysts must choose to search or exclude, such as cold,frozen
         #[arg(long, value_name = "TIERS", value_delimiter = ',', default_value = "frozen",
               value_parser = ["hot", "warm", "cold", "frozen", "none"])]
         confirm: Vec<String>,
@@ -126,7 +126,7 @@ enum Command {
 /// How hard to lean on the cluster
 #[derive(clap::Args, Debug, PartialEq)]
 struct LimitArgs {
-    /// How many searches to run at once [default: 1, or 8 for serve]
+    /// How many requests to run at once [default: 1, or 8 for serve]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64))]
     parallel: Option<u8>,
     /// How many of those may search frozen data [default: half]
@@ -213,7 +213,7 @@ struct Elastic {
     first_wait: Duration,
     /// Set when retries ran out, so that later requests fail fast until one works
     down: AtomicBool,
-    /// Limits how many requests run at once, and shares them out between hunts
+    /// Limits how many requests run at once, and shares them out between searches
     queue: Member,
     /// Told when Elasticsearch stops accepting the credentials
     refused: Notify,
@@ -226,7 +226,7 @@ impl Elastic {
         Ok(elastic.with_auth(format!("ApiKey {key}")))
     }
 
-    /// For a server where hunters bring their own credentials.
+    /// For a server where analysts bring their own credentials.
     fn without_key(limits: &plan::Limits) -> Result<Self> {
         match dotenvy::dotenv() {
             Err(error) if !error.not_found() => return Err(error).context("could not load .env"),
@@ -248,7 +248,7 @@ impl Elastic {
         Self { client, url, auth: auth.into(), first_wait, down: AtomicBool::new(false), queue, refused: Notify::new() }
     }
 
-    /// A client for another hunt, sharing the same limit.
+    /// A client for another search, sharing the same limit.
     fn share(&self) -> Self {
         self.with_auth(self.auth.clone())
     }
@@ -424,7 +424,7 @@ fn is_busy(error: &anyhow::Error) -> bool {
 
 /// Is the trouble with one index, while the cluster itself is fine?
 fn is_one_index(error: &anyhow::Error) -> bool {
-    error.is::<search::ShardsFailed>()
+    error.is::<request::ShardsFailed>()
         || error.downcast_ref::<HttpError>().is_some_and(|error| {
             error.status != 429
                 && ["search_phase_execution_exception", "no_shard_available_action_exception"]
@@ -443,10 +443,10 @@ async fn main() -> Result<()> {
                 .await
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
-        Command::Hunt { resume, target, iocs, last, out, limits, confirm, search_message, yes, no } => {
+        Command::Search { resume, target, iocs, last, out, limits, confirm, search_message, yes, no } => {
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
-            let options = hunt::Options {
+            let options = search::Options {
                 resume,
                 target,
                 iocs,
@@ -458,9 +458,9 @@ async fn main() -> Result<()> {
                 yes,
                 no,
             };
-            hunt::run(&elastic, &options)
+            search::run(&elastic, &options)
                 .await
-                .context("HUNT INCOMPLETE: only \"match\" results can be relied on")
+                .context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
         }
         Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
             let limits = limits.limits(8);
@@ -561,12 +561,12 @@ mod tests {
     }
 
     #[test]
-    fn hunt_needs_a_search_or_a_file_to_resume() {
-        let search = ["lauger", "hunt", "logs-*", "--iocs", "i.txt", "--last", "7d"];
+    fn search_needs_a_search_or_a_file_to_resume() {
+        let search = ["lauger", "search", "logs-*", "--iocs", "i.txt", "--last", "7d"];
         assert!(parse(&search).is_ok());
         assert!(parse(&search[..5]).is_err());
-        assert!(parse(&["lauger", "hunt", "--resume", "r.ndjson"]).is_ok());
-        assert!(parse(&["lauger", "hunt", "--resume", "r.ndjson", "--last", "7d"]).is_err());
+        assert!(parse(&["lauger", "search", "--resume", "r.ndjson"]).is_ok());
+        assert!(parse(&["lauger", "search", "--resume", "r.ndjson", "--last", "7d"]).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Filters that narrow a hunt to some of the events, like the ones in Kibana.
+//! Filters that narrow a search to some of the events, like the ones in Kibana.
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

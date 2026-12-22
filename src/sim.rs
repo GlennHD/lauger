@@ -243,7 +243,7 @@ impl World {
                 None => self.names.get(part).copied().into_iter().collect(),
             };
             if matching.is_empty() && part.starts_with(".ds-") {
-                // What a hunter sees who can only read the data stream
+                // What an analyst sees who can only read the data stream
                 return Err(error(403, "security_exception", format!("unauthorized on indices [{part}]")));
             }
             if matching.is_empty() && !part.ends_with('*') {
@@ -468,7 +468,7 @@ impl World {
     }
 
     /// Everything wrong with a report's claims. `all` is every index that was
-    /// in scope when the hunt began, including any deleted since.
+    /// in scope when the search began, including any deleted since.
     pub fn false_claims(&self, report: &Value, all: &[Index], iocs: &[Ioc], start: i64, end: i64) -> Vec<String> {
         let mut wrong = Vec::new();
         for (ioc, result) in iocs.iter().zip(report["results"].as_array().unwrap()) {

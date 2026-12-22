@@ -24,7 +24,7 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Group {
     pub kind: Kind,
-    /// The standard fields of this kind, unless the hunter changed them
+    /// The standard fields of this kind, unless the analyst changed them
     pub fields: Vec<String>,
 }
 
@@ -32,7 +32,7 @@ pub struct Group {
 pub struct Ioc {
     pub group: Group,
     pub value: String,
-    /// The hunter's own note. It never changes what is searched.
+    /// The analyst's own note. It never changes what is searched.
     pub comment: String,
 }
 
@@ -46,7 +46,7 @@ impl Group {
     }
 
     /// The name used in results files, such as `ip:source.ip,client.ip`. It has
-    /// the fields, so that resuming a hunt searches the same ones even if the
+    /// the fields, so that a resumed search uses the same ones even if the
     /// standard fields have changed since.
     pub fn name(&self) -> String {
         format!("{}:{}", self.kind.name(), self.fields.join(","))
@@ -241,7 +241,7 @@ fn check_row(row: &Row) -> Result<Ioc> {
     let mut comment = row.comment.trim().to_string();
     let (kind, value) = if !row.kind.is_empty() {
         let kind = match row.kind.to_lowercase().as_str() {
-            // Subdomains are included unless the hunter asks for an exact match
+            // Subdomains are included unless the analyst asks for an exact match
             "domain" => Kind::Subdomains,
             name => Kind::from_name(name).with_context(|| format!("{:?} is not a type of IOC", row.kind))?,
         };
@@ -311,7 +311,7 @@ pub fn merge(iocs: impl IntoIterator<Item = Ioc>) -> Vec<Ioc> {
     merged.into_values().collect()
 }
 
-/// Read a list for a hunt. Anything not understood is an error, so no IOC is
+/// Read a list for a search. Anything not understood is an error, so no IOC is
 /// ever silently dropped.
 pub fn parse_list(text: &str) -> Result<Vec<Ioc>> {
     let mut iocs = Vec::new();
@@ -505,7 +505,7 @@ mod tests {
         let registered = |group: &Group| group.fields.iter().any(|field| field.ends_with("registered_domain"));
         assert!(!registered(&one("bad.example,domain+exact").group));
         assert!(registered(&one("bad.example").group));
-        // Hunts from before this carry on with the fields they started with
+        // Searches from before this carry on with the fields they started with
         assert!(registered(&Group::from_name("domain").unwrap()));
         assert_eq!(Group::from_name("domain:url.domain").unwrap().kind, Kind::Domain);
         let group = one("bad.example,domain+exact").group;

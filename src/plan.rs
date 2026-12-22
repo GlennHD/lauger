@@ -1,7 +1,7 @@
-//! The `plan` command: which indices a hunt would cover, and where they live.
+//! The `plan` command: which indices a search would cover, and where they live.
 
 use crate::{Elastic, is_busy, is_one_index};
-use crate::search::{self, Slice, is_timeout};
+use crate::request::{self, Slice, is_timeout};
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
@@ -81,7 +81,7 @@ struct Events {
 pub struct Plan {
     pub rows: Vec<Row>,
     pub empty: Vec<Empty>,
-    /// Indices that could not be looked up. A hunt can't search these.
+    /// Indices that could not be looked up. A search can't cover these.
     pub failed: Vec<Failed>,
 }
 
@@ -139,7 +139,7 @@ pub async fn list(elastic: &Elastic, target: &str) -> Result<BTreeMap<String, Se
 /// all the exclusions, such as "-logs-old".
 pub fn split_target(target: &str) -> Vec<String> {
     let (excluded, wanted): (Vec<&str>, Vec<&str>) = target.split(',').partition(|name| name.starts_with('-'));
-    search::groups(wanted.into_iter().map(String::from))
+    request::groups(wanted.into_iter().map(String::from))
         .into_iter()
         .map(|group| group.iter().map(String::as_str).chain(excluded.iter().copied()).collect::<Vec<_>>().join(","))
         .collect()
@@ -202,7 +202,7 @@ pub async fn fetch(
 
         let total = pending.len();
         let mut done = 0;
-        let mut replies = stream::iter(search::groups(pending))
+        let mut replies = stream::iter(request::groups(pending))
             .map(|names| look_up(elastic, &listed, names, whole, limits.timeout))
             .buffer_unordered(limits.parallel);
         while let Some(part) = replies.next().await {
@@ -322,14 +322,14 @@ async fn count_events(
 }
 
 fn read_events(count: &Value, times: &Value, whole: Slice) -> Result<Option<Events>> {
-    search::check_complete(count)?;
-    search::check_complete(times)?;
+    request::check_complete(count)?;
+    request::check_complete(times)?;
     let count = count["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
     if count == 0 {
         return Ok(None);
     }
-    let first = search::millis(&times["aggregations"]["first"])?.max(whole.from);
-    let last = search::millis(&times["aggregations"]["last"])?.min(whole.to - 1);
+    let first = request::millis(&times["aggregations"]["first"])?.max(whole.from);
+    let last = request::millis(&times["aggregations"]["last"])?.min(whole.to - 1);
     ensure!(first <= last, "its first and last event don't fit its event count");
     Ok(Some(Events { count, first, last }))
 }

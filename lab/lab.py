@@ -2,7 +2,7 @@
 move them through hot, warm, cold and frozen with real ILM steps.
 
     python3 lab.py seed          create everything
-    python3 lab.py move INDEX PHASE   move one more index, such as during a hunt
+    python3 lab.py move INDEX PHASE   move one more index, such as during a search
 
 It only ever talks to this computer. Needs nothing but Python.
 """

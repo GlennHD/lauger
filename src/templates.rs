@@ -1,6 +1,6 @@
 //! Named selections of data streams, indices and patterns, to use again in later
-//! hunts. Everyone can use every template, but only its owner can change it. It
-//! holds only names: searches still run with the hunter's own access.
+//! searches. Everyone can use every template, but only its owner can change it. It
+//! holds only names: searches still run with the analyst's own access.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

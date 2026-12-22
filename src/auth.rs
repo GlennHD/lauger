@@ -1,7 +1,7 @@
 //! Who is asking, and with which Elasticsearch access.
 //!
 //! Without sign-in, everyone on this computer uses the API key in .env. With
-//! sign-in, hunters use their own Elasticsearch access, and Elasticsearch
+//! sign-in, analysts use their own Elasticsearch access, and Elasticsearch
 //! decides what they can see. lauger keeps no user list. Credentials and
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
@@ -39,12 +39,12 @@ const FAILURES_PER_USER: usize = 4;
 const FAILURES_PER_ADDRESS: usize = 20;
 /// Single sign-ons that an address may begin without finishing in that window
 const UNFINISHED_PER_ADDRESS: usize = 100;
-/// How long a hunter may take at the identity provider
+/// How long an analyst may take at the identity provider
 const SSO_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const SSO_COOKIE: &str = "__Host-lauger-sso";
 /// How long Elasticsearch may take to check a sign-in
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long to remember what data a hunter can read
+/// How long to remember what data an analyst can read
 const READABLE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// Where and how to listen
@@ -56,9 +56,9 @@ pub struct Web {
     pub proxy: Option<Proxy>,
 }
 
-/// A load balancer or reverse proxy that hunters connect through, using HTTPS
+/// A load balancer or reverse proxy that analysts connect through, using HTTPS
 pub struct Proxy {
-    /// The address hunters open, such as https://lauger.example.com
+    /// The address analysts open, such as https://lauger.example.com
     origin: String,
     host: String,
     /// Where the proxy's connections come from. Others are refused, because
@@ -126,10 +126,10 @@ fn is_this_computer(host: &str) -> bool {
 }
 
 /// The person making a request
-pub struct Hunter {
+pub struct Analyst {
     /// Shown on the page. None without sign-in.
     pub name: Option<String>,
-    /// Who their hunts belong to. None without sign-in.
+    /// Who their searches belong to. None without sign-in.
     pub owner: Option<String>,
     /// Searches with their access
     pub elastic: Elastic,
@@ -139,7 +139,7 @@ pub struct Hunter {
     readable: Mutex<HashMap<String, (Instant, bool)>>,
 }
 
-impl Hunter {
+impl Analyst {
     fn new(name: Option<String>, owner: Option<String>, elastic: Elastic) -> Self {
         let checks = unlimited(&elastic);
         Self { name, owner, elastic, checks, readable: Mutex::default() }
@@ -190,7 +190,7 @@ pub fn unlimited(elastic: &Elastic) -> Elastic {
 }
 
 pub enum Access {
-    Local(Arc<Hunter>),
+    Local(Arc<Analyst>),
     SignIn(Box<SignIn>),
 }
 
@@ -199,11 +199,11 @@ pub struct SignIn {
     elastic: Elastic,
     /// For checking sign-ins, which must not wait for running searches
     checks: Elastic,
-    /// Hunters reach this server over HTTPS, directly or through a proxy
+    /// Analysts reach this server over HTTPS, directly or through a proxy
     https: bool,
     proxy: Option<Proxy>,
     sso: Option<Sso>,
-    /// By the secret in the hunter's cookie
+    /// By the secret in the analyst's cookie
     sessions: Mutex<HashMap<String, Session>>,
     /// Recent failed sign-ins, by user name and by address
     failures: Mutex<HashMap<String, Vec<Instant>>>,
@@ -213,12 +213,12 @@ pub struct Sso {
     realms: Vec<Realm>,
     /// lauger's own account, which can only pass sign-ins on
     service: Arc<Elastic>,
-    /// Hunters who are at the identity provider, by the secret in their cookie
+    /// Analysts who are at the identity provider, by the secret in their cookie
     begun: Mutex<HashMap<String, (Instant, Realm, sso::Request)>>,
 }
 
 struct Session {
-    hunter: Arc<Hunter>,
+    analyst: Arc<Analyst>,
     began: Instant,
     used: Instant,
     checked: Instant,
@@ -236,7 +236,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Access {
     pub fn local(elastic: Elastic) -> Self {
-        Self::Local(Arc::new(Hunter::new(None, None, elastic)))
+        Self::Local(Arc::new(Analyst::new(None, None, elastic)))
     }
 
     /// `https` is about this server itself. `sso` comes with the credentials of
@@ -259,10 +259,10 @@ impl Access {
         Ok(Self::SignIn(Box::new(SignIn { elastic, checks, https, proxy, sso, sessions, failures })))
     }
 
-    async fn hunter(&self, headers: &HeaderMap) -> Option<Arc<Hunter>> {
+    async fn analyst(&self, headers: &HeaderMap) -> Option<Arc<Analyst>> {
         match self {
-            Self::Local(hunter) => Some(hunter.clone()),
-            Self::SignIn(sign_in) => sign_in.hunter(headers).await,
+            Self::Local(analyst) => Some(analyst.clone()),
+            Self::SignIn(sign_in) => sign_in.analyst(headers).await,
         }
     }
 
@@ -286,10 +286,10 @@ struct Identity {
 }
 
 impl SignIn {
-    /// The hunter whose session this is, if it is still good.
-    async fn hunter(&self, headers: &HeaderMap) -> Option<Arc<Hunter>> {
+    /// The analyst whose session this is, if it is still good.
+    async fn analyst(&self, headers: &HeaderMap) -> Option<Arc<Analyst>> {
         let token = cookie(headers, self.cookie_name())?;
-        let (hunter, check) = {
+        let (analyst, check) = {
             let mut sessions = lock(&self.sessions);
             let session = sessions.get_mut(token)?;
             if session.is_over() {
@@ -301,13 +301,13 @@ impl SignIn {
             if check {
                 session.checked = Instant::now();
             }
-            (session.hunter.clone(), check)
+            (session.analyst.clone(), check)
         };
         if check {
             // Saved results don't come from Elasticsearch, so without this a
             // disabled account could go on reading them
-            let same = match self.identify(&hunter.elastic.auth).await {
-                Ok(identity) => Some(&identity.owner) == hunter.owner.as_ref(),
+            let same = match self.identify(&analyst.elastic.auth).await {
+                Ok(identity) => Some(&identity.owner) == analyst.owner.as_ref(),
                 Err(error) => !is_refusal(&error), // it may only be unreachable
             };
             if !same {
@@ -315,7 +315,7 @@ impl SignIn {
                 return None;
             }
         }
-        Some(hunter)
+        Some(analyst)
     }
 
     /// Ask Elasticsearch who these credentials belong to.
@@ -324,8 +324,8 @@ impl SignIn {
         let ask = async {
             let user = elastic.get_once("_security/_authenticate").await?;
             let username = user["username"].as_str().context("Elasticsearch did not say who this is")?;
-            // Anyone in a company directory may be able to sign in, but every hunter
-            // sees the IOCs of every hunt. API keys never list roles.
+            // Anyone in a company directory may be able to sign in, but every analyst
+            // sees the IOCs of every search. API keys never list roles.
             if user["authentication_type"] != "api_key" && user["roles"].as_array().is_some_and(Vec::is_empty) {
                 return Err(HttpError { status: 403, kind: String::new(), reason: "this user has no role".into() }.into());
             }
@@ -344,7 +344,7 @@ impl SignIn {
                         Err(error) => return Err(error),
                     };
                     // A key without limits of its own stands for its user. One
-                    // with limits must not show hunts that saw more than it can.
+                    // with limits must not show searches that saw more than it can.
                     let unlimited = key["role_descriptors"].as_object().is_some_and(|roles| roles.is_empty());
                     if let (true, Some(realm)) = (unlimited, key["realm"].as_str()) {
                         return Ok(Identity { name: username.into(), owner: format!("{realm}/{username}") });
@@ -398,13 +398,13 @@ impl SignIn {
         let token = secret()?;
         println!("{:?} signed in from {client}", identity.owner);
         let now = Instant::now();
-        let hunter = Hunter::new(Some(identity.name), Some(identity.owner), self.elastic.with_auth(auth));
+        let analyst = Analyst::new(Some(identity.name), Some(identity.owner), self.elastic.with_auth(auth));
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, session| !session.is_over());
         if let Some(old) = cookie(headers, self.cookie_name()) {
             sessions.remove(old);
         }
-        sessions.insert(token.clone(), Session { hunter: Arc::new(hunter), began: now, used: now, checked: now });
+        sessions.insert(token.clone(), Session { analyst: Arc::new(analyst), began: now, used: now, checked: now });
         Ok(self.cookie(&token, SESSION_LIFETIME.as_secs()))
     }
 
@@ -496,8 +496,8 @@ fn error(status: StatusCode, text: impl std::fmt::Display) -> Response {
 
 /// GET /api/session
 pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -> Json<Value> {
-    let hunter = access.hunter(&headers).await;
-    let user = hunter.as_ref().and_then(|hunter| hunter.name.as_deref());
+    let analyst = access.analyst(&headers).await;
+    let user = analyst.as_ref().and_then(|analyst| analyst.name.as_deref());
     let realms = match &*access {
         Access::SignIn(server) => server.sso.as_ref().map_or(&[][..], |sso| &sso.realms),
         Access::Local(_) => &[],
@@ -648,7 +648,7 @@ async fn finish_sso(access: &Access, peer: SocketAddr, headers: &HeaderMap, kind
     let Access::SignIn(server) = access else { return Redirect::to("/").into_response() };
     let Some(sso) = &server.sso else { return Redirect::to("/").into_response() };
     // Only the browser that began this sign-in can finish it, and only once.
-    // Otherwise a link could sign a hunter in as someone else.
+    // Otherwise a link could sign an analyst in as someone else.
     let begun = cookie(headers, SSO_COOKIE).and_then(|token| lock(&sso.begun).remove(token));
     let begun = begun.filter(|(time, realm, _)| time.elapsed() < SSO_LIFETIME && realm.kind == kind);
     let Some((_, realm, request)) = begun else {
@@ -675,15 +675,15 @@ async fn finish_sso(access: &Access, peer: SocketAddr, headers: &HeaderMap, kind
     }
 }
 
-/// POST /api/sign-out. Running hunts carry on.
+/// POST /api/sign-out. Running searches carry on.
 pub async fn sign_out(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -> Response {
     let Access::SignIn(server) = &*access else {
         return error(StatusCode::CONFLICT, "this server runs without sign-in");
     };
     let session = cookie(&headers, server.cookie_name()).and_then(|token| lock(&server.sessions).remove(token));
-    if let Some(Session { hunter, .. }) = session {
-        let auth = hunter.elastic.auth.clone();
-        drop(hunter); // it holds the token too
+    if let Some(Session { analyst, .. }) = session {
+        let auth = analyst.elastic.auth.clone();
+        drop(analyst); // it holds the token too
         if let Auth::Token(token) = auth {
             tokio::spawn(token.end());
         }
@@ -693,16 +693,16 @@ pub async fn sign_out(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) -
 
 // Middleware
 
-/// Let only signed-in hunters through, and tell the handler who it is.
+/// Let only signed-in analysts through, and tell the handler who it is.
 pub async fn require(Shared(access): Shared<Arc<Access>>, mut request: Request, next: Next) -> Response {
-    let Some(hunter) = access.hunter(request.headers()).await else {
+    let Some(analyst) = access.analyst(request.headers()).await else {
         return error(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    request.extensions_mut().insert(hunter);
+    request.extensions_mut().insert(analyst);
     next.run(request).await
 }
 
-/// Refuse requests that another website makes through the hunter's browser,
+/// Refuse requests that another website makes through the analyst's browser,
 /// either directly (wrong Origin) or by pointing its own name at this computer
 /// (wrong Host). With HTTPS the certificate already prevents the second.
 pub async fn guard(Shared(access): Shared<Arc<Access>>, request: Request, next: Next) -> Response {
@@ -721,7 +721,7 @@ pub async fn guard(Shared(access): Shared<Arc<Access>>, request: Request, next: 
     }
     let mut reply = next.run(request).await;
     let headers = reply.headers_mut();
-    // Hunts and events must not stay in the browser's cache after signing out
+    // Searches and events must not stay in the browser's cache after signing out
     headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -869,29 +869,29 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_static("other=1; lauger=token"));
         // Ages in minutes since signing in, the last request and the last check
-        let hunter = async |began: u32, used: u32, checked: u32| {
+        let analyst = async |began: u32, used: u32, checked: u32| {
             let ago = |minutes: u32| Instant::now().checked_sub(minutes * MINUTE).expect("computer started recently");
-            let hunter = Hunter::new(None, Some("native1/bob".into()), server.elastic.with_auth("x".to_string()));
+            let analyst = Analyst::new(None, Some("native1/bob".into()), server.elastic.with_auth("x".to_string()));
             let session =
-                Session { hunter: Arc::new(hunter), began: ago(began), used: ago(used), checked: ago(checked) };
+                Session { analyst: Arc::new(analyst), began: ago(began), used: ago(used), checked: ago(checked) };
             lock(&server.sessions).insert("token".into(), session);
-            server.hunter(&headers).await.is_some()
+            server.analyst(&headers).await.is_some()
         };
-        assert!(hunter(0, 0, 0).await);
-        assert!(hunter(10, 0, 6).await);
-        assert!(!hunter(61, 61, 0).await);
-        assert!(!hunter(12 * 60 + 1, 0, 0).await);
+        assert!(analyst(0, 0, 0).await);
+        assert!(analyst(10, 0, 6).await);
+        assert!(!analyst(61, 61, 0).await);
+        assert!(!analyst(12 * 60 + 1, 0, 0).await);
         *lock(&status) = 500;
-        assert!(hunter(10, 0, 6).await, "Elasticsearch is only down");
+        assert!(analyst(10, 0, 6).await, "Elasticsearch is only down");
         *lock(&status) = 401;
-        assert!(hunter(10, 0, 4).await, "not checked yet");
-        assert!(!hunter(10, 0, 6).await);
+        assert!(analyst(10, 0, 4).await, "not checked yet");
+        assert!(!analyst(10, 0, 6).await);
         assert!(lock(&server.sessions).is_empty());
     }
 
     #[tokio::test]
     async fn users_without_a_role_are_refused() {
-        for (roles, allowed) in [(json!(["hunter"]), true), (json!([]), false)] {
+        for (roles, allowed) in [(json!(["analyst"]), true), (json!([]), false)] {
             let elastic = crate::fake::fake(move |_, _| (200, json!({
                 "username": "bob", "roles": roles, "authentication_type": "realm",
                 "authentication_realm": { "name": "native1" }
@@ -919,9 +919,9 @@ mod tests {
         .await;
         let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
         let can_read = async |names: &[&str]| {
-            let hunter = Hunter::new(None, None, elastic.share());
-            hunter.learn(set(names)).await;
-            hunter.can_read(&set(names))
+            let analyst = Analyst::new(None, None, elastic.share());
+            analyst.learn(set(names)).await;
+            analyst.can_read(&set(names))
         };
         assert!(can_read(&["logs"]).await);
         assert!(!can_read(&["logs", "hr"]).await);

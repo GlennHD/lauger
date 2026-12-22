@@ -1,18 +1,18 @@
 # Web API
 
-`lauger serve` runs hunts on the server, so they carry on when a browser closes.
+`lauger serve` runs searches on the server, so they carry on when a browser closes.
 It listens on `http://127.0.0.1:8080` by default, and refuses requests that come
 from other websites. Listening beyond this computer needs sign-in and HTTPS.
 
 Requests and replies are JSON. Errors look like `{"error": "..."}` with status
-400 (bad request), 401 (sign in first), 403 (not allowed), 404 (no such hunt), 409 (not possible in the hunt's current
+400 (bad request), 401 (sign in first), 403 (not allowed), 404 (no such search), 409 (not possible in the search's current
 state) or 502 (Elasticsearch failed). Times are RFC 3339 in UTC. Results use the
 terms in [GLOSSARY.md](GLOSSARY.md).
 
 ## Sign-in
 
 Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
-With it, everything except these requests replies 401 until the hunter has
+With it, everything except these requests replies 401 until the analyst has
 signed in.
 
 - `GET /api/session` replies `{"sign_in": true, "user": "bob", "sso": [{"name":
@@ -27,16 +27,16 @@ signed in.
   the address to send the browser to. The identity provider sends it back to
   `POST /sso/saml` or `GET /sso/oidc`, which set the session cookie and go on to
   the page. If that fails, the page opens with `?sso=failed` or `?sso=again`.
-- `POST /api/sign-out` ends the session. Running hunts carry on.
+- `POST /api/sign-out` ends the session. Running searches carry on.
 
-Everyone sees every hunt. Each has `owner` (a name, or null if it was made without
+Everyone sees every search. Each has `owner` (a name, or null if it was made without
 sign-in), `yours`, and `can_read`: whether you may see its results. You may see
-those of your own hunts, and of others if Elasticsearch lets you read all the data
+those of your own searches, and of others if Elasticsearch lets you read all the data
 they covered. If not, `matches`, `plan` and `message` are null, `report` has only
 `coverage`, `progress`, `tiers` and `not_searched_count`, and `events`, `timeline`,
-`events.csv` and `file` reply 403. So do `start` and `stop` on hunts that aren't yours.
+`events.csv` and `file` reply 403. So do `start` and `stop` on searches that aren't yours.
 
-If Elasticsearch stops accepting the credentials of a running hunt, the hunt
+If Elasticsearch stops accepting the credentials of a running search, the search
 becomes `failed`. After signing in again, `start` searches what is missing.
 
 ## States
@@ -51,12 +51,12 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 | `complete` | Finished, and everything in scope was searched. | | |
 | `failed` | Could not go on. `message` says why. | yes | |
 
-`start` on a stopped, partial or failed hunt searches only what is missing.
+`start` on a stopped, partial or failed search covers only what is missing.
 
-There are no queue positions. All running hunts share one limit on searches
-(`--parallel`, 8 unless changed). The hunt with the fewest searches running goes
-next. Searches of frozen data only get some of the slots (`--parallel-frozen`,
-half unless changed), so hunts of faster data don't wait behind them.
+There are no queue positions. All running searches share one limit on requests
+(`--parallel`, 8 unless changed). The search with the fewest requests running goes
+next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
+half unless changed), so those for faster data don't wait behind them.
 
 ## GET /api/targets
 
@@ -75,7 +75,7 @@ Elastic itself and are left out, but can still be typed as a target.
 
 A template is a named selection of data, kept in `templates.json` in the results
 folder. Everyone sees all of them, but only the owner can change or delete one. It
-holds names only: hunts still run with the hunter's own access.
+holds names only: searches still run with the analyst's own access.
 
 - `GET /api/templates` replies `{"templates": [{"id": 1, "name": "Web", "target":
   "logs-web-*,logs-dns", "owner": "bob", "yours": true}]}`. `owner` is null if it
@@ -130,9 +130,9 @@ The reply to the first example:
 - For a URL, only the host is used, and the URL goes into the comment. Other text
   after an IOC also becomes a comment, unless it holds another IOC.
 
-## POST /api/hunts
+## POST /api/searches
 
-Create a hunt and plan it, as the hunter who is signed in. Nothing is searched for IOCs until `start`.
+Create a search and plan it, as the analyst who is signed in. Nothing is searched for IOCs until `start`.
 
 ```json
 {
@@ -151,18 +151,18 @@ Create a hunt and plan it, as the hunter who is signed in. Nothing is searched f
   Operators are `is`, `is_not` (any of the values), `exists` and `not_exists`.
 - `search_message`: optional. Also search raw message text, which is very heavy.
 
-Replies 201 with the hunt, as below, in state `planning`. A list with any
+Replies 201 with the search, as below, in state `planning`. A list with any
 rejected line is refused with 400, and `rejected` is added to the error.
 
-## GET /api/hunts
+## GET /api/searches
 
-All hunts, newest first: `{"hunts": [...]}`. Each is like the one below, without
+All searches, newest first: `{"searches": [...]}`. Each is like the one below, without
 `iocs`, `plan` and `report`, and with `matches`, the number of IOCs that match so
-far. Hunts that were never started are forgotten when the server restarts.
+far. Searches that were never started are forgotten when the server restarts.
 
-## GET /api/hunts/{id}
+## GET /api/searches/{id}
 
-Poll this while the hunt is `planning` or `searching`.
+Poll this while the search is `planning` or `searching`.
 
 ```json
 {
@@ -188,7 +188,7 @@ Poll this while the hunt is `planning` or `searching`.
   },
   "report": {
     "coverage": "partial",
-    "problem": "the hunt is not finished",
+    "problem": "the search is not finished",
     "progress": { "done": 40, "total": 180 },
     "results": [
       {
@@ -219,23 +219,23 @@ Poll this while the hunt is `planning` or `searching`.
 - `plan.tiers[].tier` is where the data really is. It can be a mix, such as
   `cold+frozen`. Sizes and shard counts are for primary shards.
 - `plan.failed_indices`: indices that could not be looked up, for example because
-  they are closed. The hunt goes on without them and reports them as not searched.
-- `reasons`: only on results that were not searched for everywhere, once the hunt is
+  they are closed. The search goes on without them and reports them as not searched.
+- `reasons`: only on results that were not searched for everywhere, once the search is
   finished. `timed out`, `failed`, `not searchable`, `excluded`, `unmapped` (no
   index has the fields), `no @timestamp` (a match has no time) or `not checked`
   (events without a time were not looked for).
 - `plan.no_data_before`: set if the data starts more than a day after `from`. The
-  hunt says nothing about the time before it. If `total.indices` is 0, there is
+  search says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.
 - `plan.needs_choice`: tiers that `start` needs a choice for.
 - `report` is null until the first search.
-- `result` is `match`, `no match` or `partial`. While a hunt is unfinished, an IOC
+- `result` is `match`, `no match` or `partial`. While a search is unfinished, an IOC
   without matches is always `partial`, never `no match`.
 - `events_minimum`: show the count with a plus sign, such as `4+`.
 - `events_saved`: at most 10,000 events are saved per IOC.
 - `report.tiers`: indices `searched` completely, `partial` (some of it was not
   searched) and `excluded`. While searching, the rest are still to do. Empty for
-  a stopped hunt after a server restart.
+  a stopped search after a server restart.
 - `report.no_data_before`: the same as in `plan`, but kept after a server restart.
 - `reason` is `timed out`, `failed`, `excluded` or `not searchable`.
 - `not_searched` holds the first 200, with excluded ones last.
@@ -243,9 +243,9 @@ Poll this while the hunt is `planning` or `searching`.
 - `undated_events`: matching events without an `@timestamp`, which are not in the
   results. If there are any, coverage is partial. Null if they have not been checked.
 
-## POST /api/hunts/{id}/start
+## POST /api/searches/{id}/start
 
-Start a hunt, or carry on with one.
+Start a search, or carry on with one.
 
 ```json
 { "tiers": { "frozen": "search", "cold": "exclude" } }
@@ -256,21 +256,21 @@ left out of the request are searched, except those in `plan.needs_choice`, which
 must be there or the reply is 409. Send `{}` if there is nothing to choose.
 Excluded tiers can be searched later: call `start` again with `search`.
 
-Replies 202 with the hunt. If the data has moved since it was planned, it is
-planned again. If that brings up a tier that needs a choice, the hunt goes back
+Replies 202 with the search. If the data has moved since it was planned, it is
+planned again. If that brings up a tier that needs a choice, the search goes back
 to `ready`, and `message` says so.
 
-## POST /api/hunts/{id}/stop
+## POST /api/searches/{id}/stop
 
 No body. Finished work is kept. Replies 202; the state becomes `stopped` a
 moment later.
 
-## GET /api/hunts/{id}/events
+## GET /api/searches/{id}/events
 
 Saved events, in the order they were found.
 
 Query: `ioc` (optional, exactly as in `results`), `limit` (1 to 1000, default
-100), `filters` (optional, the same JSON as in a new hunt, but compared letter for
+100), `filters` (optional, the same JSON as in a new search, but compared letter for
 letter) and `after` (the `next` of the page before).
 
 ```json
@@ -286,24 +286,24 @@ letter) and `after` (the `next` of the page before).
 }
 ```
 
-`next` is null on the last page. While a hunt is searching, more may still come.
+`next` is null on the last page. While a search is searching, more may still come.
 
-## GET /api/hunts/{id}/events.csv
+## GET /api/searches/{id}/events.csv
 
 The same events as a CSV download, with optional `ioc` and `filters`. Columns: `timestamp`,
 `ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON).
 
-## GET /api/hunts/{id}/timeline
+## GET /api/searches/{id}/timeline
 
 How many saved events there are in each step of time, with optional `ioc` and
 `filters`: `{"from": "...", "step_ms": 86400000, "counts": [0, 4], "events": 4,
 "unplaced": 0}`. `unplaced` events have no usable time.
 
-## GET /api/hunts/{id}/query
+## GET /api/searches/{id}/query
 
-The whole hunt as one Elasticsearch search, to check it or run it in Kibana:
+The whole search as one Elasticsearch request, to check it or run it in Kibana:
 `{"request": "GET logs-*/_search", "body": {...}}`.
 
-## GET /api/hunts/{id}/file
+## GET /api/searches/{id}/file
 
-The whole results file (NDJSON), which `lauger hunt --resume` also accepts.
+The whole results file (NDJSON), which `lauger search --resume` also accepts.

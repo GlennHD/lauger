@@ -1,14 +1,14 @@
-//! The web API: the same hunts as the command line, run by a server. API.md
+//! The web API: the same searches as the command line, run by a server. API.md
 //! describes the requests and replies.
 //!
-//! Each running hunt is its own task. They share one limit on searches, so many
-//! hunters can't overload the cluster. The results files are the only storage:
-//! after a restart, finished hunts are read back and unfinished ones can resume.
-//! Everyone sees every hunt, but its results only if Elasticsearch lets them
+//! Each running search is its own task. They share one limit on requests, so many
+//! analysts can't overload the cluster. The results files are the only storage:
+//! after a restart, finished searches are read back and unfinished ones can resume.
+//! Everyone sees every search, but its results only if Elasticsearch lets them
 //! read the data (`Server::check_access`).
 
-use crate::auth::{self, Access, Credentials, Hunter, Web};
-use crate::hunt::{self, Progress, Ready, Tiers};
+use crate::auth::{self, Access, Credentials, Analyst, Web};
+use crate::search::{self, Progress, Ready, Tiers};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope, iso};
@@ -77,20 +77,20 @@ struct Entry {
     scope: Scope,
     state: State,
     message: Option<String>,
-    /// Waiting for the hunter to start it, and when it was planned
+    /// Waiting for the analyst to start it, and when it was planned
     ready: Option<(Instant, Ready)>,
     plan: Value,
     report: Progress,
-    /// Sending on this stops the hunt
+    /// Sending on this stops the search
     stop: Option<oneshot::Sender<()>>,
 }
 
 struct Server {
     limits: Limits,
-    /// Tiers the hunter must choose to search or exclude
+    /// Tiers the analyst must choose to search or exclude
     confirm: Vec<String>,
     dir: PathBuf,
-    hunts: Mutex<BTreeMap<String, Entry>>,
+    searches: Mutex<BTreeMap<String, Entry>>,
     templates: Templates,
 }
 
@@ -184,17 +184,17 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/templates/{id}/delete", post(delete_template))
         .route("/api/fields", get(fields))
         .route("/api/iocs", post(check_iocs))
-        .route("/api/hunts", get(list).post(create))
-        .route("/api/hunts/{id}", get(show))
-        .route("/api/hunts/{id}/start", post(start))
-        .route("/api/hunts/{id}/stop", post(stop))
-        .route("/api/hunts/{id}/events", get(events))
-        .route("/api/hunts/{id}/query", get(whole_query))
-        .route("/api/hunts/{id}/timeline", get(timeline))
-        .route("/api/hunts/{id}/events.csv", get(events_csv))
-        .route("/api/hunts/{id}/file", get(results_file))
+        .route("/api/searches", get(list).post(create))
+        .route("/api/searches/{id}", get(show))
+        .route("/api/searches/{id}/start", post(start))
+        .route("/api/searches/{id}/stop", post(stop))
+        .route("/api/searches/{id}/events", get(events))
+        .route("/api/searches/{id}/query", get(whole_query))
+        .route("/api/searches/{id}/timeline", get(timeline))
+        .route("/api/searches/{id}/events.csv", get(events_csv))
+        .route("/api/searches/{id}/file", get(results_file))
         .with_state(server)
-        // Everything above needs a hunter. What follows does not.
+        // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
         .merge(sign_in)
         .merge(page::router())
@@ -208,7 +208,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
 impl Server {
     fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-        let mut hunts = BTreeMap::new();
+        let mut searches = BTreeMap::new();
         for file in std::fs::read_dir(&dir)? {
             let path = file?.path();
             let Some(id) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".ndjson")) else {
@@ -220,58 +220,58 @@ impl Server {
             }
             match load(&path) {
                 Ok(entry) => {
-                    hunts.insert(id.to_string(), entry);
+                    searches.insert(id.to_string(), entry);
                 }
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
         let templates = Templates::open(dir.join("templates.json"))?;
-        Ok(Self { limits, confirm, dir, hunts: Mutex::new(hunts), templates })
+        Ok(Self { limits, confirm, dir, searches: Mutex::new(searches), templates })
     }
 
-    fn hunts(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
-        self.hunts.lock().unwrap_or_else(PoisonError::into_inner)
+    fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+        self.searches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn find<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
-        hunts.get_mut(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such hunt"))
+    fn find<'a>(&self, searches: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
+        searches.get_mut(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such search"))
     }
 
-    /// Find a hunt to change it, which only its owner may do. It runs with their
+    /// Find a search to change it, which only its owner may do. It runs with their
     /// access, so someone else's could add results they aren't allowed to see.
-    fn find_own<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str, hunter: &Hunter) -> Reply<&'a mut Entry> {
-        let entry = self.find(hunts, id)?;
-        if entry.scope.owner != hunter.owner {
+    fn find_own<'a>(&self, searches: &'a mut BTreeMap<String, Entry>, id: &str, analyst: &Analyst) -> Reply<&'a mut Entry> {
+        let entry = self.find(searches, id)?;
+        if entry.scope.owner != analyst.owner {
             let owner = entry.owner_name().unwrap_or("someone without sign-in".into());
-            return Err(failure(StatusCode::FORBIDDEN, format!("this hunt belongs to {owner}: hunt again to run it yourself")));
+            return Err(failure(StatusCode::FORBIDDEN, format!("this search belongs to {owner}: make your own copy to run it yourself")));
         }
         Ok(entry)
     }
 
     /// Everything that returns matches or events must call this first.
-    async fn check_access(&self, id: &str, hunter: &Hunter) -> Reply<()> {
-        self.learn(Some(id), hunter).await;
-        if self.find(&mut self.hunts(), id)?.can_read(hunter) {
+    async fn check_access(&self, id: &str, analyst: &Analyst) -> Reply<()> {
+        self.learn(Some(id), analyst).await;
+        if self.find(&mut self.searches(), id)?.can_read(analyst) {
             return Ok(());
         }
-        Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this hunt searched"))
+        Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this search covers"))
     }
 
-    /// Find out what the hunter can read, for one hunt or for all of them.
-    async fn learn(&self, id: Option<&str>, hunter: &Hunter) {
+    /// Find out what the analyst can read, for one search or for all of them.
+    async fn learn(&self, id: Option<&str>, analyst: &Analyst) {
         let sources: BTreeSet<String> = {
-            let hunts = self.hunts();
-            let wanted = hunts.iter().filter(|(name, _)| id.is_none_or(|id| id == *name)).map(|(_, entry)| entry);
-            wanted.filter(|entry| entry.scope.owner != hunter.owner).flat_map(Entry::sources).collect()
+            let searches = self.searches();
+            let wanted = searches.iter().filter(|(name, _)| id.is_none_or(|id| id == *name)).map(|(_, entry)| entry);
+            wanted.filter(|entry| entry.scope.owner != analyst.owner).flat_map(Entry::sources).collect()
         };
-        hunter.learn(sources).await;
+        analyst.learn(sources).await;
     }
 
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.ndjson"))
     }
 
-    /// The tiers still to search that the hunter must choose about
+    /// The tiers still to search that the analyst must choose about
     fn needs_choice(&self, ready: &Ready) -> Vec<String> {
         let left = ready.left();
         self.confirm.iter().filter(|tier| left.iter().any(|row| row.is_on(tier))).cloned().collect()
@@ -282,30 +282,30 @@ impl Server {
         let mut plan = plan::summary(&ready.plan);
         let time = |time: Option<DateTime<Utc>>| time.map(|time| iso(time.timestamp_millis()));
         plan["first_event"] = json!(time(rows.iter().map(|row| row.first).min()));
-        plan["no_data_before"] = json!(time(hunt::no_data_before(rows, ready.scope.start)));
+        plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
         plan["needs_choice"] = json!(self.needs_choice(ready));
         plan
     }
 
-    /// Run a hunt in the background, until it ends or is stopped. Without
+    /// Run a search in the background, until it ends or is stopped. Without
     /// choices, only plan it. The caller has checked that it isn't running.
-    /// The task keeps the hunter's access until it ends, even if they sign out.
-    fn run(self: &Arc<Self>, hunter: &Hunter, id: &str, entry: &mut Entry, choices: Option<Choices>) {
+    /// The task keeps the analyst's access until it ends, even if they sign out.
+    fn run(self: &Arc<Self>, analyst: &Analyst, id: &str, entry: &mut Entry, choices: Option<Choices>) {
         let (stop, stopped) = oneshot::channel();
         entry.stop = Some(stop);
         entry.state = State::Planning;
         entry.message = None;
         let ready = entry.ready.take().filter(|(planned, _)| planned.elapsed() < PLAN_LIFETIME);
 
-        let (server, id, elastic) = (self.clone(), id.to_string(), hunter.elastic.share());
-        let refused = match hunter.owner {
-            Some(_) => "Elasticsearch no longer accepts the sign-in this hunt was using: sign out and in, then start it again",
+        let (server, id, elastic) = (self.clone(), id.to_string(), analyst.elastic.share());
+        let refused = match analyst.owner {
+            Some(_) => "Elasticsearch no longer accepts the sign-in this search was using: sign out and in, then start it again",
             None => "Elasticsearch does not accept ELASTIC_API_KEY",
         };
         tokio::spawn(async move {
             let work = AssertUnwindSafe(server.work(&elastic, &id, ready.map(|(_, ready)| ready), choices)).catch_unwind();
             // Whichever finishes first wins, and the other is dropped. A dropped
-            // hunt closes its connections, so Elasticsearch cancels the searches.
+            // search closes its connections, so Elasticsearch cancels the requests.
             let (state, message) = tokio::select! {
                 biased;
                 // Going on would fail every search, and could lock the account
@@ -317,7 +317,7 @@ impl Server {
                 },
                 Ok(()) = stopped => (State::Stopped, None),
             };
-            if let Some(entry) = server.hunts().get_mut(&id) {
+            if let Some(entry) = server.searches().get_mut(&id) {
                 entry.state = state;
                 entry.message = message;
                 entry.stop = None;
@@ -339,13 +339,13 @@ impl Server {
                 let (scope, journal) = if path.exists() {
                     let path = path.clone();
                     // Files can be large, so read them where waiting is allowed
-                    tokio::task::spawn_blocking(move || hunt::read_results(&path)).await??
+                    tokio::task::spawn_blocking(move || search::read_results(&path)).await??
                 } else {
-                    let scope = self.hunts().get(id).context("the hunt is gone")?.scope.clone();
+                    let scope = self.searches().get(id).context("the search is gone")?.scope.clone();
                     let journal = Journal::new(&scope);
                     (scope, journal)
                 };
-                hunt::prepare(elastic, scope, journal, &self.limits).await?
+                search::prepare(elastic, scope, journal, &self.limits).await?
             }
         };
 
@@ -357,8 +357,8 @@ impl Server {
         };
         let plan = self.plan_record(&ready);
         let progress = {
-            let mut hunts = self.hunts();
-            let entry = hunts.get_mut(id).context("the hunt is gone")?;
+            let mut searches = self.searches();
+            let entry = searches.get_mut(id).context("the search is gone")?;
             entry.plan = plan;
             if choices.is_none() || !missing.is_empty() {
                 entry.ready = Some((Instant::now(), ready));
@@ -377,7 +377,7 @@ impl Server {
         exclude.extend(self.confirm.iter().filter(|tier| !choices.contains_key(*tier)).cloned());
         let tiers = Tiers { exclude: &exclude, ..Default::default() };
         let finished =
-            hunt::search(elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}).await?;
+            search::search(elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}).await?;
         let state = state_of(&finished.report);
         *progress.lock().unwrap_or_else(PoisonError::into_inner) = finished.report;
         Ok((state, None))
@@ -388,14 +388,14 @@ fn state_of(report: &Value) -> State {
     if report["coverage"] == "complete" { State::Complete } else { State::Partial }
 }
 
-/// Read back a hunt from an earlier run of the server.
+/// Read back a search from an earlier run of the server.
 fn load(path: &Path) -> Result<Entry> {
     let mut file = File::open(path)?;
     let mut line = Vec::new();
     BufReader::new(&file).read_until(b'\n', &mut line)?;
-    let scope = Scope::read(&serde_json::from_slice(&line).context("no hunt in its first line")?)?;
+    let scope = Scope::read(&serde_json::from_slice(&line).context("no search in its first line")?)?;
 
-    // A finished hunt has its report on the last line
+    // A finished search has its report on the last line
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(MAX_REPORT)))?;
     let mut end = Vec::new();
@@ -405,7 +405,7 @@ fn load(path: &Path) -> Result<Entry> {
     let (state, report) = if last["type"] == "report" {
         (state_of(&last["report"]), last["report"].clone())
     } else {
-        (State::Stopped, hunt::cut_off_report(&scope, hunt::read_results(path)?.1))
+        (State::Stopped, search::cut_off_report(&scope, search::read_results(path)?.1))
     };
     Ok(Entry { state, report: Arc::new(Mutex::new(report)), ..Entry::new(scope) })
 }
@@ -431,22 +431,22 @@ impl Entry {
         names.filter_map(|name| name.as_str().map(String::from)).collect()
     }
 
-    fn can_read(&self, hunter: &Hunter) -> bool {
-        self.scope.owner == hunter.owner || hunter.can_read(&self.sources())
+    fn can_read(&self, analyst: &Analyst) -> bool {
+        self.scope.owner == analyst.owner || analyst.can_read(&self.sources())
     }
 
     fn owner_name(&self) -> Option<String> {
         owner_name(self.scope.owner.as_deref()?)
     }
 
-    fn summary(&self, id: &str, hunter: &Hunter) -> Value {
-        let can_read = self.can_read(hunter);
+    fn summary(&self, id: &str, analyst: &Analyst) -> Value {
+        let can_read = self.can_read(analyst);
         let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         let count = |results: &Vec<Value>| results.iter().filter(|record| record["result"] == "match").count();
         let matches = can_read.then(|| report["results"].as_array().map_or(0, count));
         json!({
             "id": id, "state": self.state.name(),
-            "owner": self.owner_name(), "yours": self.scope.owner == hunter.owner, "can_read": can_read,
+            "owner": self.owner_name(), "yours": self.scope.owner == analyst.owner, "can_read": can_read,
             // Can hold names of data
             "message": self.message.as_ref().filter(|_| can_read),
             "target": self.scope.target,
@@ -456,8 +456,8 @@ impl Entry {
         })
     }
 
-    fn record(&self, id: &str, hunter: &Hunter) -> Value {
-        let mut record = self.summary(id, hunter);
+    fn record(&self, id: &str, analyst: &Analyst) -> Value {
+        let mut record = self.summary(id, analyst);
         record["iocs"] = ioc_records(&self.scope.iocs);
         let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if record["can_read"] == json!(true) {
@@ -490,8 +490,8 @@ fn ioc_record(ioc: &Ioc) -> Value {
 
 // Request handlers
 
-async fn targets(Extension(hunter): Extension<Arc<Hunter>>) -> Reply<Json<Value>> {
-    let reply = hunter
+async fn targets(Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Value>> {
+    let reply = analyst
         .elastic
         .share()
         .get("_resolve/index/*?expand_wildcards=open")
@@ -523,49 +523,49 @@ impl From<Refusal> for Failure {
     }
 }
 
-fn template_record(template: &Template, hunter: &Hunter) -> Value {
+fn template_record(template: &Template, analyst: &Analyst) -> Value {
     json!({
         "id": template.id, "name": template.name, "target": template.target,
-        "owner": template.owner.as_deref().and_then(owner_name), "yours": template.owner == hunter.owner
+        "owner": template.owner.as_deref().and_then(owner_name), "yours": template.owner == analyst.owner
     })
 }
 
-async fn templates(Shared(server): Shared<Arc<Server>>, Extension(hunter): Extension<Arc<Hunter>>) -> Json<Value> {
+async fn templates(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension<Arc<Analyst>>) -> Json<Value> {
     let mut all = server.templates.all();
     all.sort_by_key(|template| template.name.to_lowercase());
-    let all: Vec<Value> = all.iter().map(|template| template_record(template, &hunter)).collect();
+    let all: Vec<Value> = all.iter().map(|template| template_record(template, &analyst)).collect();
     Json(json!({ "templates": all }))
 }
 
 async fn add_template(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     body: Result<Json<NewTemplate>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
-    let template = server.templates.save(None, &new.name, target, &hunter.owner)?;
-    Ok((StatusCode::CREATED, Json(template_record(&template, &hunter))))
+    let template = server.templates.save(None, &new.name, target, &analyst.owner)?;
+    Ok((StatusCode::CREATED, Json(template_record(&template, &analyst))))
 }
 
 async fn change_template(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<u64>,
     body: Result<Json<NewTemplate>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
-    let template = server.templates.save(Some(id), &new.name, target, &hunter.owner)?;
-    Ok(Json(template_record(&template, &hunter)))
+    let template = server.templates.save(Some(id), &new.name, target, &analyst.owner)?;
+    Ok(Json(template_record(&template, &analyst)))
 }
 
 async fn delete_template(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<u64>,
 ) -> Reply<Json<Value>> {
-    server.templates.delete(id, &hunter.owner)?;
+    server.templates.delete(id, &analyst.owner)?;
     Ok(Json(json!({})))
 }
 
@@ -577,11 +577,11 @@ struct Target {
 
 /// The fields that can be searched, for suggestions
 async fn fields(
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     target: Result<Query<Target>, QueryRejection>,
 ) -> Reply<Json<Value>> {
     let target = parse_target(&target?.0.target).map_err(bad)?;
-    let elastic = hunter.elastic.share();
+    let elastic = analyst.elastic.share();
     let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for part in plan::split_target(&target) {
         let caps = elastic
@@ -615,7 +615,7 @@ fn group_targets(reply: &Value) -> Value {
     let mut patterns: BTreeMap<String, usize> = BTreeMap::new();
     for index in list("indices") {
         if let (Some(name), None) = (index["name"].as_str(), index["data_stream"].as_str()) {
-            *patterns.entry(pattern(hunt::original_name(name))).or_default() += 1;
+            *patterns.entry(pattern(search::original_name(name))).or_default() += 1;
         }
     }
     let patterns: Vec<Value> =
@@ -685,7 +685,7 @@ fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewHunt {
+struct NewSearch {
     target: String,
     iocs: List,
     last: Option<String>,
@@ -697,7 +697,7 @@ struct NewHunt {
     filters: Vec<Filter>,
 }
 
-impl NewHunt {
+impl NewSearch {
     fn range(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
         let time = |text: &str| -> Result<DateTime<Utc>> {
             let time = DateTime::parse_from_rfc3339(text);
@@ -721,8 +721,8 @@ impl NewHunt {
 
 async fn create(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
-    body: Result<Json<NewHunt>, JsonRejection>,
+    Extension(analyst): Extension<Arc<Analyst>>,
+    body: Result<Json<NewSearch>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
     let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
@@ -748,43 +748,43 @@ async fn create(
         iocs,
         filters: new.filters,
         search_message: new.search_message,
-        owner: hunter.owner.clone(),
+        owner: analyst.owner.clone(),
     };
 
-    let mut hunts = server.hunts();
+    let mut searches = server.searches();
     // A plan of a large cluster takes megabytes, and an old one is never used
-    for entry in hunts.values_mut() {
+    for entry in searches.values_mut() {
         entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
     }
     let mut time = Utc::now();
     let id = loop {
         let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
-        if !hunts.contains_key(&id) && !server.path(&id).exists() {
+        if !searches.contains_key(&id) && !server.path(&id).exists() {
             break id;
         }
         time += TimeDelta::milliseconds(1);
     };
-    let entry = hunts.entry(id.clone()).or_insert(Entry::new(scope));
-    server.run(&hunter, &id, entry, None);
-    Ok((StatusCode::CREATED, Json(entry.record(&id, &hunter))))
+    let entry = searches.entry(id.clone()).or_insert(Entry::new(scope));
+    server.run(&analyst, &id, entry, None);
+    Ok((StatusCode::CREATED, Json(entry.record(&id, &analyst))))
 }
 
 async fn list(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
 ) -> Json<Value> {
-    server.learn(None, &hunter).await;
-    let hunts: Vec<Value> = server.hunts().iter().rev().map(|(id, entry)| entry.summary(id, &hunter)).collect();
-    Json(json!({ "hunts": hunts }))
+    server.learn(None, &analyst).await;
+    let searches: Vec<Value> = server.searches().iter().rev().map(|(id, entry)| entry.summary(id, &analyst)).collect();
+    Json(json!({ "searches": searches }))
 }
 
 async fn show(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
-    server.learn(Some(&id), &hunter).await;
-    Ok(Json(server.find(&mut server.hunts(), &id)?.record(&id, &hunter)))
+    server.learn(Some(&id), &analyst).await;
+    Ok(Json(server.find(&mut server.searches(), &id)?.record(&id, &analyst)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -806,7 +806,7 @@ struct Start {
 
 async fn start(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Start>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
@@ -814,33 +814,33 @@ async fn start(
     if let Some(tier) = choices.keys().find(|tier| !["hot", "warm", "cold", "frozen"].contains(&tier.as_str())) {
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
-    let mut hunts = server.hunts();
-    let entry = server.find_own(&mut hunts, &id, &hunter)?;
+    let mut searches = server.searches();
+    let entry = server.find_own(&mut searches, &id, &analyst)?;
     if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
-        return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
+        return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
     }
     let needed = entry.plan["needs_choice"].as_array().map_or(&[][..], |tiers| tiers);
     if let Some(tier) = needed.iter().filter_map(Value::as_str).find(|tier| !choices.contains_key(*tier)) {
         return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
     }
-    server.run(&hunter, &id, entry, Some(choices));
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &hunter))))
+    server.run(&analyst, &id, entry, Some(choices));
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &analyst))))
 }
 
 async fn stop(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
-    let mut hunts = server.hunts();
-    let entry = server.find_own(&mut hunts, &id, &hunter)?;
+    let mut searches = server.searches();
+    let entry = server.find_own(&mut searches, &id, &analyst)?;
     if !matches!(entry.state, State::Planning | State::Searching) {
-        return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
+        return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
     }
     if let Some(stop) = entry.stop.take() {
         let _ = stop.send(()); // an error means it has just finished
     }
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &hunter))))
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &analyst))))
 }
 
 // Saved events
@@ -862,7 +862,7 @@ struct Wanted {
 }
 
 impl Wanted {
-    /// The filters are the same JSON as in a new hunt.
+    /// The filters are the same JSON as in a new search.
     fn new(ioc: Option<String>, filters: Option<String>) -> Reply<Self> {
         let filters: Vec<Filter> = match filters {
             Some(text) => serde_json::from_str(&text).map_err(|error| bad(format!("bad filters: {error}")))?,
@@ -878,16 +878,16 @@ impl Wanted {
     }
 }
 
-/// The results file, or None if the hunt has not searched anything yet
-async fn find_file(server: &Server, id: &str, hunter: &Hunter) -> Reply<Option<PathBuf>> {
-    server.check_access(id, hunter).await?;
+/// The results file, or None if the search has not searched anything yet
+async fn find_file(server: &Server, id: &str, analyst: &Analyst) -> Reply<Option<PathBuf>> {
+    server.check_access(id, analyst).await?;
     let path = server.path(id);
     Ok(path.exists().then_some(path))
 }
 
 async fn events(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
     page: Result<Query<Page>, QueryRejection>,
 ) -> Reply<Json<Value>> {
@@ -896,7 +896,7 @@ async fn events(
     if !(1..=1000).contains(&limit) {
         return Err(bad("\"limit\" must be between 1 and 1000"));
     }
-    let Some(path) = find_file(&server, &id, &hunter).await? else {
+    let Some(path) = find_file(&server, &id, &analyst).await? else {
         return Ok(Json(json!({ "events": [], "next": null })));
     };
     let wanted = Wanted::new(page.ioc, page.filters)?;
@@ -959,16 +959,16 @@ const STEPS: i64 = 60;
 
 async fn timeline(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
     only: Result<Query<Only>, QueryRejection>,
 ) -> Reply<Json<Value>> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &hunter).await?;
+    let path = find_file(&server, &id, &analyst).await?;
     let (from, to) = {
-        let mut hunts = server.hunts();
-        let scope = &server.find(&mut hunts, &id)?.scope;
+        let mut searches = server.searches();
+        let scope = &server.find(&mut searches, &id)?.scope;
         (scope.start.timestamp_millis(), scope.end.timestamp_millis())
     };
     let step = step(to - from);
@@ -1013,28 +1013,28 @@ fn event_time(value: &Value) -> Option<i64> {
     millis.or_else(|| Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.timestamp_millis()))
 }
 
-/// The hunt as one Elasticsearch search
+/// The search as one Elasticsearch request
 async fn whole_query(
     Shared(server): Shared<Arc<Server>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
-    let mut hunts = server.hunts();
-    let scope = &server.find(&mut hunts, &id)?.scope;
-    Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": hunt::whole_query(scope) })))
+    let mut searches = server.searches();
+    let scope = &server.find(&mut searches, &id)?.scope;
+    Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": search::whole_query(scope) })))
 }
 
 async fn events_csv(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
     only: Result<Query<Only>, QueryRejection>,
 ) -> Reply<Response> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &hunter).await?;
+    let path = find_file(&server, &id, &analyst).await?;
     let comments: HashMap<String, String> = {
-        let mut hunts = server.hunts();
-        let iocs = &server.find(&mut hunts, &id)?.scope.iocs;
+        let mut searches = server.searches();
+        let iocs = &server.find(&mut searches, &id)?.scope.iocs;
         iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
@@ -1081,11 +1081,11 @@ fn csv_line(record: &Value) -> String {
 
 async fn results_file(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Response> {
-    let path = find_file(&server, &id, &hunter).await?
-        .ok_or_else(|| failure(StatusCode::CONFLICT, "the hunt has not searched anything yet"))?;
+    let path = find_file(&server, &id, &analyst).await?
+        .ok_or_else(|| failure(StatusCode::CONFLICT, "the search has not searched anything yet"))?;
     Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;
         loop {
@@ -1101,7 +1101,7 @@ async fn results_file(
 
 /// Send a file while it is being made, so it never has to fit in memory.
 /// `make` gets a function that sends some bytes, and returns false once the
-/// hunter has gone. If `make` fails, the download breaks off with an error.
+/// analyst has gone. If `make` fails, the download breaks off with an error.
 fn download<F>(name: &str, kind: &'static str, make: F) -> Response
 where
     F: FnOnce(&dyn Fn(Vec<u8>) -> bool) -> Result<()> + Send + 'static,
@@ -1230,37 +1230,37 @@ mod tests {
 
         async fn create(&self) -> String {
             let body = json!({ "target": "logs", "iocs": "198.51.100.1\n198.51.100.2", "from": "1970-01-01T00:00:00Z" });
-            let (status, hunt) = self.post("hunts", body).await;
-            assert_eq!(status, 201, "{hunt}");
-            format!("hunts/{}", hunt["id"].as_str().unwrap())
+            let (status, search) = self.post("searches", body).await;
+            assert_eq!(status, 201, "{search}");
+            format!("searches/{}", search["id"].as_str().unwrap())
         }
 
-        /// Wait for a hunt to get to a state.
-        async fn wait(&self, hunt: &str, state: &str) -> Value {
+        /// Wait for a search to get to a state.
+        async fn wait(&self, search: &str, state: &str) -> Value {
             for _ in 0..500 {
-                let record = self.get(hunt).await;
+                let record = self.get(search).await;
                 if record["state"] == state {
                     return record;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            panic!("never {state}: {}", self.get(hunt).await);
+            panic!("never {state}: {}", self.get(search).await);
         }
     }
 
     #[tokio::test]
     async fn frozen_waits_for_a_choice_and_can_be_added_later() {
         let test = Test::new("frozen", fake(|path, body| (200, answer(path, body))).await).await;
-        let hunt = test.create().await;
-        let planned = test.wait(&hunt, "ready").await;
+        let search = test.create().await;
+        let planned = test.wait(&search, "ready").await;
         assert_eq!(planned["plan"]["needs_choice"], json!(["frozen"]));
         assert_eq!(planned["plan"]["total"]["indices"], 2);
         assert_eq!(planned["report"], Value::Null);
-        assert_eq!(test.post(&format!("{hunt}/start"), json!({})).await.0, 409);
-        assert_eq!(test.post(&format!("{hunt}/start"), json!({ "tiers": { "icy": "search" } })).await.0, 400);
+        assert_eq!(test.post(&format!("{search}/start"), json!({})).await.0, 409);
+        assert_eq!(test.post(&format!("{search}/start"), json!({ "tiers": { "icy": "search" } })).await.0, 400);
 
-        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
-        let report = test.wait(&hunt, "partial").await["report"].clone();
+        test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
+        let report = test.wait(&search, "partial").await["report"].clone();
         assert_eq!(report["results"][0]["result"], "match");
         assert_eq!(report["results"][0]["events_minimum"], true);
         assert_eq!(report["results"][1]["result"], "partial");
@@ -1273,52 +1273,52 @@ mod tests {
             ])
         );
 
-        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        let done = test.wait(&hunt, "complete").await;
+        test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = test.wait(&search, "complete").await;
         assert_eq!(done["report"]["results"][0]["events"], 2);
         assert_eq!(done["report"]["results"][1]["result"], "no match");
         assert_eq!(done["report"]["progress"], json!({ "done": 2, "total": 2 }));
-        assert_eq!(test.post(&format!("{hunt}/start"), json!({})).await.0, 409);
+        assert_eq!(test.post(&format!("{search}/start"), json!({})).await.0, 409);
 
         // Another server reads the same report back from the folder
         let url = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
         let again: Value =
-            test.client.get(format!("{url}/{hunt}")).send().await.unwrap().json().await.unwrap();
+            test.client.get(format!("{url}/{search}")).send().await.unwrap().json().await.unwrap();
         assert_eq!((&again["state"], &again["report"]), (&done["state"], &done["report"]));
     }
 
     #[tokio::test]
     async fn events_come_in_pages_and_as_csv() {
         let test = Test::new("events", fake(|path, body| (200, answer(path, body))).await).await;
-        let hunt = test.create().await;
-        test.wait(&hunt, "ready").await;
-        assert_eq!(test.get(&format!("{hunt}/events")).await, json!({ "events": [], "next": null }));
-        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        test.wait(&hunt, "complete").await;
+        let search = test.create().await;
+        test.wait(&search, "ready").await;
+        assert_eq!(test.get(&format!("{search}/events")).await, json!({ "events": [], "next": null }));
+        test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        test.wait(&search, "complete").await;
 
-        let first = test.get(&format!("{hunt}/events?limit=1")).await;
+        let first = test.get(&format!("{search}/events?limit=1")).await;
         assert_eq!(first["events"].as_array().unwrap().len(), 1);
-        let second = test.get(&format!("{hunt}/events?limit=1&after={}", first["next"])).await;
+        let second = test.get(&format!("{search}/events?limit=1&after={}", first["next"])).await;
         assert_ne!(first["events"], second["events"]);
         assert_eq!(second["next"], Value::Null);
-        let other = test.get(&format!("{hunt}/events?ioc=198.51.100.2")).await;
+        let other = test.get(&format!("{search}/events?ioc=198.51.100.2")).await;
         assert_eq!(other["events"], json!([]));
 
         // [{"field":"note","operator":"is","values":["x"]}], as part of a URL
         let filters = "%5B%7B%22field%22:%22note%22,%22operator%22:%22is%22,%22values%22:%5B%22x%22%5D%7D%5D";
-        assert_eq!(test.get(&format!("{hunt}/events?filters={filters}")).await["events"], json!([]));
-        let timeline = test.get(&format!("{hunt}/timeline")).await;
+        assert_eq!(test.get(&format!("{search}/events?filters={filters}")).await["events"], json!([]));
+        let timeline = test.get(&format!("{search}/timeline")).await;
         assert_eq!((&timeline["events"], &timeline["unplaced"]), (&json!(2), &json!(2)));
-        assert_eq!(test.get(&format!("{hunt}/query")).await["body"]["size"], 100);
-        let csv = test.text(&format!("{hunt}/events.csv")).await;
+        assert_eq!(test.get(&format!("{search}/query")).await["body"]["size"], 100);
+        let csv = test.text(&format!("{search}/events.csv")).await;
         assert_eq!(csv.lines().count(), 3);
         assert!(csv.contains(r#""t","198.51.100.1","ip","","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
-        let file = test.text(&format!("{hunt}/file")).await;
+        let file = test.text(&format!("{search}/file")).await;
         assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
     }
 
     #[tokio::test]
-    async fn stopped_hunts_keep_their_work_and_resume() {
+    async fn stopped_searches_keep_their_work_and_resume() {
         let stuck = Arc::new(AtomicBool::new(true));
         let flag = stuck.clone();
         let elastic = fake(move |path, body| {
@@ -1331,17 +1331,17 @@ mod tests {
         .await;
         let elastic = Elastic { first_wait: Duration::from_secs(60), ..elastic };
         let test = Test::new("stop", elastic).await;
-        let hunt = test.create().await;
-        test.wait(&hunt, "ready").await;
-        test.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        while test.get(&hunt).await["report"]["progress"]["done"] != 1 {
+        let search = test.create().await;
+        test.wait(&search, "ready").await;
+        test.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        while test.get(&search).await["report"]["progress"]["done"] != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let running = test.get(&hunt).await;
+        let running = test.get(&search).await;
         assert_eq!((&running["matches"], &running["report"]["results"][1]["result"]), (&json!(1), &json!("partial")));
-        assert_eq!(test.post(&format!("{hunt}/start"), json!({})).await.0, 409);
-        assert_eq!(test.post(&format!("{hunt}/stop"), json!({})).await.0, 202);
-        test.wait(&hunt, "stopped").await;
+        assert_eq!(test.post(&format!("{search}/start"), json!({})).await.0, 409);
+        assert_eq!(test.post(&format!("{search}/stop"), json!({})).await.0, 202);
+        test.wait(&search, "stopped").await;
 
         // A new server finds it stopped, with the match so far, and carries on
         stuck.store(false, Ordering::Relaxed);
@@ -1355,20 +1355,20 @@ mod tests {
         })
         .await;
         let again = Test { url: listen(elastic, &test.dir).await, dir: PathBuf::new(), client: test.client.clone() };
-        let stopped = again.get(&hunt).await;
+        let stopped = again.get(&search).await;
         assert_eq!((&stopped["state"], &stopped["matches"]), (&json!("stopped"), &json!(1)));
 
         // It has no plan yet, so it asks about frozen before going on
-        assert_eq!(again.post(&format!("{hunt}/start"), json!({})).await.0, 202);
-        assert!(again.wait(&hunt, "ready").await["message"].as_str().unwrap().contains("frozen"));
-        again.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        let done = again.wait(&hunt, "complete").await;
+        assert_eq!(again.post(&format!("{search}/start"), json!({})).await.0, 202);
+        assert!(again.wait(&search, "ready").await["message"].as_str().unwrap().contains("frozen"));
+        again.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = again.wait(&search, "complete").await;
         assert_eq!(done["report"]["results"][0]["events"], 2);
         assert_eq!(calls.load(Ordering::Relaxed), 0, "finished work was searched again");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn hunts_share_one_limit() {
+    async fn searches_share_one_limit() {
         let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let highest = most.clone();
         let elastic = fake(move |path, body| {
@@ -1380,21 +1380,21 @@ mod tests {
         .await;
         let elastic = Elastic { queue: crate::queue::Queue::start(2, 2), ..elastic };
         let test = Test::new("limit", elastic).await;
-        let mut hunts = Vec::new();
+        let mut searches = Vec::new();
         for _ in 0..6 {
-            hunts.push(test.create().await);
+            searches.push(test.create().await);
         }
-        for hunt in &hunts {
-            test.wait(hunt, "ready").await;
+        for search in &searches {
+            test.wait(search, "ready").await;
         }
         assert_eq!(highest.load(Ordering::SeqCst), 2);
-        assert_eq!(test.get("hunts").await["hunts"].as_array().unwrap().len(), 6);
+        assert_eq!(test.get("searches").await["searches"].as_array().unwrap().len(), 6);
     }
 
     #[tokio::test]
     async fn bad_requests_are_explained() {
         let test = Test::new("bad", fake(|_, _| (500, Value::Null)).await).await;
-        let hunt = |change: Value| {
+        let search = |change: Value| {
             let mut body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
             body.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             body
@@ -1407,11 +1407,11 @@ mod tests {
             json!({ "last": null }),
             json!({ "surprise": 1 }),
         ] {
-            let (status, reply) = test.post("hunts", hunt(change.clone())).await;
+            let (status, reply) = test.post("searches", search(change.clone())).await;
             assert_eq!(status, 400, "{change}");
             assert!(reply["error"].is_string());
         }
-        let (_, reply) = test.post("hunts", hunt(json!({ "iocs": "198.51.100.1\nnonsense" }))).await;
+        let (_, reply) = test.post("searches", search(json!({ "iocs": "198.51.100.1\nnonsense" }))).await;
         assert_eq!(reply["rejected"][0]["line"], 2);
 
         let rows = json!([
@@ -1425,14 +1425,14 @@ mod tests {
             "fields": ["url.domain"], "standard_fields": false, "comment": "C2"
         }]));
         assert_eq!(reply["rejected"][0]["line"], 3);
-        assert_eq!(test.post("hunts/none/start", json!({})).await.0, 404);
-        assert_eq!(test.get("hunts/none").await, json!({ "error": "no such hunt" }));
+        assert_eq!(test.post("searches/none/start", json!({})).await.0, 404);
+        assert_eq!(test.get("searches/none").await, json!({ "error": "no such search" }));
     }
 
     #[tokio::test]
     async fn other_websites_are_refused() {
         let test = Test::new("origin", fake(|_, _| (500, Value::Null)).await).await;
-        let url = format!("{}/hunts", test.url);
+        let url = format!("{}/searches", test.url);
         let host = test.url.trim_start_matches("http://").trim_end_matches("/api").to_string();
         for (name, value, status) in [
             ("origin", "http://evil.example".to_string(), 403),
@@ -1537,77 +1537,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hunts_are_shared_but_results_need_access() {
+    async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
         assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "sso": [] }));
-        for path in ["targets", "hunts", "hunts/x", "hunts/x/events", "hunts/x/events.csv", "hunts/x/file"] {
+        for path in ["targets", "searches", "searches/x", "searches/x/events", "searches/x/events.csv", "searches/x/file"] {
             assert_eq!(test.status(path).await, 401, "{path}");
         }
-        for path in ["hunts", "iocs", "hunts/x/start", "hunts/x/stop"] {
+        for path in ["searches", "iocs", "searches/x/start", "searches/x/stop"] {
             assert_eq!(test.post(path, json!({})).await.0, 401, "{path}");
         }
 
         let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
         assert_eq!(bob.get("session").await["user"], "bob");
-        let hunt = bob.create().await;
-        bob.wait(&hunt, "ready").await;
-        bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        bob.wait(&hunt, "complete").await;
+        let search = bob.create().await;
+        bob.wait(&search, "ready").await;
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&search, "complete").await;
         let ann = test.browser("ann").await;
         for path in ["events", "timeline", "events.csv", "file"] {
-            assert_eq!(bob.status(&format!("{hunt}/{path}")).await, 200, "{path}");
-            assert_eq!(ann.status(&format!("{hunt}/{path}")).await, 200, "{path}");
-            assert_eq!(eve.status(&format!("{hunt}/{path}")).await, 403, "{path}");
+            assert_eq!(bob.status(&format!("{search}/{path}")).await, 200, "{path}");
+            assert_eq!(ann.status(&format!("{search}/{path}")).await, 200, "{path}");
+            assert_eq!(eve.status(&format!("{search}/{path}")).await, 403, "{path}");
         }
         for path in ["start", "stop"] {
-            assert_eq!(ann.post(&format!("{hunt}/{path}"), json!({})).await.0, 403, "{path}");
+            assert_eq!(ann.post(&format!("{search}/{path}"), json!({})).await.0, 403, "{path}");
         }
-        let (seen, hidden) = (ann.get(&hunt).await, eve.get(&hunt).await);
+        let (seen, hidden) = (ann.get(&search).await, eve.get(&search).await);
         assert_eq!((&seen["owner"], &seen["yours"], &seen["can_read"]), (&json!("bob"), &json!(false), &json!(true)));
         assert_eq!((&seen["matches"], &seen["report"]["results"][0]["result"]), (&json!(1), &json!("match")));
         assert_eq!(hidden["iocs"][0]["ioc"], "198.51.100.1");
         assert_eq!((&hidden["can_read"], &hidden["matches"], &hidden["plan"]), (&json!(false), &Value::Null, &Value::Null));
         let shown: Vec<&String> = hidden["report"].as_object().unwrap().keys().collect();
         assert_eq!(shown, ["coverage", "not_searched_count", "progress", "tiers"]);
-        assert_eq!(eve.get("hunts").await["hunts"][0]["matches"], Value::Null);
-        assert_eq!(ann.get("hunts").await["hunts"][0]["matches"], 1);
-        assert_eq!(bob.get(&hunt).await["yours"], true);
+        assert_eq!(eve.get("searches").await["searches"][0]["matches"], Value::Null);
+        assert_eq!(ann.get("searches").await["searches"][0]["matches"], 1);
+        assert_eq!(bob.get(&search).await["yours"], true);
 
         // Nothing secret reaches the disk, and a new server knows the owner
-        let file = bob.text(&format!("{hunt}/file")).await;
+        let file = bob.text(&format!("{search}/file")).await;
         assert!(file.contains("native1/bob") && !file.contains("Basic") && !file.contains("Ym9iOnB3"));
         let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap(), &test.dir).await;
         let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
         let old_session = Test { url: again.url.clone(), dir: PathBuf::new(), client: bob.client.clone() };
-        assert_eq!(old_session.status(&hunt).await, 401);
-        assert_eq!(again.browser("bob").await.status(&hunt).await, 200);
-        assert_eq!(again.browser("ann").await.get(&hunt).await["report"], seen["report"]);
-        assert_eq!(again.browser("eve").await.get(&hunt).await["can_read"], false);
-        // Without sign-in, the key in .env must not add to someone's hunt
+        assert_eq!(old_session.status(&search).await, 401);
+        assert_eq!(again.browser("bob").await.status(&search).await, 200);
+        assert_eq!(again.browser("ann").await.get(&search).await["report"], seen["report"]);
+        assert_eq!(again.browser("eve").await.get(&search).await["can_read"], false);
+        // Without sign-in, the key in .env must not add to someone's search
         let local = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
         let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
-        assert_eq!(local.post(&format!("{hunt}/start"), json!({})).await.0, 403);
-        assert_eq!(local.status(&format!("{hunt}/file")).await, 403);
+        assert_eq!(local.post(&format!("{search}/start"), json!({})).await.0, 403);
+        assert_eq!(local.status(&format!("{search}/file")).await, 403);
     }
 
     #[tokio::test]
-    async fn hunts_outlive_the_session_but_not_the_access() {
+    async fn searches_outlive_the_session_but_not_the_access() {
         let locked = Arc::new(AtomicBool::new(false));
         let test = Test::with_sign_in("outlive", elastic_with_users(locked.clone()).await).await;
         let bob = test.browser("bob").await;
-        let hunt = bob.create().await;
+        let search = bob.create().await;
         assert_eq!(bob.post("sign-out", json!({})).await.0, 200);
-        assert_eq!(bob.status(&hunt).await, 401);
+        assert_eq!(bob.status(&search).await, 401);
         let bob = test.browser("bob").await;
-        bob.wait(&hunt, "ready").await;
+        bob.wait(&search, "ready").await;
 
         locked.store(true, Ordering::Relaxed);
-        bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        let failed = bob.wait(&hunt, "failed").await;
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let failed = bob.wait(&search, "failed").await;
         assert!(failed["message"].as_str().unwrap().contains("no longer accepts"), "{failed}");
         locked.store(false, Ordering::Relaxed);
-        bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
-        bob.wait(&hunt, "complete").await;
+        bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&search, "complete").await;
     }
 
     #[tokio::test]

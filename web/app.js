@@ -1,4 +1,4 @@
-// The hunt page. It only talks to the lauger server that serves it.
+// The search page. It only talks to the lauger server that serves it.
 // Log data is untrusted: it is always added as text, never as HTML.
 "use strict";
 
@@ -40,7 +40,7 @@ function size(bytes) {
   return `${i === 0 ? bytes : bytes.toFixed(1)} ${units[i]}`;
 }
 
-/// A hunt can cover hundreds of data streams, so name only the first few.
+/// A search can cover hundreds of data streams, so name only the first few.
 function targetName(target) {
   const names = target.split(",");
   return names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
@@ -54,12 +54,12 @@ async function api(path, body) {
   try {
     reply = await fetch("/api/" + path, options);
   } catch {
-    throw new Error("Can't reach the lauger server. Hunts carry on while it is running.");
+    throw new Error("Can't reach the lauger server. Searches carry on while it is running.");
   }
   const json = await reply.json().catch(() => ({}));
   if (reply.status === 401 && path !== "sign-in") {
     showSignIn();
-    throw new Error("Sign in to go on. Running hunts carry on.");
+    throw new Error("Sign in to go on. Running searches carry on.");
   }
   if (!reply.ok) throw Object.assign(new Error(json.error || `The server replied ${reply.status}`), json);
   return json;
@@ -85,12 +85,12 @@ let user = null; // stays null on a server without sign-in
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "hunts", "hunt"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
 function showUser(name) {
-  // Nothing of the hunter before may stay on the page
+  // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
   user = name;
   $("user-name").textContent = name ?? "";
@@ -150,7 +150,7 @@ async function begin() {
   if (problem && !session.user) showError(new Error(problem));
 }
 
-// ---- New hunt ----
+// ---- New search ----
 
 let targets = [];
 const picked = new Set();
@@ -220,7 +220,7 @@ function drawTargets() {
   const missing = notListed();
   $("not-listed").hidden = !missing.length;
   $("not-listed").textContent = missing.length
-    ? `Not in the list below: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}. It may be gone, or you may not have access. A name that does not exist stops the hunt.` : "";
+    ? `Not in the list below: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}. It may be gone, or you may not have access. A name that does not exist stops the search.` : "";
   drawTemplates();
 }
 const MAX_CHIPS = 8;
@@ -324,7 +324,7 @@ function addTyped() {
 }
 
 // The IOC table. The server works out and checks each row, so that the page
-// and the command line always agree. The hunter can then change any of it.
+// and the command line always agree. The analyst can then change any of it.
 
 const TYPES = {
   ip: "IP", cidr: "IP range", domain: "Domain", "domain+exact": "Domain (exact)", "domain+subdomains": "Domain + subdomains",
@@ -361,7 +361,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("td", {}, text("comment", comment, "Comment")),
     el("td", {}, el("button", { type: "button", name: "remove", title: "Remove row", ariaLabel: "Remove row" }, "×")));
   cell(row, "type").value = type;
-  // What the hunter chose. Empty means that lauger decides.
+  // What the analyst chose. Empty means that lauger decides.
   row.chosen = { match, fields };
   row.found = null; // what the server made of it
   return row;
@@ -443,7 +443,7 @@ function drawRow(row, line, reason, earlier) {
   fields.textContent = fieldsText(line);
   fields.title = line.fields.join("\n");
   fields.classList.toggle("changed", !line.standard_fields);
-  // Tidy up what was typed, but never under the hunter's hands
+  // Tidy up what was typed, but never under the analyst's hands
   if (!row.contains(document.activeElement)) {
     ioc.value = bare(line.ioc);
     cell(row, "comment").value = line.comment;
@@ -463,7 +463,7 @@ function fieldsText({ fields, standard_fields, ioc_type }) {
 /// A registered domain field holds the parent of the name that was seen
 const findsMore = ({ ioc_type, fields }) =>
   ioc_type === "domain+exact" && fields.some((name) => name.endsWith("registered_domain"));
-/// Nothing can be found in fields the data does not have, so warn before the hunt.
+/// Nothing can be found in fields the data does not have, so warn before the search.
 const isUnmapped = (line) =>
   known.fields && !($("message").checked && inText(line)) && !line.fields.some((name) => known.fields[name]);
 
@@ -594,7 +594,7 @@ $("clear-iocs").addEventListener("click", () => {
 
 let known = { target: "", fields: null }; // the fields in the chosen data, name -> type
 
-/// Look up the fields of the chosen data, for suggestions. Hunts work without them.
+/// Look up the fields of the chosen data, for suggestions. Searches work without them.
 async function loadFields(target = [...picked].join(",")) {
   if (!target || known.target === target) return;
   known = { target, fields: null };
@@ -609,7 +609,7 @@ async function loadFields(target = [...picked].join(",")) {
   }
 }
 
-/// Let the hunter choose which fields to search for one IOC, or for all of its type.
+/// Let the analyst choose which fields to search for one IOC, or for all of its type.
 function openFields(row) {
   const { ioc, ioc_type, fields } = row.found;
   const type = TYPES[bareType(row.found)];
@@ -734,9 +734,9 @@ function filterBar(filters, changed) {
   return bar;
 }
 
-const huntFilters = [];
-const huntFilterBar = filterBar(huntFilters, () => {});
-$("filters").append(huntFilterBar);
+const searchFilters = [];
+const searchFilterBar = filterBar(searchFilters, () => {});
+$("filters").append(searchFilterBar);
 
 function drawRange() {
   $("days").hidden = $("range").value !== "days";
@@ -753,35 +753,35 @@ function readRange() {
   return range;
 }
 
-/// Fill in the form from the open hunt, to change it and hunt again.
-function huntAgain(moreFilters = []) {
-  $("iocs").replaceChildren(...hunt.iocs.map(({ ioc, ioc_type, fields, standard_fields, comment }) => iocRow({
+/// Fill in the form from the open search, to change it and search again.
+function searchAgain(moreFilters = []) {
+  $("iocs").replaceChildren(...search.iocs.map(({ ioc, ioc_type, fields, standard_fields, comment }) => iocRow({
     ioc: bare(ioc), comment, fields: standard_fields ? null : fields,
     match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
   })));
   iocsChanged();
   $("pasted").textContent = "";
   picked.clear();
-  hunt.target.split(",").forEach((name) => picked.add(name));
+  search.target.split(",").forEach((name) => picked.add(name));
   $("range").value = "dates";
   const minute = 60_000;
-  $("from").value = new Date(hunt.from).toISOString().slice(0, 16);
-  $("to").value = new Date(Math.ceil(Date.parse(hunt.to) / minute) * minute).toISOString().slice(0, 16);
-  $("message").checked = hunt.search_message;
-  const filters = [...hunt.filters];
+  $("from").value = new Date(search.from).toISOString().slice(0, 16);
+  $("to").value = new Date(Math.ceil(Date.parse(search.to) / minute) * minute).toISOString().slice(0, 16);
+  $("message").checked = search.search_message;
+  const filters = [...search.filters];
   for (const filter of moreFilters) if (!filters.some(sameFilter(filter))) filters.push(filter);
-  huntFilters.splice(0, Infinity, ...structuredClone(filters));
-  huntFilterBar.draw();
+  searchFilters.splice(0, Infinity, ...structuredClone(filters));
+  searchFilterBar.draw();
   drawRange();
   drawTargets();
   location.hash = "#/";
   window.scrollTo(0, 0);
 }
 
-async function createHunt() {
+async function createSearch() {
   if ($("find").value.trim()) addTyped();
   if (iocRecords().every(isBlank)) throw new Error("Add at least one IOC.");
-  if (huntFilterBar.editing()) throw new Error("Apply or cancel the filter you are adding.");
+  if (searchFilterBar.editing()) throw new Error("Apply or cancel the filter you are adding.");
   clearTimeout(checkTimer);
   const problems = await checkIocs();
   if (problems === null) throw new Error("The IOC table changed just now. Try again.");
@@ -790,65 +790,65 @@ async function createHunt() {
     throw new Error("Fix or remove the IOC rows marked in red.");
   }
   if (!picked.size) throw new Error("Choose at least one data stream or index.");
-  const hunt = await api("hunts", {
-    target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: huntFilters,
+  const search = await api("searches", {
+    target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
     search_message: $("message").checked, ...readRange(),
   });
-  location.hash = `#/hunt/${hunt.id}`;
+  location.hash = `#/search/${search.id}`;
 }
 
-// ---- List of hunts ----
+// ---- List of searches ----
 
-const findHunt = el("input", { type: "search", placeholder: "Find a hunt", ariaLabel: "Find a hunt" });
+const findSearch = el("input", { type: "search", placeholder: "Find a search", ariaLabel: "Find a search" });
 const onlyMine = el("input", { type: "checkbox" });
 
-async function drawHunts() {
-  const { hunts } = await api("hunts");
-  // On a server with sign-in, hunts have owners
-  const shared = hunts.some((hunt) => hunt.owner);
+async function drawSearches() {
+  const { searches } = await api("searches");
+  // On a server with sign-in, searches have owners
+  const shared = searches.some((search) => search.owner);
   const list = el("div");
   const draw = () => {
-    const text = findHunt.value.trim().toLowerCase();
-    const shown = hunts.filter((hunt) => (!shared || !onlyMine.checked || hunt.yours)
-      && [hunt.target, hunt.owner ?? "", hunt.state, ...hunt.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
-    const rows = shown.map((hunt) => [
-      el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
-      ...(shared ? [hunt.yours ? "You" : hunt.owner ?? ""] : []),
-      el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
-      hunt.filters.map(filterText).join("; "),
-      num(count(hunt.ioc_count)),
-      hunt.matches === null ? num("hidden") : el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
-      el("td", { className: STATES[hunt.state] ?? "" }, hunt.state),
+    const text = findSearch.value.trim().toLowerCase();
+    const shown = searches.filter((search) => (!shared || !onlyMine.checked || search.yours)
+      && [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
+    const rows = shown.map((search) => [
+      el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", title: search.target }, targetName(search.target))),
+      ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
+      el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
+      search.filters.map(filterText).join("; "),
+      num(count(search.ioc_count)),
+      search.matches === null ? num("hidden") : el("td", { className: search.matches ? "num r-match" : "num" }, count(search.matches)),
+      el("td", { className: STATES[search.state] ?? "" }, search.state),
     ]);
     list.replaceChildren(rows.length
-      ? table(["Searched", ...(shared ? ["Hunter"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
-      : el("p", { className: "sub" }, "No hunts fit this view."));
+      ? table(["Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+      : el("p", { className: "sub" }, "No searches fit this view."));
   };
-  findHunt.oninput = onlyMine.onchange = draw;
-  $("hunts").replaceChildren(el("h1", {}, "Hunts"), ...(hunts.length
-    ? [el("div", { className: "tools-row" }, findHunt, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
-    : [el("p", {}, "No hunts yet."), el("a", { href: "#/", className: "button primary" }, "New hunt")]));
+  findSearch.oninput = onlyMine.onchange = draw;
+  $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
+    ? [el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
+    : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, "New search")]));
   draw();
 }
 
-// ---- One hunt ----
+// ---- One search ----
 
-let hunt = null;
+let search = null;
 let drawn = "";
 let choices = {}; // tier -> true to search it
 let gapsOpen = false;
 
 const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
 
-function drawHunt(latest) {
+function drawSearch(latest) {
   // Leave the page alone when nothing changed, so it can be read and clicked
   const text = JSON.stringify(latest);
   if (text === drawn) return;
-  const newState = !hunt || hunt.id !== latest.id || hunt.state !== latest.state || !hunt.plan !== !latest.plan;
+  const newState = !search || search.id !== latest.id || search.state !== latest.state || !search.plan !== !latest.plan;
   drawn = text;
-  hunt = latest;
+  search = latest;
   const order = ({ tier }) => TIERS.indexOf(tier.split("+")[0]);
-  for (const part of [hunt.plan, hunt.report]) part?.tiers?.sort((a, b) => order(a) - order(b));
+  for (const part of [search.plan, search.report]) part?.tiers?.sort((a, b) => order(a) - order(b));
   if (newState) {
     drawHead();
     drawChoices();
@@ -856,13 +856,13 @@ function drawHunt(latest) {
   drawReport();
 }
 
-const startable = () => hunt.yours !== false && ["ready", "stopped", "partial", "failed"].includes(hunt.state);
+const startable = () => search.yours !== false && ["ready", "stopped", "partial", "failed"].includes(search.state);
 
 function drawHead() {
-  const link = (path, text) => el("a", { href: `/api/hunts/${hunt.id}/${path}`, download: "", className: "button" }, text);
+  const link = (path, text) => el("a", { href: `/api/searches/${search.id}/${path}`, download: "", className: "button" }, text);
   const stop = el("button", {
     onclick: () => act(stop, async () => {
-      await api(`hunts/${hunt.id}/stop`, {});
+      await api(`searches/${search.id}/stop`, {});
       stop.textContent = "Stopping";
       await refresh();
     }),
@@ -871,24 +871,24 @@ function drawHead() {
   parts.head.replaceChildren(
     el("div", { className: "head" },
       el("div", {},
-        el("h1", { title: hunt.target }, targetName(hunt.target)),
+        el("h1", { title: search.target }, targetName(search.target)),
         el("p", { className: "sub" },
-          `${plural(hunt.ioc_count, "IOC")}, ${utc(hunt.from)} to ${utc(hunt.to)} UTC. `,
-          el("strong", { className: STATES[hunt.state] ?? "" }, `${hunt.state[0].toUpperCase()}${hunt.state.slice(1)}`))),
+          `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. `,
+          el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
       el("div", { className: "buttons" },
-        el("button", { type: "button", onclick: () => huntAgain() }, "Change and hunt again"),
+        el("button", { type: "button", onclick: () => searchAgain() }, "Change and search again"),
         query,
-        hunt.report?.results && link("events.csv", "Download events (CSV)"),
-        hunt.report?.results && link("file", "Download results file"),
-        hunt.yours !== false && ["planning", "searching"].includes(hunt.state) && stop)));
+        search.report?.results && link("events.csv", "Download events (CSV)"),
+        search.report?.results && link("file", "Download results file"),
+        search.yours !== false && ["planning", "searching"].includes(search.state) && stop)));
 }
 
-/// The hunt as one search, for those who want to check it or run it in Kibana
+/// The search as one request, for those who want to check it or run it in Kibana
 async function openQuery() {
-  const { request, body } = await api(`hunts/${hunt.id}/query`);
+  const { request, body } = await api(`searches/${search.id}/query`);
   const text = `${request}\n${JSON.stringify(body, null, 2)}`;
   openDialog("Elasticsearch query",
-    el("p", { className: "sub" }, "This whole hunt as one search, to paste into Dev Tools in Kibana. lauger runs it in pieces, one index and slice of time at a time, so that nothing times out unnoticed."),
+    el("p", { className: "sub" }, "This whole search as one request, to paste into Dev Tools in Kibana. lauger runs it in pieces, one index and slice of time at a time, so that nothing times out unnoticed."),
     codeBlock(text));
 }
 
@@ -921,9 +921,9 @@ function codeBlock(text) {
 const COPY_ICON = `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
   <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>`;
 
-/// The tiers in this hunt. An index can be spread over two, such as cold+frozen.
+/// The tiers in this search. An index can be spread over two, such as cold+frozen.
 function planTiers() {
-  const names = new Set((hunt.plan?.tiers ?? []).flatMap(({ tier }) => tier.split("+")));
+  const names = new Set((search.plan?.tiers ?? []).flatMap(({ tier }) => tier.split("+")));
   return TIERS.filter((tier) => names.has(tier));
 }
 
@@ -951,23 +951,23 @@ function core(tiers, split) {
   }));
 }
 
-/// A hunt can be partial with everything searched, for example when the data has
+/// A search can be partial with everything searched, for example when the data has
 /// no fields for an IOC. Searching again would not change that.
 function nothingLeft() {
-  const { state, report } = hunt;
+  const { state, report } = search;
   return state === "partial" && report && !report.not_searched_count && report.undated_events != null
     && report.progress.done === report.progress.total;
 }
 
 function drawChoices() {
-  const { plan, state } = hunt;
+  const { plan, state } = search;
   parts.choose.replaceChildren();
   if (!startable() || nothingLeft()) return;
-  const before = hunt.report?.tiers ?? [];
+  const before = search.report?.tiers ?? [];
   const asked = new Set(before.flatMap((t) => t.tier.split("+")));
   const excluded = new Set(before.filter((t) => t.excluded).flatMap((t) => t.tier.split("+")));
   const ask = plan?.needs_choice ?? [];
-  // Heavy tiers are left out until the hunter ticks them once. After that, keep the last choice.
+  // Heavy tiers are left out until the analyst ticks them once. After that, keep the last choice.
   choices = Object.fromEntries(planTiers().map((tier) =>
     [tier, asked.has(tier) ? !excluded.has(tier) : !ask.includes(tier)]));
 
@@ -976,10 +976,10 @@ function drawChoices() {
     onclick: () => act(start, async () => {
       const tiers = Object.fromEntries(
         Object.entries(choices).map(([tier, search]) => [tier, search ? "search" : "exclude"]));
-      await api(`hunts/${hunt.id}/start`, { tiers });
+      await api(`searches/${search.id}/start`, { tiers });
       await refresh();
     }),
-  }, state === "ready" ? "Start hunt" : "Search what is missing");
+  }, state === "ready" ? "Start search" : "Search what is missing");
   const picture = el("div");
   const warning = el("p");
   const draw = () => {
@@ -1003,7 +1003,7 @@ function drawChoices() {
     const { total } = plan;
     const row = (name, t) => [name, num(count(t.indices)), num(count(t.events)), num(size(t.bytes))];
     if (state === "ready") parts.choose.append(
-      el("h2", {}, "What this hunt covers"),
+      el("h2", {}, "What this search covers"),
       picture,
       table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
         [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]));
@@ -1018,7 +1018,7 @@ function drawChoices() {
 // Why an IOC was not searched for everywhere. Red is for what went wrong, amber
 // for what was left out by choice or is not in the data.
 const REASONS = {
-  "timed out": "some searches timed out", failed: "some searches failed",
+  "timed out": "some requests timed out", failed: "some requests failed",
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
   excluded: "left out by choice", unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
 };
@@ -1026,9 +1026,9 @@ const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
 function resultCell({ result, reasons }) {
   // Still running, so "partial" is no cause for concern yet
-  if (hunt.state === "searching" && result === "partial") return el("td", { className: "r-wait" }, result);
-  // Hunts from before reasons were saved don't have them
-  const wrong = reasons ? reasons.some((reason) => WENT_WRONG.includes(reason)) : hunt.state === "failed";
+  if (search.state === "searching" && result === "partial") return el("td", { className: "r-wait" }, result);
+  // Searches from before reasons were saved don't have them
+  const wrong = reasons ? reasons.some((reason) => WENT_WRONG.includes(reason)) : search.state === "failed";
   const kind = { match: "r-match", "no match": "r-none" }[result] ?? (wrong ? "r-bad" : "r-partial");
   const why = (reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; ");
   return el("td", { className: kind }, result,
@@ -1038,17 +1038,17 @@ function resultCell({ result, reasons }) {
 const STATES = { failed: "r-bad", partial: "r-partial" };
 
 function drawReport() {
-  const { plan, report, state, message } = hunt;
+  const { plan, report, state, message } = search;
   const focus = parts.report.contains(document.activeElement) ? document.activeElement.dataset.ioc : null;
   const noDataBefore = plan?.no_data_before ?? report?.no_data_before;
   const out = [];
   const add = (...nodes) => out.push(...nodes);
   const finding = document.activeElement === find;
 
-  if (hunt.filters.length) {
+  if (search.filters.length) {
     add(el("div", { className: "notice" },
       el("p", {}, el("strong", {}, "Only some events are searched. "), "Results say nothing about events that don't pass these filters:"),
-      el("p", { className: "filters" }, hunt.filters.map((filter) =>
+      el("p", { className: "filters" }, search.filters.map((filter) =>
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
@@ -1062,17 +1062,17 @@ function drawReport() {
     add(el("div", { className: "notice warn" }, el("p", {}, "No data in this time range, so there is nothing to search.")));
   } else if (noDataBefore) {
     add(el("div", { className: "notice warn" },
-      el("p", {}, `No data before ${utc(noDataBefore)} UTC. This hunt says nothing about earlier times.`)));
+      el("p", {}, `No data before ${utc(noDataBefore)} UTC. This search says nothing about earlier times.`)));
   }
   parts.notes.replaceChildren(...out.splice(0));
   if (report) {
     if (state === "searching") {
       const { done, total } = report.progress;
       add(el("progress", { max: total || 1, value: done }),
-        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the hunt carries on.`));
+        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the search carries on.`));
     }
     if (report.results) add(...results(report));
-    else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this hunt's data, so its results are hidden. You can still run it as yourself with Change and hunt again.")));
+    else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this search's data, so its results are hidden. You can still run it as yourself with Change and search again.")));
     add(...coverage(report));
   }
   parts.report.replaceChildren(...out);
@@ -1097,7 +1097,7 @@ const COLUMNS = [
 ];
 
 function results(report) {
-  // Hunts from before these existed don't have them
+  // Searches from before these existed don't have them
   const all = report.results.map((row) => ({ comment: "", fields: [], standard_fields: true, ...row }));
   const tally = Object.keys(ORDER).map((name) => [name, all.filter((row) => row.result === name).length]).filter(([, n]) => n);
   if (!tally.some(([name]) => name === view.result)) view.result = null;
@@ -1148,11 +1148,11 @@ function results(report) {
 
 function coverage(report) {
   const out = [el("h2", {}, `Coverage: ${report.coverage}`)];
-  if (report.problem && hunt.state !== "searching") out.push(el("p", {}, `${report.problem[0].toUpperCase()}${report.problem.slice(1)}.`));
+  if (report.problem && search.state !== "searching") out.push(el("p", {}, `${report.problem[0].toUpperCase()}${report.problem.slice(1)}.`));
   if (report.tiers.length) {
-    const bytes = Object.fromEntries((hunt.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
+    const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
     const tiers = report.tiers.map((t) => ({
-      ...t, bytes: hunt.plan ? bytes[t.tier] ?? 0 : t.indices, left: Math.max(0, t.indices - t.searched - t.partial - t.excluded),
+      ...t, bytes: search.plan ? bytes[t.tier] ?? 0 : t.indices, left: Math.max(0, t.indices - t.searched - t.partial - t.excluded),
     }));
     out.push(
       core(tiers, (t) => [["", t.searched], ["out", t.partial + t.excluded], ["todo", t.left]].filter(([, n]) => n)),
@@ -1163,17 +1163,17 @@ function coverage(report) {
   const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
   for (const [indices, group] of missing) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
-    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields${hunt.filters.length ? ", or lack a field that the filters need" : ""}.`));
+    out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields${search.filters.length ? ", or lack a field that the filters need" : ""}.`));
   }
-  if (hunt.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${hunt.owner} can read in Elasticsearch.`));
-  if (!hunt.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
+  if (search.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${search.owner} can read in Elasticsearch.`));
+  if (!search.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
   else {
-    const domains = hunt.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;
-    const ranges = hunt.iocs.filter((ioc) => ioc.ioc_type === "cidr").length;
+    const domains = search.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;
+    const ranges = search.iocs.filter((ioc) => ioc.ioc_type === "cidr").length;
     const left = [domains && `${plural(domains, "domain")} with subdomains`, ranges && plural(ranges, "IP range")].filter(Boolean);
     if (left.length) out.push(el("p", { className: "sub" }, `Raw message text was not searched for ${left.join(" and ")}.`));
   }
-  // The problem above says so too, except in older hunts
+  // The problem above says so too, except in older searches
   if (report.undated_events && !report.problem?.includes("@timestamp")) {
     out.push(el("p", { className: "r-partial" }, `${plural(report.undated_events, "matching event has", "matching events have")} no @timestamp and ${report.undated_events === 1 ? "is" : "are"} not in the results.`));
   }
@@ -1205,7 +1205,7 @@ function flatten(value, path = "", found = new Map()) {
 
 /// Matching events of one IOC, or of all of them, to look through and filter.
 function openEvents(row) {
-  const id = hunt.id;
+  const id = search.id;
   const filters = [];
   const columns = [];
   let after = null;
@@ -1218,7 +1218,7 @@ function openEvents(row) {
   const list = el("tbody");
   const chart = el("div");
   const csv = el("a", { download: "", className: "button" }, "Download CSV");
-  const again = el("button", { type: "button", onclick: () => huntAgain(filters) }, "New hunt with these filters");
+  const again = el("button", { type: "button", onclick: () => searchAgain(filters) }, "New search with these filters");
   const more = el("button", { type: "button", onclick: () => act(more, load) }, "Load more");
   let events = [];
 
@@ -1266,7 +1266,7 @@ function openEvents(row) {
     const mine = number;
     const params = query();
     if (after !== null) params.set("after", after);
-    const page = await api(`hunts/${id}/events?${params}`);
+    const page = await api(`searches/${id}/events?${params}`);
     if (mine !== number) return;
     events.push(...page.events);
     after = page.next;
@@ -1278,18 +1278,18 @@ function openEvents(row) {
     const mine = number;
     after = null;
     events = [];
-    csv.href = `/api/hunts/${id}/events.csv?${query()}`;
+    csv.href = `/api/searches/${id}/events.csv?${query()}`;
     again.hidden = !filters.length;
     act(more, load);
-    api(`hunts/${id}/timeline?${query()}`).then((times) => { if (mine === number) chart.replaceChildren(...timeline(times)); }).catch(showError);
+    api(`searches/${id}/timeline?${query()}`).then((times) => { if (mine === number) chart.replaceChildren(...timeline(times)); }).catch(showError);
   }
   const bar = filterBar(filters, reload);
 
-  const totals = row ? [row] : hunt.report.results;
+  const totals = row ? [row] : search.report.results;
   const sum = (name) => totals.reduce((total, result) => total + result[name], 0);
   const heading = el("h2", { tabIndex: -1 }, row ? `Events matching ${row.ioc}` : "All matching events");
   const capped = sum("events_saved") < sum("events");
-  const open = ["planning", "searching"].includes(hunt.state) || hunt.report.not_searched_count > 0;
+  const open = ["planning", "searching"].includes(search.state) || search.report.not_searched_count > 0;
   parts.events.replaceChildren(el("div", {},
     el("div", { className: "head" }, heading, el("div", { className: "buttons" }, again, csv,
       el("button", { type: "button", onclick: () => parts.events.replaceChildren() }, "Close"))),
@@ -1328,19 +1328,19 @@ function timeline({ from, step_ms, counts, events, unplaced }) {
 let pollTimer;
 let visit = 0;
 
-/// Fetch the open hunt, and keep doing so while it is running.
+/// Fetch the open search, and keep doing so while it is running.
 async function refresh() {
   clearTimeout(pollTimer);
   const mine = ++visit;
   const id = location.hash.split("/")[2];
   let wait = 5000;
   try {
-    const latest = await api(`hunts/${id}`);
+    const latest = await api(`searches/${id}`);
     // Needed to say how an IOC's fields differ from the standard ones
     if (!Object.keys(standardFields).length) standardFields = (await api("iocs", { iocs: [] })).standard_fields;
-    if (mine !== visit) return; // the hunter moved on
+    if (mine !== visit) return; // the analyst moved on
     if (lost) { lost = false; showError(null); }
-    drawHunt(latest);
+    drawSearch(latest);
     if (!["planning", "searching"].includes(latest.state)) return;
     wait = latest.state === "planning" ? 700 : 1500;
   } catch (error) {
@@ -1358,15 +1358,16 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  for (const id of ["new", "hunts", "hunt"]) $(id).hidden = id !== (page || "new");
+  if (!["", "search", "searches"].includes(page)) return location.replace("#/searches");
+  for (const id of ["new", "searches", "search"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
-  if (page === "hunts") {
-    drawHunts().catch(showError);
-  } else if (page === "hunt") {
-    hunt = null;
+  if (page === "searches") {
+    drawSearches().catch(showError);
+  } else if (page === "search") {
+    search = null;
     drawn = "";
     gapsOpen = false;
     view.result = null;
@@ -1378,10 +1379,10 @@ function route() {
   }
 }
 
-$("hunt").append(parts.head, parts.notes, parts.choose, parts.report, parts.events);
+$("search").append(parts.head, parts.notes, parts.choose, parts.report, parts.events);
 $("form").addEventListener("submit", (event) => {
   event.preventDefault();
-  act($("check"), createHunt);
+  act($("check"), createSearch);
 });
 $("find").addEventListener("input", drawTargets);
 $("select-all").addEventListener("click", () => {

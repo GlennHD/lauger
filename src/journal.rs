@@ -1,16 +1,16 @@
-//! The results file doubles as a journal, so a stopped hunt can carry on.
+//! The results file doubles as a journal, so a stopped search can carry on.
 //!
-//! It starts with a "hunt" record holding what was asked for. Each finished
+//! It starts with a "search" record holding what was asked for. Each finished
 //! piece adds its events and then a "searched" record, written together. Each
-//! index that needs nothing more adds an "index_done" record. A resumed hunt
+//! index that needs nothing more adds an "index_done" record. A resumed search
 //! trusts everything up to the last of these records and cuts off the rest.
 //!
 //! Each run also adds a "plan" record with the indices in scope. If one is
-//! deleted before it was searched, a resumed hunt can then say so.
+//! deleted before it was searched, a resumed search can then say so.
 
 use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
-use crate::search::Slice;
+use crate::request::Slice;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ use std::io::BufRead;
 
 const VERSION: u64 = 1;
 
-/// What the hunter asked for. Resuming never changes it.
+/// What the analyst asked for. Resuming never changes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scope {
     pub target: String,
@@ -29,7 +29,7 @@ pub struct Scope {
     /// Only events that pass all of these are searched
     pub filters: Vec<Filter>,
     pub search_message: bool,
-    /// Who runs the hunt, on a server with sign-in
+    /// Who runs the search, on a server with sign-in
     pub owner: Option<String>,
 }
 
@@ -83,7 +83,7 @@ pub struct Journal {
 impl Scope {
     pub fn record(&self) -> Value {
         json!({
-            "type": "hunt", "version": VERSION, "target": self.target,
+            "type": "search", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
             "search_message": self.search_message, "owner": self.owner, "filters": self.filters,
             "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
@@ -91,7 +91,8 @@ impl Scope {
     }
 
     pub fn read(record: &Value) -> Result<Self> {
-        ensure!(record["type"] == "hunt", "this is not a lauger results file that can be resumed");
+        // Older files call it a "hunt"
+        ensure!(record["type"] == "search" || record["type"] == "hunt", "this is not a lauger results file that can be resumed");
         ensure!(record["version"] == json!(VERSION), "this file is from another version of lauger");
         let iocs = record["iocs"].as_array().context("no IOCs in the file")?.iter().map(|ioc| {
             let value = ioc[1].as_str().context("an IOC has no value")?.to_string();
@@ -117,7 +118,7 @@ impl Scope {
     }
 }
 
-/// Read the file of an earlier hunt.
+/// Read the file of an earlier search.
 pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
     let mut line = Vec::new();
     let mut position = file.read_until(b'\n', &mut line)? as u64;
@@ -148,7 +149,7 @@ pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
 }
 
 impl Journal {
-    /// For a hunt that has not started
+    /// For a search that has not started
     pub fn new(scope: &Scope) -> Self {
         Self { found: vec![Found::default(); scope.iocs.len()], ..Default::default() }
     }
@@ -189,7 +190,7 @@ impl Journal {
                 Ok(true)
             }
             // Events count once their "searched" record follows. The report at
-            // the end of a finished hunt is written again after resuming.
+            // the end of a finished search is written again after resuming.
             _ => Ok(false),
         }
     }
@@ -276,6 +277,16 @@ mod tests {
             "matches": [{ "ioc": 0, "events": 2, "events_saved": 1, "first_match": iso(1), "last_match": iso(9) }]
         })
         .to_string()
+    }
+
+    #[test]
+    fn files_from_before_the_rename_still_open() {
+        let mut record = scope().record();
+        assert_eq!(record["type"], "search");
+        record["type"] = json!("hunt");
+        assert_eq!(Scope::read(&record).unwrap(), scope());
+        record["type"] = json!("event");
+        assert!(Scope::read(&record).is_err());
     }
 
     #[test]

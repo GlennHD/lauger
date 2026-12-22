@@ -1,7 +1,7 @@
-//! Decides whose request goes to Elasticsearch next, so that many hunts can
+//! Decides whose request goes to Elasticsearch next, so that many searches can
 //! share one cluster.
 //!
-//! The hunt with the fewest requests running goes first, then the one that has
+//! The search with the fewest requests running goes first, then the one that has
 //! used the least search time. Searches of frozen data can take a minute each,
 //! so they may only fill some of the slots. The rest stay free for quick ones.
 
@@ -34,7 +34,7 @@ struct Waiting {
     turn: oneshot::Sender<Slot>,
 }
 
-/// One hunt's place in the queue. It leaves when this is dropped.
+/// One search's place in the queue. It leaves when this is dropped.
 pub struct Member {
     queue: Arc<Queue>,
     id: u64,
@@ -70,7 +70,7 @@ impl Queue {
         let mut state = self.state();
         let id = state.next_member;
         state.next_member += 1;
-        // Start level with the busy hunts, not with a head start of hours
+        // Start level with the busy searches, not with a head start of hours
         let busy = |(id, used): &(&u64, &Used)| used.running > 0 || state.waiting.iter().any(|w| w.member == **id);
         let time = state.members.iter().filter(busy).map(|(_, used)| used.time).min().unwrap_or_default();
         state.members.insert(id, Used { running: 0, time });
@@ -160,16 +160,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_hunt_with_the_least_running_goes_next() {
+    async fn the_search_with_the_least_running_goes_next() {
         let busy = Queue::start(2, 2);
         let (a, _b) = (busy.slot(false).await, busy.slot(false).await);
         let new = busy.join();
-        // The busy hunt asked first, but already has a request running
+        // The busy search asked first, but already has a request running
         let (mut more, mut newcomer) = (Box::pin(busy.slot(false)), Box::pin(new.slot(false)));
         assert!((&mut more).now_or_never().is_none());
         assert!((&mut newcomer).now_or_never().is_none());
         drop(a);
-        let _new = (&mut newcomer).now_or_never().expect("the new hunt goes first");
+        let _new = (&mut newcomer).now_or_never().expect("the new search goes first");
         assert!((&mut more).now_or_never().is_none());
     }
 

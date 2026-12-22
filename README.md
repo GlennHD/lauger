@@ -76,7 +76,7 @@ understood, the whole list is refused, so no IOC is silently dropped.
 
 ## Use it from the command line
 
-See what a hunt would cover, without searching for any IOCs:
+See what a search would cover, without searching for any IOCs:
 
 ```
 lauger plan "logs-*" --last 180d
@@ -84,10 +84,10 @@ lauger plan "logs-*" --last 180d
 
 This lists each index with its data tier, time range, event count and size.
 
-Then hunt:
+Then search:
 
 ```
-lauger hunt "logs-*" --iocs iocs.txt --last 180d
+lauger search "logs-*" --iocs iocs.txt --last 180d
 ```
 
 - Data streams, single indices and patterns all work, separated by commas. Quote
@@ -95,17 +95,17 @@ lauger hunt "logs-*" --iocs iocs.txt --last 180d
 - Faster tiers are searched first. lauger asks before searching the frozen tier.
   Use `--yes` to search it without asking, or `--no` to leave it out.
 - `--confirm cold,frozen` changes which tiers it asks about.
-- One search runs at a time. `--parallel 4` is faster, but puts more load on the
-  cluster. At most half of the searches use frozen data at the same time, unless
+- One request runs at a time. `--parallel 4` is faster, but puts more load on the
+  cluster. At most half of the requests use frozen data at the same time, unless
   `--parallel-frozen` says otherwise.
 - `--search-message` also searches raw message text. This is very heavy.
 
-Results are saved in `lauger-hunt-<time>.ndjson`, or in the file given with
-`--out`. If a hunt is cut off, or something was missed, carry on from that file.
+Results are saved in `lauger-search-<time>.ndjson`, or in the file given with
+`--out`. If a search is cut off, or something was missed, carry on from that file.
 Only what is missing gets searched:
 
 ```
-lauger hunt --resume lauger-hunt-20260102T030405Z.ndjson
+lauger search --resume lauger-search-20260102T030405Z.ndjson
 ```
 
 The exit code is 0 only if everything in scope was searched. It does not say
@@ -122,19 +122,19 @@ line or as columns from a spreadsheet. lauger fills in the type, how it is match
 the fields to search and a comment. Change any of it, and add filters such as
 `host.name is web-1` to search only some of the events. Then choose the data and the time range,
 and select **Check coverage** to see what would be searched. If the range
-includes frozen data, choose whether to search it. Then select **Start hunt**.
+includes frozen data, choose whether to search it. Then select **Start search**.
 
 **Select all** picks everything you can search, or only what is shown while the list
-is filtered. **Save as template** keeps the selection under a name for later hunts.
-Patterns in a template are matched again for each hunt, so they include new data.
+is filtered. **Save as template** keeps the selection under a name for later searches.
+Patterns in a template are matched again for each search, so they include new data.
 
-Hunts run on the server, so you can close the tab and come back. If the server
-stops, unfinished hunts can be carried on after it restarts. Results are saved in
-the `hunts` folder.
+Searches run on the server, so you can close the tab and come back. If the server
+stops, unfinished searches can be carried on after it restarts. Results are saved in
+the `searches` folder.
 
 In the results you can sort, filter, see matches over time, and open events to
-filter for or filter out their values. **Show query** gives you the hunt as an
-Elasticsearch search for Kibana. **Change and hunt again** starts from the same
+filter for or filter out their values. **Show query** gives you the search as one
+Elasticsearch request for Kibana. **Change and search again** starts from the same
 settings. Filters and changed fields narrow what was searched, so the results
 always show them.
 
@@ -150,24 +150,24 @@ lauger serve --sign-in --listen 0.0.0.0 --port 8443 --tls-cert cert.pem --tls-ke
 ```
 
 lauger refuses to listen beyond this computer without both. `cert.pem` needs the
-name that hunters type in the browser, and any chain certificates.
+name that analysts type in the browser, and any chain certificates.
 
-- **Hunters sign in with their own Elasticsearch access:** a user name and
+- **Analysts sign in with their own Elasticsearch access:** a user name and
   password, an API key, or [single sign-on](#single-sign-on).
-- **Elasticsearch decides what each hunter can see.** lauger searches as the
-  hunter and has no user list. Everyone needs the index privileges listed in
+- **Elasticsearch decides what each analyst can see.** lauger searches as the
+  analyst and has no user list. Everyone needs the index privileges listed in
   [Set up](#set-up). Users without any role in Elasticsearch can't sign in. The server needs `ELASTIC_URL`, but no `ELASTIC_API_KEY`.
 - **Everyone can use every template,** and sees the names in it. Only its owner can
   change it. A template gives nobody access to more data.
-- **Everyone sees every hunt:** who ran it, its IOCs, filters, range, status and
+- **Everyone sees every search:** who ran it, its IOCs, filters, range, status and
   coverage. Matches and events also need read access to all the data streams and
-  indices that the hunt covers, without document or field level security. A hunter
-  without that can run the same hunt as themselves. Only the owner can start or
-  stop a hunt. An API key that was given fewer privileges than its user counts as a
-  hunter of its own.
-- **Running hunts carry on** after the tab closes or the hunter signs out.
-  Credentials are only kept in the server's memory. After a restart, hunters sign
-  in again and carry on with their hunts themselves.
+  indices that the search covers, without document or field level security. An analyst
+  without that can run the same search as themselves. Only the owner can start or
+  stop a search. An API key that was given fewer privileges than its user counts as an
+  analyst of its own.
+- **Running searches carry on** after the tab closes or the analyst signs out.
+  Credentials are only kept in the server's memory. After a restart, analysts sign
+  in again and carry on with their searches themselves.
 - Sessions end after 12 hours, or 1 hour without use. Failed sign-ins are limited
   to 4 per user name and 20 per address in 15 minutes.
 
@@ -181,7 +181,7 @@ lauger serve --sign-in --listen 0.0.0.0 --port 8080 --public-url https://lauger.
 ```
 
 `--proxy` is where the load balancer's connections come from. Keep it as narrow as
-you can, because lauger believes what these addresses say about the hunter's address.
+you can, because lauger believes what these addresses say about the analyst's address.
 Everything else is refused. The load balancer must keep the `Host` header and set
 `X-Forwarded-For` and `X-Forwarded-Proto`. AWS does this if the "preserve host
 header" setting is on. `GET /health` is for its health checks.
@@ -192,7 +192,7 @@ part too, add `--tls-cert` and `--tls-key`, and have the load balancer use HTTPS
 #### Single sign-on
 
 lauger can use the same SAML or OpenID Connect provider as Kibana. Elasticsearch
-checks the sign-in and maps the hunter to roles, as it does for Kibana. An Elastic
+checks the sign-in and maps the analyst to roles, as it does for Kibana. An Elastic
 admin has to set this up:
 
 1. Check that the license includes single sign-on, and that the token service is on
@@ -208,7 +208,7 @@ admin has to set this up:
    - SAML: `sp.entity_id` and `sp.acs` (the address above).
    - OpenID Connect: `rp.client_id`, `rp.client_secret` (in the keystore) and
      `rp.redirect_uri` (the address above). `rp.response_type` must be `code`.
-4. Make role mappings for the new realm that give hunters the index privileges
+4. Make role mappings for the new realm that give analysts the index privileges
    listed in [Set up](#set-up). Mappings that name Kibana's realm don't apply to it.
 5. Create a user for lauger itself, with a role that has only the cluster privileges
    `manage_saml` or `manage_oidc`, and `manage_token`. It can't read any data.
@@ -223,9 +223,9 @@ lauger serve --sign-in --sso saml:lauger-saml="Company account" ...
 `--sso` can be repeated. Good to know:
 
 - Elasticsearch's access tokens last about 20 minutes, so lauger renews them for as
-  long as a hunt runs, up to 7 days. After that, the hunter signs in again and
-  carries on with the hunt.
-- Hunters start from lauger's page. A tile in the identity provider's portal should
+  long as a search runs, up to 7 days. After that, the analyst signs in again and
+  carries on with the search.
+- Analysts start from lauger's page. A tile in the identity provider's portal should
   link to that page.
 - Signing out of lauger does not sign out of the identity provider.
 
@@ -253,10 +253,10 @@ reason: it timed out, failed, was excluded, or has a field that can't be searche
 ### What "no match" does not tell you
 
 "No match" covers the fields that lauger searches, in the data that exists and
-that the API key or signed-in hunter can see. Check these before relying on it:
+that the API key or signed-in analyst can see. Check these before relying on it:
 
 - **Data that is gone or never arrived.** If the data starts well after the start
-  of your range, lauger says so ("NO DATA before"), but the hunt can still be
+  of your range, lauger says so ("NO DATA before"), but the search can still be
   complete. It does not look for gaps in the middle of the range.
 - **Data the key can't read.** Elasticsearch leaves out indices that a pattern
   matches but the key has no access to, and lauger can't see that they exist.
@@ -275,26 +275,26 @@ that the API key or signed-in hunter can see. Check these before relying on it:
   name is found.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns
   if any of them match an IOC, but leaves them out of the results.
-- **New events.** A hunt covers what was indexed when it started.
+- **New events.** A search covers what was indexed when it started.
 
 ## Limits
 
 - **Not proven on a large cluster.** lauger is tested against a simulated one: 200
-  data streams, 18,000 indices in four tiers, 100 IOCs and 40 hunts at once, with
+  data streams, 18,000 indices in four tiers, 100 IOCs and 40 searches at once, with
   timeouts, failed shards, and indices that move or disappear. That checks its
   bookkeeping, not the speed of Elasticsearch. Real cold and frozen data has been
   tried, but only on the small cluster in [lab](lab/README.md), with snapshots on a
   local disk instead of cloud storage. The load on a busy cluster has not been tried. Start with a short range and the
   default limits.
 - **Without `--sign-in`, one user on one computer.** Everyone who can open the
-  page shares one API key and sees every hunt made that way. Do not put it on a
+  page shares one API key and sees every search made that way. Do not put it on a
   network through a proxy or tunnel.
 - **Sign-in protects the page, not the server.** Whoever runs the server can read
   the results files, and the credentials in its memory. Saved results stay
   readable to their owner, even if they later lose access to that data but can
   still sign in.
 - **IOCs are shared.** Everyone who can sign in sees the IOCs, comments and filters
-  of every hunt, so keep secrets out of them.
+  of every search, so keep secrets out of them.
 - **Single sign-on is only tested with Keycloak,** through a real Elasticsearch. Okta,
   Entra ID and others have not been tried.
 - **Domains can be slow on huge indices.** To find subdomains, Elasticsearch goes

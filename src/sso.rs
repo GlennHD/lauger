@@ -2,7 +2,7 @@
 //!
 //! The company's sign-in service (the identity provider) sends the browser back
 //! to lauger with a message for Elasticsearch. Elasticsearch checks it, decides
-//! the hunter's roles, and gives lauger an access token and a refresh token.
+//! the analyst's roles, and gives lauger an access token and a refresh token.
 //! Access tokens last about 20 minutes, so they are renewed while in use.
 
 use crate::{Elastic, HttpError};
@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-/// A long hunt keeps its sign-in alive for at most this long. Renewing asks
+/// A long search keeps its sign-in alive for at most this long. Renewing asks
 /// Elasticsearch, not the identity provider, so without a limit someone who has
-/// left could keep a hunt going for good.
+/// left could keep a search going for good.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,7 +25,7 @@ pub enum Kind {
     Oidc,
 }
 
-/// A realm in Elasticsearch that hunters can sign in with
+/// A realm in Elasticsearch that analysts can sign in with
 #[derive(Debug, Clone, PartialEq)]
 pub struct Realm {
     pub kind: Kind,
@@ -121,7 +121,7 @@ impl Auth {
     }
 }
 
-/// One sign-in, shared by a session and its hunts, because each refresh token
+/// One sign-in, shared by a session and its searches, because each refresh token
 /// works only once
 pub struct Token {
     /// lauger's own account, which Elasticsearch requires for these requests.
@@ -166,7 +166,7 @@ impl Token {
                     return Ok(tokens.header());
                 }
             }
-            // A task of its own, so that stopping a hunt can't lose the new
+            // A task of its own, so that stopping a search can't lose the new
             // tokens after the old ones were used up
             tokio::spawn(async move {
                 let mut tokens = self.tokens.lock().await;
@@ -195,7 +195,7 @@ impl Token {
         }
     }
 
-    /// End the sign-in in Elasticsearch, unless a hunt still uses it.
+    /// End the sign-in in Elasticsearch, unless a search still uses it.
     pub async fn end(self: Arc<Self>) {
         if Arc::strong_count(&self) > 1 {
             return;
@@ -272,15 +272,15 @@ mod tests {
         let elastic = Elastic { queue: crate::queue::Queue::start(1, 1), ..elastic };
         let Auth::Token(token) = &elastic.auth else { unreachable!() };
         token.tokens.lock().await.renew_at = Instant::now();
-        let hunts: Vec<Elastic> = (0..10).map(|_| elastic.share()).collect();
-        let replies = futures::future::join_all(hunts.iter().map(|elastic| elastic.get("x")));
+        let searches: Vec<Elastic> = (0..10).map(|_| elastic.share()).collect();
+        let replies = futures::future::join_all(searches.iter().map(|elastic| elastic.get("x")));
         let replies = tokio::time::timeout(Duration::from_secs(10), replies).await.expect("a deadlock");
         assert!(replies.iter().all(Result::is_ok));
         assert_eq!(made.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn a_stopped_hunt_does_not_lose_the_new_tokens() {
+    async fn a_stopped_search_does_not_lose_the_new_tokens() {
         let (elastic, made) = token(1200).await;
         let Auth::Token(token) = &elastic.auth else { unreachable!() };
         token.tokens.lock().await.renew_at = Instant::now();
@@ -299,7 +299,7 @@ mod tests {
             Tokens { access: "gone".into(), refresh: "used".into(), renew_at: Instant::now() };
         let error = elastic.get("x").await.unwrap_err();
         assert_eq!(error.downcast_ref::<HttpError>().unwrap().status, 401);
-        // The hunt is told to stop
+        // The search is told to stop
         tokio::time::timeout(Duration::from_secs(1), elastic.refused.notified()).await.unwrap();
     }
 

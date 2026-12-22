@@ -75,14 +75,14 @@ def lauger(*args, **more):
     return process.returncode, text
 
 
-def hunt(out, *args, **more):
-    return lauger("hunt", TARGET, "--iocs", "iocs.txt", "--last", "365d", "--out", out, *args, **more)
+def search(out, *args, **more):
+    return lauger("search", TARGET, "--iocs", "iocs.txt", "--last", "365d", "--out", out, *args, **more)
 
 
 def report(out):
     last = (WORK / out).read_text().splitlines()[-1]
     record = json.loads(last)
-    assert record["type"] == "report", "the hunt did not finish"
+    assert record["type"] == "report", "the search did not finish"
     return record["report"]
 
 
@@ -115,7 +115,7 @@ def assert_honest(out):
 
 class Proxy:
     """Passes requests on to the real Elasticsearch, and calls `before(path,
-    body)` first, so that something can happen in the middle of a hunt."""
+    body)` first, so that something can happen in the middle of a search."""
 
     def __init__(self, before):
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -185,15 +185,15 @@ def check_plan():
     print(f"  read {frozen_fetched() - before} bytes of frozen data; sizes: {total[4]} MB")
 
 
-def check_hunt():
+def check_search():
     before = frozen_fetched()
-    code, _ = hunt("full.ndjson", "--yes")
+    code, _ = search("full.ndjson", "--yes")
     assert_complete(code, "full.ndjson")
     print(f"  read {(frozen_fetched() - before) / 2**20:.1f} MB of frozen data")
 
 
 def check_asks_first():
-    code, text = hunt("asks.ndjson")
+    code, text = search("asks.ndjson")
     assert code != 0 and "--yes" in text and not (WORK / "asks.ndjson").exists(), text
 
 
@@ -201,14 +201,14 @@ def check_decline_then_add():
     paths = []
     proxy = Proxy(lambda path, body: paths.append(path))
     before = frozen_fetched()
-    code, _ = hunt("add.ndjson", "--no", url=proxy.url)
+    code, _ = search("add.ndjson", "--no", url=proxy.url)
     result = assert_honest("add.ndjson")
     assert code == 1 and paths and not any("/_search?" in f"{path}?" and "partial-" in path for path in paths)
     assert frozen_fetched() == before, "frozen data was read"
     assert counts(result) == expected(["hot", "warm", "cold"])
     assert all(row["result"] == "partial" for row in result["results"] if not row["events"])
     assert {gap["reason"] for gap in result["not_searched"]} == {"excluded"}
-    code, text = lauger("hunt", "--resume", "add.ndjson", "--yes")
+    code, text = lauger("search", "--resume", "add.ndjson", "--yes")
     assert "Resuming: 0 of" not in text and "Resuming: " in text, text
     assert_complete(code, "add.ndjson")
 
@@ -216,11 +216,11 @@ def check_decline_then_add():
 def check_kill_and_resume():
     seen = threading.Event()
     proxy, _ = once("partial-.ds-logs-endpoint", seen.set)
-    process = start("hunt", TARGET, "--iocs", "iocs.txt", "--last", "365d", "--out", "kill.ndjson", "--yes", url=proxy.url)
+    process = start("search", TARGET, "--iocs", "iocs.txt", "--last", "365d", "--out", "kill.ndjson", "--yes", url=proxy.url)
     assert seen.wait(60)
     process.kill()
     process.communicate()
-    code, _ = lauger("hunt", "--resume", "kill.ndjson", "--yes")
+    code, _ = lauger("search", "--resume", "kill.ndjson", "--yes")
     assert_complete(code, "kill.ndjson")
 
 
@@ -256,11 +256,11 @@ def check_timeouts():
     domains = [f"absent{n}.example" for n in range(40)] + ["slow.example"]
     (WORK / "slow.txt").write_text("\n".join(domains))
 
-    def slow_hunt(out, cpus):
+    def slow_search(out, cpus):
         limit = ["docker", "update", "--cpus", str(cpus), "lauger-lab-frozen-1"]
         subprocess.run(limit, check=True, capture_output=True)
         began = time.time()
-        code, text = lauger("hunt", "lab-slow-*", "--iocs", "slow.txt", "--last", "60d", "--yes", "--timeout", "1", "--out", out)
+        code, text = lauger("search", "lab-slow-*", "--iocs", "slow.txt", "--last", "60d", "--yes", "--timeout", "1", "--out", out)
         result = report(out)
         cuts, took = text.count("in half"), time.time() - began
         print(f"  {cpus} processors: {cuts} slices cut in half, {result['not_searched_count']} gaps, {took:.0f}s, exit code {code}")
@@ -277,10 +277,10 @@ def check_timeouts():
 
     try:
         for cpus in (0.5, 0.1):
-            check(*slow_hunt(f"slow{cpus}.ndjson", cpus))
+            check(*slow_search(f"slow{cpus}.ndjson", cpus))
     finally:
         subprocess.run(["docker", "update", "--cpus", str(os.cpu_count()), "lauger-lab-frozen-1"], check=True, capture_output=True)
-    code, _ = lauger("hunt", "--resume", "slow0.1.ndjson", "--yes")
+    code, _ = lauger("search", "--resume", "slow0.1.ndjson", "--yes")
     assert code == 0
     check(0, report("slow0.1.ndjson"))
 
@@ -294,18 +294,18 @@ def check_node_stopped():
     proxy, _ = once("partial-.ds-logs-endpoint", lambda: subprocess.run([*COMPOSE, "stop", "-t", "2", "frozen"], check=True, capture_output=True))
     try:
         began = time.time()
-        code, text = hunt("stopped.ndjson", "--yes", "--parallel", "4", url=proxy.url)
-        print(f"  hunt with a stopped node took {time.time() - began:.0f}s, exit code {code}")
+        code, text = search("stopped.ndjson", "--yes", "--parallel", "4", url=proxy.url)
+        print(f"  search with a stopped node took {time.time() - began:.0f}s, exit code {code}")
         result = assert_honest("stopped.ndjson")
         assert code == 1 and result["not_searched_count"] > 0
     finally:
         subprocess.run([*COMPOSE, "start", "frozen"], check=True, capture_output=True)
     lab.wait_for("the frozen node", healthy)
-    code, _ = lauger("hunt", "--resume", "stopped.ndjson", "--yes")
+    code, _ = lauger("search", "--resume", "stopped.ndjson", "--yes")
     assert_complete(code, "stopped.ndjson")
 
 
-def check_renamed_during_hunt():
+def check_renamed_during_search():
     """These use up warm and cold indices, so each run needs a new lab."""
     now = lab.tiers_now()
 
@@ -325,14 +325,14 @@ def check_renamed_during_hunt():
     for n, (tier, name, phase) in enumerate(moves):
         index = find(tier, name)
         proxy, done = once(index, lambda index=index, phase=phase: move(index, phase))
-        code, _ = hunt(f"moved{n}.ndjson", "--yes", url=proxy.url)
+        code, _ = search(f"moved{n}.ndjson", "--yes", url=proxy.url)
         assert done, f"{index} was never searched"
         names = [name for name in lab.tiers_now() if lab.original(name) == lab.original(index)]
-        print(f"  {index} became {names[0]} during the hunt")
+        print(f"  {index} became {names[0]} during the search")
         assert_complete(code, f"moved{n}.ndjson")
 
 
-class Hunter:
+class Analyst:
     """Someone signed in to lauger's web server"""
 
     def __init__(self, server, name):
@@ -357,20 +357,20 @@ class Hunter:
     def wait(self, id, *states):
         end = time.time() + 120
         while time.time() < end:
-            hunt = self.json("GET", f"/api/hunts/{id}")
-            if hunt["state"] in states:
-                return hunt
-            assert hunt["state"] in ("planning", "searching"), (hunt["state"], hunt["message"])
+            search = self.json("GET", f"/api/searches/{id}")
+            if search["state"] in states:
+                return search
+            assert search["state"] in ("planning", "searching"), (search["state"], search["message"])
             time.sleep(0.1)
-        raise AssertionError(f"still {hunt['state']}")
+        raise AssertionError(f"still {search['state']}")
 
     def plan(self, target=TARGET):
         body = {"target": target, "iocs": "\n".join(ioc_list()), "last": "365d"}
-        id = self.json("POST", "/api/hunts", body, 201)["id"]
+        id = self.json("POST", "/api/searches", body, 201)["id"]
         return id, self.wait(id, "ready")
 
     def start(self, id, frozen, *states):
-        self.json("POST", f"/api/hunts/{id}/start", {"tiers": {"frozen": frozen}}, 202)
+        self.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": frozen}}, 202)
         return self.wait(id, *states)
 
 
@@ -426,7 +426,7 @@ def allow_sso():
     lab.call("PUT", "_security/user/lauger-sso", {"password": lab.PASSWORD, "roles": ["lab-sso"]})
 
 
-class SsoHunter(Hunter):
+class SsoAnalyst(Analyst):
     """Signs in at Keycloak, doing what a browser would do"""
 
     def __init__(self, server, name, realm):
@@ -465,85 +465,85 @@ def check_sso():
     with Server("--sso", "saml:lauger-saml=SAML", "--sso", "oidc:lauger-oidc=OIDC", elastic=delay.url, **account) as server:
         running = {}
         for realm in ("lauger-saml", "lauger-oidc"):
-            alice = SsoHunter(server, "alice", realm)
+            alice = SsoAnalyst(server, "alice", realm)
             session = alice.json("GET", "/api/session")
             assert session["user"] == "alice", session
-            id, hunt = alice.plan()
-            alice.json("POST", f"/api/hunts/{id}/start", {"tiers": {"frozen": "search"}}, 202)
+            id, search = alice.plan()
+            alice.json("POST", f"/api/searches/{id}/start", {"tiers": {"frozen": "search"}}, 202)
             running[id] = alice, time.time()
             # Access comes from the role mapping
-            bob = SsoHunter(server, "bob", realm)
-            seen = {hunt["id"]: hunt for hunt in bob.json("GET", "/api/hunts")["hunts"]}[id]
+            bob = SsoAnalyst(server, "bob", realm)
+            seen = {search["id"]: search for search in bob.json("GET", "/api/searches")["searches"]}[id]
             assert seen["can_read"] is False and seen["owner"] == "alice", seen
-            bob.json("GET", f"/api/hunts/{id}/events", status=403)
+            bob.json("GET", f"/api/searches/{id}/events", status=403)
             assert bob.plan()[1]["plan"]["total"]["indices"] == 7
             print(f"  signed in with {realm}")
-            mallory = SsoHunter(server, "mallory", realm)
+            mallory = SsoAnalyst(server, "mallory", realm)
             assert "sso=failed" in mallory.landed and not mallory.cookie, "someone without a role got in"
         for id, (alice, began) in running.items():
-            hunt = alice.wait(id, "complete")
-            assert counts(hunt["report"]) == expected()
-            print(f"  a hunt with single sign-on took {time.time() - began:.0f}s, with tokens that last 40s")
+            search = alice.wait(id, "complete")
+            assert counts(search["report"]) == expected()
+            print(f"  a search with single sign-on took {time.time() - began:.0f}s, with tokens that last 40s")
             alice.json("POST", "/api/sign-out")
-            alice.json("GET", "/api/hunts", status=401)
+            alice.json("GET", "/api/searches", status=401)
 
 
 def check_web():
     users()
     with Server() as server:
-        alice = Hunter(server, "alice")
-        id, hunt = alice.plan()
-        assert hunt["plan"]["needs_choice"] == ["frozen"] and hunt["plan"]["total"]["indices"] == 25, hunt["plan"]
-        alice.json("POST", f"/api/hunts/{id}/start", {}, 409)
-        hunt = alice.start(id, "exclude", "partial")
-        assert counts(hunt["report"]) == expected(["hot", "warm", "cold"])
-        assert all(row["result"] == "partial" for row in hunt["report"]["results"] if not row["events"])
-        hunt = alice.start(id, "search", "complete")
-        assert counts(hunt["report"]) == expected()
-        events = alice.json("GET", f"/api/hunts/{id}/events?limit=1000")["events"]
+        alice = Analyst(server, "alice")
+        id, search = alice.plan()
+        assert search["plan"]["needs_choice"] == ["frozen"] and search["plan"]["total"]["indices"] == 25, search["plan"]
+        alice.json("POST", f"/api/searches/{id}/start", {}, 409)
+        search = alice.start(id, "exclude", "partial")
+        assert counts(search["report"]) == expected(["hot", "warm", "cold"])
+        assert all(row["result"] == "partial" for row in search["report"]["results"] if not row["events"])
+        search = alice.start(id, "search", "complete")
+        assert counts(search["report"]) == expected()
+        events = alice.json("GET", f"/api/searches/{id}/events?limit=1000")["events"]
         assert len(events) == sum(expected().values())
 
         # Stop one in the middle, and carry on after a restart
         stopped, _ = alice.plan()
-        alice.json("POST", f"/api/hunts/{stopped}/start", {"tiers": {"frozen": "search"}}, 202)
-        lab.wait_for("some progress", lambda: ((alice.json("GET", f"/api/hunts/{stopped}")["report"] or {}).get("progress") or {}).get("done", 0) > 2)
-        alice.json("POST", f"/api/hunts/{stopped}/stop", status=202)
+        alice.json("POST", f"/api/searches/{stopped}/start", {"tiers": {"frozen": "search"}}, 202)
+        lab.wait_for("some progress", lambda: ((alice.json("GET", f"/api/searches/{stopped}")["report"] or {}).get("progress") or {}).get("done", 0) > 2)
+        alice.json("POST", f"/api/searches/{stopped}/stop", status=202)
         assert alice.wait(stopped, "stopped", "complete")["state"] == "stopped", "it finished before it could be stopped"
     with Server() as server:
-        alice = Hunter(server, "alice")
+        alice = Analyst(server, "alice")
         assert counts(alice.start(stopped, "search", "complete")["report"]) == expected()
         shared, _ = alice.plan("logs-web.lab-default")
         alice.start(shared, "search", "complete")
 
         secrets = {event["id"] for event in events} | {event["index"] for event in events}
         for name in ("bob", "carol"):
-            hunter = Hunter(server, name)
-            listed = {hunt["id"]: hunt for hunt in hunter.json("GET", "/api/hunts")["hunts"]}
-            assert set(listed) == {id, stopped, shared}, "everyone should see every hunt"
+            analyst = Analyst(server, name)
+            listed = {search["id"]: search for search in analyst.json("GET", "/api/searches")["searches"]}
+            assert set(listed) == {id, stopped, shared}, "everyone should see every search"
             assert listed[id]["can_read"] is False and listed[id]["matches"] is None
             assert listed[shared]["can_read"] is (name == "bob"), f"{name}: {listed[shared]}"
             closed = [id, stopped] + ([shared] if name == "carol" else [])
-            for hunt in closed:
-                text = json.dumps(hunter.json("GET", f"/api/hunts/{hunt}"))
-                text += hunter.ask("GET", f"/api/hunts/{hunt}/query")[2]
+            for search in closed:
+                text = json.dumps(analyst.json("GET", f"/api/searches/{search}"))
+                text += analyst.ask("GET", f"/api/searches/{search}/query")[2]
                 for path in ("events", "events.csv", "timeline", "file"):
-                    status, _, body = hunter.ask("GET", f"/api/hunts/{hunt}/{path}")
+                    status, _, body = analyst.ask("GET", f"/api/searches/{search}/{path}")
                     assert status == 403, f"{name} got {path}: {status}"
                     text += body
                 assert not [secret for secret in secrets if secret in text]
                 for action in ("start", "stop"):
-                    hunter.json("POST", f"/api/hunts/{hunt}/{action}", {}, 403)
-        bob = Hunter(server, "bob")
+                    analyst.json("POST", f"/api/searches/{search}/{action}", {}, 403)
+        bob = Analyst(server, "bob")
         web = [event for event in events if "logs-web" in event["index"]]
-        assert len(bob.json("GET", f"/api/hunts/{shared}/events?limit=1000")["events"]) == len(web)
-        # The same hunt as bob covers only what bob can read
-        own, hunt = bob.plan()
-        assert hunt["plan"]["total"]["indices"] == 7, hunt["plan"]
+        assert len(bob.json("GET", f"/api/searches/{shared}/events?limit=1000")["events"]) == len(web)
+        # The same search as bob covers only what bob can read
+        own, search = bob.plan()
+        assert search["plan"]["total"]["indices"] == 7, search["plan"]
         assert sum(counts(bob.start(own, "search", "complete")["report"]).values()) == len(web)
 
 
-CHECKS = [check_plan, check_asks_first, check_hunt, check_decline_then_add, check_kill_and_resume,
-          check_web, check_timeouts, check_node_stopped, check_renamed_during_hunt]
+CHECKS = [check_plan, check_asks_first, check_search, check_decline_then_add, check_kill_and_resume,
+          check_web, check_timeouts, check_node_stopped, check_renamed_during_search]
 
 EVERY_LAB = [check.__name__.removeprefix("check_") for check in CHECKS]
 CHECKS.append(check_sso)

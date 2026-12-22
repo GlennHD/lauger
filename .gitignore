@@ -3,7 +3,9 @@
 *.key
 *.pem
 
-# Hunt results hold real event data
+# Results hold real event data
+lauger-search-*.ndjson
 lauger-hunt-*.ndjson
+/searches
 /hunts
 __pycache__/
