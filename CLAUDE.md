@@ -56,6 +56,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   time slice that times out. Anything it cannot search becomes a gap, and an
   IOC with a gap is "partial", never "no match". Indices where an IOC type's
   fields are unmapped are only counted, unless they are unmapped everywhere.
+- Fields come from the mapping of each index (`src/fields.rs`), never from a fixed
+  list. Build queries from the types an index has: `regexp` on an `ip` field, for
+  example, is an error. An IOC that no field can match needs no clause, because an
+  empty query matches every event.
 - `search` remembers how large a request each tier can manage. If even the smallest
   slice times out, it stops cutting up its neighbours, or one stuck index could
   take days.

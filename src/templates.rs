@@ -1,7 +1,9 @@
 //! Named selections of data streams, indices and patterns, to use again in later
-//! searches. Everyone can use every template, but only its owner can change it. It
-//! holds only names: searches still run with the analyst's own access.
+//! searches, and which of their fields hold IPs, domains and hashes. Everyone can
+//! use every template, but only its owner can change it. It holds only names:
+//! searches still run with the analyst's own access.
 
+use crate::fields::Rules;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -14,6 +16,8 @@ pub struct Template {
     pub id: u64,
     pub name: String,
     pub target: String,
+    #[serde(default)]
+    pub fields: Rules,
     /// "<realm>/<user name>", or None without sign-in
     pub owner: Option<String>,
 }
@@ -50,7 +54,14 @@ impl Templates {
     }
 
     /// Add a template, or change the one with this id.
-    pub fn save(&self, id: Option<u64>, name: &str, target: String, owner: &Option<String>) -> Result<Template, Refusal> {
+    pub fn save(
+        &self,
+        id: Option<u64>,
+        name: &str,
+        target: String,
+        fields: Rules,
+        owner: &Option<String>,
+    ) -> Result<Template, Refusal> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
             return Err(Refusal::BadName);
@@ -62,7 +73,7 @@ impl Templates {
                 return Err(Refusal::NameTaken);
             }
             let id = id.unwrap_or_else(|| list.iter().map(|template| template.id).max().unwrap_or(0) + 1);
-            let template = Template { id, name: name.into(), target, owner: owner.clone() };
+            let template = Template { id, name: name.into(), target, fields, owner: owner.clone() };
             match place {
                 Some(place) => list[place] = template.clone(),
                 None => list.push(template.clone()),

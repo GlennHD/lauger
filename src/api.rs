@@ -9,6 +9,7 @@
 
 use crate::auth::{self, Access, Credentials, Analyst, Web};
 use crate::search::{self, Progress, Ready, Tiers};
+use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
@@ -188,8 +189,8 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/templates", get(templates).post(add_template))
         .route("/api/templates/{id}", post(change_template))
         .route("/api/templates/{id}/delete", post(delete_template))
+        .route("/api/fields", post(fields))
         .route("/api/metrics", get(show_metrics).post(change_metrics))
-        .route("/api/fields", get(fields))
         .route("/api/iocs", post(check_iocs))
         .route("/api/searches", get(list).post(create))
         .route("/api/searches/{id}", get(show))
@@ -306,6 +307,7 @@ impl Server {
         plan["first_event"] = json!(time(rows.iter().map(|row| row.first).min()));
         plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
         plan["needs_choice"] = json!(self.needs_choice(ready));
+        plan["fields"] = ready.survey.record();
         plan
     }
 
@@ -454,6 +456,14 @@ impl Entry {
         names.filter_map(|name| name.as_str().map(String::from)).collect()
     }
 
+    /// The fields found in the data, or null if it was never planned
+    fn survey(&self) -> Value {
+        match &self.plan["fields"] {
+            Value::Null => self.report.lock().unwrap_or_else(PoisonError::into_inner)["fields"].clone(),
+            planned => planned.clone(),
+        }
+    }
+
     fn can_read(&self, analyst: &Analyst) -> bool {
         self.scope.owner == analyst.owner || analyst.can_read(&self.sources())
     }
@@ -476,7 +486,7 @@ impl Entry {
             "message": self.message.as_ref().filter(|_| can_read),
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
-            "search_message": self.scope.search_message, "filters": self.scope.filters,
+            "search_message": self.scope.search_message, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
     }
@@ -509,7 +519,7 @@ fn ioc_records(iocs: &[Ioc]) -> Value {
 fn ioc_record(ioc: &Ioc) -> Value {
     json!({
         "ioc": ioc.value, "ioc_type": ioc.group.kind.name(),
-        "fields": ioc.group.fields, "standard_fields": ioc.group.is_standard(), "comment": ioc.comment
+        "fields": ioc.group.fields, "automatic_fields": ioc.group.is_automatic(), "comment": ioc.comment
     })
 }
 
@@ -532,6 +542,9 @@ async fn targets(Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Valu
 struct NewTemplate {
     name: String,
     target: String,
+    /// Which fields hold IPs, domains and hashes, besides lauger's own
+    #[serde(default)]
+    fields: Rules,
 }
 
 impl From<Refusal> for Failure {
@@ -550,7 +563,7 @@ impl From<Refusal> for Failure {
 
 fn template_record(template: &Template, analyst: &Analyst) -> Value {
     json!({
-        "id": template.id, "name": template.name, "target": template.target,
+        "id": template.id, "name": template.name, "target": template.target, "fields": template.fields,
         "owner": template.owner.as_deref().and_then(owner_name), "yours": template.owner == analyst.owner
     })
 }
@@ -569,7 +582,8 @@ async fn add_template(
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
-    let template = server.templates.save(None, &new.name, target, &analyst.owner)?;
+    new.fields.check().map_err(bad)?;
+    let template = server.templates.save(None, &new.name, target, new.fields, &analyst.owner)?;
     Ok((StatusCode::CREATED, Json(template_record(&template, &analyst))))
 }
 
@@ -581,7 +595,8 @@ async fn change_template(
 ) -> Reply<Json<Value>> {
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
-    let template = server.templates.save(Some(id), &new.name, target, &analyst.owner)?;
+    new.fields.check().map_err(bad)?;
+    let template = server.templates.save(Some(id), &new.name, target, new.fields, &analyst.owner)?;
     Ok(Json(template_record(&template, &analyst)))
 }
 
@@ -656,34 +671,31 @@ async fn change_metrics(
 #[serde(deny_unknown_fields)]
 struct Target {
     target: String,
+    #[serde(default)]
+    fields: Rules,
 }
 
-/// The fields that can be searched, for suggestions
+/// The fields that can be searched, which of them lauger would search for each
+/// class of IOC, and others that may be worth adding
 async fn fields(
     Extension(analyst): Extension<Arc<Analyst>>,
-    target: Result<Query<Target>, QueryRejection>,
+    body: Result<Json<Target>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let target = parse_target(&target?.0.target).map_err(bad)?;
-    let elastic = analyst.elastic.share();
-    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for part in plan::split_target(&target) {
-        let caps = elastic
-            .get(&format!("{part}/_field_caps?fields=*&filters=-metadata,-parent,-nested"))
-            .await
-            .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
-        for (name, caps) in caps["fields"].as_object().into_iter().flatten() {
-            let caps = caps.as_object().into_iter().flatten();
-            if caps.clone().any(|(_, cap)| cap["searchable"] == true) {
-                let kinds = caps.map(|(kind, _)| kind.clone()).filter(|kind| kind != "unmapped");
-                types.entry(name.clone()).or_default().extend(kinds);
-            }
-        }
-    }
-    let fields: BTreeMap<&String, &str> = types
+    let Json(Target { target, fields: rules }) = body?;
+    let target = parse_target(&target).map_err(bad)?;
+    rules.check().map_err(bad)?;
+    let all = fields::union(&analyst.elastic.share(), &target, &["*"])
+        .await
+        .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    let types: BTreeMap<&String, &str> = all
         .iter()
         .map(|(name, types)| (name, if types.len() > 1 { "mixed" } else { types.first().map_or("", String::as_str) }))
         .collect();
-    Ok(Json(json!({ "fields": fields })))
+    Ok(Json(json!({
+        "fields": types,
+        "used": fields::suggestions(&fields::used(&all, &rules)),
+        "suggested": fields::suggestions(&fields::suggest(&all, &rules, fields::CLASSES))
+    })))
 }
 
 /// Data streams, and the standalone indices grouped into patterns.
@@ -752,8 +764,7 @@ async fn check_iocs(body: Result<Json<IocList>, JsonRejection>) -> Reply<Json<Va
         })
         .collect();
     let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
-    let standard: BTreeMap<&str, _> = ioc::KINDS.iter().map(|kind| (kind.name(), kind.fields())).collect();
-    Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected, "standard_fields": standard })))
+    Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected })))
 }
 
 fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
@@ -778,6 +789,9 @@ struct NewSearch {
     search_message: bool,
     #[serde(default)]
     filters: Vec<Filter>,
+    /// Which fields hold IPs, domains and hashes, besides lauger's own
+    #[serde(default)]
+    fields: Rules,
 }
 
 impl NewSearch {
@@ -824,11 +838,13 @@ async fn create(
     }
     let target = parse_target(&new.target).map_err(bad)?;
     new.filters.iter().try_for_each(Filter::check).map_err(bad)?;
+    new.fields.check().map_err(bad)?;
     let scope = Scope {
         target,
         start,
         end,
         iocs,
+        rules: new.fields,
         filters: new.filters,
         search_message: new.search_message,
         owner: analyst.owner.clone(),
@@ -1115,11 +1131,15 @@ fn event_time(value: &Value) -> Option<i64> {
 /// The search as one Elasticsearch request
 async fn whole_query(
     Shared(server): Shared<Arc<Server>>,
+    Extension(analyst): Extension<Arc<Analyst>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
     let mut searches = server.searches();
-    let scope = &server.find(&mut searches, &id)?.scope;
-    Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": search::whole_query(scope) })))
+    let entry = server.find(&mut searches, &id)?;
+    let scope = &entry.scope;
+    // The fields found are part of the data, like the results
+    let survey = if entry.can_read(&analyst) { entry.survey() } else { Value::Null };
+    Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": search::whole_query(scope, &survey) })))
 }
 
 async fn events_csv(
@@ -1137,11 +1157,13 @@ async fn events_csv(
         iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
-        let mut text = String::from("timestamp,ioc,ioc_type,comment,index,id,event\r\n");
+        let mut text = String::from("timestamp,ioc,ioc_type,comment,matched_fields,index,id,event\r\n");
         let mut open = true;
         if let Some(path) = path {
             read_events(&path, 0, &wanted, |mut record| {
                 record["comment"] = json!(record["ioc"].as_str().and_then(|ioc| comments.get(ioc)));
+                let fields = record["fields"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                record["fields"] = json!(fields.collect::<Vec<_>>().join(" "));
                 text.push_str(&csv_line(&record));
                 if text.len() >= CHUNK {
                     open = send(std::mem::take(&mut text).into_bytes());
@@ -1157,10 +1179,9 @@ async fn events_csv(
 fn csv_line(record: &Value) -> String {
     let event = &record["event"];
     // Some sources send "@timestamp" as one key and others as a number
-    let cells =
-        [&event["@timestamp"], &record["ioc"], &record["ioc_type"], &record["comment"], &record["index"], &record["id"], event];
-    let cells: Vec<String> = cells
-        .into_iter()
+    let columns = ["ioc", "ioc_type", "comment", "fields", "index", "id", "event"].map(|column| &record[column]);
+    let cells: Vec<String> = std::iter::once(&event["@timestamp"])
+        .chain(columns)
         .map(|value| {
             let mut text = match value {
                 Value::Null => String::new(),
@@ -1269,7 +1290,7 @@ mod tests {
         let undated = !body["query"]["bool"]["must_not"].is_null();
         let count = if undated { 0 } else { names.len() };
         let time = json!({ "value": HOUR });
-        let hit = json!({ "_index": names[0], "_id": "1", "_source": { "@timestamp": "t", "note": "say \"hi\"" } });
+        let hit = json!({ "_index": names[0], "_id": "1", "matched_queries": ["source.ip"], "_source": { "@timestamp": "t", "note": "say \"hi\"" } });
         json!({
             "timed_out": false,
             "_shards": { "total": 1, "successful": 1, "failed": 0 },
@@ -1411,7 +1432,7 @@ mod tests {
         assert_eq!(test.get(&format!("{search}/query")).await["body"]["size"], 100);
         let csv = test.text(&format!("{search}/events.csv")).await;
         assert_eq!(csv.lines().count(), 3);
-        assert!(csv.contains(r#""t","198.51.100.1","ip","","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
+        assert!(csv.contains(r#""t","198.51.100.1","ip","","source.ip","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
         let file = test.text(&format!("{search}/file")).await;
         assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
     }
@@ -1574,7 +1595,7 @@ mod tests {
         let (_, reply) = test.post("iocs", json!({ "iocs": rows })).await;
         assert_eq!(reply["lines"], json!([{
             "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
-            "fields": ["url.domain"], "standard_fields": false, "comment": "C2"
+            "fields": ["url.domain"], "automatic_fields": false, "comment": "C2"
         }]));
         assert_eq!(reply["rejected"][0]["line"], 3);
         assert_eq!(test.post("searches/none/start", json!({})).await.0, 404);
