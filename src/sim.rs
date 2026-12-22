@@ -97,7 +97,7 @@ impl Index {
     }
 
     /// The fields that a search for this IOC has to look in
-    fn fields_for(&self, ioc: &Ioc) -> Vec<&'static str> {
+    pub fn fields_for(&self, ioc: &Ioc) -> Vec<&'static str> {
         let part = match ioc.group.kind {
             Kind::Ip | Kind::Cidr => "ip",
             Kind::Domain | Kind::Subdomains => "domain",
@@ -535,7 +535,7 @@ impl World {
 
     /// Did complete searches for this IOC cover all of the index's time, in every
     /// field that can hold it?
-    fn was_covered(&self, index: &Index, ioc: &Ioc, start: i64, end: i64) -> bool {
+    pub fn was_covered(&self, index: &Index, ioc: &Ioc, start: i64, end: i64) -> bool {
         index.fields_for(ioc).into_iter().all(|field| self.field_was_covered(index, field, &ioc.value, start, end))
     }
 

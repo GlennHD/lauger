@@ -37,6 +37,7 @@ pub enum Action {
     StartSearch,
     StopSearch,
     OpenResults,
+    OpenHistory,
     OpenEvents,
     ExportEvents,
     ExportFile,
@@ -57,6 +58,7 @@ impl Action {
             Action::StartSearch => ("start-search", "database", "access"),
             Action::StopSearch => ("stop-search", "database", "info"),
             Action::OpenResults => ("open-results", "database", "access"),
+            Action::OpenHistory => ("open-history", "database", "access"),
             Action::OpenEvents => ("open-events", "database", "access"),
             Action::ExportEvents => ("export-events", "database", "access"),
             Action::ExportFile => ("export-file", "database", "access"),
@@ -68,7 +70,7 @@ impl Action {
     }
 
     fn is_repeated_by_pages(self) -> bool {
-        matches!(self, Action::OpenResults | Action::OpenEvents)
+        matches!(self, Action::OpenResults | Action::OpenHistory | Action::OpenEvents)
     }
 }
 

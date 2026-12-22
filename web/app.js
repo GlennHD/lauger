@@ -153,7 +153,7 @@ let user = null; // stays null on a server without sign-in
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "metrics"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "metrics"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
@@ -427,7 +427,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("input", { type: "text", name, value, ariaLabel: label, autocomplete: "off", spellcheck: false });
   const row = el("tr", {},
     num(""),
-    el("td", {}, text("ioc", ioc, "IOC"), el("p", { className: "note" })),
+    el("td", {}, text("ioc", ioc, "IOC"), el("p", { className: "note" }), el("p", { className: "past" })),
     el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
       el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
     el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
@@ -492,6 +492,7 @@ async function checkIocs() {
   else setIcon($("match-all"), "network", "Include subdomains of all domains");
   $("remove-problems").hidden = !reasons.size;
   $("clear-iocs").hidden = records.every(isBlank);
+  lookUpPast(reply.lines);
   return reasons.size;
 }
 
@@ -1465,7 +1466,8 @@ function results(report) {
     rows.length ? table([...headings, el("th", {}, el("span", { className: "unseen" }, "Events"))], rows.map((row) => {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
-        el("td", {}, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }))];
+        el("td", { className: "tools" }, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }),
+          el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history")))];
     })) : el("p", { className: "sub" }, "No results fit this view."),
   ];
 }
@@ -1686,14 +1688,16 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches", "metrics"].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search", "metrics"]) $(id).hidden = id !== (page || "new");
+  if (!["", "search", "searches", "ioc", "metrics"].includes(page)) return location.replace("#/searches");
+  for (const id of ["new", "searches", "search", "ioc", "metrics"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {
     drawSearches().catch(showError);
+  } else if (page === "ioc") {
+    drawHistory().catch(showError);
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
   } else if (page === "search") {

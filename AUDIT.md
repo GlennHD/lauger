@@ -32,6 +32,7 @@ never deletes it.
 | `start-search` | A search was started or carried on, with the tiers left out |
 | `stop-search` | A search was stopped by its owner |
 | `open-results` | Someone opened a search with results that they may see |
+| `open-history` | Someone was shown what a search found for an IOC, while entering it or on its page |
 | `open-events` | Someone looked at saved events, or at the chart of them |
 | `export-events` | Someone downloaded events as CSV |
 | `export-file` | Someone downloaded the results file |
@@ -42,8 +43,8 @@ never deletes it.
 `event.outcome` is `failure` if lauger refused it, for example because the person has no
 access to the data.
 
-A page that stays open asks again every few seconds. So `open-results` and
-`open-events` are written once an hour for each person, address and search. Every
+A page that stays open asks again every few seconds. So `open-results`, `open-history`
+and `open-events` are written once an hour for each person, address and search. Every
 export is written.
 
 One entry, on several lines here:

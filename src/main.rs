@@ -6,6 +6,7 @@ mod backup;
 mod fake;
 mod fields;
 mod filter;
+mod history;
 mod import;
 mod ioc;
 mod journal;
