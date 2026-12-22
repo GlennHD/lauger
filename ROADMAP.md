@@ -11,14 +11,12 @@ everything works without internet access or paid services.
 
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
-| 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 9 and 11 can go together.
-`src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
+**Building at the same time.** `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
 
@@ -30,33 +28,6 @@ metrics took up to 0.4 seconds, and grow with the number of searches.
 
 ## The pieces
 
-### 9. Packaging and monitoring
-
-**Problem.** There is no supported way to install, upgrade or watch lauger.
-
-**What the analyst sees.** It stays up. After a restart, a notice lists their stopped
-searches with one button to carry on with all of them.
-
-**Design.**
-
-- A container image without root, with a read-only file system and one volume. Also a
-  plain Linux program with a systemd unit for EC2. Both install without internet.
-- An example for AWS: a load balancer, one server and an encrypted EBS volume.
-- For Kubernetes, exactly one replica that stops before the new one starts, because
-  the folder is locked. A Helm chart can wait.
-- `/health` says that the program runs, and `/ready` that the disk can be written.
-  `/ready` must also check the database. If Elasticsearch is down, say so there but stay ready, or a load
-  balancer would take the page away too.
-- Counters in Prometheus' text format on a separate address: requests by tier, errors,
-  time spent waiting, running searches, free disk space.
-- On a stop signal, take no new work and finish writing.
-- Refuse new searches when the disk is nearly full.
-
-**Files.** New `Dockerfile`, `deploy/`, `src/monitor.rs`. `src/main.rs`, and `serve` in
-`src/api.rs`.
-
-**Test.** Build the image and run a search in it. Stop it during one, upgrade, carry on,
-and compare with a search that was never stopped. Fill the disk.
 
 ### 10. Expiry
 
