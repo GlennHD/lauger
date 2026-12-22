@@ -242,6 +242,10 @@ impl World {
                     .collect(),
                 None => self.names.get(part).copied().into_iter().collect(),
             };
+            if matching.is_empty() && part.starts_with(".ds-") {
+                // What a hunter sees who can only read the data stream
+                return Err(error(403, "security_exception", format!("unauthorized on indices [{part}]")));
+            }
             if matching.is_empty() && !part.ends_with('*') {
                 return Err(error(404, "index_not_found_exception", format!("no such index [{part}]")));
             }
@@ -510,6 +514,15 @@ fn values(query: &Value, found: &mut BTreeSet<String>) {
                         for value in value.as_object().unwrap().values() {
                             let text = value.as_str().or(value["value"].as_str()).unwrap();
                             found.insert(text.to_string());
+                        }
+                    }
+                    // Subdomains of many domains: .*\.(a\.example|b\.example)
+                    "regexp" => {
+                        for value in value.as_object().unwrap().values() {
+                            let pattern = value["value"].as_str().unwrap();
+                            assert!(pattern.len() <= 1_000, "Elasticsearch refuses this pattern");
+                            let names = pattern.strip_prefix(".*\\.(").unwrap().strip_suffix(')').unwrap();
+                            found.extend(names.split('|').map(|name| format!("*.{}", name.replace('\\', ""))));
                         }
                     }
                     _ => values(value, found),

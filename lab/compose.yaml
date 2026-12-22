@@ -1,0 +1,71 @@
+# A throwaway Elasticsearch with one small node per data tier. Everything in it
+# is made up. See README.md in this folder.
+name: lauger-lab
+
+x-node: &node
+  image: ${LAB_IMAGE:-elasticsearch:9.5.5}
+  # The nodes share one network and only talk over loopback, so they need no
+  # certificates. Only the hot node's HTTP port is published, to this computer.
+  environment: &settings
+    cluster.name: lauger-lab
+    cluster.initial_master_nodes: hot
+    transport.host: 127.0.0.1
+    discovery.seed_hosts: 127.0.0.1:9300
+    path.repo: /snapshots
+    ELASTIC_PASSWORD: ${LAB_PASSWORD:-lauger-lab}
+    xpack.license.self_generated.type: trial
+    xpack.security.authc.token.enabled: "true"
+    xpack.security.http.ssl.enabled: "false"
+    xpack.security.transport.ssl.enabled: "false"
+    xpack.ml.enabled: "false"
+    ingest.geoip.downloader.enabled: "false"
+    cluster.routing.allocation.disk.threshold_enabled: "false"
+    indices.lifecycle.poll_interval: 2s
+    ES_JAVA_OPTS: -Xms768m -Xmx768m
+
+services:
+  # Only makes the shared folder writable for Elasticsearch
+  snapshots:
+    image: ${LAB_IMAGE:-elasticsearch:9.5.5}
+    user: root
+    entrypoint: [chown, "1000:0", /snapshots]
+    volumes: [snapshots:/snapshots]
+  hot:
+    <<: *node
+    volumes: [snapshots:/snapshots, hot:/usr/share/elasticsearch/data]
+    depends_on: { snapshots: { condition: service_completed_successfully } }
+    ports: ["127.0.0.1:9200:9200"]
+    environment:
+      <<: *settings
+      node.name: hot
+      node.roles: master,data_hot,data_content,ingest
+      http.host: 0.0.0.0
+      http.port: 9200
+      transport.port: 9300
+  warm:
+    <<: *node
+    volumes: [snapshots:/snapshots, warm:/usr/share/elasticsearch/data]
+    network_mode: service:hot
+    environment: { <<: *settings, node.name: warm, node.roles: data_warm, http.host: 127.0.0.1, http.port: 9201, transport.port: 9301 }
+  cold:
+    <<: *node
+    volumes: [snapshots:/snapshots, cold:/usr/share/elasticsearch/data]
+    network_mode: service:hot
+    environment: { <<: *settings, node.name: cold, node.roles: data_cold, http.host: 127.0.0.1, http.port: 9202, transport.port: 9302 }
+  frozen:
+    <<: *node
+    volumes: [snapshots:/snapshots, frozen:/usr/share/elasticsearch/data]
+    network_mode: service:hot
+    environment:
+      <<: *settings
+      node.name: frozen
+      node.roles: data_frozen
+      http.host: 127.0.0.1
+      http.port: 9203
+      transport.port: 9303
+      # Smaller than the data, so that searches really fetch from the snapshots
+      xpack.searchable.snapshot.shared_cache.size: 32mb
+      xpack.searchable.snapshot.shared_cache.region_size: 1mb
+      xpack.searchable.snapshot.shared_cache.range_size: 1mb
+
+volumes: { snapshots: {}, hot: {}, warm: {}, cold: {}, frozen: {} }

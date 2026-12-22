@@ -1,0 +1,42 @@
+# Adds Keycloak, a real identity provider, and two realms that use it. Use it
+# together with compose.yaml. See README.md in this folder.
+services:
+  keycloak:
+    image: ${LAB_KEYCLOAK:-quay.io/keycloak/keycloak:26.8.4}
+    network_mode: service:hot
+    command: [start-dev, --import-realm, --http-host=0.0.0.0, --http-port=8180]
+    environment: { JAVA_OPTS_KC_HEAP: -Xmx512m }
+    volumes: ["./keycloak-realm.json:/opt/keycloak/data/import/realm.json:ro"]
+  hot:
+    ports: ["127.0.0.1:8180:8180"]
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        # Elasticsearch won't start without Keycloak's keys. They share a network.
+        mkdir -p config/sso
+        realm=http://localhost:8180/realms/lab/protocol
+        until curl -sf $$realm/saml/descriptor -o config/sso/saml.xml &&
+              curl -sf $$realm/openid-connect/certs -o config/sso/oidc.json; do sleep 2; done
+        [ -f config/elasticsearch.keystore ] || elasticsearch-keystore create
+        echo lauger-lab-secret | elasticsearch-keystore add -xf xpack.security.authc.realms.oidc.lauger-oidc.rp.client_secret
+        exec /bin/tini -- /usr/local/bin/docker-entrypoint.sh eswrapper
+    environment:
+      # Short, to see that lauger renews them
+      xpack.security.authc.token.timeout: 40s
+      xpack.security.authc.realms.saml.lauger-saml.order: "2"
+      xpack.security.authc.realms.saml.lauger-saml.idp.metadata.path: sso/saml.xml
+      xpack.security.authc.realms.saml.lauger-saml.idp.entity_id: http://localhost:8180/realms/lab
+      xpack.security.authc.realms.saml.lauger-saml.sp.entity_id: lauger-saml
+      xpack.security.authc.realms.saml.lauger-saml.sp.acs: https://localhost:8443/sso/saml
+      xpack.security.authc.realms.saml.lauger-saml.attributes.principal: nameid
+      xpack.security.authc.realms.oidc.lauger-oidc.order: "3"
+      xpack.security.authc.realms.oidc.lauger-oidc.rp.client_id: lauger-oidc
+      xpack.security.authc.realms.oidc.lauger-oidc.rp.response_type: code
+      xpack.security.authc.realms.oidc.lauger-oidc.rp.redirect_uri: https://localhost:8443/sso/oidc
+      xpack.security.authc.realms.oidc.lauger-oidc.op.issuer: http://localhost:8180/realms/lab
+      xpack.security.authc.realms.oidc.lauger-oidc.op.authorization_endpoint: http://localhost:8180/realms/lab/protocol/openid-connect/auth
+      xpack.security.authc.realms.oidc.lauger-oidc.op.token_endpoint: http://localhost:8180/realms/lab/protocol/openid-connect/token
+      xpack.security.authc.realms.oidc.lauger-oidc.op.userinfo_endpoint: http://localhost:8180/realms/lab/protocol/openid-connect/userinfo
+      xpack.security.authc.realms.oidc.lauger-oidc.op.jwkset_path: sso/oidc.json
+      xpack.security.authc.realms.oidc.lauger-oidc.claims.principal: preferred_username

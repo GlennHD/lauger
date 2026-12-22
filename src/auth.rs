@@ -324,6 +324,11 @@ impl SignIn {
         let ask = async {
             let user = elastic.get_once("_security/_authenticate").await?;
             let username = user["username"].as_str().context("Elasticsearch did not say who this is")?;
+            // Anyone in a company directory may be able to sign in, but every hunter
+            // sees the IOCs of every hunt. API keys never list roles.
+            if user["authentication_type"] != "api_key" && user["roles"].as_array().is_some_and(Vec::is_empty) {
+                return Err(HttpError { status: 403, kind: String::new(), reason: "this user has no role".into() }.into());
+            }
             match user["authentication_type"].as_str() {
                 // Only tokens that lauger was given itself
                 Some(kind) if kind == "realm" || (kind == "token" && auth.can_renew()) => {
@@ -534,8 +539,8 @@ pub async fn sign_in(
     let identity = match server.identify(&auth).await {
         Ok(identity) => identity,
         Err(problem) if is_refusal(&problem) => {
-            println!("Sign-in from {client} refused");
-            return error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept that sign-in");
+            println!("Sign-in from {client} refused: {problem:#}");
+            return error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept that sign-in, or you have no role there");
         }
         Err(problem) => {
             server.forgive(&keys);
@@ -882,6 +887,21 @@ mod tests {
         assert!(hunter(10, 0, 4).await, "not checked yet");
         assert!(!hunter(10, 0, 6).await);
         assert!(lock(&server.sessions).is_empty());
+    }
+
+    #[tokio::test]
+    async fn users_without_a_role_are_refused() {
+        for (roles, allowed) in [(json!(["hunter"]), true), (json!([]), false)] {
+            let elastic = crate::fake::fake(move |_, _| (200, json!({
+                "username": "bob", "roles": roles, "authentication_type": "realm",
+                "authentication_realm": { "name": "native1" }
+            })))
+            .await;
+            let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
+            let identity = server.identify(&"x".to_string().into()).await;
+            assert_eq!(identity.is_ok(), allowed);
+            assert!(identity.err().is_none_or(|error| is_refusal(&error)));
+        }
     }
 
     #[tokio::test]

@@ -62,6 +62,11 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - The results file lists the indices in scope ("plan" record), so a resumed hunt
   can tell if one was deleted before it was searched.
 - If ILM moves an index to a tier that the hunter excluded, it is left alone.
+- After ILM renames an index of a data stream, someone who can only read the stream
+  gets 403 for the old name, not 404.
+- A wildcard such as `*.bad.example` makes Elasticsearch read every distinct value in
+  the index, however short the time slice. So `any_of` puts all domains in one
+  pattern, and `narrow` halves the list to find which ones matched.
 - If shards fail, `hunt` asks each shard on its own and keeps what works.
   Requests to a busy or unreachable cluster are retried with growing waits, and
   what still fails is tried once more at the end.
@@ -88,6 +93,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   covered, and `src/scale.rs` uses it. `LAUGER_SEEDS=0..200 cargo test
   no_false_claims` tries more random failures. `cargo test big_cluster_server -- --ignored
   --nocapture` serves a simulated cluster of 18,000 indices to try lauger on.
+
+- `lab/` is a throwaway Elasticsearch with real hot, warm, cold and frozen nodes, and
+  Keycloak. Anything in it may be changed. `lab/check.py` compares lauger with what
+  was planted. Run it after changing how `hunt`, `plan` or sign-in talk to Elasticsearch.
 
 ## Build order
 
