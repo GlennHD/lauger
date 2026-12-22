@@ -249,7 +249,8 @@ impl Watch {
     pub fn load(&self) -> Load {
         let state = self.queue.state();
         let used = state.members.get(&self.id).map(|seat| seat.used).unwrap_or_default();
-        let waiting = state.waiting.iter().filter(|waiting| waiting.member == self.id && !waiting.turn.is_closed()).count();
+        let waiting =
+            state.waiting.iter().filter(|waiting| waiting.member == self.id && !waiting.turn.is_closed()).count();
         Load { running: used.running, waiting, seconds: used.time.as_secs() }
     }
 }
@@ -334,7 +335,8 @@ mod tests {
             // test, which it stops after many calls in a row.
             tokio::time::sleep(Duration::from_millis(1)).await;
             drop(held.take());
-            let (n, slot) = waiting.iter_mut().enumerate().find_map(|(n, slot)| Some((n, slot.now_or_never()?))).unwrap();
+            let (n, slot) =
+                waiting.iter_mut().enumerate().find_map(|(n, slot)| Some((n, slot.now_or_never()?))).unwrap();
             turns[n] += 1;
             held = Some(slot);
             waiting[n] = Box::pin(members[n].slot(false));

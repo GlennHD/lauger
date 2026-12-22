@@ -1,6 +1,6 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{Duration, NaiveDate};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const STREAM: &str = "logs-lauger.fake-default";
 const DAYS: i64 = 180;
@@ -8,12 +8,8 @@ const EVENTS_PER_DAY: i64 = 200;
 const DAYS_PER_BACKING_INDEX: i64 = 7;
 
 // (days ago, destination IP): the same answer key as generate.rs
-const PLANTED: [(i64, &str); 4] = [
-    (3, "203.0.113.7"),
-    (45, "203.0.113.7"),
-    (120, "198.51.100.23"),
-    (170, "203.0.113.99"),
-];
+const PLANTED: [(i64, &str); 4] =
+    [(3, "203.0.113.7"), (45, "203.0.113.7"), (120, "198.51.100.23"), (170, "203.0.113.99")];
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -25,11 +21,7 @@ async fn main() -> Result<()> {
     let client = reqwest::Client::new();
 
     // Refuse to run twice: a second run would duplicate events
-    let res = client
-        .get(format!("{url}/_data_stream/{STREAM}"))
-        .header("Authorization", &auth)
-        .send()
-        .await?;
+    let res = client.get(format!("{url}/_data_stream/{STREAM}")).header("Authorization", &auth).send().await?;
     if res.status().is_success() {
         bail!("{STREAM} already exists. Delete it first: DELETE _data_stream/{STREAM}");
     }

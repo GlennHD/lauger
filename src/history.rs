@@ -124,7 +124,9 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             Some("plan") => {
                 planned = true;
                 for index in record["indices"].as_array().context("no indices")? {
-                    let time = |field: &str| Some(DateTime::parse_from_rfc3339(index[field].as_str()?).ok()?.timestamp_millis());
+                    let time = |field: &str| {
+                        Some(DateTime::parse_from_rfc3339(index[field].as_str()?).ok()?.timestamp_millis())
+                    };
                     let slice = Slice { from: time("from").context("no start")?, to: time("to").context("no end")? };
                     slices.insert(index["index"].as_str().context("no index")?.into(), slice);
                 }
@@ -150,7 +152,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             (Some(absent), _) if absent.contains(group) => Status::Unmapped,
             (Some(_), _) => Status::Searched,
             (None, Some(kinds)) if finished && !kinds.contains(&group.kind) => {
-                if unmapped.get(name).is_some_and(|absent| absent.contains(group)) { Status::Unmapped } else { Status::Searched }
+                if unmapped.get(name).is_some_and(|absent| absent.contains(group)) {
+                    Status::Unmapped
+                } else {
+                    Status::Searched
+                }
             }
             _ if begun.get(name).is_some_and(|groups| groups.contains(group)) => Status::Partial,
             _ => Status::Missed,
@@ -159,7 +165,10 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
         if finished && !done.contains_key(name) && !gaps.contains_key(name) {
             continue;
         }
-        all.insert(name.clone(), Looked { slice: slices.get(name).copied(), groups: groups.iter().map(status).collect() });
+        all.insert(
+            name.clone(),
+            Looked { slice: slices.get(name).copied(), groups: groups.iter().map(status).collect() },
+        );
     }
     Ok(Some(all))
 }
@@ -280,11 +289,27 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
         )?
         .query_row(
             params![
-                id, past.size, past.modified, past.asked, created, scope.owner, scope.target,
-                scope.start.timestamp_millis(), scope.end.timestamp_millis(),
-                serde_json::to_string(&scope.filters)?, serde_json::to_string(&scope.rules)?, scope.search_message,
-                past.state.name(), past.message, report["coverage"].as_str(), report["no_data_before"].as_str(),
-                scope.iocs.len() as i64, matches, serde_json::to_string(&groups)?, report["work"].to_string(), sources
+                id,
+                past.size,
+                past.modified,
+                past.asked,
+                created,
+                scope.owner,
+                scope.target,
+                scope.start.timestamp_millis(),
+                scope.end.timestamp_millis(),
+                serde_json::to_string(&scope.filters)?,
+                serde_json::to_string(&scope.rules)?,
+                scope.search_message,
+                past.state.name(),
+                past.message,
+                report["coverage"].as_str(),
+                report["no_data_before"].as_str(),
+                scope.iocs.len() as i64,
+                matches,
+                serde_json::to_string(&groups)?,
+                report["work"].to_string(),
+                sources
             ],
             |row| row.get(0),
         )?;
@@ -299,21 +324,31 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
         let result = results.map(|results| &results[i]);
         let is = |field: &str, wanted: &str| result.is_some_and(|result| result[field] == wanted);
         // Whatever isn't clear is partial
-        let name = if is("result", "match") { "match" } else if is("result", "no match") { "no match" } else { "partial" };
+        let name = if is("result", "match") {
+            "match"
+        } else if is("result", "no match") {
+            "no match"
+        } else {
+            "partial"
+        };
         let looked = match &past.tallies {
             Some(tallies) => tallies[part].searched + tallies[part].partial > 0,
             None => report["progress"]["done"].as_u64().is_some_and(|done| done > 0),
         };
         let text = |field: &str| result.and_then(|result| result[field].as_str());
         add.execute(params![
-            value_number(db, ioc)?, created, number, part as i64,
+            value_number(db, ioc)?,
+            created,
+            number,
+            part as i64,
             Some(&ioc.comment).filter(|comment| !comment.is_empty()),
             // This never depends on a match, because everyone sees it
             result.is_some() && looked,
             result.map(|_| name),
             result.map(|_| if is("coverage", "complete") { "complete" } else { "partial" }),
             result.and_then(|result| result["events"].as_i64()),
-            text("first_match"), text("last_match"),
+            text("first_match"),
+            text("last_match"),
             result.and_then(|result| result.get("reasons")).map(Value::to_string)
         ])?;
     }
@@ -365,8 +400,9 @@ pub fn catch_up(store: &Store, dir: &Path, ids: &[String]) -> Result<()> {
     for ids in wanted.chunks(CHUNK) {
         let read: Vec<(&str, Result<Past>)> = std::thread::scope(|scope| {
             let some = ids.chunks(ids.len().div_ceil(threads));
-            let parts: Vec<_> =
-                some.map(|ids| scope.spawn(move || ids.iter().map(|id| (*id, read(&path(id)))).collect::<Vec<_>>())).collect();
+            let parts: Vec<_> = some
+                .map(|ids| scope.spawn(move || ids.iter().map(|id| (*id, read(&path(id)))).collect::<Vec<_>>()))
+                .collect();
             parts.into_iter().flat_map(|part| part.join().expect("reading a file panicked")).collect()
         });
         store.write(|db| {
@@ -537,7 +573,8 @@ impl Sources {
     /// The same rule as for the search itself: its owner, or whoever can read all of
     /// the data it touched
     fn can_read(&self, analyst: &Analyst, owner: &Option<String>, sources: Option<i64>) -> bool {
-        *owner == analyst.owner || sources.and_then(|number| self.0.get(&number)).is_some_and(|names| analyst.can_read(names))
+        *owner == analyst.owner
+            || sources.and_then(|number| self.0.get(&number)).is_some_and(|names| analyst.can_read(names))
     }
 }
 
@@ -562,7 +599,8 @@ pub fn find(store: &Store, wanted: Vec<Wanted>, live: &Live, owner: &Option<Stri
             "SELECT created, search, result = 'match' FROM past_ioc
              WHERE value = ?1 AND looked = 1 ORDER BY created DESC, search DESC LIMIT ?2",
         )?;
-        let mut holds = db.prepare_cached("SELECT 1 FROM past_ioc WHERE value = ?1 AND created = ?2 AND search = ?3")?;
+        let mut holds =
+            db.prepare_cached("SELECT 1 FROM past_ioc WHERE value = ?1 AND created = ?2 AND search = ?3")?;
         let mut whose = db.prepare_cached("SELECT owner, sources FROM past_search WHERE number = ?1")?;
         let mut searches: HashMap<i64, (Option<String>, Option<i64>)> = HashMap::new();
         let mut all = Vec::new();
@@ -729,7 +767,13 @@ pub struct Page {
 pub type Before = (i64, i64);
 
 /// `before` is the `next` of the page before.
-pub fn page(store: &Store, wanted: &Wanted, before: Option<Before>, limit: usize, owner: &Option<String>) -> Result<Page> {
+pub fn page(
+    store: &Store,
+    wanted: &Wanted,
+    before: Option<Before>,
+    limit: usize,
+    owner: &Option<String>,
+) -> Result<Page> {
     store.read(|db| {
         let before = before.unwrap_or((i64::MAX, i64::MAX));
         let mut places = Vec::new();
@@ -752,7 +796,8 @@ pub fn page(store: &Store, wanted: &Wanted, before: Option<Before>, limit: usize
         let more = places.len() > limit;
         places.truncate(limit);
         let next = places.last().filter(|_| more).map(|((created, search, _), _)| format!("{created}.{search}"));
-        let lines = places.into_iter().map(|(place, relation)| read_line(db, place, relation)).collect::<Result<Vec<_>>>()?;
+        let lines =
+            places.into_iter().map(|(place, relation)| read_line(db, place, relation)).collect::<Result<Vec<_>>>()?;
         let others = lines.iter().filter(|line| line.owner != *owner).filter_map(|line| line.sources);
         Ok(Page { sources: Sources::read(db, others)?, lines, next })
     })
@@ -803,12 +848,15 @@ mod tests {
         };
         let kinds: Vec<&str> = groups(&scope).iter().map(|group| group.kind.name()).collect();
         let all: Vec<String> = groups(&scope).iter().map(Group::name).collect();
-        let plan: Vec<Value> = indices.iter().map(|(name, _)| json!({ "index": name, "from": iso(0), "to": iso(DAY) })).collect();
+        let plan: Vec<Value> =
+            indices.iter().map(|(name, _)| json!({ "index": name, "from": iso(0), "to": iso(DAY) })).collect();
         let mut lines = vec![scope.record(), json!({ "type": "plan", "indices": plan })];
         let complete = indices.iter().all(|(_, status)| *status != Status::Missed);
         for (name, status) in indices {
             lines.push(match status {
-                Status::Missed => json!({ "type": "not_searched", "index": name, "ioc_types": kinds, "reason": "failed" }),
+                Status::Missed => {
+                    json!({ "type": "not_searched", "index": name, "ioc_types": kinds, "reason": "failed" })
+                }
                 Status::Unmapped => json!({ "type": "index_done", "index": name, "unmapped": all }),
                 _ => json!({ "type": "index_done", "index": name, "unmapped": [] }),
             });
@@ -819,7 +867,13 @@ mod tests {
             .iter()
             .map(|ioc| {
                 let found = matched.contains(&ioc.value.as_str());
-                let result = if found { "match" } else if complete { "no match" } else { "partial" };
+                let result = if found {
+                    "match"
+                } else if complete {
+                    "no match"
+                } else {
+                    "partial"
+                };
                 json!({ "ioc": ioc.value, "result": result, "coverage": coverage, "events": u64::from(found) })
             })
             .collect();
@@ -831,7 +885,13 @@ mod tests {
 
     fn analyst() -> Analyst {
         let queue = crate::queue::Queue::start(1, 1);
-        let elastic = crate::Elastic::new(reqwest::Client::new(), "http://127.0.0.1:1", String::new(), std::time::Duration::ZERO, queue);
+        let elastic = crate::Elastic::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1",
+            String::new(),
+            std::time::Duration::ZERO,
+            queue,
+        );
         Analyst::new(None, None, false, elastic)
     }
 
@@ -851,8 +911,10 @@ mod tests {
         }
 
         fn catch_up(&self) {
-            let files = std::fs::read_dir(&self.dir.0).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap());
-            let mut ids: Vec<String> = files.filter_map(|name| Some(name.strip_suffix(".ndjson")?.to_string())).collect();
+            let files =
+                std::fs::read_dir(&self.dir.0).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap());
+            let mut ids: Vec<String> =
+                files.filter_map(|name| Some(name.strip_suffix(".ndjson")?.to_string())).collect();
             ids.sort();
             catch_up(&self.store, &self.dir.0, &ids).unwrap();
         }
@@ -873,9 +935,16 @@ mod tests {
             let wanted = Wanted { ioc: ioc.into(), ioc_type: ioc_type.into() };
             let (mut all, mut before) = (Vec::new(), None);
             loop {
-                let record = page(&self.store, &wanted, before, 2, &None).unwrap().record(&analyst(), &Live::new()).unwrap().0;
+                let record =
+                    page(&self.store, &wanted, before, 2, &None).unwrap().record(&analyst(), &Live::new()).unwrap().0;
                 let text = |line: &Value, name: &str| line[name].as_str().unwrap().to_string();
-                all.extend(record["searches"].as_array().unwrap().iter().map(|line| (text(line, "id"), text(line, "relation"))));
+                all.extend(
+                    record["searches"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|line| (text(line, "id"), text(line, "relation"))),
+                );
                 match record["next"].as_str() {
                     Some(next) => before = parse_before(next),
                     None => return all,
@@ -888,9 +957,15 @@ mod tests {
     async fn related_iocs_are_found_and_told_apart() {
         let folder = Folder::new("related");
         let searched = [("logs-a", Status::Searched)];
-        folder.write("20260101T000000000Z", &file("198.51.100.0/24\n*.bad.example", None, &searched, &["198.51.100.0/24"]));
+        folder.write(
+            "20260101T000000000Z",
+            &file("198.51.100.0/24\n*.bad.example", None, &searched, &["198.51.100.0/24"]),
+        );
         folder.write("20260102T000000000Z", &file("198.51.100.7\nbad.example,domain+exact", None, &searched, &[]));
-        folder.write("20260103T000000000Z", &file("198.51.100.70\n*.example.com\nboth.example\nboth.example,domain+exact", None, &searched, &[]));
+        folder.write(
+            "20260103T000000000Z",
+            &file("198.51.100.70\n*.example.com\nboth.example\nboth.example,domain+exact", None, &searched, &[]),
+        );
         folder.catch_up();
         let line = |day: u32, relation: &str| (format!("2026010{day}T000000000Z"), relation.to_string());
         assert_eq!(folder.all("198.51.100.7", "ip"), [line(2, "same"), line(1, "wider")]);
@@ -903,7 +978,10 @@ mod tests {
         // The range matched, but that can have been another IP
         let found = folder.ask("198.51.100.7", "ip");
         assert_eq!((&found["searches"], &found["related_searches"]), (&json!(1), &json!(1)));
-        assert_eq!((&found["latest"]["result"], &found["latest_match"]["relation"]), (&json!("no match"), &json!("wider")));
+        assert_eq!(
+            (&found["latest"]["result"], &found["latest_match"]["relation"]),
+            (&json!("no match"), &json!("wider"))
+        );
         assert_eq!(found["latest"]["filters"][0]["field"], "host.name");
     }
 
@@ -915,7 +993,10 @@ mod tests {
         folder.write("20260102T000000000Z", &file("198.51.100.8", None, &[("a", Status::Unmapped)], &[]));
         folder.catch_up();
         let latest = &folder.ask("198.51.100.7", "ip")["latest"];
-        assert_eq!(latest["indices"], json!({ "total": 3, "searched": 1, "partial": 0, "unmapped": 1, "not_searched": 1 }));
+        assert_eq!(
+            latest["indices"],
+            json!({ "total": 3, "searched": 1, "partial": 0, "unmapped": 1, "not_searched": 1 })
+        );
         assert_eq!(latest["result"], "partial");
         // Nothing was searched, so nobody has looked for it
         assert_eq!(folder.ask("198.51.100.8", "ip"), Value::Null);

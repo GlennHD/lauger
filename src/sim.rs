@@ -244,10 +244,16 @@ impl World {
         };
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
         match api {
-            "_settings" => (200, found.iter().map(|&i| {
-                let index = &self.indices[i];
-                (index.name(), json!({ "settings": { "index.number_of_shards": index.shards.to_string() } }))
-            }).collect()),
+            "_settings" => (
+                200,
+                found
+                    .iter()
+                    .map(|&i| {
+                        let index = &self.indices[i];
+                        (index.name(), json!({ "settings": { "index.number_of_shards": index.shards.to_string() } }))
+                    })
+                    .collect(),
+            ),
             "_search_shards" => self.search_shards(&found),
             "_stats" => {
                 let red = found.iter().filter(|&&i| self.indices[i].is(Trouble::Red)).count();
@@ -273,7 +279,9 @@ impl World {
         for part in target.split(',') {
             let matching: Vec<usize> = match part.strip_suffix('*') {
                 Some(start) => (0..self.indices.len())
-                    .filter(|&i| self.indices[i].original.starts_with(start) || self.indices[i].name().starts_with(start))
+                    .filter(|&i| {
+                        self.indices[i].original.starts_with(start) || self.indices[i].name().starts_with(start)
+                    })
                     .collect(),
                 None => self.names.get(part).copied().into_iter().collect(),
             };
@@ -325,20 +333,25 @@ impl World {
         let mut asked: HashMap<&str, bool> = HashMap::new();
         for index in &live {
             for (name, kind) in index.mapping() {
-                if (!only_ips || kind == "ip") && *asked.entry(name).or_insert_with(|| wanted.iter().any(|pattern| fits(pattern, name))) {
+                if (!only_ips || kind == "ip")
+                    && *asked.entry(name).or_insert_with(|| wanted.iter().any(|pattern| fits(pattern, name)))
+                {
                     with.entry(name).or_default().entry(kind).or_default().push(index.name());
                 }
             }
         }
         for (name, kinds) in with {
             let everywhere = kinds.len() == 1 && kinds.values().all(|names| names.len() == live.len());
-            let types: Value = kinds.into_iter().map(|(kind, names)| {
-                let mut cap = json!({ "type": kind, "searchable": true });
-                if !everywhere && query.contains("include_unmapped=true") {
-                    cap["indices"] = json!(names);
-                }
-                (kind.to_string(), cap)
-            }).collect();
+            let types: Value = kinds
+                .into_iter()
+                .map(|(kind, names)| {
+                    let mut cap = json!({ "type": kind, "searchable": true });
+                    if !everywhere && query.contains("include_unmapped=true") {
+                        cap["indices"] = json!(names);
+                    }
+                    (kind.to_string(), cap)
+                })
+                .collect();
             fields.insert(name.into(), types);
         }
         let names: Vec<String> = live.iter().map(|index| index.name()).collect();
@@ -390,7 +403,8 @@ impl World {
         for &i in found {
             let index = &mut self.indices[i];
             let name = index.name();
-            let asked: Vec<usize> = shard.map_or((0..index.shards).collect(), |n| if n < index.shards { vec![n] } else { vec![] });
+            let asked: Vec<usize> =
+                shard.map_or((0..index.shards).collect(), |n| if n < index.shards { vec![n] } else { vec![] });
             shards += asked.len();
             if index.tier == "frozen" && !iocs.is_empty() {
                 self.frozen_searches += 1;
@@ -433,7 +447,8 @@ impl World {
                 if !body["aggs"].is_null() && !body["query"].is_null() {
                     *self.events_read.entry(index.tier).or_default() += count;
                 }
-                by_index.push(json!({ "key": name, "doc_count": count, "first": { "value": a }, "last": { "value": b } }));
+                by_index
+                    .push(json!({ "key": name, "doc_count": count, "first": { "value": a }, "last": { "value": b } }));
             } else if !undated {
                 hits.extend(
                     index
@@ -444,7 +459,12 @@ impl World {
                         .map(|hit| (name.clone(), hit.clone())),
                 );
                 if !broken && !timed_out && !self.forget {
-                    self.covered.entry(index.original.clone()).or_default().push(Covered { shard, from, to, terms: iocs.clone() });
+                    self.covered.entry(index.original.clone()).or_default().push(Covered {
+                        shard,
+                        from,
+                        to,
+                        terms: iocs.clone(),
+                    });
                 }
             }
         }
@@ -462,30 +482,43 @@ impl World {
                 values(query, &mut wanted);
                 let times: Vec<i64> =
                     hits.iter().filter(|(_, hit)| hit.matches(&wanted)).map(|(_, hit)| hit.time).collect();
-                buckets.insert(key.clone(), json!({
-                    "doc_count": times.len(), "first": { "value": times.first() }, "last": { "value": times.last() }
-                }));
+                buckets.insert(
+                    key.clone(),
+                    json!({
+                        "doc_count": times.len(), "first": { "value": times.first() }, "last": { "value": times.last() }
+                    }),
+                );
             }
         }
         let size = body["size"].as_u64().unwrap() as usize;
         let filler = "x".repeat(if size > 0 { self.event_size } else { 0 });
-        let events: Vec<Value> = hits.iter().take(size).enumerate().map(|(n, (name, hit))| json!({
-            "_index": name, "_id": format!("{}-{n}", hit.time),
-            "_source": { "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler },
-            "matched_queries": iocs.iter()
-                .filter(|term| hit.matches(&BTreeSet::from([(*term).clone()])))
-                .map(|(field, _)| field).collect::<BTreeSet<_>>()
-        })).collect();
+        let events: Vec<Value> = hits
+            .iter()
+            .take(size)
+            .enumerate()
+            .map(|(n, (name, hit))| {
+                json!({
+                    "_index": name, "_id": format!("{}-{n}", hit.time),
+                    "_source": { "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler },
+                    "matched_queries": iocs.iter()
+                        .filter(|term| hit.matches(&BTreeSet::from([(*term).clone()])))
+                        .map(|(field, _)| field).collect::<BTreeSet<_>>()
+                })
+            })
+            .collect();
         let bound = |time: i64| if total > 0 { json!({ "value": time }) } else { json!({ "value": null }) };
-        (200, json!({
-            "took": took, "timed_out": timed_out,
-            "_shards": { "total": shards, "successful": shards - failed, "failed": failed },
-            "hits": { "total": { "value": total }, "hits": events },
-            "aggregations": {
-                "by_index": { "buckets": by_index }, "iocs": { "buckets": buckets },
-                "first": bound(first), "last": bound(last)
-            }
-        }))
+        (
+            200,
+            json!({
+                "took": took, "timed_out": timed_out,
+                "_shards": { "total": shards, "successful": shards - failed, "failed": failed },
+                "hits": { "total": { "value": total }, "hits": events },
+                "aggregations": {
+                    "by_index": { "buckets": by_index }, "iocs": { "buckets": buckets },
+                    "first": bound(first), "last": bound(last)
+                }
+            }),
+        )
     }
 
     /// Did complete searches for this IOC cover all of the index's time, in every
@@ -523,10 +556,8 @@ impl World {
         let mut wrong = Vec::new();
         for (ioc, result) in iocs.iter().zip(report["results"].as_array().unwrap()) {
             let mapped = |index: &Index| !index.fields_for(ioc).is_empty();
-            let in_scope: Vec<&Index> = all
-                .iter()
-                .filter(|index| index.first <= end && index.last >= start && mapped(index))
-                .collect();
+            let in_scope: Vec<&Index> =
+                all.iter().filter(|index| index.first <= end && index.last >= start && mapped(index)).collect();
             let planted = in_scope
                 .iter()
                 .flat_map(|index| {
@@ -542,7 +573,10 @@ impl World {
             if result["result"] == "no match" || result["coverage"] == "complete" {
                 for index in &in_scope {
                     if !self.was_covered(index, ioc, start, end) {
-                        wrong.push(format!("{}: {}, but {} was not searched", ioc.value, result["result"], index.original));
+                        wrong.push(format!(
+                            "{}: {}, but {} was not searched",
+                            ioc.value, result["result"], index.original
+                        ));
                     }
                 }
                 if events != planted {
@@ -571,7 +605,12 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
                     }
                     "terms" => {
                         for (field, list) in value.as_object().unwrap() {
-                            found.extend(list.as_array().unwrap().iter().map(|text| (field.clone(), text.as_str().unwrap().into())));
+                            found.extend(
+                                list.as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|text| (field.clone(), text.as_str().unwrap().into())),
+                            );
                         }
                     }
                     // Many values (a\.example|b\.example), or their subdomains .*\.(...)
@@ -589,7 +628,9 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
                             let (start, names) = pattern.split_once('(').unwrap();
                             let start = if start.is_empty() { "" } else { "*." };
                             let names = names.strip_suffix(')').unwrap().split('|');
-                            found.extend(names.map(|name| (field.clone(), format!("{start}{}", name.replace('\\', "")))));
+                            found.extend(
+                                names.map(|name| (field.clone(), format!("{start}{}", name.replace('\\', "")))),
+                            );
                         }
                     }
                     _ => values(value, found),

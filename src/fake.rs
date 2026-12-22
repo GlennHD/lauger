@@ -53,7 +53,9 @@ where
                         let head = String::from_utf8(data[..end].to_vec()).unwrap();
                         let length = head
                             .lines()
-                            .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap()))
+                            .find_map(|line| {
+                                line.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap())
+                            })
                             .unwrap_or(0);
                         break (head, end + 4, length);
                     }
@@ -77,5 +79,11 @@ where
             });
         }
     });
-    Elastic::new(reqwest::Client::new(), &url, "test".into(), std::time::Duration::from_millis(1), crate::queue::Queue::start(4, 4))
+    Elastic::new(
+        reqwest::Client::new(),
+        &url,
+        "test".into(),
+        std::time::Duration::from_millis(1),
+        crate::queue::Queue::start(4, 4),
+    )
 }

@@ -1,12 +1,12 @@
 //! Searches at the size of a real cluster, against the simulated one in sim.rs.
 
+use crate::Elastic;
 use crate::filter::{Filter, Operator};
 use crate::history::{self, Status};
-use crate::Elastic;
-use crate::search::{self, Ready, Tiers};
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope};
 use crate::plan::{self, Limits};
+use crate::search::{self, Ready, Tiers};
 use crate::sim::{self, DAY, HOUR, Hit, Index, Move, Trouble, World};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream};
@@ -56,8 +56,16 @@ impl Case {
         let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
         let path = std::env::temp_dir().join(format!("lauger-scale-{}-{name}.ndjson", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let scope =
-            Scope { target: ".ds-logs-*".into(), start: time(END - days * DAY), end: time(END - 1), iocs, rules: Default::default(), filters: Vec::new(), search_message: false, owner: None };
+        let scope = Scope {
+            target: ".ds-logs-*".into(),
+            start: time(END - days * DAY),
+            end: time(END - 1),
+            iocs,
+            rules: Default::default(),
+            filters: Vec::new(),
+            search_message: false,
+            owner: None,
+        };
         Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 } }
     }
 
@@ -87,8 +95,10 @@ impl Case {
         let wrong = world.false_claims(report, all, &self.scope.iocs, start, end);
         assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
         // The metrics must not claim more either, however often it was resumed
-        let covered: u64 = report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["events"].as_u64().unwrap()).sum();
-        let there: u64 = all.iter().filter(|index| index.last >= start && index.first <= end).map(|index| index.events).sum();
+        let covered: u64 =
+            report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["events"].as_u64().unwrap()).sum();
+        let there: u64 =
+            all.iter().filter(|index| index.last >= start && index.first <= end).map(|index| index.events).sum();
         assert!(covered <= there, "{covered} events covered of {there}");
         self.check_history(world, report, all);
     }
@@ -121,12 +131,21 @@ impl Case {
                     assert!(fits, "{name} is not {status:?} for {}", group.name());
                 }
             }
-            for (ioc, result) in self.scope.iocs.iter().zip(report["results"].as_array().unwrap()).filter(|_| finished) {
+            for (ioc, result) in self.scope.iocs.iter().zip(report["results"].as_array().unwrap()).filter(|_| finished)
+            {
                 let place = groups.binary_search(&ioc.group).unwrap();
-                let missed = looked.values().any(|looked| matches!(looked.groups[place], Status::Partial | Status::Missed));
-                assert!(!missed || result["coverage"] == "partial", "{}: {}, but the index says more was missed", ioc.value, result["coverage"]);
+                let missed =
+                    looked.values().any(|looked| matches!(looked.groups[place], Status::Partial | Status::Missed));
+                assert!(
+                    !missed || result["coverage"] == "partial",
+                    "{}: {}, but the index says more was missed",
+                    ioc.value,
+                    result["coverage"]
+                );
                 let reasons = result["reasons"].as_array().into_iter().flatten();
-                let gaps = reasons.filter(|reason| !["unmapped", "not checked", "no @timestamp"].contains(&reason.as_str().unwrap())).count();
+                let gaps = reasons
+                    .filter(|reason| !["unmapped", "not checked", "no @timestamp"].contains(&reason.as_str().unwrap()))
+                    .count();
                 assert!(missed || gaps == 0, "{}: the index does not say what was missed", ioc.value);
             }
         }
@@ -159,7 +178,8 @@ async fn a_big_search_finishes_without_a_request_per_field_lookup() {
     println!("search: {:?} in {:?}", world.requests, start.elapsed());
     assert_eq!(report["coverage"], "complete");
     assert!(world.total_requests() < 2_700 * 12 / 10, "{} requests", world.total_requests());
-    let indices: u64 = report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum();
+    let indices: u64 =
+        report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum();
     assert_eq!((indices, &report["work"]["queries_avoided"]), (2_700, &json!(0)));
     case.check(&world, &report, &all);
 }
@@ -249,8 +269,7 @@ async fn data_that_moves_to_an_excluded_tier_is_left_alone() {
     let indices = sim::big_cluster(4, 30, END);
     let all = indices.clone();
     let moves = all.iter().filter(|index| index.tier == "cold").map(|i| (40, i.original.clone(), Move::Tier("frozen")));
-    let (sim, elastic) =
-        sim::start(World { moves: moves.collect(), indices, ..Default::default() }).await;
+    let (sim, elastic) = sim::start(World { moves: moves.collect(), indices, ..Default::default() }).await;
     let case = Case::new("moves", hundred(), 30);
     let report = case.search(&elastic, &["frozen"]).await.unwrap();
     let world = sim.lock().unwrap();
@@ -273,8 +292,7 @@ async fn long_targets_and_added_fields_work() {
     let streams: Vec<String> = (0..200).map(|n| format!(".ds-logs-source{n:03}.events-prod-*")).collect();
     case.scope.target = streams.join(",");
     case.scope.iocs[0].group.fields = vec!["custom.ip".into()];
-    case.scope.filters =
-        vec![Filter { field: "source.ip".into(), operator: Operator::Exists, values: Vec::new() }];
+    case.scope.filters = vec![Filter { field: "source.ip".into(), operator: Operator::Exists, values: Vec::new() }];
     let report = case.search(&elastic, &[]).await.unwrap();
     assert_eq!(report["coverage"], "complete", "{}", report["problem"]);
     let world = sim.lock().unwrap();
@@ -303,7 +321,10 @@ async fn each_index_is_searched_by_its_own_fields() {
     let mut case = Case::new("own", list.clone(), 5);
     let ready = case.plan(&elastic).await.unwrap();
     let survey = ready.survey.record();
-    assert_eq!((&survey["types"][0]["indices_without"], &survey["types"][0]["without_count"]), (&json!(50), &json!(10)));
+    assert_eq!(
+        (&survey["types"][0]["indices_without"], &survey["types"][0]["without_count"]),
+        (&json!(50), &json!(10))
+    );
     let report = case.search_ready(&elastic, ready, &[]).await.unwrap();
     // Only data with something to look in counts as searched
     let indices = |report: &Value| -> u64 {
@@ -494,7 +515,10 @@ async fn big_cluster_server() {
         // Products that name their fields in their own way
         let (field, fields) = match n / 90 % 5 {
             1 => ("dst_ip", vec!["src_ip:keyword", "dst_ip:keyword", "url_domain", "file_md5"]),
-            2 => ("winlog.event_data.DestinationIp", vec!["winlog.event_data.DestinationIp", "host.ip", "file.hash.sha256"]),
+            2 => (
+                "winlog.event_data.DestinationIp",
+                vec!["winlog.event_data.DestinationIp", "host.ip", "file.hash.sha256"],
+            ),
             3 => ("peer.address", vec!["peer.address:ip", "client_address", "tls.server_name", "observer.ip"]),
             4 => ("", vec!["user.name", "email.subject", "base_station"]),
             _ => ("destination.ip", index.fields.clone()),

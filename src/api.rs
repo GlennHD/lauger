@@ -10,7 +10,6 @@
 use crate::admin::{self, Notice};
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Web};
-use crate::search::{self, Progress, Ready, Tiers};
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
 use crate::history::{self, Live};
@@ -18,9 +17,10 @@ use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::metrics::{self, Past, Setting, Totals};
 use crate::page;
-use crate::sso::Realm;
 use crate::plan::{self, Limits};
 use crate::queue::{Load, Member, Watch};
+use crate::search::{self, Progress, Ready, Tiers};
+use crate::sso::Realm;
 use crate::store::Store;
 use crate::templates::{self, Refusal, Template};
 use crate::{Elastic, parse_days, parse_target};
@@ -377,7 +377,10 @@ impl Server {
         if entry.scope.owner != caller.owner {
             self.audit.try_write(&caller.who, action, Outcome::Failure, entry.audit_details(id));
             let owner = entry.owner_name().unwrap_or("someone without sign-in".into());
-            return Err(failure(StatusCode::FORBIDDEN, format!("this search belongs to {owner}: make your own copy to run it yourself")));
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                format!("this search belongs to {owner}: make your own copy to run it yourself"),
+            ));
         }
         Ok(entry)
     }
@@ -402,7 +405,10 @@ impl Server {
     pub fn record(&self, caller: &Caller, action: Action, details: Value) -> Reply<()> {
         self.audit.write(&caller.who, action, Outcome::Success, details).map_err(|error| {
             eprintln!("Could not write to the audit log: {error}");
-            failure(StatusCode::INTERNAL_SERVER_ERROR, "the server can't write its audit log, so this is not allowed. Its disk may be full")
+            failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the server can't write its audit log, so this is not allowed. Its disk may be full",
+            )
         })
     }
 
@@ -464,7 +470,9 @@ impl Server {
         watch.set_low(entry.low_priority.is_some());
         entry.watch = Some(watch);
         let refused = match analyst.owner {
-            Some(_) => "Elasticsearch no longer accepts the sign-in this search was using: sign out and in, then start it again",
+            Some(_) => {
+                "Elasticsearch no longer accepts the sign-in this search was using: sign out and in, then start it again"
+            }
             None => "Elasticsearch does not accept ELASTIC_API_KEY",
         };
         tokio::spawn(async move {
@@ -528,9 +536,7 @@ impl Server {
         };
 
         let missing: Vec<String> = match &choices {
-            Some(choices) => {
-                self.needs_choice(&ready).into_iter().filter(|tier| !choices.contains_key(tier)).collect()
-            }
+            Some(choices) => self.needs_choice(&ready).into_iter().filter(|tier| !choices.contains_key(tier)).collect(),
             None => Vec::new(),
         };
         let plan = self.plan_record(&ready);
@@ -1070,7 +1076,9 @@ async fn ioc_history(
         return Err(bad("\"limit\" must be between 1 and 200"));
     }
     let before = match before {
-        Some(text) => Some(history::parse_before(&text).ok_or_else(|| bad("\"before\" must be the \"next\" of another page"))?),
+        Some(text) => {
+            Some(history::parse_before(&text).ok_or_else(|| bad("\"before\" must be the \"next\" of another page"))?)
+        }
         None => None,
     };
     let live = server.live();
@@ -1136,10 +1144,7 @@ async fn create(
     let rejected = rejected_records(&checked);
     if !rejected.is_empty() {
         let error = format!("{} lines of the IOC list were not understood", rejected.len());
-        return Err(Failure(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": error, "rejected": rejected }),
-        ));
+        return Err(Failure(StatusCode::BAD_REQUEST, json!({ "error": error, "rejected": rejected })));
     }
     let iocs = ioc::merge(checked.into_iter().filter_map(|row| row.ioc.ok()));
     if iocs.is_empty() {
@@ -1211,9 +1216,10 @@ async fn list(
     let wanted = listed?.0.ioc.map(|text| ioc::refang(text.trim()).to_lowercase());
     server.learn(None, &analyst).await;
     let searches = server.searches();
-    let shown = searches.iter().rev().filter(|(_, entry)| {
-        wanted.as_ref().is_none_or(|text| entry.scope.iocs.iter().any(|ioc| ioc.mentions(text)))
-    });
+    let shown = searches
+        .iter()
+        .rev()
+        .filter(|(_, entry)| wanted.as_ref().is_none_or(|text| entry.scope.iocs.iter().any(|ioc| ioc.mentions(text))));
     let shown: Vec<Value> = shown.map(|(id, entry)| entry.summary(id, &analyst)).collect();
     Ok(Json(json!({ "searches": shown })))
 }
@@ -1541,7 +1547,8 @@ async fn results_file(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Response> {
-    let path = find_file(&server, &id, &caller, Action::ExportFile).await?
+    let path = find_file(&server, &id, &caller, Action::ExportFile)
+        .await?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "the search has not searched anything yet"))?;
     Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;
@@ -1570,9 +1577,8 @@ where
             let _ = sender.blocking_send(Err(std::io::Error::other("download failed")));
         }
     });
-    let chunks = stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|chunk| (chunk, receiver))
-    });
+    let chunks =
+        stream::unfold(receiver, |mut receiver| async move { receiver.recv().await.map(|chunk| (chunk, receiver)) });
     let headers = [
         (header::CONTENT_TYPE, kind.to_string()),
         (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
@@ -1609,17 +1615,16 @@ mod tests {
             return json!({ "responses": vec![reply; body.as_array().unwrap().len() / 2] });
         }
         if path.contains("_search_shards") {
-            let shards: Vec<Value> = names
-                .iter()
-                .map(|name| json!([{ "primary": true, "index": name, "node": name }]))
-                .collect();
+            let shards: Vec<Value> =
+                names.iter().map(|name| json!([{ "primary": true, "index": name, "node": name }])).collect();
             let nodes = json!({
                 "day": { "roles": ["data_hot"] }, "partial-old": { "roles": ["data_frozen"] }
             });
             return json!({ "nodes": nodes, "shards": shards });
         }
         if path.contains("_stats") {
-            let size = json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 10 }, "docs": { "count": 1 } } });
+            let size =
+                json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 10 }, "docs": { "count": 1 } } });
             let indices: Value = names.iter().map(|name| (name.to_string(), size.clone())).collect();
             return json!({ "_shards": { "failed": 0 }, "indices": indices });
         }
@@ -1707,7 +1712,8 @@ mod tests {
         }
 
         async fn create(&self) -> String {
-            let body = json!({ "target": "logs", "iocs": "198.51.100.1\n198.51.100.2", "from": "1970-01-01T00:00:00Z" });
+            let body =
+                json!({ "target": "logs", "iocs": "198.51.100.1\n198.51.100.2", "from": "1970-01-01T00:00:00Z" });
             let (status, search) = self.post("searches", body).await;
             assert_eq!(status, 201, "{search}");
             format!("searches/{}", search["id"].as_str().unwrap())
@@ -1788,7 +1794,12 @@ mod tests {
         assert_eq!(test.get(&format!("{search}/query")).await["body"]["size"], 100);
         let csv = test.text(&format!("{search}/events.csv")).await;
         assert_eq!(csv.lines().count(), 3);
-        assert!(csv.contains(r#""t","198.51.100.1","ip","","source.ip","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
+        assert!(
+            csv.contains(
+                r#""t","198.51.100.1","ip","","source.ip","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#
+            ),
+            "{csv}"
+        );
         let file = test.text(&format!("{search}/file")).await;
         assert!(file.lines().last().unwrap().contains("\"type\":\"report\""));
     }
@@ -1848,9 +1859,11 @@ mod tests {
     async fn searches_that_found_out_nothing_stay_listed_and_never_show_0() {
         let working = Arc::new(AtomicBool::new(false));
         let flag = working.clone();
-        let elastic = fake(move |path, body| {
-            if flag.load(Ordering::Relaxed) { (200, answer(path, body)) } else { (400, Value::Null) }
-        })
+        let elastic = fake(
+            move |path, body| {
+                if flag.load(Ordering::Relaxed) { (200, answer(path, body)) } else { (400, Value::Null) }
+            },
+        )
         .await;
         let test = Test::new("unsearched", elastic.share()).await;
         let failed = test.create().await;
@@ -1879,7 +1892,8 @@ mod tests {
             let done = again.wait(search, "complete").await;
             assert_eq!((&done["matches"], &done["message"]), (&json!(1), &Value::Null));
         }
-        let found = async |text: &str| again.get(&format!("searches?ioc={text}")).await["searches"].as_array().unwrap().len();
+        let found =
+            async |text: &str| again.get(&format!("searches?ioc={text}")).await["searches"].as_array().unwrap().len();
         assert_eq!((found("198.51.100%5B.%5D2").await, found("192.0.2.1").await), (2, 0));
     }
 
@@ -1958,10 +1972,13 @@ mod tests {
             { "ioc": "nonsense" }
         ]);
         let (_, reply) = test.post("iocs", json!({ "iocs": rows })).await;
-        assert_eq!(reply["lines"], json!([{
-            "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
-            "fields": ["url.domain"], "automatic_fields": false, "comment": "C2"
-        }]));
+        assert_eq!(
+            reply["lines"],
+            json!([{
+                "line": 1, "ioc": "*.bad.example", "ioc_type": "domain+subdomains",
+                "fields": ["url.domain"], "automatic_fields": false, "comment": "C2"
+            }])
+        );
         assert_eq!(reply["rejected"][0]["line"], 3);
         assert_eq!(test.post("searches/none/start", json!({})).await.0, 404);
         assert_eq!(test.get("searches/none").await, json!({ "error": "no such search" }));
@@ -2016,15 +2033,19 @@ mod tests {
         if path == "/_security/_authenticate" {
             let realm = json!({ "name": "native1" });
             let roles = if user == "eve" { json!(["analyst", "lauger_admin"]) } else { json!(["analyst"]) };
-            return (200, json!({
-                "username": user, "roles": roles, "authentication_type": "realm", "authentication_realm": realm
-            }));
+            return (
+                200,
+                json!({
+                    "username": user, "roles": roles, "authentication_type": "realm", "authentication_realm": realm
+                }),
+            );
         }
         // ann can read all the data, bob and eve only one index
         if path == "/_security/user/_has_privileges" {
             let names = body["index"][0]["names"].as_array().unwrap();
             let can = |name: &str| json!({ "read": user == "ann" || name == "day" });
-            let index: Value = names.iter().map(|name| (name.as_str().unwrap().to_string(), can(name.as_str().unwrap()))).collect();
+            let index: Value =
+                names.iter().map(|name| (name.as_str().unwrap().to_string(), can(name.as_str().unwrap()))).collect();
             return (200, json!({ "index": index }));
         }
         if path == "/_security/user/_privileges" {
@@ -2043,7 +2064,8 @@ mod tests {
         async fn begin(&self) -> String {
             let search = self.create().await;
             self.wait(&search, "ready").await;
-            let (status, reply) = self.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+            let (status, reply) =
+                self.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
             assert_eq!(status, 202, "{reply}");
             search
         }
@@ -2083,9 +2105,14 @@ mod tests {
         let (status, made) = bob.post("templates", new(" Web ", "logs-web-*,logs-dns")).await;
         assert_eq!((status, &made["name"], &made["yours"]), (201, &json!("Web"), &json!(true)));
         let seen = &eve.get("templates").await["templates"][0];
-        assert_eq!((&seen["owner"], &seen["yours"], &seen["target"]), (&json!("bob"), &json!(false), &json!("logs-web-*,logs-dns")));
+        assert_eq!(
+            (&seen["owner"], &seen["yours"], &seen["target"]),
+            (&json!("bob"), &json!(false), &json!("logs-web-*,logs-dns"))
+        );
 
-        for (name, target, status) in [("", "logs", 400), ("web", "logs", 409), ("bad", "a/_doc", 400), ("bad", "", 400)] {
+        for (name, target, status) in
+            [("", "logs", 400), ("web", "logs", 409), ("bad", "a/_doc", 400), ("bad", "", 400)]
+        {
             assert_eq!(bob.post("templates", new(name, target)).await.0, status, "{name:?} {target:?}");
         }
         assert_eq!(eve.post("templates/1", new("Mine", "logs")).await.0, 403);
@@ -2107,7 +2134,9 @@ mod tests {
     async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
         assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null, "admin": false, "sso": [] }));
-        for path in ["targets", "searches", "searches/x", "searches/x/events", "searches/x/events.csv", "searches/x/file"] {
+        for path in
+            ["targets", "searches", "searches/x", "searches/x/events", "searches/x/events.csv", "searches/x/file"]
+        {
             assert_eq!(test.status(path).await, 401, "{path}");
         }
         for path in ["searches", "iocs", "searches/x/start", "searches/x/stop"] {
@@ -2133,7 +2162,10 @@ mod tests {
         assert_eq!((&seen["owner"], &seen["yours"], &seen["can_read"]), (&json!("bob"), &json!(false), &json!(true)));
         assert_eq!((&seen["matches"], &seen["report"]["results"][0]["result"]), (&json!(1), &json!("match")));
         assert_eq!(hidden["iocs"][0]["ioc"], "198.51.100.1");
-        assert_eq!((&hidden["can_read"], &hidden["matches"], &hidden["plan"]), (&json!(false), &Value::Null, &Value::Null));
+        assert_eq!(
+            (&hidden["can_read"], &hidden["matches"], &hidden["plan"]),
+            (&json!(false), &Value::Null, &Value::Null)
+        );
         let shown: Vec<&String> = hidden["report"].as_object().unwrap().keys().collect();
         assert_eq!(shown, ["coverage", "not_searched_count", "progress", "tiers"]);
         assert_eq!(eve.get("searches").await["searches"][0]["matches"], Value::Null);
@@ -2161,7 +2193,10 @@ mod tests {
         let busy = Arc::new(AtomicBool::new(true));
         let test = Test::with_sign_in("admins", elastic_with(Arc::default(), busy.clone()).await).await;
         let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
-        assert_eq!((&bob.get("session").await["admin"], &eve.get("session").await["admin"]), (&json!(false), &json!(true)));
+        assert_eq!(
+            (&bob.get("session").await["admin"], &eve.get("session").await["admin"]),
+            (&json!(false), &json!(true))
+        );
         let search = bob.begin().await;
         while bob.get(&search).await["matches"] != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2181,7 +2216,10 @@ mod tests {
         // They see the load, but not what was found
         let page = eve.get("admin").await;
         let shown = &page["searches"][0];
-        assert_eq!((&shown["owner"], &shown["state"], &shown["matches"]), (&json!("bob"), &json!("searching"), &Value::Null));
+        assert_eq!(
+            (&shown["owner"], &shown["state"], &shown["matches"]),
+            (&json!("bob"), &json!("searching"), &Value::Null)
+        );
         assert_eq!((&shown["progress"], &shown["load"]["seconds"]), (&json!({ "done": 1, "total": 2 }), &json!(0)));
         assert_eq!(page["most"], json!({ "requests": 4, "frozen_requests": 4 }));
         assert!(!page.to_string().contains("198.51.100"));
@@ -2197,7 +2235,10 @@ mod tests {
         assert_eq!(bob.get(&search).await["low_priority"]["reason"], "very large");
         assert_eq!(eve.post(&stop, json!({ "reason": " cluster upgrade " })).await.0, 202);
         let stopped = bob.wait(&search, "stopped").await;
-        assert_eq!((&stopped["stopped_by"]["by"], &stopped["stopped_by"]["reason"]), (&json!("eve"), &json!("cluster upgrade")));
+        assert_eq!(
+            (&stopped["stopped_by"]["by"], &stopped["stopped_by"]["reason"]),
+            (&json!("eve"), &json!("cluster upgrade"))
+        );
         assert_eq!((&stopped["matches"], &stopped["coverage"]), (&json!(1), &json!("partial")));
         assert_eq!(eve.post(&stop, json!({ "reason": "again" })).await.0, 409);
         assert_eq!(eve.get("admin").await["searches"], json!([]));
@@ -2220,7 +2261,9 @@ mod tests {
         let busy = Arc::new(AtomicBool::new(true));
         let test = Test::with_sign_in("limits", elastic_with(Arc::default(), busy.clone()).await).await;
         let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
-        for bad in [json!({ "requests": 5 }), json!({ "searches": 0 }), json!({ "paused": "" }), json!({ "sarches": 1 })] {
+        for bad in
+            [json!({ "requests": 5 }), json!({ "searches": 0 }), json!({ "paused": "" }), json!({ "sarches": 1 })]
+        {
             assert_eq!(eve.post("admin/limits", bad.clone()).await.0, 400, "{bad}");
         }
         assert_eq!(eve.post("admin/limits", json!({ "searches_each": 1, "searches": 2 })).await.0, 200);
@@ -2251,7 +2294,10 @@ mod tests {
         assert_eq!(state(&second).await, "searching", "running ones go on");
         let fourth = bob.begin().await;
         let paused = bob.get(&fourth).await;
-        assert_eq!((&paused["state"], &paused["message"]), (&json!("waiting"), &json!("An admin has paused new searches: upgrade at noon")));
+        assert_eq!(
+            (&paused["state"], &paused["message"]),
+            (&json!("waiting"), &json!("An admin has paused new searches: upgrade at noon"))
+        );
 
         // The limits outlast a restart, but don't bind a server without admins
         busy.store(false, Ordering::Relaxed);
@@ -2299,7 +2345,10 @@ mod tests {
         bob.wait(&search, "ready").await;
         assert_eq!(ask(&eve).await, json!([]));
         let listed = eve.get("history?ioc=198.51.100.1&ioc_type=ip").await;
-        assert_eq!((&listed["searches"][0]["state"], &listed["searches"][0]["searched"]), (&json!("ready"), &json!(false)));
+        assert_eq!(
+            (&listed["searches"][0]["state"], &listed["searches"][0]["searched"]),
+            (&json!("ready"), &json!(false))
+        );
 
         // Without the frozen index it is partial
         bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "exclude" } })).await;
@@ -2307,18 +2356,33 @@ mod tests {
         let seen = ask(&ann).await;
         assert_eq!(seen.as_array().unwrap().len(), 2);
         let latest = &seen[0]["latest"];
-        assert_eq!((&seen[0]["searches"], &seen[0]["running"], &seen[0]["latest_match"]["id"]), (&json!(1), &Value::Null, &latest["id"]));
-        assert_eq!((&latest["owner"], &latest["result"], &latest["events"], &latest["events_minimum"]), (&json!("bob"), &json!("match"), &json!(1), &json!(true)));
-        assert_eq!(latest["indices"], json!({ "total": 2, "searched": 1, "partial": 0, "unmapped": 0, "not_searched": 1 }));
+        assert_eq!(
+            (&seen[0]["searches"], &seen[0]["running"], &seen[0]["latest_match"]["id"]),
+            (&json!(1), &Value::Null, &latest["id"])
+        );
+        assert_eq!(
+            (&latest["owner"], &latest["result"], &latest["events"], &latest["events_minimum"]),
+            (&json!("bob"), &json!("match"), &json!(1), &json!(true))
+        );
+        assert_eq!(
+            latest["indices"],
+            json!({ "total": 2, "searched": 1, "partial": 0, "unmapped": 0, "not_searched": 1 })
+        );
         assert_eq!((&latest["coverage"], &latest["reasons"]), (&json!("partial"), &json!(["excluded"])));
         let second = &seen[1];
-        assert_eq!((&second["latest"]["result"], &second["latest_match"], &second["hidden_results"]), (&json!("partial"), &Value::Null, &json!(false)));
+        assert_eq!(
+            (&second["latest"]["result"], &second["latest_match"], &second["hidden_results"]),
+            (&json!("partial"), &Value::Null, &json!(false))
+        );
 
         // Then the rest is searched too, and it is still one search
         bob.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
         bob.wait(&search, "complete").await;
         let seen = ask(&ann).await;
-        assert_eq!((&seen[0]["searches"], &seen[0]["latest"]["events"], &seen[1]["latest"]["result"]), (&json!(1), &json!(2), &json!("no match")));
+        assert_eq!(
+            (&seen[0]["searches"], &seen[0]["latest"]["events"], &seen[1]["latest"]["result"]),
+            (&json!(1), &json!(2), &json!("no match"))
+        );
         assert_eq!(seen[1]["latest"]["indices"]["searched"], 2);
 
         // eve can't read all of the data. She sees the search, and that results are
@@ -2326,7 +2390,9 @@ mod tests {
         let hidden = ask(&eve).await;
         for place in [0, 1] {
             let mut open = seen[place].clone();
-            for field in ["result", "events", "events_minimum", "first_match", "last_match", "reasons", "no_data_before"] {
+            for field in
+                ["result", "events", "events_minimum", "first_match", "last_match", "reasons", "no_data_before"]
+            {
                 open["latest"][field] = Value::Null;
             }
             open["latest"]["can_read"] = json!(false);
@@ -2445,7 +2511,9 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             for route in text.split(&mark).skip(1) {
                 let route = route.trim_start();
-                let Some((path, rest)) = route.strip_prefix('"').and_then(|route| route.split_once('"')) else { continue };
+                let Some((path, rest)) = route.strip_prefix('"').and_then(|route| route.split_once('"')) else {
+                    continue;
+                };
                 if !["/api", "/sso"].iter().any(|start| path.starts_with(start)) {
                     continue;
                 }
@@ -2580,7 +2648,8 @@ mod tests {
                 assert!(ann.post(&path, body).await.0 < 300, "{request}");
             }
             let action = AUDITED.iter().find(|(known, _)| *known == request).unwrap().1;
-            let expected: Vec<String> = (!action.is_empty()).then(|| format!("ann {action} success")).into_iter().collect();
+            let expected: Vec<String> =
+                (!action.is_empty()).then(|| format!("ann {action} success")).into_iter().collect();
             assert_eq!(test.new_actions(&mut seen), expected, "{request}");
             called.insert(request);
         }
@@ -2605,12 +2674,18 @@ mod tests {
             } else {
                 assert_eq!(ann.post(&path, body.clone()).await.0, 403, "{request}");
                 assert!(eve.post(&path, body).await.0 < 300, "{request}");
-                assert_eq!(test.new_actions(&mut seen), [format!("ann {action} failure"), format!("eve {action} success")]);
+                assert_eq!(
+                    test.new_actions(&mut seen),
+                    [format!("ann {action} failure"), format!("eve {action} success")]
+                );
             }
             called.insert(request);
         }
         let line = test.audited().pop().unwrap();
-        assert_eq!((&line["lauger"]["reason"], &line["lauger"]["search"]["owner"]), (&json!("upgrade"), &json!("native1/ann")));
+        assert_eq!(
+            (&line["lauger"]["reason"], &line["lauger"]["search"]["owner"]),
+            (&json!("upgrade"), &json!("native1/ann"))
+        );
         stuck.store(false, Ordering::Relaxed);
 
         // Looking at events in another way counts once. bob is new to them.
@@ -2677,9 +2752,9 @@ mod tests {
         let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
         assert_eq!(bob.post("searches", body).await.0, 500);
         assert_eq!(bob.get("searches").await["searches"].as_array().unwrap().len(), 1);
-        let saved = std::fs::read_dir(&test.dir).unwrap().filter(|file| {
-            file.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "ndjson")
-        });
+        let saved = std::fs::read_dir(&test.dir)
+            .unwrap()
+            .filter(|file| file.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "ndjson"));
         assert_eq!(saved.count(), 1, "a refused search must not come back after a restart");
         let sign_in = json!({ "username": "ann", "password": "pw" });
         assert_eq!(test.post("sign-in", sign_in).await.0, 500);
@@ -2726,13 +2801,19 @@ mod tests {
                 }
                 ("/_security/oidc/authenticate", a) if a == service => {
                     let uri = body["redirect_uri"].as_str().unwrap();
-                    assert!(uri.starts_with("http://127.0.0.1:") && uri.ends_with("/sso/oidc?code=c&state=s1"), "{uri}");
+                    assert!(
+                        uri.starts_with("http://127.0.0.1:") && uri.ends_with("/sso/oidc?code=c&state=s1"),
+                        "{uri}"
+                    );
                     assert_eq!((&body["state"], &body["nonce"]), (&json!("s1"), &json!("n1")));
                     (200, tokens)
                 }
-                ("/_security/_authenticate", "Bearer a") => (200, json!({
-                    "username": "bob", "authentication_type": "token", "authentication_realm": { "name": "okta" }
-                })),
+                ("/_security/_authenticate", "Bearer a") => (
+                    200,
+                    json!({
+                        "username": "bob", "authentication_type": "token", "authentication_realm": { "name": "okta" }
+                    }),
+                ),
                 _ => (401, Value::Null),
             }
         })
@@ -2768,7 +2849,8 @@ mod tests {
         let (location, session) = saml(&begun, "good+/=").await;
         assert_eq!(location, "/");
         let session = session.unwrap();
-        let request = test.client.get(format!("{}/session", test.url)).header("cookie", session.split(';').next().unwrap());
+        let request =
+            test.client.get(format!("{}/session", test.url)).header("cookie", session.split(';').next().unwrap());
         assert_eq!(request.send().await.unwrap().json::<Value>().await.unwrap()["user"], "bob");
         assert_eq!(saml(&begun, "good+/=").await.0, "/?sso=again", "used twice");
         assert_eq!(saml(&begin("okta").await, "bad").await, ("/?sso=failed".into(), None));
