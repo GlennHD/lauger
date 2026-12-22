@@ -8,6 +8,7 @@
 //! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
+use crate::auth::{self, Data};
 use crate::fields::{self, AUTOMATIC, Blocked, Field, How, Lookup, Rules, Survey, Usable};
 use crate::filter::Filter;
 use crate::ioc::{self, Group, Ioc, Kind};
@@ -244,7 +245,7 @@ struct Search<'a, W> {
     /// How many patterns to use in one search
     most_patterns: AtomicUsize,
     /// All the data this search has touched, by `source_name`
-    sources: BTreeSet<String>,
+    data: Data,
     progress: Option<Progress>,
     /// When the last report was shared, and how long that took
     published: Mutex<Option<(Instant, Duration)>>,
@@ -277,6 +278,8 @@ pub struct Ready {
     pub survey: Survey,
     /// For each index, to see later whether it has changed
     marks: BTreeMap<String, Mark>,
+    /// See `Data`
+    unconfirmed: BTreeSet<String>,
     /// What comes from an earlier search
     pub reuse: Option<Reuse>,
 }
@@ -302,6 +305,10 @@ pub async fn prepare(
     limits: &Limits,
     earlier: Option<Result<PathBuf>>,
 ) -> Result<Ready> {
+    // Later on, the results file knows what was there
+    if journal.planned.is_empty() {
+        plan::check_patterns(elastic, &scope.target, limits).await?;
+    }
     let plan = plan::fetch(elastic, &scope.target, scope.start, scope.end, limits).await?;
     // Neighbours by name are often from one source, with the same fields. That
     // keeps the replies small.
@@ -323,7 +330,15 @@ pub async fn prepare(
         }
         _ => None,
     };
-    Ok(Ready { scope, journal, plan, survey, marks, reuse })
+    // Without an owner, nobody's access can change
+    let mut unconfirmed = BTreeSet::new();
+    if scope.owner.is_some() {
+        let now = plan_sources(&plan);
+        // Of indices that are gone by now, the last answer counts
+        unconfirmed.extend(journal.unconfirmed.difference(&now).cloned());
+        unconfirmed.extend(auth::unconfirmed(elastic, now).await);
+    }
+    Ok(Ready { scope, journal, plan, survey, marks, unconfirmed, reuse })
 }
 
 impl Ready {
@@ -364,9 +379,9 @@ pub async fn search(
 ) -> Result<Finished> {
     let Tiers { exclude, last } = tiers;
     let rows = ready.left();
-    let Ready { scope, mut journal, plan, survey, marks, mut reuse } = ready;
+    let Ready { scope, mut journal, plan, survey, marks, unconfirmed, mut reuse } = ready;
     let mut file = open_results(path, &scope, &journal)?;
-    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks)?;
+    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks, &unconfirmed)?;
     for row in &plan.rows {
         journal.work.plan(original_name(&row.name), Size::of(row));
     }
@@ -393,12 +408,11 @@ pub async fn search(
     }
 
     // Matches from indices that are gone by now still count
-    let mut sources = journal_sources(&journal);
-    sources.extend(plan.rows.iter().map(|row| source_name(&row.name)));
-    sources.extend(plan.empty.iter().map(|index| source_name(&index.name)));
-    sources.extend(plan.failed.iter().map(|index| source_name(&index.name)));
+    let mut names = journal_sources(&journal);
+    names.extend(plan_sources(&plan));
+    let data = Data { names, unconfirmed };
     let mut search = Search::new(elastic, limits, &scope, journal, file);
-    search.sources = sources.clone();
+    search.data = data.clone();
     search.survey = survey.record();
     search.progress = progress;
     search.excluded = exclude.to_vec();
@@ -427,7 +441,7 @@ pub async fn search(
     }
     let (total, tiers, survey) = (search.total, search.tiers.clone(), search.survey.clone());
     let (results, undated) = search.finish(&check_undated).await?;
-    let report = report(&scope.iocs, &results, total, &tiers, &sources, &survey, Some(&undated));
+    let report = report(&scope.iocs, &results, total, &tiers, &data, &survey, Some(&undated));
     Ok(Finished { iocs: scope.iocs, results, undated, report })
 }
 
@@ -443,6 +457,7 @@ fn save_plan(
     journal: &Journal,
     plan: &Plan,
     marks: &BTreeMap<String, Mark>,
+    unconfirmed: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Slice>> {
     let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
     let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
@@ -463,7 +478,7 @@ fn save_plan(
             record
         })
         .collect();
-    writeln!(file, "{}", json!({ "type": "plan", "indices": indices }))?;
+    writeln!(file, "{}", json!({ "type": "plan", "unconfirmed": unconfirmed, "indices": indices }))?;
 
     let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
     let mut gone = journal.planned.clone();
@@ -506,18 +521,27 @@ pub fn cut_off_report(scope: &Scope, journal: Journal) -> Value {
     if journal.planned.is_empty() && journal.done.is_empty() && journal.searched.is_empty() {
         return Value::Null;
     }
-    let sources = journal_sources(&journal);
+    let data = Data { names: journal_sources(&journal), unconfirmed: journal.unconfirmed.clone() };
     // Files from before plans were saved don't say how much there was to search
     let total = (!journal.planned.is_empty())
         .then(|| journal.planned.keys().chain(journal.done.keys()).collect::<BTreeSet<_>>().len());
     let results = Results::new(scope, journal, std::io::sink()).0;
-    let mut report = report(&scope.iocs, &results, 0, &BTreeMap::new(), &sources, &Value::Null, None);
+    let mut report = report(&scope.iocs, &results, 0, &BTreeMap::new(), &data, &Value::Null, None);
     report["progress"]["total"] = json!(total);
     report
 }
 
 fn journal_sources(journal: &Journal) -> BTreeSet<String> {
-    journal.done.keys().chain(journal.searched.keys().map(|(index, _)| index)).map(|index| source_name(index)).collect()
+    // Events are saved before the record that says their index was searched. If lauger
+    // was cut off in between, only the plan says where they came from.
+    let searched = journal.searched.keys().map(|(index, _)| index);
+    journal.planned.keys().chain(journal.done.keys()).chain(searched).map(|index| source_name(index)).collect()
+}
+
+fn plan_sources(plan: &Plan) -> BTreeSet<String> {
+    let rows = plan.rows.iter().map(|row| &row.name);
+    let others = plan.empty.iter().map(|index| &index.name).chain(plan.failed.iter().map(|index| &index.name));
+    rows.chain(others).map(|name| source_name(name)).collect()
 }
 
 /// The name that access to an index is granted by: its data stream, if it is
@@ -625,7 +649,7 @@ fn report<W>(
     results: &Results<W>,
     total: usize,
     tiers: &BTreeMap<String, String>,
-    sources: &BTreeSet<String>,
+    data: &Data,
     survey: &Value,
     finished: Option<&Result<u64>>,
 ) -> Value {
@@ -696,7 +720,8 @@ fn report<W>(
         "earlier": results.reuse.as_ref().map(|reuse| reuse.record(&results.reused)),
         "work": results.work.record(&searched, &nothing_to_search),
         // Who may see the results depends on these
-        "sources": sources,
+        "sources": data.names,
+        "unconfirmed_sources": data.unconfirmed,
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
     })
 }
@@ -944,7 +969,7 @@ impl<'a, W: Write> Search<'a, W> {
             excluded: Vec::new(),
             manageable: Mutex::default(),
             most_patterns: AtomicUsize::new(MOST_PATTERNS),
-            sources: BTreeSet::new(),
+            data: Data::default(),
             progress: None,
             published: Mutex::default(),
             results: Mutex::new(results),
@@ -962,7 +987,7 @@ impl<'a, W: Write> Search<'a, W> {
             return;
         }
         let start = Instant::now();
-        let report = report(self.iocs, results, self.total, &self.tiers, &self.sources, &self.survey, None);
+        let report = report(self.iocs, results, self.total, &self.tiers, &self.data, &self.survey, None);
         *progress.lock().expect("a report panicked") = report;
         *published = Some((Instant::now(), start.elapsed()));
     }
@@ -1065,7 +1090,7 @@ impl<'a, W: Write> Search<'a, W> {
             record["type"] = json!("result");
             writeln!(results.out, "{record}")?;
         }
-        let report = report(self.iocs, &results, self.total, &self.tiers, &self.sources, &self.survey, Some(&undated));
+        let report = report(self.iocs, &results, self.total, &self.tiers, &self.data, &self.survey, Some(&undated));
         writeln!(results.out, "{}", json!({ "type": "report", "report": report }))?;
         results.out.flush()?;
         Ok((results, undated))

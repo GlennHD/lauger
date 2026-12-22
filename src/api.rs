@@ -9,7 +9,7 @@
 
 use crate::admin::{self, Notice};
 use crate::audit::{Action, Audit, Outcome};
-use crate::auth::{self, Access, Analyst, Caller, Credentials, Web};
+use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
 use crate::combined;
 use crate::fields::{self, Rules};
 use crate::filter::Filter;
@@ -24,7 +24,7 @@ use crate::plan::{self, Limits, Plan};
 use crate::queue::{Load, Member, Watch};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
-use crate::store::Store;
+use crate::store::{self, Store};
 use crate::templates::{self, Refusal, Template};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{monitor, restart};
@@ -40,6 +40,7 @@ use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use futures::{FutureExt, stream};
+use rusqlite::Transaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -521,12 +522,12 @@ impl Server {
     }
 
     /// Read a search if needed, and find out whether the analyst can read its data.
-    async fn learn(&self, id: &str, analyst: &Analyst) -> Reply<()> {
+    pub async fn learn(&self, id: &str, analyst: &Analyst) -> Reply<()> {
         self.open_search(id).await?;
         let sources = {
             let mut searches = self.searches();
             let entry = self.find(&mut searches, id)?;
-            if analyst.trusts(&entry.scope.owner) { BTreeSet::new() } else { entry.sources() }
+            if analyst.needs_check(&entry.scope.owner) { entry.data().names } else { BTreeSet::new() }
         };
         analyst.learn(sources).await;
         Ok(())
@@ -535,8 +536,8 @@ impl Server {
     /// The same for these sources, and for all the searches that `history` doesn't know
     /// everything about yet.
     pub async fn learn_live(&self, mut sources: BTreeSet<String>, analyst: &Analyst) {
-        let others = |entry: &&Entry| entry.is_live() && !analyst.trusts(&entry.scope.owner);
-        sources.extend(self.searches().values().filter(others).flat_map(Entry::sources));
+        let unsure = |entry: &&Entry| entry.is_live() && analyst.needs_check(&entry.scope.owner);
+        sources.extend(self.searches().values().filter(unsure).flat_map(|entry| entry.data().names));
         analyst.learn(sources).await;
     }
 
@@ -847,10 +848,8 @@ impl Entry {
 
     /// The data it has touched. Unknown before the first search, and in files
     /// from older versions.
-    fn sources(&self) -> BTreeSet<String> {
-        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
-        let names = report["sources"].as_array().into_iter().flatten();
-        names.filter_map(|name| name.as_str().map(String::from)).collect()
+    fn data(&self) -> Data {
+        Data::of(&self.report.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The fields found in the data, or null if it was never planned
@@ -862,7 +861,7 @@ impl Entry {
     }
 
     fn can_read(&self, analyst: &Analyst) -> bool {
-        analyst.trusts(&self.scope.owner) || analyst.can_read(&self.sources())
+        analyst.can_read(&self.scope.owner, &self.data())
     }
 
     /// Which search it is, for the audit log
@@ -903,7 +902,9 @@ impl Entry {
         if record["can_read"] == json!(true) {
             record["plan"] = self.plan.clone();
             if let Some(report) = report.as_object_mut() {
-                report.remove("sources"); // long, and only for the check above
+                // Long, and only for the check above
+                report.remove("sources");
+                report.remove("unconfirmed_sources");
             }
         } else {
             record["plan"] = Value::Null;
@@ -973,23 +974,24 @@ impl From<Refusal> for Failure {
 
 impl Server {
     /// Write the audit log about a change to a template, if it was made or refused.
-    fn record_template(
+    fn change_templates(
         &self,
         caller: &Caller,
         action: Action,
         id: Option<i64>,
-        done: Result<Template, Refusal>,
+        change: impl FnOnce(&Transaction) -> Result<Template, Refusal>,
     ) -> Reply<Template> {
-        match &done {
-            Ok(Template { id, name, target, .. }) => {
-                self.record(caller, action, json!({ "template": { "id": id, "name": name, "target": target } }))?;
-            }
-            Err(Refusal::NotYours) => {
+        self.store.write(|db| {
+            let done = change(db);
+            if matches!(done, Err(Refusal::NotYours)) {
                 self.audit.try_write(&caller.who, action, Outcome::Failure, json!({ "template": { "id": id } }));
             }
-            Err(_) => {}
-        }
-        Ok(done?)
+            let template = done?;
+            let Template { id, name, target, .. } = &template;
+            // Nothing is saved if this fails
+            self.record(caller, action, json!({ "template": { "id": id, "name": name, "target": target } }))?;
+            Ok(template)
+        })
     }
 }
 
@@ -1018,8 +1020,9 @@ async fn add_template(
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let saved = templates::save(&server.store, None, &new.name, target, new.fields, &caller.owner, &server.links);
-    let template = server.record_template(&caller, Action::CreateTemplate, None, saved)?;
+    let template = server.change_templates(&caller, Action::CreateTemplate, None, |db| {
+        templates::save(db, None, &new.name, target, new.fields, &caller.owner, &server.links)
+    })?;
     Ok((StatusCode::CREATED, Json(template_record(&template, &caller))))
 }
 
@@ -1032,8 +1035,9 @@ async fn change_template(
     let Json(new) = body?;
     let target = parse_target(&new.target).map_err(bad)?;
     new.fields.check().map_err(bad)?;
-    let saved = templates::save(&server.store, Some(id), &new.name, target, new.fields, &caller.owner, &server.links);
-    let template = server.record_template(&caller, Action::ChangeTemplate, Some(id), saved)?;
+    let template = server.change_templates(&caller, Action::ChangeTemplate, Some(id), |db| {
+        templates::save(db, Some(id), &new.name, target, new.fields, &caller.owner, &server.links)
+    })?;
     Ok(Json(template_record(&template, &caller)))
 }
 
@@ -1042,8 +1046,9 @@ async fn delete_template(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<i64>,
 ) -> Reply<Json<Value>> {
-    let deleted = templates::delete(&server.store, id, &caller.owner, &server.links);
-    server.record_template(&caller, Action::DeleteTemplate, Some(id), deleted)?;
+    server.change_templates(&caller, Action::DeleteTemplate, Some(id), |db| {
+        templates::delete(db, id, &caller.owner, &server.links)
+    })?;
     Ok(Json(json!({})))
 }
 
@@ -1070,7 +1075,7 @@ async fn show_metrics(
     let (totals, sources) = blocking(move || {
         this.read_unread()?;
         let totals = Totals::new(Utc::now().date_naive(), days);
-        let sources = history::sources_of_others(&this.store, &totals, &caller)?;
+        let sources = history::sources_to_check(&this.store, &totals, &caller)?;
         Ok((totals, sources))
     })
     .await?;
@@ -1099,12 +1104,12 @@ async fn change_metrics(
         return Err(bad("minutes per query must be from 1 to 60"));
     }
     let setting = Setting { minutes_per_query, set_by: caller.name.clone() };
-    server
-        .store
-        .change_setting(metrics::SETTING, &setting)
-        .map_err(|error| broken(error.context("could not save it")))?;
-    let details = json!({ "setting": { "minutes_per_query": minutes_per_query } });
-    server.record(&caller, Action::ChangeSetting, details)?;
+    server.store.write(|db| {
+        store::save_setting(db, metrics::SETTING, &setting)
+            .map_err(|error| broken(error.context("could not save it")))?;
+        let details = json!({ "setting": { "minutes_per_query": minutes_per_query } });
+        server.record(&caller, Action::ChangeSetting, details)
+    })?;
     Ok(Json(json!(setting)))
 }
 
@@ -1550,7 +1555,7 @@ async fn start(
     if let Some(tier) = choices.keys().find(|tier| !["hot", "warm", "cold", "frozen"].contains(&tier.as_str())) {
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
-    server.open_search(&id).await?;
+    server.learn(&id, &caller).await?;
     let mut searches = server.searches();
     let entry = server.find_own(&mut searches, &id, &caller, Action::StartSearch)?;
     if entry.state.is_active() || entry.state == State::Complete {
@@ -1578,13 +1583,17 @@ async fn stop(
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     server.open_search(&id).await?;
-    let mut searches = server.searches();
-    let entry = server.find_own(&mut searches, &id, &caller, Action::StopSearch)?;
-    entry.check_active()?;
-    // Never keep a heavy search running just because the disk is full
-    server.audit.try_write(&caller.who, Action::StopSearch, Outcome::Success, entry.audit_details(&id));
-    entry.stop();
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &caller))))
+    {
+        let mut searches = server.searches();
+        let entry = server.find_own(&mut searches, &id, &caller, Action::StopSearch)?;
+        entry.check_active()?;
+        // Never keep a heavy search running just because the disk is full
+        server.audit.try_write(&caller.who, Action::StopSearch, Outcome::Success, entry.audit_details(&id));
+        entry.stop();
+    }
+    // Only now, because Elasticsearch may be slow to answer
+    server.learn(&id, &caller).await?;
+    Ok((StatusCode::ACCEPTED, Json(server.find(&mut server.searches(), &id)?.record(&id, &caller))))
 }
 
 // Saved events
@@ -1815,17 +1824,33 @@ fn csv_line(record: &Value) -> String {
 }
 
 pub fn csv_cell(value: &Value) -> String {
-    let mut text = match value {
+    let text = match value {
         Value::Null => String::new(),
-        Value::String(text) => text.clone(),
+        Value::String(text) => without_formulas(text, |c| format!("'{c}")),
+        // In JSON there is a way to write these that means the same
+        Value::Array(_) | Value::Object(_) => {
+            without_formulas(&value.to_string(), |c| format!("\\u{:04x}", u32::from(c)))
+        }
         value => value.to_string(),
     };
-    // Events can hold an attacker's text. Spreadsheets run cells that
-    // start with these as formulas, and a quote mark prevents it.
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        text.insert(0, '\'');
-    }
     format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+/// Events can hold an attacker's text, and spreadsheets run cells that start with one of
+/// these characters as formulas. In many countries they also start a new cell at
+/// every semicolon. `escape` writes such a character so that it is only text.
+fn without_formulas(text: &str, escape: impl Fn(char) -> String) -> String {
+    let mut safe = String::with_capacity(text.len());
+    let mut cell_starts = true;
+    for c in text.chars() {
+        if cell_starts && "=+-@＝＋－＠".contains(c) {
+            safe += &escape(c);
+        } else {
+            safe.push(c);
+        }
+        cell_starts = ";\t\r\n".contains(c) || (cell_starts && " \"".contains(c));
+    }
+    safe
 }
 
 async fn results_file(
@@ -2716,6 +2741,80 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn owners_lose_results_with_their_access() {
+        // What Elasticsearch says about bob: 0 is no answer, 1 is yes and 2 is no
+        let says = Arc::new(AtomicUsize::new(1));
+        let elastic = async || {
+            let says = says.clone();
+            fake_with_auth(move |auth, path, body| {
+                if path != "/_security/user/_has_privileges" || auth != "Basic Ym9iOnB3" {
+                    return user_answer(auth, path, body, false);
+                }
+                let read = match says.load(Ordering::Relaxed) {
+                    0 => return (500, Value::Null),
+                    says => json!({ "read": says == 1 }),
+                };
+                (200, json!({ "index": { "day": { "read": true }, "old": read } }))
+            })
+            .await
+        };
+        let test = Test::with_sign_in("lost-access", elastic().await).await;
+        let bob = test.browser("bob").await;
+        let search = bob.begin().await;
+        bob.wait(&search, "complete").await;
+        assert_eq!(bob.get(&search).await["report"]["unconfirmed_sources"], Value::Null);
+        let new = json!({ "title": "A", "searches": [search.trim_start_matches("searches/")] });
+        let (status, made) = bob.post("investigations", new).await;
+        assert_eq!(status, 201, "{made}");
+        let report = format!("investigations/{}/report", made["id"]);
+
+        for (now, status) in [(1, 200), (0, 200), (2, 403)] {
+            says.store(now, Ordering::Relaxed);
+            // The first asks again after signing in, and the second after a restart
+            let access = Access::sign_in(elastic().await, false, None, None).unwrap();
+            let restarted = test.restarted(access).await;
+            for bob in [test.browser("bob").await, restarted.browser("bob").await] {
+                for path in ["events", "timeline", "events.csv", "file"] {
+                    assert_eq!(bob.status(&format!("{search}/{path}")).await, status, "{now} {path}");
+                }
+                let can_read = json!(status == 200);
+                let shown = bob.get(&search).await;
+                assert_eq!((&shown["yours"], &shown["can_read"]), (&json!(true), &can_read));
+                assert_eq!(shown["report"]["results"].is_null(), status == 403);
+                let listed = &bob.get("searches").await["searches"][0];
+                assert_eq!((&listed["can_read"], listed["matches"].is_null()), (&can_read, status == 403));
+                let history = bob.get("history?ioc=198.51.100.1&ioc_type=ip").await;
+                assert_eq!(history["searches"][0]["can_read"], can_read);
+                assert_eq!(bob.get(&report).await.to_string().contains("\"match\""), status == 200);
+                assert_eq!(bob.get("metrics").await["found"]["hidden_searches"] == json!(0), status == 200);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn events_of_a_search_that_was_cut_off_need_access_too() {
+        let test = Test::with_sign_in("cut-off", elastic_with_users(Arc::default()).await).await;
+        let bob = test.browser("bob").await;
+        let search = bob.begin().await;
+        bob.wait(&search, "complete").await;
+        // The server died just after it saved an event of the index that eve can't read
+        let file = test.dir.join(format!("{}.ndjson", search.trim_start_matches("searches/")));
+        let text = std::fs::read_to_string(&file).unwrap();
+        let end = text.find("\"index\":\"partial-old\"").unwrap();
+        let end = end + text[end..].find('\n').unwrap() + 1;
+        assert!(!text[..end].contains("\"type\":\"report\""));
+        std::fs::write(&file, &text[..end]).unwrap();
+        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
+        let again = test.restarted(access).await;
+        for (user, status) in [("bob", 200), ("ann", 200), ("eve", 403)] {
+            let user = again.browser(user).await;
+            for path in ["events", "timeline", "events.csv", "file"] {
+                assert_eq!(user.status(&format!("{search}/{path}")).await, status, "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn admins_manage_searches_but_see_no_more_results() {
         let busy = Arc::new(AtomicBool::new(true));
         let test = Test::with_sign_in("admins", elastic_with(Arc::default(), busy.clone()).await).await;
@@ -3391,6 +3490,10 @@ pub mod tests {
         let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
         assert_eq!(bob.post("searches", body).await.0, 500);
         assert_eq!(bob.get("searches").await["searches"].as_array().unwrap().len(), 1);
+        assert_eq!(bob.post("templates", json!({ "name": "Web", "target": "logs" })).await.0, 500);
+        assert_eq!(bob.get("templates").await, json!({ "templates": [] }));
+        assert_eq!(bob.post("metrics", json!({ "minutes_per_query": 7 })).await.0, 500);
+        assert_ne!(bob.get("metrics").await["minutes_per_query"], 7);
         let saved = std::fs::read_dir(&test.dir)
             .unwrap()
             .filter(|file| file.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "ndjson"));
@@ -3580,5 +3683,21 @@ pub mod tests {
     fn formulas_in_events_are_defused() {
         let line = csv_line(&json!({ "event": { "@timestamp": "=1+1" }, "ioc": "a.example" }));
         assert!(line.starts_with("\"'=1+1\",\"a.example\",\"\""));
+        for (text, cell) in [
+            ("a;=1+1", "a;'=1+1"),
+            ("a; \"@x", "a; \"\"'@x"),
+            ("a\n-1", "a\n'-1"),
+            ("\t＝x", "\t'＝x"),
+            ("Mozilla/5.0 (Windows; x=1)", "Mozilla/5.0 (Windows; x=1)"),
+        ] {
+            assert_eq!(csv_cell(&json!(text)), format!("\"{cell}\""));
+        }
+        assert_eq!(csv_cell(&json!(-5)), "\"-5\"");
+        // An event stays the same JSON
+        let event = json!({ "agent": "a;=1+1", "count": -1 });
+        let cell = csv_cell(&event);
+        assert!(!cell.contains(";="), "{cell}");
+        let json = cell[1..cell.len() - 1].replace("\"\"", "\"");
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), event);
     }
 }

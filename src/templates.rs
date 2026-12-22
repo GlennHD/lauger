@@ -74,7 +74,7 @@ fn list(db: &Connection) -> rusqlite::Result<Vec<Template>> {
 
 /// Add a template, or change the one with this id.
 pub fn save(
-    store: &Store,
+    db: &Transaction,
     id: Option<i64>,
     name: &str,
     target: String,
@@ -87,45 +87,41 @@ pub fn save(
         return Err(Refusal::BadName);
     }
     let fields_text = serde_json::to_string(&fields).map_err(|error| Refusal::NotSaved(error.to_string()))?;
-    store.write(|db| {
-        let list = list(db)?;
-        // It keeps its owner, even if that name was linked to a new one
-        let owner = match id {
-            Some(id) => &check_own(&list, id, owner, links)?.owner,
-            None => owner,
-        };
-        // Compared here, because SQLite only knows upper and lower case in English
-        let same = |other: &Template| other.name.to_lowercase() == name.to_lowercase() && Some(other.id) != id;
-        if list.iter().any(same) {
-            return Err(Refusal::NameTaken);
+    let list = list(db)?;
+    // It keeps its owner, even if that name was linked to a new one
+    let owner = match id {
+        Some(id) => &check_own(&list, id, owner, links)?.owner,
+        None => owner,
+    };
+    // Compared here, because SQLite only knows upper and lower case in English
+    let same = |other: &Template| other.name.to_lowercase() == name.to_lowercase() && Some(other.id) != id;
+    if list.iter().any(same) {
+        return Err(Refusal::NameTaken);
+    }
+    let id = match id {
+        Some(id) => {
+            db.execute(
+                "UPDATE template SET name = ?2, target = ?3, fields = ?4 WHERE id = ?1",
+                params![id, name, target, fields_text],
+            )?;
+            id
         }
-        let id = match id {
-            Some(id) => {
-                db.execute(
-                    "UPDATE template SET name = ?2, target = ?3, fields = ?4 WHERE id = ?1",
-                    params![id, name, target, fields_text],
-                )?;
-                id
-            }
-            None => {
-                db.execute(
-                    "INSERT INTO template (name, target, fields, owner) VALUES (?1, ?2, ?3, ?4)",
-                    params![name, target, fields_text, owner],
-                )?;
-                db.last_insert_rowid()
-            }
-        };
-        Ok(Template { id, name: name.into(), target, fields, owner: owner.clone() })
-    })
+        None => {
+            db.execute(
+                "INSERT INTO template (name, target, fields, owner) VALUES (?1, ?2, ?3, ?4)",
+                params![name, target, fields_text, owner],
+            )?;
+            db.last_insert_rowid()
+        }
+    };
+    Ok(Template { id, name: name.into(), target, fields, owner: owner.clone() })
 }
 
 /// Returns the one it deleted.
-pub fn delete(store: &Store, id: i64, owner: &Option<String>, links: &Links) -> Result<Template, Refusal> {
-    store.write(|db| {
-        let template = check_own(&list(db)?, id, owner, links)?.clone();
-        db.execute("DELETE FROM template WHERE id = ?1", [id])?;
-        Ok(template)
-    })
+pub fn delete(db: &Transaction, id: i64, owner: &Option<String>, links: &Links) -> Result<Template, Refusal> {
+    let template = check_own(&list(db)?, id, owner, links)?.clone();
+    db.execute("DELETE FROM template WHERE id = ?1", [id])?;
+    Ok(template)
 }
 
 fn check_own<'a>(

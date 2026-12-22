@@ -43,6 +43,7 @@ const STEPS: &[(&str, Change)] = &[
     ("owner links", links::make_table),
     ("history lists", history::add_lists),
     ("investigations", investigations::make_tables),
+    ("unconfirmed data", history::add_unconfirmed),
 ];
 
 pub struct Store {
@@ -121,7 +122,8 @@ impl Store {
     }
 }
 
-fn save_setting(db: &Transaction, name: &str, value: &impl Serialize) -> Result<()> {
+/// As part of a larger change
+pub fn save_setting(db: &Transaction, name: &str, value: &impl Serialize) -> Result<()> {
     db.execute("INSERT OR REPLACE INTO setting (name, value) VALUES (?1, ?2)", (name, serde_json::to_string(value)?))?;
     Ok(())
 }
@@ -429,7 +431,10 @@ mod tests {
     fn a_failed_upgrade_changes_nothing() {
         let dir = TestDir::new("failed");
         let save = |store: &Store| {
-            templates::save(store, None, "Web", "logs".into(), Default::default(), &None, &Default::default()).unwrap()
+            let new = |db: &Transaction| {
+                templates::save(db, None, "Web", "logs".into(), Default::default(), &None, &Default::default())
+            };
+            store.write(new).unwrap()
         };
         save(&Store::open(&dir.0).unwrap());
         let broken = [STEPS, &[("notes", break_halfway as Change)]].concat();

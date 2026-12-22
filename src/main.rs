@@ -259,7 +259,8 @@ fn parse_days(text: &str) -> Result<i64, String> {
 /// The target becomes part of a URL, so refuse anything that could change
 /// which Elasticsearch API gets called.
 fn parse_target(text: &str) -> Result<String, String> {
-    if text.is_empty() || text.starts_with('_') {
+    // With "..", the request would go to another path
+    if text.split(',').any(|part| part.is_empty() || part.starts_with('_') || part == "." || part == "..") {
         return Err("use a data stream or index pattern".into());
     }
     match text.chars().find(|c| c.is_whitespace() || "/\\?#%:<>|\"".contains(*c)) {
@@ -749,7 +750,9 @@ mod tests {
 
     #[test]
     fn targets_that_change_the_url_are_rejected() {
-        for bad in ["", "_all", "a/_doc", "a?x=1", "a#b", "a%2Fb", "other:logs-*", "a b"] {
+        for bad in
+            ["", "_all", "a/_doc", "a?x=1", "a#b", "a%2Fb", "other:logs-*", "a b", "..", ".", "a,..", "a,", "a,_all"]
+        {
             assert!(parse_target(bad).is_err(), "{bad:?} should be rejected");
         }
     }
