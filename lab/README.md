@@ -12,7 +12,7 @@ frozen data and single sign-on for 30 days.
     cd lab
     docker compose up -d
     python3 lab.py seed      # about 2 minutes
-    python3 check.py         # about 7 minutes
+    python3 check.py         # about 10 minutes
     docker compose down -v   # deletes everything
 
 `check.py` runs lauger and compares it with what was planted. It covers the plan,
