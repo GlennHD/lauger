@@ -1,22 +1,27 @@
 mod api;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod scale;
+#[cfg(test)]
+mod sim;
 mod hunt;
 mod ioc;
 mod journal;
 mod page;
 mod plan;
+mod queue;
 mod search;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use queue::{Member, Queue};
 use reqwest::{Client, RequestBuilder};
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 /// IOC threat hunting over long time ranges in Elasticsearch.
 #[derive(Parser)]
@@ -92,17 +97,22 @@ enum Command {
 /// How hard to lean on the cluster
 #[derive(clap::Args, Debug, PartialEq)]
 struct LimitArgs {
-    /// How many searches to run at once
-    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=32))]
-    parallel: u8,
+    /// How many searches to run at once [default: 1, or 8 for serve]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64))]
+    parallel: Option<u8>,
+    /// How many of those may search frozen data [default: half]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64))]
+    parallel_frozen: Option<u8>,
     /// Seconds to wait for one search before cutting it in half
     #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=170))]
     timeout: u64,
 }
 
-impl From<LimitArgs> for plan::Limits {
-    fn from(args: LimitArgs) -> Self {
-        Self { parallel: args.parallel.into(), timeout: args.timeout }
+impl LimitArgs {
+    fn limits(&self, parallel: u8) -> plan::Limits {
+        let parallel = self.parallel.unwrap_or(parallel);
+        let frozen = self.parallel_frozen.unwrap_or(parallel.div_ceil(2));
+        plan::Limits { parallel: parallel.into(), frozen: frozen.into(), timeout: self.timeout }
     }
 }
 
@@ -134,7 +144,21 @@ fn parse_target(text: &str) -> Result<String, String> {
 #[derive(Debug)]
 struct HttpError {
     status: u16,
+    /// Elasticsearch's name for the error, such as "index_closed_exception"
+    kind: String,
     reason: String,
+}
+
+impl HttpError {
+    fn new(status: u16, body: &Value) -> Self {
+        let error = &body["error"];
+        Self {
+            status,
+            kind: error["type"].as_str().unwrap_or_default().into(),
+            // A proxy in front of Elasticsearch may not say why
+            reason: error["reason"].as_str().unwrap_or("no details").into(),
+        }
+    }
 }
 
 impl std::fmt::Display for HttpError {
@@ -147,6 +171,10 @@ impl std::error::Error for HttpError {}
 
 /// Waits between tries double from one second: 1, 2, 4, 8, 16, 32
 const MAX_RETRIES: u32 = 6;
+/// Fewer for trouble with one index, because a large cluster always has some
+const MAX_INDEX_RETRIES: u32 = 3;
+/// How often to check on an unreachable cluster before giving up, a minute apart
+const MAX_CHECKS: u32 = 20;
 
 /// A small Elasticsearch client. lauger only reads, so it has no write methods.
 struct Elastic {
@@ -156,25 +184,23 @@ struct Elastic {
     first_wait: Duration,
     /// Set when retries ran out, so that later requests fail fast until one works
     down: AtomicBool,
-    /// Limits how many requests run at once. Those waiting are served in order,
-    /// so hunts that share it take turns.
-    slots: Arc<Semaphore>,
+    /// Limits how many requests run at once, and shares them out between hunts
+    queue: Member,
 }
 
 impl Elastic {
-    fn from_env(parallel: usize) -> Result<Self> {
+    fn from_env(limits: &plan::Limits) -> Result<Self> {
         dotenvy::dotenv().context("could not load .env")?;
         let url = std::env::var("ELASTIC_URL").context("ELASTIC_URL not set")?;
         let key = std::env::var("ELASTIC_API_KEY").context("ELASTIC_API_KEY not set")?;
         // Longer than the search's own timeout, so Elasticsearch answers first
         let client = Client::builder().timeout(Duration::from_secs(180)).build()?;
-        Ok(Self::new(client, &url, format!("ApiKey {key}"), Duration::from_secs(1), parallel))
+        Ok(Self::new(client, &url, format!("ApiKey {key}"), Duration::from_secs(1), Queue::start(limits.parallel, limits.frozen)))
     }
 
-    fn new(client: Client, url: &str, auth: String, first_wait: Duration, parallel: usize) -> Self {
+    fn new(client: Client, url: &str, auth: String, first_wait: Duration, queue: Member) -> Self {
         let url = url.trim_end_matches('/').to_string();
-        let slots = Arc::new(Semaphore::new(parallel));
-        Self { client, url, auth, first_wait, down: AtomicBool::new(false), slots }
+        Self { client, url, auth, first_wait, down: AtomicBool::new(false), queue }
     }
 
     /// A client for another hunt, sharing the same limit.
@@ -185,28 +211,51 @@ impl Elastic {
             auth: self.auth.clone(),
             first_wait: self.first_wait,
             down: AtomicBool::new(false),
-            slots: self.slots.clone(),
+            queue: self.queue.join(),
         }
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
-        self.send(self.client.get(format!("{}/{path}", self.url))).await
+        self.send(self.client.get(format!("{}/{path}", self.url)), false).await
     }
 
     /// Search an index, or only one of its shards.
-    async fn search(&self, target: &str, shard: Option<usize>, query: &Value) -> Result<Value> {
+    async fn search<T: DeserializeOwned>(&self, target: &str, shard: Option<usize>, query: &Value) -> Result<T> {
         let only = shard.map_or(String::new(), |shard| format!("?preference=_shards:{shard}"));
         let url = format!("{}/{target}/_search{only}", self.url);
-        self.send(self.client.post(url).json(query)).await
+        self.send(self.client.post(url).json(query), target.contains("partial-")).await
+    }
+
+    /// Many small searches in one request, each with its own index and reply.
+    async fn search_many(&self, searches: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        let body: String =
+            searches.iter().map(|(index, query)| format!("{}\n{query}\n", json!({ "index": index }))).collect();
+        let request = self
+            .client
+            .post(format!("{}/_msearch?max_concurrent_searches=4", self.url))
+            .header("Content-Type", "application/x-ndjson")
+            .body(body);
+        let mut reply: Value = self.send(request, false).await?;
+        let Value::Array(replies) = reply["responses"].take() else {
+            bail!("unreadable reply from Elasticsearch");
+        };
+        ensure!(replies.len() == searches.len(), "{} replies to {} searches", replies.len(), searches.len());
+        Ok(replies
+            .into_iter()
+            .map(|reply| match reply["status"].as_u64() {
+                Some(200) => Ok(reply),
+                status => Err(HttpError::new(status.unwrap_or_default() as u16, &reply).into()),
+            })
+            .collect())
     }
 
     /// Send a request, waiting and trying again if the cluster is busy or
     /// unreachable. This is safe because lauger's requests only read.
-    async fn send(&self, request: RequestBuilder) -> Result<Value> {
+    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder, frozen: bool) -> Result<T> {
         let mut tries = 0;
         loop {
             let request = request.try_clone().context("request can't be repeated")?;
-            match self.send_once(request).await {
+            match self.send_once(request, frozen).await {
                 Err(error) if is_busy(&error) => {
                     if !self.wait(tries, &error).await {
                         return Err(error);
@@ -223,7 +272,11 @@ impl Elastic {
 
     /// Wait before another try. Returns false if there have been enough.
     async fn wait(&self, tries: u32, error: &anyhow::Error) -> bool {
-        if tries >= MAX_RETRIES || self.down.load(Ordering::Relaxed) {
+        if is_one_index(error) {
+            if tries >= MAX_INDEX_RETRIES {
+                return false;
+            }
+        } else if tries >= MAX_RETRIES || self.down.load(Ordering::Relaxed) {
             self.down.store(true, Ordering::Relaxed);
             return false;
         }
@@ -233,8 +286,20 @@ impl Elastic {
         true
     }
 
-    async fn send_once(&self, request: RequestBuilder) -> Result<Value> {
-        let _slot = self.slots.acquire().await?; // given back when this function ends
+    /// If the cluster stopped answering, give it time to come back.
+    async fn wait_until_up(&self) {
+        for _ in 0..MAX_CHECKS {
+            if !self.down.load(Ordering::Relaxed) {
+                return;
+            }
+            eprintln!("Elasticsearch is busy or unreachable, checking again in a minute");
+            tokio::time::sleep(self.first_wait * 60).await;
+            let _ = self.get("").await; // any answer at all clears "down"
+        }
+    }
+
+    async fn send_once<T: DeserializeOwned>(&self, request: RequestBuilder, frozen: bool) -> Result<T> {
+        let _slot = self.queue.slot(frozen).await; // given back when this function ends
         // without_url keeps the cluster address out of error messages
         let response = request
             .header("Authorization", &self.auth)
@@ -248,13 +313,11 @@ impl Elastic {
             .await
             .map_err(|e| e.without_url())
             .with_context(|| format!("the reply from Elasticsearch was cut off (HTTP {status})"))?;
-        let body: Result<Value, _> = serde_json::from_slice(&body);
         if !status.is_success() {
-            // A proxy in front of Elasticsearch may not answer in JSON
-            let reason = body.map_or("no details".into(), |body| body["error"]["reason"].to_string());
-            return Err(HttpError { status: status.as_u16(), reason }.into());
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            return Err(HttpError::new(status.as_u16(), &body).into());
         }
-        body.context("unreadable reply from Elasticsearch")
+        serde_json::from_slice(&body).context("unreadable reply from Elasticsearch")
     }
 }
 
@@ -267,20 +330,30 @@ fn is_busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_timeout() && !e.is_builder())
 }
 
+/// Is the trouble with one index, while the cluster itself is fine?
+fn is_one_index(error: &anyhow::Error) -> bool {
+    error.is::<search::ShardsFailed>()
+        || error.downcast_ref::<HttpError>().is_some_and(|error| {
+            error.status != 429
+                && ["search_phase_execution_exception", "no_shard_available_action_exception"]
+                    .contains(&error.kind.as_str())
+        })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Plan { target, last, limits } => {
-            let limits = plan::Limits::from(limits);
-            let elastic = Elastic::from_env(limits.parallel)?;
+            let limits = limits.limits(1);
+            let elastic = Elastic::from_env(&limits)?;
             plan::run(&elastic, &target, last, &limits)
                 .await
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
         Command::Hunt { resume, target, iocs, last, out, limits, confirm, search_message, yes, no } => {
-            let limits = plan::Limits::from(limits);
-            let elastic = Elastic::from_env(limits.parallel)?;
+            let limits = limits.limits(1);
+            let elastic = Elastic::from_env(&limits)?;
             let options = hunt::Options {
                 resume,
                 target,
@@ -298,8 +371,8 @@ async fn main() -> Result<()> {
                 .context("HUNT INCOMPLETE: only \"match\" results can be relied on")
         }
         Command::Serve { port, dir, limits, confirm } => {
-            let limits = plan::Limits::from(limits);
-            let elastic = Elastic::from_env(limits.parallel)?;
+            let limits = limits.limits(8);
+            let elastic = Elastic::from_env(&limits)?;
             api::serve(elastic, port, dir, limits, confirm).await
         }
     }
@@ -344,11 +417,30 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn one_bad_index_does_not_make_the_cluster_look_down() {
+        let elastic = fake::fake(|_, _| {
+            (503, json!({ "error": { "type": "search_phase_execution_exception", "reason": "all shards failed" } }))
+        })
+        .await;
+        assert!(elastic.get("red").await.is_err());
+        assert!(!elastic.down.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn limits_have_defaults() {
+        let args = |parallel, parallel_frozen| LimitArgs { parallel, parallel_frozen, timeout: 60 };
+        let numbers = |limits: plan::Limits| (limits.parallel, limits.frozen);
+        assert_eq!(numbers(args(None, None).limits(8)), (8, 4));
+        assert_eq!(numbers(args(None, None).limits(1)), (1, 1));
+        assert_eq!(numbers(args(Some(6), Some(1)).limits(8)), (6, 1));
+    }
+
     #[test]
     fn plan_accepts_streams_and_patterns() {
         for target in ["logs-lauger.fake-default", "lauger-fakedata-*", "a-*,-a-old"] {
             let command = parse(&["lauger", "plan", target, "--last", "365d"]).unwrap();
-            let limits = LimitArgs { parallel: 1, timeout: 60 };
+            let limits = LimitArgs { parallel: None, parallel_frozen: None, timeout: 60 };
             assert_eq!(command, Command::Plan { target: target.into(), last: 365, limits });
         }
     }

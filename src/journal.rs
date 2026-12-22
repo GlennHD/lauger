@@ -4,6 +4,9 @@
 //! piece adds its events and then a "searched" record, written together. Each
 //! index that needs nothing more adds an "index_done" record. A resumed hunt
 //! trusts everything up to the last of these records and cuts off the rest.
+//!
+//! Each run also adds a "plan" record with the indices in scope. If one is
+//! deleted before it was searched, a resumed hunt can then say so.
 
 use crate::ioc::{Ioc, Kind};
 use crate::search::Slice;
@@ -46,8 +49,16 @@ impl Found {
 #[derive(Debug, Default)]
 pub struct Searched {
     pub kinds: BTreeSet<Kind>,
-    /// Slices of time, for one shard or for all of them
-    pub parts: Vec<(Slice, Option<usize>)>,
+    pub parts: Vec<Part>,
+}
+
+/// A slice of time, searched in one shard or in all of them
+#[derive(Debug)]
+pub struct Part {
+    pub slice: Slice,
+    pub shard: Option<usize>,
+    /// How many shards the index had. Shrinking an index changes this.
+    pub shards: Option<usize>,
 }
 
 /// What an earlier run finished
@@ -58,6 +69,8 @@ pub struct Journal {
     /// Unfinished work, by original index name and batch number
     pub searched: HashMap<(String, usize), Searched>,
     pub found: Vec<Found>,
+    /// Every index in scope so far, by original name, and the time it covers
+    pub planned: BTreeMap<String, Slice>,
     /// Bytes of the file to keep
     pub length: u64,
 }
@@ -137,7 +150,8 @@ impl Journal {
                 let searched = self.searched.entry((index()?, batch)).or_default();
                 searched.kinds.extend(kinds(&record["ioc_types"])?);
                 let slice = Slice { from: millis(&record["from"])?, to: millis(&record["to"])? };
-                searched.parts.push((slice, record["shard"].as_u64().map(|shard| shard as usize)));
+                let number = |field: &str| record[field].as_u64().map(|number| number as usize);
+                searched.parts.push(Part { slice, shard: number("shard"), shards: number("shards") });
                 for new in record["matches"].as_array().context("no matches")? {
                     let number = |field: &str| new[field].as_u64().context("a number is missing");
                     let found = self.found.get_mut(number("ioc")? as usize).context("unknown IOC")?;
@@ -154,6 +168,14 @@ impl Journal {
                 self.done.insert(index()?, kinds(&record["unmapped"])?);
                 Ok(true)
             }
+            Some("plan") => {
+                for index in record["indices"].as_array().context("no indices")? {
+                    let name = index["index"].as_str().context("no index")?;
+                    let slice = Slice { from: millis(&index["from"])?, to: millis(&index["to"])? };
+                    self.planned.insert(name.into(), slice);
+                }
+                Ok(true)
+            }
             // Events count once their "searched" record follows. The report at
             // the end of a finished hunt is written again after resuming.
             _ => Ok(false),
@@ -166,18 +188,23 @@ impl Searched {
     pub fn remaining(&self, whole: Slice, shards: usize) -> Vec<(Slice, Option<usize>)> {
         // Between two neighbouring edges, every part covers all or nothing
         let mut edges = BTreeSet::from([whole.from, whole.to]);
-        for (slice, _) in &self.parts {
+        // Shard numbers mean something else if the index was shrunk since
+        let parts: Vec<&Part> = self
+            .parts
+            .iter()
+            .filter(|part| part.shard.is_none() || part.shards.is_none_or(|then| then == shards))
+            .collect();
+        for Part { slice, .. } in &parts {
             edges.extend([slice.from, slice.to].into_iter().filter(|t| (whole.from..whole.to).contains(t)));
         }
         let edges: Vec<i64> = edges.into_iter().collect();
         let mut left: Vec<(Slice, Option<usize>)> = Vec::new();
         for pair in edges.windows(2) {
             let slice = Slice { from: pair[0], to: pair[1] };
-            let covering: Vec<Option<usize>> = self
-                .parts
+            let covering: Vec<Option<usize>> = parts
                 .iter()
-                .filter(|(part, _)| part.from <= slice.from && slice.to <= part.to)
-                .map(|(_, shard)| *shard)
+                .filter(|part| part.slice.from <= slice.from && slice.to <= part.slice.to)
+                .map(|part| part.shard)
                 .collect();
             if covering.is_empty() {
                 left.push((slice, None));
@@ -253,12 +280,17 @@ mod tests {
         let slice = |from, to| Slice { from, to };
         let searched = Searched {
             kinds: BTreeSet::new(),
-            parts: vec![(slice(0, 10), None), (slice(10, 20), Some(0)), (slice(10, 20), Some(2))],
+            parts: [(slice(0, 10), None), (slice(10, 20), Some(0)), (slice(10, 20), Some(2))]
+                .into_iter()
+                .map(|(slice, shard)| Part { slice, shard, shards: Some(3) })
+                .collect(),
         };
         assert_eq!(
             searched.remaining(slice(0, 30), 3),
             [(slice(10, 20), Some(1)), (slice(20, 30), None)]
         );
         assert!(searched.remaining(slice(0, 10), 3).is_empty());
+        // Once shrunk to one shard, what was searched shard by shard is searched again
+        assert_eq!(searched.remaining(slice(0, 20), 1), [(slice(10, 20), None)]);
     }
 }

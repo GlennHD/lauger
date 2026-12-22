@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 /// Slices are not cut smaller than this
 pub const MIN_SLICE_MS: i64 = 60_000;
 /// Elasticsearch refuses request lines over 4,096 bytes
-const MAX_NAMES_LENGTH: usize = 3_000;
+const MAX_NAMES_LENGTH: usize = 2_800;
 
 /// A span of time in milliseconds since 1970. `to` is not included.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,7 +53,7 @@ pub async fn complete(
     timeout: u64,
 ) -> Result<Value> {
     body["timeout"] = json!(format!("{timeout}s"));
-    let reply = elastic.search(index, shard, &body).await?;
+    let reply: Value = elastic.search(index, shard, &body).await?;
     check_complete(&reply)?;
     // Asking for a shard that doesn't exist is not an error in Elasticsearch
     ensure!(

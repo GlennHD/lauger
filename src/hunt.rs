@@ -1,9 +1,10 @@
 //! The `hunt` command: search for IOCs, and account for everything not searched.
 //!
 //! Each index is searched on its own, over a slice of time. A slice that times
-//! out is cut in half and tried again. If some shards fail, each shard is asked
-//! on its own, so the ones that work still count. What fails is tried once more
-//! at the end of the hunt. A slice that still cannot be searched is
+//! out is cut in half and tried again, and later slices on the same tier start
+//! at the size that worked. If some shards fail, each shard is asked on its own,
+//! so the ones that work still count. What fails is tried once more at the end
+//! of the hunt. A slice that still cannot be searched is
 //! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
@@ -15,23 +16,33 @@ use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// IOCs checked by one search
 const BATCH: usize = 250;
 /// Events saved per IOC. Elasticsearch returns at most 10,000 per search.
 const MAX_SAVED: u64 = 10_000;
 const MAX_RENAMES: u32 = 3;
+/// Bytes of events that one search piece may hold in memory
+const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
+/// Events fetched first, to see how large they are
+const SAMPLE: u64 = 200;
 /// Gaps listed on screen. The results file always has all of them.
 const GAPS_SHOWN: usize = 20;
 /// Gaps listed in a report for the web API
-const GAPS_REPORTED: usize = 1_000;
+const GAPS_REPORTED: usize = 200;
+/// Sharing a report may take one part in this many of the time
+const PUBLISH_SHARE: u32 = 20;
+/// A report made this quickly is always shared
+const QUICK: Duration = Duration::from_millis(3);
 
 pub struct Options {
     /// The results file of a hunt to carry on with. Otherwise, the next three
@@ -50,7 +61,7 @@ pub struct Options {
 }
 
 /// Why something in scope was not searched
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Ord, Eq)]
 enum Why {
     TimedOut,
     Failed,
@@ -81,10 +92,51 @@ struct Piece {
     shards: usize,
     shard: Option<usize>,
     slice: Slice,
+    tier: Arc<str>,
+    /// Events per millisecond, on average
+    density: f64,
     /// Which group of IOCs this is
     batch_number: usize,
     /// Each IOC's position in the list, and its query for this index
     batch: Arc<Vec<(usize, Value)>>,
+}
+
+impl Piece {
+    fn events(&self) -> f64 {
+        self.density * (self.slice.to - self.slice.from) as f64
+    }
+}
+
+/// The matching events are too large to hold in memory at once
+#[derive(Debug)]
+struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the matching events are too large")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+/// A search reply with events. They stay as text, which takes far less memory.
+#[derive(Deserialize)]
+struct EventsReply {
+    timed_out: Value,
+    _shards: Value,
+    hits: Hits,
+}
+
+#[derive(Deserialize)]
+struct Hits {
+    hits: Vec<Hit>,
+}
+
+#[derive(Deserialize)]
+struct Hit {
+    _index: String,
+    _id: String,
+    _source: Option<Box<RawValue>>,
 }
 
 /// Something in scope that was not searched
@@ -104,7 +156,8 @@ struct Match {
     count: u64,
     first: i64,
     last: i64,
-    events: Vec<Value>,
+    /// Lines for the results file
+    events: Vec<String>,
 }
 
 /// Results so far, shared by the searches running side by side
@@ -121,6 +174,8 @@ pub struct Results<W> {
     /// Events saved from searches that timed out. They are written last, so
     /// that a resumed hunt drops them and finds them again.
     late_events: String,
+    /// Matching events without an @timestamp, by IOC. None if not checked.
+    undated: Option<BTreeMap<Ioc, u64>>,
     /// When the data starts, if that is well after the start of the range
     no_data_before: Option<DateTime<Utc>>,
     out: W,
@@ -140,7 +195,13 @@ struct Hunt<'a, W> {
     total: usize,
     /// The tier of each index in the plan, by original name
     tiers: BTreeMap<String, String>,
+    /// Tiers the hunter chose not to search
+    excluded: Vec<String>,
+    /// How many events one search can cover before it times out, by tier
+    manageable: Mutex<HashMap<Arc<str>, f64>>,
     progress: Option<Progress>,
+    /// When the last report was shared, and how long that took
+    published: Mutex<Option<(Instant, Duration)>>,
     results: Mutex<Results<W>>,
 }
 
@@ -220,7 +281,8 @@ pub async fn search(
     let Tiers { exclude, last } = tiers;
     let rows = ready.left();
     let Ready { scope, journal, plan } = ready;
-    let file = open_results(path, &scope, &journal)?;
+    let mut file = open_results(path, &scope, &journal)?;
+    let gone = save_plan(&mut file, &scope, &journal, &plan)?;
     let (excluded, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, exclude));
     let (last, first): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, last));
 
@@ -238,6 +300,7 @@ pub async fn search(
 
     let mut hunt = Hunt::new(elastic, limits, &scope, journal, file);
     hunt.progress = progress;
+    hunt.excluded = exclude.to_vec();
     hunt.total = plan.rows.len() - excluded.len();
     hunt.tiers =
         plan.rows.iter().map(|row| (original_name(&row.name).to_string(), row.actual.clone())).collect();
@@ -246,7 +309,16 @@ pub async fn search(
     hunt.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
     hunt.results.get_mut().expect("a search panicked").no_data_before = no_data_before(&plan.rows, scope.start);
     hunt.exclude(&excluded);
-    hunt.publish(&hunt.results.lock().expect("a search panicked"));
+    let kinds = hunt.kinds();
+    let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
+    for index in &plan.failed {
+        let why = if index.timed_out { Why::TimedOut } else { Why::Failed };
+        hunt.add_gap(&index.name, kinds.clone(), scope_slice, why, index.reason.clone());
+    }
+    for (index, slice) in gone {
+        hunt.add_gap(&index, kinds.clone(), slice, Why::Failed, "deleted before it was searched".into());
+    }
+    hunt.publish(&hunt.results.lock().expect("a search panicked"), true);
     hunt.search_all(first).await?;
     if !last.is_empty() {
         before_last(&scope.iocs, &hunt.results.lock().expect("a search panicked"));
@@ -260,6 +332,28 @@ pub async fn search(
 
 fn is_on_any(row: &Row, tiers: &[String]) -> bool {
     tiers.iter().any(|tier| row.is_on(tier))
+}
+
+/// Write down which indices are in scope. Returns those that an earlier run
+/// still had to search, but that are not there any more.
+fn save_plan(file: &mut File, scope: &Scope, journal: &Journal, plan: &Plan) -> Result<BTreeMap<String, Slice>> {
+    let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
+    let mut now: BTreeMap<&str, Slice> =
+        plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
+    now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
+    let indices: Vec<Value> = now
+        .iter()
+        .map(|(index, slice)| json!({ "index": index, "from": iso(slice.from), "to": iso(slice.to) }))
+        .collect();
+    writeln!(file, "{}", json!({ "type": "plan", "indices": indices }))?;
+
+    let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
+    let mut gone = journal.planned.clone();
+    gone.retain(|index, _| {
+        let index = index.as_str();
+        !now.contains_key(index) && !empty.contains(index) && !journal.done.contains_key(index)
+    });
+    Ok(gone)
 }
 
 /// Create the results file, or carry on with an earlier one.
@@ -349,10 +443,12 @@ fn problem<W>(iocs: &[Ioc], results: &Results<W>, undated: &Result<u64>) -> Opti
         Some(format!("{} parts of the data in scope were not searched", results.gaps.len()))
     } else if !iocs.iter().all(|ioc| results.searched.contains(&ioc.kind)) {
         Some("the fields for some of the IOCs are unmapped in every index searched".into())
-    } else if undated.is_err() {
-        Some("events without an @timestamp were not checked".into())
     } else {
-        None
+        match undated {
+            Ok(0) => None,
+            Ok(count) => Some(format!("{count} matching events have no @timestamp")),
+            Err(_) => Some("events without an @timestamp were not checked".into()),
+        }
     }
 }
 
@@ -415,7 +511,7 @@ fn report<W>(
         "results": found,
         "tiers": tiers,
         "no_data_before": results.no_data_before.map(|time| iso(time.timestamp_millis())),
-        "not_searched": results.gaps.iter().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
+        "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
@@ -540,11 +636,38 @@ impl<W> Results<W> {
             failed_rows: Vec::new(),
             failed_pieces: Vec::new(),
             late_events: String::new(),
+            undated: Some(BTreeMap::new()),
             no_data_before: None,
             out,
             done,
         };
         (results, earlier)
+    }
+
+    /// Everything not searched. What the hunter chose to exclude comes last, so
+    /// that it can't hide the problems.
+    fn sorted_gaps(&self) -> impl Iterator<Item = &Gap> {
+        let excluded = |gap: &&Gap| gap.why == Why::Excluded;
+        self.gaps.iter().filter(move |gap| !excluded(gap)).chain(self.gaps.iter().filter(excluded))
+    }
+
+    /// Join neighbouring slices that failed for the same reason.
+    fn join_gaps(&mut self) {
+        self.gaps.sort_by(|a, b| {
+            let key = |gap: &Gap| (gap.why == Why::Excluded, gap.why);
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| (&a.index, &a.kinds, &a.detail).cmp(&(&b.index, &b.kinds, &b.detail)))
+                .then(a.slice.from.cmp(&b.slice.from))
+        });
+        self.gaps.dedup_by(|next, gap| {
+            let same = (&gap.index, &gap.kinds, gap.why, &gap.detail) == (&next.index, &next.kinds, next.why, &next.detail)
+                && next.slice.from <= gap.slice.to;
+            if same {
+                gap.slice.to = gap.slice.to.max(next.slice.to);
+            }
+            same
+        });
     }
 }
 
@@ -571,31 +694,67 @@ impl<'a, W: Write> Hunt<'a, W> {
             parallel: limits.parallel,
             total: 0,
             tiers: BTreeMap::new(),
+            excluded: Vec::new(),
+            manageable: Mutex::default(),
             progress: None,
+            published: Mutex::default(),
             results: Mutex::new(results),
         }
     }
 
-    /// Share a report of the results so far.
-    fn publish(&self, results: &Results<W>) {
-        if let Some(progress) = &self.progress {
-            let report = report(self.iocs, results, self.total, &self.tiers, None);
-            *progress.lock().expect("a report panicked") = report;
+    /// Share a report of the results so far. A large hunt has a large report, so
+    /// unless it `must` be shared now, this limits how much time goes into it.
+    fn publish(&self, results: &Results<W>, must: bool) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        let mut published = self.published.lock().expect("a report panicked");
+        if !must && published.is_some_and(|(when, took)| took > QUICK && when.elapsed() < took * PUBLISH_SHARE) {
+            return;
         }
+        let start = Instant::now();
+        let report = report(self.iocs, results, self.total, &self.tiers, None);
+        *progress.lock().expect("a report panicked") = report;
+        *published = Some((Instant::now(), start.elapsed()));
     }
 
     async fn search_all(&self, rows: Vec<Row>) -> Result<()> {
-        stream::iter(rows)
-            .map(|row| async move { self.search_index(&row, false).await })
+        // Look up the fields of many indices at once, just before they are needed
+        let mut rows = rows.into_iter();
+        let groups: Vec<Vec<Row>> = search::groups(rows.as_slice().iter().map(|row| row.name.clone()))
+            .iter()
+            .map(|names| rows.by_ref().take(names.len()).collect())
+            .collect();
+        stream::iter(groups)
+            .map(|rows| self.with_fields(rows))
+            .buffered(1)
+            .flat_map(stream::iter)
+            .map(|(row, caps)| async move { self.search_index(&row, caps, false).await })
             .buffer_unordered(self.parallel)
             .try_collect::<Vec<()>>()
             .await?;
         Ok(())
     }
 
+    /// Pair indices with their fields. Any that are missing from the reply are
+    /// looked up again on their own.
+    async fn with_fields(&self, rows: Vec<Row>) -> Vec<(Row, Option<Value>)> {
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        let mut caps = match self.field_caps(&names.join(",")).await {
+            Ok(reply) if rows.len() > 1 => split_caps(&reply),
+            _ => HashMap::new(),
+        };
+        rows.into_iter()
+            .map(|row| {
+                let caps = caps.remove(&row.name);
+                (row, caps)
+            })
+            .collect()
+    }
+
     /// Give everything that failed one more try. What fails again is a gap.
     async fn retry_failed(&self) -> Result<()> {
-        let (rows, pieces) = {
+        let (rows, mut pieces) = {
             let mut results = self.results.lock().expect("a search panicked");
             (std::mem::take(&mut results.failed_rows), std::mem::take(&mut results.failed_pieces))
         };
@@ -603,13 +762,21 @@ impl<'a, W: Write> Hunt<'a, W> {
             return Ok(());
         }
         eprintln!("Trying again: {} indices and {} smaller pieces", rows.len(), pieces.len());
-        self.elastic.down.store(false, Ordering::Relaxed);
-        for row in rows {
-            self.search_index(&row, true).await?;
-        }
-        for piece in pieces {
-            self.search_pieces(vec![piece], true).await?;
-        }
+        self.elastic.wait_until_up().await;
+        // Pieces of one index go together, oldest last because that one is tried first
+        pieces.sort_by(|a, b| (&a.index, a.shard, b.slice.from).cmp(&(&b.index, b.shard, a.slice.from)));
+        let pieces: Vec<Vec<Piece>> =
+            pieces.chunk_by(|a, b| a.index == b.index).map(|pieces| pieces.to_vec()).collect();
+        stream::iter(rows)
+            .map(|row| async move { self.search_index(&row, None, true).await })
+            .buffer_unordered(self.parallel)
+            .try_collect::<Vec<()>>()
+            .await?;
+        stream::iter(pieces)
+            .map(|pieces| async move { self.search_pieces(pieces, true).await })
+            .buffer_unordered(self.parallel)
+            .try_collect::<Vec<bool>>()
+            .await?;
         Ok(())
     }
 
@@ -631,6 +798,9 @@ impl<'a, W: Write> Hunt<'a, W> {
         self.retry_failed().await?;
         let undated = self.count_undated(check_undated).await;
         let mut results = self.results.into_inner().expect("a search panicked");
+        results.join_gaps();
+        results.undated = undated.as_ref().ok().cloned();
+        let undated = undated.map(|undated| undated.values().sum());
         write!(results.out, "{}", results.late_events)?;
         for gap in &results.gaps {
             let mut record = gap.record();
@@ -655,16 +825,32 @@ impl<'a, W: Write> Hunt<'a, W> {
 
     /// Search one index for every IOC. Problems become gaps; only a failure to
     /// save results stops the hunt.
-    async fn search_index(&self, row: &Row, last_try: bool) -> Result<()> {
+    async fn search_index(&self, row: &Row, caps: Option<Value>, last_try: bool) -> Result<()> {
         let whole = whole(row);
-        let mut index = row.name.clone();
+        let (mut index, mut shards) = (row.name.clone(), row.shards);
 
-        let mut caps = self.field_caps(&index).await;
+        let mut caps = match caps {
+            Some(caps) => Ok(caps),
+            None => self.field_caps(&index).await,
+        };
         if caps.as_ref().is_err_and(is_missing)
-            && let Ok(name) = self.find_renamed(&index).await
+            && let Ok(moved) = self.find_renamed(&index).await
         {
-            index = name;
+            (index, shards) = moved;
             caps = self.field_caps(&index).await;
+        }
+        // An old name can be an alias for what the index is called now
+        if let Ok(caps) = &caps
+            && let Some([name]) = caps["indices"].as_array().map(Vec::as_slice)
+            && let Some(name) = name.as_str()
+            && original_name(name) == original_name(&index)
+        {
+            index = name.to_string();
+        }
+        if let Some(tier) = self.moved_to_excluded(&index) {
+            self.add_gap(&index, self.kinds(), whole, Why::Excluded, format!("moved to the {tier} tier"));
+            self.finish_index(&index);
+            return Ok(());
         }
         if caps.is_err() && !last_try {
             self.results.lock().expect("a search panicked").failed_rows.push(row.clone());
@@ -698,6 +884,8 @@ impl<'a, W: Write> Hunt<'a, W> {
         }
 
         let original = original_name(&index);
+        let tier: Arc<str> = row.actual.as_str().into();
+        let density = row.events as f64 / (whole.to - whole.from) as f64;
         let mut pieces = Vec::new();
         for (number, iocs) in self.iocs.chunks(BATCH).enumerate() {
             let earlier = self.earlier.get(&(original.to_string(), number));
@@ -715,28 +903,69 @@ impl<'a, W: Write> Hunt<'a, W> {
                 continue;
             }
             let batch = Arc::new(batch);
-            let parts = earlier.map_or(vec![(whole, None)], |earlier| earlier.remaining(whole, row.shards));
+            let parts = earlier.map_or(vec![(whole, None)], |earlier| earlier.remaining(whole, shards));
             pieces.extend(parts.into_iter().map(|(slice, shard)| Piece {
                 index: index.clone(),
-                shards: row.shards,
+                shards,
                 shard,
                 slice,
+                tier: tier.clone(),
+                density,
                 batch_number: number,
                 batch: batch.clone(),
             }));
         }
         finished &= self.search_pieces(pieces, last_try).await?;
 
-        let mut results = self.results.lock().expect("a search panicked");
         if finished {
             let absent: Vec<_> = absent.iter().map(|kind| kind.name()).collect();
             let record = json!({ "type": "index_done", "index": original, "unmapped": absent });
+            let mut results = self.results.lock().expect("a search panicked");
             writeln!(results.out, "{record}").context("could not save results")?;
         }
-        results.done.insert(original.to_string());
-        eprintln!("[{}/{}] {index}", results.done.len(), self.total);
-        self.publish(&results);
+        self.finish_index(&index);
         Ok(())
+    }
+
+    /// Count an index as gone through.
+    fn finish_index(&self, index: &str) {
+        let mut results = self.results.lock().expect("a search panicked");
+        results.done.insert(original_name(index).to_string());
+        eprintln!("[{}/{}] {index}", results.done.len(), self.total);
+        self.publish(&results, false);
+    }
+
+    /// ILM may move an index to a tier that the hunter said no to. Its new name
+    /// shows it.
+    fn moved_to_excluded(&self, index: &str) -> Option<&str> {
+        let tier = if index.starts_with("partial-") {
+            "frozen"
+        } else if index.starts_with("restored-") {
+            "cold"
+        } else {
+            return None;
+        };
+        self.excluded.iter().map(String::as_str).find(|excluded| *excluded == tier)
+    }
+
+    /// Is this piece larger than what lately worked on its tier?
+    fn is_unmanageable(&self, piece: &Piece) -> bool {
+        let manageable = self.manageable.lock().expect("a search panicked");
+        manageable.get(&piece.tier).is_some_and(|most| piece.events() > *most)
+    }
+
+    fn learn(&self, piece: &Piece, timed_out: bool, took: Duration) {
+        let mut manageable = self.manageable.lock().expect("a search panicked");
+        let events = piece.events();
+        if timed_out {
+            let most = manageable.entry(piece.tier.clone()).or_insert(f64::MAX);
+            *most = most.min(events / 2.0);
+        } else if took < Duration::from_secs(self.timeout) / 4
+            && let Some(most) = manageable.get_mut(&piece.tier)
+            && events > *most / 4.0
+        {
+            *most *= 2.0; // plenty of time left, so try larger ones
+        }
     }
 
     /// Work through pieces, cutting up the ones that fail. On the last try, what
@@ -745,26 +974,50 @@ impl<'a, W: Write> Hunt<'a, W> {
     async fn search_pieces(&self, pieces: Vec<Piece>, last_try: bool) -> Result<bool> {
         let mut finished = true;
         let mut renames = 0;
+        // Where even the smallest slice timed out: in all shards (None) or in one.
+        // Until something works again, larger slices there are not cut up, because
+        // that could take days.
+        let mut stuck: Option<Option<usize>> = None;
         let mut queue: Vec<(Piece, u32)> = pieces.into_iter().map(|piece| (piece, 0)).collect();
         while let Some((mut piece, tries)) = queue.pop() {
+            let halves = |piece: Piece| {
+                halve(piece.slice).map(|(older, newer)| {
+                    [(Piece { slice: newer, ..piece.clone() }, 0), (Piece { slice: older, ..piece }, 0)] // the last goes first
+                })
+            };
+            if stuck.is_none()
+                && self.is_unmanageable(&piece)
+                && let Some(halves) = halves(piece.clone())
+            {
+                queue.extend(halves);
+                continue;
+            }
             let error = match self.search_piece(&piece).await {
-                Ok(matches) => {
+                Ok((matches, took)) => {
+                    self.learn(&piece, false, took);
+                    if piece.shard.is_none() || stuck == Some(piece.shard) {
+                        stuck = None;
+                    }
                     self.save(&piece, matches, true)?;
                     continue;
                 }
                 Err(error) => error,
             };
             let Piece { index, slice, .. } = &piece;
+            let timed_out = is_timeout(&error);
             let failed = error.downcast_ref::<ShardsFailed>();
             let shards_left = piece.shard.is_none() && piece.shards > 1;
+            let is_stuck = stuck.is_some_and(|shard| shard == piece.shard || shards_left);
 
-            if is_timeout(&error)
-                && let Some((older, newer)) = halve(*slice)
+            if ((timed_out && !is_stuck) || error.is::<TooLarge>())
+                && let Some(halves) = halves(piece.clone())
             {
-                eprintln!("{index}: timed out, cutting {} to {} in half", show(slice.from), show(slice.to));
-                queue.push((Piece { slice: newer, ..piece.clone() }, 0));
-                queue.push((Piece { slice: older, ..piece }, 0)); // popped first
-            } else if (is_timeout(&error) || failed.is_some()) && shards_left {
+                eprintln!("{index}: {error:#}, cutting {} to {} in half", show(slice.from), show(slice.to));
+                if timed_out {
+                    self.learn(&piece, true, Duration::ZERO);
+                }
+                queue.extend(halves);
+            } else if (timed_out || failed.is_some()) && shards_left {
                 // The reply doesn't reliably say which shards worked, so ask each one
                 eprintln!("{index}: {error:#}, asking each shard");
                 let shards = 0..piece.shards;
@@ -775,33 +1028,48 @@ impl<'a, W: Write> Hunt<'a, W> {
                 queue.push((piece, tries + 1));
             } else if is_missing(&error)
                 && renames < MAX_RENAMES
-                && let Ok(name) = self.find_renamed(index).await
+                && let Ok((name, shards)) = self.find_renamed(index).await
+                // The number of one shard means nothing if there are fewer now
+                && (piece.shard.is_none() || shards == piece.shards)
             {
+                if let Some(tier) = self.moved_to_excluded(&name) {
+                    finished = false;
+                    self.add_gap(&name, self.kinds_of(&piece), *slice, Why::Excluded, format!("moved to the {tier} tier"));
+                    continue;
+                }
                 renames += 1;
-                piece.index = name;
+                (piece.index, piece.shards) = (name, shards);
                 queue.push((piece, 0));
-            } else if last_try {
+            } else {
                 finished = false;
-                if is_timeout(&error) {
+                if timed_out {
+                    stuck = Some(piece.shard);
+                }
+                if !last_try {
+                    self.results.lock().expect("a search panicked").failed_pieces.push(piece);
+                    continue;
+                }
+                if timed_out {
                     self.salvage(&piece).await?;
                 }
-                let mut kinds: Vec<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
-                kinds.dedup();
                 let detail = match piece.shard {
                     Some(shard) => format!("shard {shard}: {error:#}"),
                     None => format!("{error:#}"),
                 };
-                self.add_gap(index, kinds, *slice, Why::from(&error), detail);
-            } else {
-                finished = false;
-                self.results.lock().expect("a search panicked").failed_pieces.push(piece);
+                self.add_gap(index, self.kinds_of(&piece), *slice, Why::from(&error), detail);
             }
         }
         Ok(finished)
     }
 
+    fn kinds_of(&self, piece: &Piece) -> Vec<Kind> {
+        let mut kinds: Vec<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
+        kinds.dedup();
+        kinds
+    }
+
     /// Search one piece. All of it succeeds, or none of it counts.
-    async fn search_piece(&self, piece: &Piece) -> Result<Vec<Match>> {
+    async fn search_piece(&self, piece: &Piece) -> Result<(Vec<Match>, Duration)> {
         let Piece { slice, batch, .. } = piece;
         let range = range(*slice);
         let filter = any_ioc(&range, batch);
@@ -811,14 +1079,16 @@ impl<'a, W: Write> Hunt<'a, W> {
             .search(&piece.index, piece.shard, json!({ "size": 0, "track_total_hits": true, "query": filter }))
             .await?;
         let total = reply["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
+        let took = Duration::from_millis(reply["took"].as_u64().unwrap_or_default());
         if total == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), took));
         }
 
         // Something matched: find out which IOCs, and when
         let reply = self.search(&piece.index, piece.shard, count_each(&filter, batch)).await?;
         let buckets = &reply["aggregations"]["iocs"]["buckets"];
         let mut matches = Vec::new();
+        let mut bytes = 0;
         for (i, query) in batch.iter() {
             let bucket = &buckets[i.to_string()];
             let count = bucket["doc_count"].as_u64().context("no count for an IOC")?;
@@ -826,28 +1096,75 @@ impl<'a, W: Write> Hunt<'a, W> {
                 continue;
             }
             let wanted = count.min(self.room(*i));
+            let events = self.fetch_events(piece, *i, &range, query, wanted, &mut bytes).await?;
             matches.push(Match {
                 ioc: *i,
                 count,
                 first: millis(&bucket["first"])?,
                 last: millis(&bucket["last"])?,
-                events: self.fetch_events(piece, &range, query, wanted).await?,
+                events,
             });
         }
         let counted: u64 = matches.iter().map(|found| found.count).sum();
         ensure!(counted >= total, "{total} events matched but only {counted} are accounted for");
-        Ok(matches)
+        Ok((matches, took))
     }
 
-    async fn fetch_events(&self, piece: &Piece, range: &Value, query: &Value, wanted: u64) -> Result<Vec<Value>> {
+    /// Fetch events to save, as lines for the results file. `bytes` counts what
+    /// this piece already holds. If it gets too much, the piece must be cut, or
+    /// if it is as small as it gets, only some of the events are saved.
+    async fn fetch_events(
+        &self,
+        piece: &Piece,
+        ioc: usize,
+        range: &Value,
+        query: &Value,
+        wanted: u64,
+        bytes: &mut usize,
+    ) -> Result<Vec<String>> {
         if wanted == 0 {
             return Ok(Vec::new());
         }
-        let body = events_of(range, query, wanted);
-        let reply = self.search(&piece.index, piece.shard, body).await?;
-        let hits = reply["hits"]["hits"].as_array().context("no hits in search reply")?;
-        ensure!(hits.len() as u64 >= wanted, "only {} of {wanted} events came back", hits.len());
-        Ok(hits.clone())
+        let mut lines = self.fetch(piece, ioc, events_of(range, query, wanted.min(SAMPLE))).await?;
+        ensure!(lines.len() as u64 >= wanted.min(SAMPLE), "only {} of {wanted} events came back", lines.len());
+        let size = |lines: &[String]| lines.iter().map(String::len).sum::<usize>();
+        if wanted > SAMPLE {
+            let each = size(&lines) / lines.len() + 1;
+            let mut fits = wanted;
+            if *bytes + each * wanted as usize > MAX_EVENT_BYTES {
+                if halve(piece.slice).is_some() {
+                    return Err(TooLarge.into());
+                }
+                fits = (MAX_EVENT_BYTES.saturating_sub(*bytes) / each) as u64;
+            }
+            if fits > SAMPLE {
+                lines = self.fetch(piece, ioc, events_of(range, query, fits)).await?;
+                ensure!(lines.len() as u64 >= fits, "only {} of {fits} events came back", lines.len());
+            }
+        }
+        *bytes += size(&lines);
+        Ok(lines)
+    }
+
+    async fn fetch(&self, piece: &Piece, ioc: usize, mut body: Value) -> Result<Vec<String>> {
+        body["timeout"] = json!(format!("{}s", self.timeout));
+        let reply: EventsReply = self.elastic.search(&piece.index, piece.shard, &body).await?;
+        search::check_complete(&json!({ "timed_out": reply.timed_out, "_shards": reply._shards }))?;
+        self.lines(ioc, reply)
+    }
+
+    fn lines(&self, ioc: usize, reply: EventsReply) -> Result<Vec<String>> {
+        let ioc = &self.iocs[ioc];
+        let line = |hit: Hit| {
+            // Reading each event and writing it again keeps it on one line
+            let event: Value = hit._source.map_or(Ok(Value::Null), |event| serde_json::from_str(event.get()))?;
+            Ok(json!({
+                "type": "event", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
+                "index": hit._index, "id": hit._id, "event": event
+            })
+            .to_string())
+        };
+        reply.hits.hits.into_iter().map(line).collect()
     }
 
     async fn search(&self, index: &str, shard: Option<usize>, body: Value) -> Result<Value> {
@@ -865,7 +1182,7 @@ impl<'a, W: Write> Hunt<'a, W> {
         let range = range(piece.slice);
         let mut body = count_each(&any_ioc(&range, &piece.batch), &piece.batch);
         body["timeout"] = json!(format!("{}s", self.timeout));
-        let Ok(reply) = self.elastic.search(&piece.index, piece.shard, &body).await else {
+        let Ok(reply) = self.elastic.search::<Value>(&piece.index, piece.shard, &body).await else {
             return Ok(());
         };
         let mut matches = Vec::new();
@@ -876,10 +1193,10 @@ impl<'a, W: Write> Hunt<'a, W> {
             else {
                 continue; // no matches seen for this IOC
             };
-            let mut body = events_of(&range, query, count.min(self.room(*i)));
+            let mut body = events_of(&range, query, count.min(self.room(*i)).min(SAMPLE));
             body["timeout"] = json!(format!("{}s", self.timeout));
             let events = match self.elastic.search(&piece.index, piece.shard, &body).await {
-                Ok(reply) => reply["hits"]["hits"].as_array().cloned().unwrap_or_default(),
+                Ok(reply) => self.lines(*i, reply)?,
                 Err(_) => Vec::new(),
             };
             matches.push(Match { ioc: *i, count, first, last, events });
@@ -894,17 +1211,13 @@ impl<'a, W: Write> Hunt<'a, W> {
         let mut events = String::new();
         let mut summary = Vec::new();
         for new in matches {
-            let ioc = &self.iocs[new.ioc];
             let found = &mut results.found[new.ioc];
             // Another search may have saved events since this one started
             let room = MAX_SAVED.saturating_sub(found.saved) as usize;
             let mut saved = 0;
-            for hit in new.events.iter().take(room) {
-                let record = json!({
-                    "type": "event", "ioc": ioc.value, "ioc_type": ioc.kind.name(),
-                    "index": hit["_index"], "id": hit["_id"], "event": hit["_source"]
-                });
-                events.push_str(&format!("{record}\n"));
+            for line in new.events.into_iter().take(room) {
+                events.push_str(&line);
+                events.push('\n');
                 saved += 1;
             }
             found.add(&Found { count: new.count, first: new.first, last: new.last, saved });
@@ -921,27 +1234,19 @@ impl<'a, W: Write> Hunt<'a, W> {
         let kinds: BTreeSet<Kind> = piece.batch.iter().map(|(i, _)| self.iocs[*i].kind).collect();
         let record = json!({
             "type": "searched", "index": original_name(&piece.index), "batch": piece.batch_number,
-            "ioc_types": kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(), "shard": piece.shard,
+            "ioc_types": kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>(), "shard": piece.shard, "shards": piece.shards,
             "from": iso(piece.slice.from), "to": iso(piece.slice.to), "matches": summary
         });
         events.push_str(&format!("{record}\n"));
         results.out.write_all(events.as_bytes()).context("could not save results")?;
         if !summary_is_empty {
-            self.publish(&results);
+            self.publish(&results, true);
         }
         Ok(())
     }
 
     fn add_gap(&self, index: &str, kinds: Vec<Kind>, slice: Slice, why: Why, detail: String) {
         let gaps = &mut self.results.lock().expect("a search panicked").gaps;
-        // Join neighbouring slices that failed for the same reason
-        if let Some(last) = gaps.last_mut()
-            && (last.index.as_str(), &last.kinds, last.why, &last.detail) == (index, &kinds, why, &detail)
-            && last.slice.to == slice.from
-        {
-            last.slice.to = slice.to;
-            return;
-        }
         gaps.push(Gap { index: index.to_string(), kinds, slice, why, detail });
     }
 
@@ -951,67 +1256,134 @@ impl<'a, W: Write> Hunt<'a, W> {
         fields.push("message");
         fields.sort();
         fields.dedup();
-        self.elastic.get(&format!("{index}/_field_caps?fields={}", fields.join(","))).await
+        let path = format!("{index}/_field_caps?include_unmapped=true&fields={}", fields.join(","));
+        let caps = self.elastic.get(&path).await?;
+        // A partial reply looks just like one where the fields are unmapped
+        let failed = caps["failed_indices"].as_u64().unwrap_or_default();
+        let count = caps["indices"].as_array().map_or(0, Vec::len);
+        let single = !index.contains(',');
+        ensure!(!single || (failed == 0 && count == 1), "its fields could not be read");
+        Ok(caps)
     }
 
     /// ILM adds a prefix when an index becomes cold or frozen. Find the index
     /// in the target that holds the same data under its new name.
-    async fn find_renamed(&self, old: &str) -> Result<String> {
-        plan::list(self.elastic, self.target)
-            .await?
-            .keys()
-            .find(|name| name.as_str() != old && original_name(name) == original_name(old))
-            .cloned()
-            .with_context(|| format!("{old} is gone"))
+    async fn find_renamed(&self, old: &str) -> Result<(String, usize)> {
+        let listed = plan::list(self.elastic, self.target).await?;
+        let (name, index) = listed
+            .iter()
+            .find(|(name, _)| name.as_str() != old && original_name(name) == original_name(old))
+            .with_context(|| format!("{old} is gone"))?;
+        let shards = index["settings"]["index.number_of_shards"].as_str().and_then(|n| n.parse().ok());
+        Ok((name.clone(), shards.context("no shard count")?))
     }
 
     /// Count matches that no date range can cover, because they have no date.
-    /// `planned` holds the names of the indices to check.
-    async fn count_undated(&self, planned: &BTreeSet<String>) -> Result<u64> {
-        // The hunt may have taken hours, so look up what the indices are called now
-        let wanted: BTreeSet<&str> = planned.iter().map(|name| original_name(name)).collect();
-        let listed = plan::list(self.elastic, self.target).await?;
-        let names: Vec<String> =
-            listed.keys().filter(|name| wanted.contains(original_name(name))).cloned().collect();
-        let current: BTreeSet<&str> = names.iter().map(|name| original_name(name)).collect();
-        ensure!(current == wanted, "{} indices are gone", wanted.difference(&current).count());
-
-        let mut total = 0;
-        for batch in self.iocs.chunks(BATCH) {
-            let any: Vec<Value> = batch
-                .iter()
-                .map(|ioc| {
-                    let mut fields = ioc.kind.fields().to_vec();
-                    if self.search_message && ioc.kind != Kind::Cidr {
-                        fields.push("message");
-                    }
-                    ioc.query(&fields)
-                })
+    /// `planned` holds the names of the indices to check. Data streams refuse
+    /// events without a date, so their indices need no check. That saves a search
+    /// of every index in most large clusters.
+    async fn count_undated(&self, planned: &BTreeSet<String>) -> Result<BTreeMap<Ioc, u64>> {
+        let mut wanted: BTreeSet<&str> =
+            planned.iter().map(|name| original_name(name)).filter(|name| !name.starts_with(".ds-")).collect();
+        let mut counts = BTreeMap::new();
+        for _ in 0..=MAX_RENAMES {
+            if wanted.is_empty() {
+                return Ok(counts);
+            }
+            // The hunt may have taken hours, so look up what the indices are called now
+            let listed = plan::list(self.elastic, self.target).await?;
+            let names: Vec<String> = listed
+                .keys()
+                .filter(|name| wanted.contains(original_name(name)) && self.moved_to_excluded(name).is_none())
+                .cloned()
                 .collect();
-            let body = json!({
-                "size": 0, "track_total_hits": true,
-                "query": { "bool": {
+            let current: BTreeSet<&str> = names.iter().map(|name| original_name(name)).collect();
+            ensure!(current == wanted, "{} indices are gone", wanted.difference(&current).count());
+
+            let checks = stream::iter(search::groups(names.clone()))
+                .map(|group| self.count_undated_in(group))
+                .buffer_unordered(self.parallel)
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut moved = BTreeSet::new();
+            for (found, missing) in checks {
+                for (ioc, count) in found {
+                    *counts.entry(ioc).or_default() += count;
+                }
+                moved.extend(missing);
+            }
+            wanted.retain(|name| moved.iter().any(|moved: &String| original_name(moved) == *name));
+        }
+        bail!("{} indices kept moving", wanted.len())
+    }
+
+    /// Returns the counts for some indices, and which of them have moved.
+    async fn count_undated_in(&self, group: Vec<String>) -> Result<(BTreeMap<Ioc, u64>, Vec<String>)> {
+        let batches: Vec<Vec<(usize, Value)>> = (0..self.iocs.len())
+            .map(|i| {
+                let ioc = &self.iocs[i];
+                let mut fields = ioc.kind.fields().to_vec();
+                if self.search_message && ioc.kind != Kind::Cidr {
+                    fields.push("message");
+                }
+                (i, ioc.query(&fields))
+            })
+            .collect::<Vec<_>>()
+            .chunks(BATCH)
+            .map(<[_]>::to_vec)
+            .collect();
+        let (mut counts, mut moved) = (BTreeMap::new(), Vec::new());
+        let mut queue = vec![(group, 0)];
+        'groups: while let Some((mut group, tries)) = queue.pop() {
+            let mut found: BTreeMap<Ioc, u64> = BTreeMap::new();
+            for batch in &batches {
+                let filter = json!({ "bool": {
                     "must_not": { "exists": { "field": "@timestamp" } },
-                    "filter": { "bool": { "should": any, "minimum_should_match": 1 } }
-                }}
-            });
-            let mut queue = search::groups(names.clone());
-            while let Some(mut group) = queue.pop() {
-                match self.search(&group.join(","), None, body.clone()).await {
-                    Ok(reply) => {
-                        total += reply["hits"]["total"]["value"]
-                            .as_u64()
-                            .context("no total in search reply")?;
+                    "filter": any_of(batch)
+                }});
+                match self.count_each(&group.join(","), filter, batch).await {
+                    Ok(counted) => found.extend(counted),
+                    Err(error) if group.len() > 1 => {
+                        eprintln!("{error:#}, checking fewer indices at once");
+                        queue.push((group.split_off(group.len() / 2), 0));
+                        queue.push((group, 0));
+                        continue 'groups;
                     }
-                    Err(error) if is_timeout(&error) && group.len() > 1 => {
-                        queue.push(group.split_off(group.len() / 2));
-                        queue.push(group);
+                    Err(error) if is_missing(&error) => {
+                        moved.append(&mut group);
+                        continue 'groups;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) if error.is::<ShardsFailed>() && self.elastic.wait(tries, &error).await => {
+                        queue.push((group, tries + 1));
+                        continue 'groups;
+                    }
+                    Err(error) => return Err(error.context(group.remove(0))),
                 }
             }
+            for (ioc, count) in found {
+                *counts.entry(ioc).or_default() += count;
+            }
         }
-        Ok(total)
+        Ok((counts, moved))
+    }
+
+    /// How many events match the filter, for each IOC that has any
+    async fn count_each(&self, target: &str, filter: Value, batch: &[(usize, Value)]) -> Result<Vec<(Ioc, u64)>> {
+        let body = json!({ "size": 0, "track_total_hits": true, "query": filter });
+        let reply = self.search(target, None, body).await?;
+        if reply["hits"]["total"]["value"].as_u64().context("no total in search reply")? == 0 {
+            return Ok(Vec::new());
+        }
+        let reply = self.search(target, None, count_each(&filter, batch)).await?;
+        let mut counts = Vec::new();
+        for (i, _) in batch {
+            let count = reply["aggregations"]["iocs"]["buckets"][i.to_string()]["doc_count"].as_u64();
+            let count = count.context("no count for an IOC")?;
+            if count > 0 {
+                counts.push((self.iocs[*i].clone(), count));
+            }
+        }
+        Ok(counts)
     }
 }
 
@@ -1022,8 +1394,12 @@ fn range(slice: Slice) -> Value {
 }
 
 fn any_ioc(range: &Value, batch: &[(usize, Value)]) -> Value {
+    json!({ "bool": { "filter": [range, any_of(batch)] } })
+}
+
+fn any_of(batch: &[(usize, Value)]) -> Value {
     let any: Vec<&Value> = batch.iter().map(|(_, query)| query).collect();
-    json!({ "bool": { "filter": [range, { "bool": { "should": any, "minimum_should_match": 1 } }] } })
+    json!({ "bool": { "should": any, "minimum_should_match": 1 } })
 }
 
 /// Count each IOC's matches, with the first and last time.
@@ -1046,6 +1422,42 @@ fn events_of(range: &Value, query: &Value, size: u64) -> Value {
         "size": size, "sort": [{ "@timestamp": "asc" }],
         "query": { "bool": { "filter": [range, query] } }
     })
+}
+
+/// Split a reply about many indices into one for each, as if it had been asked
+/// for on its own. An index that is not clear from the reply is left out.
+fn split_caps(reply: &Value) -> HashMap<String, Value> {
+    let list = |names: &Value| -> Option<BTreeSet<String>> {
+        names.as_array().map(|names| names.iter().filter_map(|name| name.as_str().map(String::from)).collect())
+    };
+    let mut split: HashMap<String, Value> = list(&reply["indices"])
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| {
+            let caps = json!({ "indices": [&name], "fields": {} });
+            (name, caps)
+        })
+        .collect();
+    let Some(fields) = reply["fields"].as_object() else {
+        return HashMap::new();
+    };
+    for (field, types) in fields {
+        let types = types.as_object().into_iter().flatten();
+        for (kind, cap) in types {
+            // Without a list, this is true of every index
+            let (with, unsearchable) = (list(&cap["indices"]), list(&cap["non_searchable_indices"]));
+            for (name, caps) in &mut split {
+                if kind != "unmapped" && with.as_ref().is_none_or(|with| with.contains(name)) {
+                    let searchable = match &unsearchable {
+                        Some(names) => !names.contains(name),
+                        None => cap["searchable"] == json!(true),
+                    };
+                    caps["fields"][field][kind] = json!({ "searchable": searchable });
+                }
+            }
+        }
+    }
+    split
 }
 
 /// Which of a kind's fields this index can search, and what is wrong if it
@@ -1084,9 +1496,15 @@ fn whole(row: &Row) -> Slice {
     Slice { from: row.first.timestamp_millis(), to: row.last.timestamp_millis() + 1 }
 }
 
+/// What an index was called before ILM moved it. ILM adds a prefix when it
+/// makes an index cold or frozen, and when it shrinks one ("shrink-x1y2-").
 pub fn original_name(index: &str) -> &str {
     let index = index.strip_prefix("partial-").unwrap_or(index);
-    index.strip_prefix("restored-").unwrap_or(index)
+    let index = index.strip_prefix("restored-").unwrap_or(index);
+    match index.strip_prefix("shrink-").and_then(|rest| rest.split_at_checked(4)) {
+        Some((_, rest)) if rest.starts_with('-') => &rest[1..],
+        _ => index,
+    }
 }
 
 fn is_missing(error: &anyhow::Error) -> bool {
@@ -1101,6 +1519,7 @@ fn show(millis: i64) -> String {
 fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
     results.searched.contains(&ioc.kind)
         && !results.gaps.iter().any(|gap| gap.kinds.contains(&ioc.kind))
+        && results.undated.as_ref().is_some_and(|undated| !undated.contains_key(ioc))
 }
 
 /// Until the hunt is finished, there is always more to search.
@@ -1136,7 +1555,7 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     if !finished {
         return;
     }
-    let covered = results.gaps.is_empty() && iocs.iter().all(|ioc| results.searched.contains(&ioc.kind));
+    let covered = results.gaps.is_empty() && iocs.iter().all(|ioc| covered(ioc, results));
     println!("\nCoverage: {}", if covered { "complete" } else { "partial" });
     for (label, count) in unmapped_counts(results) {
         println!("  {label} fields are unmapped in {count} of {} indices.", results.done.len());
@@ -1145,15 +1564,26 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
         return;
     }
     println!("\nNot searched (a count with a + is a minimum)");
-    for gap in results.gaps.iter().take(GAPS_SHOWN) {
+    let (excluded, problems): (Vec<&Gap>, Vec<&Gap>) =
+        results.gaps.iter().partition(|gap| gap.why == Why::Excluded);
+    for gap in problems.iter().take(GAPS_SHOWN) {
         let kinds: Vec<&str> = gap.kinds.iter().map(|kind| kind.name()).collect();
         println!(
             "  {}: {}, {} to {}, for {} ({})",
             gap.why.name(), gap.index, show(gap.slice.from), show(gap.slice.to), kinds.join("/"), gap.detail
         );
     }
-    if results.gaps.len() > GAPS_SHOWN {
-        println!("  ... and {} more, listed in the results file", results.gaps.len() - GAPS_SHOWN);
+    if problems.len() > GAPS_SHOWN {
+        println!("  ... and {} more, listed in the results file", problems.len() - GAPS_SHOWN);
+    }
+    let mut reasons: BTreeMap<&str, (usize, Slice)> = BTreeMap::new();
+    for gap in excluded {
+        let (count, slice) = reasons.entry(&gap.detail).or_insert((0, gap.slice));
+        *count += 1;
+        *slice = Slice { from: slice.from.min(gap.slice.from), to: slice.to.max(gap.slice.to) };
+    }
+    for (reason, (count, slice)) in reasons {
+        println!("  excluded: {count} indices, {} to {} ({reason})", show(slice.from), show(slice.to));
     }
 }
 
@@ -1171,6 +1601,7 @@ fn print_undated(undated: &Result<u64>) {
 mod tests {
     use super::*;
     use crate::fake::fake;
+    use std::sync::atomic::Ordering;
 
     const HOUR: i64 = 3_600_000;
 
@@ -1189,7 +1620,7 @@ mod tests {
     }
 
     fn ip_caps() -> Value {
-        json!({ "fields": { "destination.ip": { "ip": { "searchable": true } } } })
+        json!({ "indices": ["day"], "fields": { "destination.ip": { "ip": { "searchable": true } } } })
     }
 
     /// One event at `at`, matching the first IOC
@@ -1249,7 +1680,7 @@ mod tests {
             iocs: None,
             days: None,
             out: None,
-            limits: Limits { parallel: 2, timeout: 60 },
+            limits: Limits { parallel: 2, frozen: 1, timeout: 60 },
             confirm: Vec::new(),
             search_message: false,
             yes: true,
@@ -1283,6 +1714,8 @@ mod tests {
         let elastic = fake(|path, body| {
             if path.contains("_field_caps") {
                 return (200, ip_caps());
+            } else if path.contains("_settings") {
+                return (200, json!({ "day": {} }));
             }
             let mut reply = search_reply(body, HOUR);
             let range = &body["query"]["bool"]["filter"][0]["range"]["@timestamp"];
@@ -1386,7 +1819,7 @@ mod tests {
             let broken = match shard(path) {
                 None => true,
                 // Longer than the waits last, so only the last try at the end works
-                Some("1") => calls.fetch_add(1, Ordering::Relaxed) < 8,
+                Some("1") => calls.fetch_add(1, Ordering::Relaxed) < 5,
                 _ => false,
             };
             if broken {
@@ -1464,7 +1897,7 @@ mod tests {
             if path.starts_with("/day/") {
                 (404, json!({ "error": { "reason": "no such index [day]" } }))
             } else if path.contains("_settings") {
-                (200, json!({ "partial-day": {} }))
+                (200, json!({ "partial-day": { "settings": { "index.number_of_shards": "1" } } }))
             } else if path.contains("_field_caps") {
                 (200, ip_caps())
             } else {
@@ -1497,7 +1930,13 @@ mod tests {
     #[tokio::test]
     async fn a_kind_no_index_has_a_field_for_is_partial() {
         let elastic = fake(|path, body| {
-            (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, -1) })
+            (200, if path.contains("_settings") {
+                json!({ "day": {} })
+            } else if path.contains("_field_caps") {
+                ip_caps()
+            } else {
+                search_reply(body, -1)
+            })
         })
         .await;
         let (verdicts, _, _) = hunt(&elastic, "198.51.100.1\nbad.example").await;
@@ -1508,9 +1947,11 @@ mod tests {
     async fn one_index_with_the_field_is_enough_for_no_match() {
         let elastic = fake(|path, body| {
             (200, if path.starts_with("/dns/_field_caps") {
-                json!({ "fields": { "url.domain": { "keyword": { "searchable": true } } } })
+                json!({ "indices": ["dns"], "fields": { "url.domain": { "keyword": { "searchable": true } } } })
             } else if path.contains("_field_caps") {
                 ip_caps()
+            } else if path.contains("_settings") {
+                json!({ "day": {} })
             } else {
                 search_reply(body, -1)
             })
@@ -1524,6 +1965,69 @@ mod tests {
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
         assert_eq!(results.unmapped, [("day".to_string(), vec![Kind::Domain])]);
+    }
+
+    #[tokio::test]
+    async fn matches_without_a_time_are_not_no_match() {
+        let elastic = fake(|path, body| {
+            if path.contains("_settings") {
+                return (200, json!({ "day": {} }));
+            } else if path.contains("_field_caps") {
+                return (200, ip_caps());
+            }
+            let mut reply = search_reply(body, -1);
+            if !body["query"]["bool"]["must_not"].is_null() {
+                reply["hits"]["total"]["value"] = json!(3);
+                reply["aggregations"]["iocs"]["buckets"]["1"]["doc_count"] = json!(3);
+            }
+            (200, reply)
+        })
+        .await;
+        let (verdicts, _, undated) = hunt(&elastic, TWO_IPS).await;
+        assert_eq!(verdicts, [Verdict::NoMatch, Verdict::Partial]);
+        assert_eq!(undated.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn fields_that_could_not_be_read_are_not_unmapped() {
+        let elastic = fake(|path, body| {
+            (200, if path.contains("_field_caps") {
+                json!({ "indices": [], "fields": {}, "failed_indices": 1 })
+            } else {
+                search_reply(body, -1)
+            })
+        })
+        .await;
+        let (verdicts, results, _) = hunt(&elastic, TWO_IPS).await;
+        assert_eq!(verdicts, [Verdict::Partial, Verdict::Partial]);
+        assert_eq!(results.gaps[0].why, Why::Failed);
+    }
+
+    #[test]
+    fn fields_of_many_indices_are_split() {
+        let split = split_caps(&json!({
+            "indices": ["a", "b", "c"],
+            "fields": {
+                "source.ip": { "ip": { "searchable": true } },
+                "url.domain": {
+                    "keyword": { "searchable": false, "indices": ["a", "b"], "non_searchable_indices": ["b"] },
+                    "unmapped": { "searchable": false, "indices": ["c"] }
+                }
+            }
+        }));
+        let usable = |name: &str| usable_fields(&split[name], Kind::Domain, false);
+        assert_eq!(usable("a"), (vec!["url.domain"], None));
+        assert!(usable("b").1.is_some());
+        assert_eq!(usable("c"), (vec![], None));
+        assert_eq!(usable_fields(&split["c"], Kind::Ip, false).0, ["source.ip"]);
+    }
+
+    #[test]
+    fn original_names_lose_what_ilm_added() {
+        for name in ["logs-1", "partial-logs-1", "restored-logs-1", "shrink-x1y2-logs-1", "partial-shrink-x1y2-logs-1"] {
+            assert_eq!(original_name(name), "logs-1");
+        }
+        assert_eq!(original_name("shrink-wrap"), "shrink-wrap");
     }
 
     #[test]

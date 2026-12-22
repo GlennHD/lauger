@@ -1,0 +1,542 @@
+//! A simulated Elasticsearch cluster, for testing at the size of a real one.
+//!
+//! It answers the same requests, knows every event it holds, and writes down
+//! what each search really covered. Tests can then compare that with what
+//! lauger claims.
+
+use crate::Elastic;
+use crate::ioc::{Ioc, Kind};
+use crate::queue::Queue;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{StatusCode, Uri};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const HOUR: i64 = 3_600_000;
+pub const DAY: i64 = 24 * HOUR;
+
+#[derive(Clone)]
+pub struct Hit {
+    pub time: i64,
+    pub ioc: String,
+    pub shard: usize,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Trouble {
+    /// IOC searches over more time than this time out
+    Slow(i64),
+    /// IOC searches that touch this time always time out
+    Stuck(i64, i64),
+    /// This shard fails for this many more searches
+    BadShard(usize, u32),
+    /// No shard has a live copy
+    Red,
+    Closed,
+}
+
+#[derive(Clone)]
+pub struct Index {
+    pub original: String,
+    pub tier: &'static str,
+    pub first: i64,
+    pub last: i64,
+    pub events: u64,
+    pub shards: usize,
+    pub fields: Vec<&'static str>,
+    pub hits: Vec<Hit>,
+    pub trouble: Vec<Trouble>,
+}
+
+impl Index {
+    pub fn new(original: &str, tier: &'static str, first: i64, last: i64) -> Self {
+        Self {
+            original: original.into(),
+            tier,
+            first,
+            last,
+            events: 1_000_000_000,
+            shards: 1,
+            fields: vec!["source.ip", "destination.ip", "url.domain", "file.hash.sha256"],
+            hits: Vec::new(),
+            trouble: Vec::new(),
+        }
+    }
+
+    /// ILM adds a prefix on the cold and frozen tiers.
+    pub fn name(&self) -> String {
+        match self.tier {
+            "cold" => format!("restored-{}", self.original),
+            "frozen" => format!("partial-{}", self.original),
+            _ => self.original.clone(),
+        }
+    }
+
+    fn is(&self, trouble: Trouble) -> bool {
+        self.trouble.contains(&trouble)
+    }
+}
+
+/// Something ILM does partway through a test
+pub enum Move {
+    Tier(&'static str),
+    Delete,
+}
+
+/// A stretch of time that a search really covered
+pub struct Covered {
+    shard: Option<usize>,
+    from: i64,
+    to: i64,
+    iocs: BTreeSet<String>,
+}
+
+#[derive(Default)]
+pub struct World {
+    pub indices: Vec<Index>,
+    /// Moves to make once this many requests have arrived
+    pub moves: Vec<(usize, String, Move)>,
+    /// Every so many requests, reply that the cluster is busy
+    pub busy_every: usize,
+    /// Real time taken by searches of frozen data
+    pub frozen_delay: Duration,
+    /// Bytes of filler in each event
+    pub event_size: usize,
+    pub requests: BTreeMap<&'static str, usize>,
+    pub timeouts: usize,
+    /// Bytes
+    pub largest_reply: usize,
+    /// Events whose timestamps had to be read, by tier
+    pub events_read: BTreeMap<&'static str, u64>,
+    /// Searches of frozen data for IOCs, by name
+    pub frozen_searches: usize,
+    /// By original index name
+    pub covered: HashMap<String, Vec<Covered>>,
+    /// Where each index is, by every name that finds it
+    pub names: HashMap<String, usize>,
+}
+
+pub type Sim = Arc<Mutex<World>>;
+
+pub async fn start(world: World) -> (Sim, Elastic) {
+    let sim = Arc::new(Mutex::new(world));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(handle).with_state(sim.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::new();
+    (sim, Elastic::new(client, &url, "test".into(), Duration::from_millis(1), Queue::start(8, 4)))
+}
+
+type Answer = (u16, Value);
+
+async fn handle(State(sim): State<Sim>, uri: Uri, body: Bytes) -> (StatusCode, String) {
+    let (delay, (status, reply)) = {
+        let mut world = sim.lock().unwrap();
+        let frozen_before = world.frozen_searches;
+        let answer = world.answer(uri.path(), uri.query().unwrap_or_default(), &body);
+        let delay = if world.frozen_searches > frozen_before { world.frozen_delay } else { Duration::ZERO };
+        (delay, answer)
+    };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let reply = reply.to_string();
+    let mut world = sim.lock().unwrap();
+    world.largest_reply = world.largest_reply.max(reply.len());
+    (StatusCode::from_u16(status).unwrap(), reply)
+}
+
+fn error(status: u16, kind: &str, reason: String) -> Answer {
+    (status, json!({ "error": { "type": kind, "reason": reason }, "status": status }))
+}
+
+impl World {
+    pub fn total_requests(&self) -> usize {
+        self.requests.values().sum()
+    }
+
+    pub fn delete(&mut self, original: &str) {
+        self.indices.retain(|index| index.original != original);
+        self.names.clear();
+    }
+
+    fn answer(&mut self, path: &str, query: &str, body: &[u8]) -> Answer {
+        let (target, api) = path[1..].split_once('/').unwrap_or(("", &path[1..]));
+        let api = ["_settings", "_search_shards", "_stats", "_field_caps", "_msearch", "_search", "_resolve"]
+            .into_iter()
+            .find(|name| api.starts_with(name) || target == *name)
+            .unwrap_or("other");
+        *self.requests.entry(api).or_default() += 1;
+        let clock = self.total_requests();
+        for (_, name, step) in self.moves.extract_if(.., |(at, _, _)| *at <= clock).collect::<Vec<_>>() {
+            match step {
+                Move::Tier(tier) => {
+                    self.indices.iter_mut().filter(|index| index.original == name).for_each(|index| index.tier = tier);
+                    self.names.clear();
+                }
+                Move::Delete => self.delete(&name),
+            }
+        }
+        if self.names.is_empty() {
+            for (i, index) in self.indices.iter().enumerate() {
+                self.names.insert(index.name(), i);
+                // The old name is an alias, except for the indices of data streams
+                if !index.original.starts_with(".ds-") {
+                    self.names.insert(index.original.clone(), i);
+                }
+            }
+        }
+        if self.busy_every > 0 && clock.is_multiple_of(self.busy_every) {
+            return error(429, "es_rejected_execution_exception", "busy".into());
+        }
+        if api == "_msearch" {
+            return self.msearch(body);
+        }
+        if api == "_resolve" {
+            let indices: Vec<Value> = self.indices.iter().map(|index| json!({ "name": index.name() })).collect();
+            return (200, json!({ "indices": indices, "data_streams": [] }));
+        }
+        let found = match self.resolve(target) {
+            Ok(found) => found,
+            Err(answer) => return answer,
+        };
+        let body: Value = serde_json::from_slice(body).unwrap_or_default();
+        match api {
+            "_settings" => (200, found.iter().map(|&i| {
+                let index = &self.indices[i];
+                (index.name(), json!({ "settings": { "index.number_of_shards": index.shards.to_string() } }))
+            }).collect()),
+            "_search_shards" => self.search_shards(&found),
+            "_stats" => {
+                let red = found.iter().filter(|&&i| self.indices[i].is(Trouble::Red)).count();
+                let indices: Map<String, Value> = found.iter().map(|&i| (
+                    self.indices[i].name(),
+                    json!({ "primaries": { "store": { "total_data_set_size_in_bytes": 50_u64 << 30 } } }),
+                )).collect();
+                (200, json!({ "_shards": { "failed": red }, "indices": indices }))
+            }
+            "_field_caps" => self.field_caps(&found, query),
+            "_search" => {
+                let shard = query.split_once("_shards:").map(|(_, n)| n.parse().unwrap());
+                self.search(&found, shard, &body)
+            }
+            _ => error(400, "illegal_argument_exception", format!("not simulated: {path}")),
+        }
+    }
+
+    fn resolve(&self, target: &str) -> Result<Vec<usize>, Answer> {
+        let mut found = BTreeSet::new();
+        for part in target.split(',') {
+            let matching: Vec<usize> = match part.strip_suffix('*') {
+                Some(start) => (0..self.indices.len())
+                    .filter(|&i| self.indices[i].original.starts_with(start) || self.indices[i].name().starts_with(start))
+                    .collect(),
+                None => self.names.get(part).copied().into_iter().collect(),
+            };
+            if matching.is_empty() && !part.ends_with('*') {
+                return Err(error(404, "index_not_found_exception", format!("no such index [{part}]")));
+            }
+            found.extend(matching);
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    fn search_shards(&self, found: &[usize]) -> Answer {
+        let nodes: Value = ["hot", "warm", "cold", "frozen"]
+            .iter()
+            .map(|tier| (tier.to_string(), json!({ "roles": [format!("data_{tier}")] })))
+            .collect();
+        let mut groups = Vec::new();
+        for index in found.iter().map(|&i| &self.indices[i]) {
+            if index.is(Trouble::Closed) {
+                return error(400, "index_closed_exception", format!("closed [{}]", index.name()));
+            }
+            for _ in 0..index.shards {
+                groups.push(if index.is(Trouble::Red) {
+                    json!([])
+                } else {
+                    json!([{ "primary": true, "index": index.name(), "node": index.tier }])
+                });
+            }
+        }
+        (200, json!({ "nodes": nodes, "shards": groups }))
+    }
+
+    fn field_caps(&self, found: &[usize], query: &str) -> Answer {
+        let wanted = query.split('&').find_map(|part| part.strip_prefix("fields=")).unwrap();
+        let (dead, live): (Vec<&Index>, Vec<&Index>) = found
+            .iter()
+            .map(|&i| &self.indices[i])
+            .partition(|index| index.is(Trouble::Red) || index.is(Trouble::Closed));
+        if live.is_empty() {
+            return error(503, "no_shard_available_action_exception", "all shards failed".into());
+        }
+        let mut fields = Map::new();
+        for field in wanted.split(',') {
+            let (with, without): (Vec<&Index>, Vec<&Index>) =
+                live.iter().partition(|index| index.fields.contains(&field));
+            if with.is_empty() {
+                continue;
+            }
+            let kind = if field.ends_with(".ip") { "ip" } else { "keyword" };
+            let names = |list: &[&Index]| list.iter().map(|index| index.name()).collect::<Vec<_>>();
+            let mut types = json!({ kind: { "type": kind, "searchable": true } });
+            if !without.is_empty() && query.contains("include_unmapped=true") {
+                types[kind]["indices"] = json!(names(&with));
+                types["unmapped"] = json!({ "type": "unmapped", "searchable": false, "indices": names(&without) });
+            }
+            fields.insert(field.into(), types);
+        }
+        let names: Vec<String> = live.iter().map(|index| index.name()).collect();
+        let mut reply = json!({ "indices": names, "fields": fields });
+        if !dead.is_empty() {
+            reply["failed_indices"] = json!(dead.len());
+        }
+        (200, reply)
+    }
+
+    fn msearch(&mut self, body: &[u8]) -> Answer {
+        let lines: Vec<Value> = body
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let replies: Vec<Value> = lines
+            .chunks(2)
+            .map(|pair| {
+                let (status, mut reply) = match self.resolve(pair[0]["index"].as_str().unwrap()) {
+                    Ok(found) => self.search(&found, None, &pair[1]),
+                    Err(answer) => answer,
+                };
+                reply["status"] = json!(status);
+                reply
+            })
+            .collect();
+        (200, json!({ "responses": replies }))
+    }
+
+    fn search(&mut self, found: &[usize], shard: Option<usize>, body: &Value) -> Answer {
+        let mut iocs = BTreeSet::new();
+        values(&body["query"], &mut iocs);
+        let undated = !body["query"]["bool"]["must_not"].is_null();
+        let range = match &body["query"]["range"]["@timestamp"] {
+            Value::Null => &body["query"]["bool"]["filter"][0]["range"]["@timestamp"],
+            range => range,
+        };
+        let from = range["gte"].as_i64().unwrap_or(i64::MIN);
+        let to = range["lt"].as_i64().unwrap_or(i64::MAX);
+        if let Some(&i) = found.iter().find(|&&i| self.indices[i].is(Trouble::Closed)) {
+            return error(400, "index_closed_exception", format!("closed [{}]", self.indices[i].name()));
+        }
+
+        let (mut total, mut failed, mut timed_out, mut shards, mut took) = (0, 0, false, 0, 1);
+        let mut hits: Vec<(String, Hit)> = Vec::new();
+        let mut by_index = Vec::new();
+        let (mut first, mut last) = (i64::MAX, i64::MIN);
+        for &i in found {
+            let index = &mut self.indices[i];
+            let name = index.name();
+            let asked: Vec<usize> = shard.map_or((0..index.shards).collect(), |n| if n < index.shards { vec![n] } else { vec![] });
+            shards += asked.len();
+            if index.tier == "frozen" && !iocs.is_empty() {
+                self.frozen_searches += 1;
+            }
+            if index.is(Trouble::Red) {
+                failed += asked.len();
+                continue;
+            }
+            let inside = index.first < to && index.last >= from;
+            let mut broken = false;
+            for trouble in &mut index.trouble {
+                match trouble {
+                    Trouble::Slow(most) if !iocs.is_empty() && inside => {
+                        let span = to.saturating_sub(from);
+                        timed_out |= span > *most;
+                        took = took.max(span.min(*most) * 60_000 / *most);
+                    }
+                    Trouble::Stuck(a, b) if !iocs.is_empty() => timed_out |= *a < to && from < *b,
+                    Trouble::BadShard(n, left) if *left > 0 && asked.contains(n) => {
+                        *left -= 1;
+                        failed += 1;
+                        broken = true;
+                    }
+                    _ => {}
+                }
+            }
+            if iocs.is_empty() {
+                if !inside {
+                    continue;
+                }
+                // Events are spread evenly
+                let span = (index.last + 1 - index.first) as f64;
+                let part = (to.min(index.last + 1) - from.max(index.first)) as f64 / span;
+                let count = (index.events as f64 * part) as u64;
+                total += count;
+                let (a, b) = (from.max(index.first), to.min(index.last + 1) - 1);
+                (first, last) = (first.min(a), last.max(b));
+                // Without a query, the first and last come from the index's own
+                // summary. Otherwise every event is read (seen with "profile").
+                if !body["aggs"].is_null() && !body["query"].is_null() {
+                    *self.events_read.entry(index.tier).or_default() += count;
+                }
+                by_index.push(json!({ "key": name, "doc_count": count, "first": { "value": a }, "last": { "value": b } }));
+            } else if !undated {
+                hits.extend(
+                    index
+                        .hits
+                        .iter()
+                        .filter(|hit| (from..to).contains(&hit.time) && asked.contains(&hit.shard))
+                        .filter(|hit| iocs.contains(&hit.ioc))
+                        .map(|hit| (name.clone(), hit.clone())),
+                );
+                if !broken && !timed_out {
+                    self.covered.entry(index.original.clone()).or_default().push(Covered { shard, from, to, iocs: iocs.clone() });
+                }
+            }
+        }
+        self.timeouts += usize::from(timed_out);
+        if failed > 0 && failed == shards {
+            return error(503, "search_phase_execution_exception", "all shards failed".into());
+        }
+
+        total += hits.len() as u64;
+        hits.sort_by_key(|(_, hit)| hit.time);
+        let mut buckets = Map::new();
+        if let Some(filters) = body["aggs"]["iocs"]["filters"]["filters"].as_object() {
+            for (key, query) in filters {
+                let mut wanted = BTreeSet::new();
+                values(query, &mut wanted);
+                let times: Vec<i64> =
+                    hits.iter().filter(|(_, hit)| wanted.contains(&hit.ioc)).map(|(_, hit)| hit.time).collect();
+                buckets.insert(key.clone(), json!({
+                    "doc_count": times.len(), "first": { "value": times.first() }, "last": { "value": times.last() }
+                }));
+            }
+        }
+        let size = body["size"].as_u64().unwrap() as usize;
+        let filler = "x".repeat(if size > 0 { self.event_size } else { 0 });
+        let events: Vec<Value> = hits.iter().take(size).enumerate().map(|(n, (name, hit))| json!({
+            "_index": name, "_id": format!("{}-{n}", hit.time),
+            "_source": { "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler }
+        })).collect();
+        let bound = |time: i64| if total > 0 { json!({ "value": time }) } else { json!({ "value": null }) };
+        (200, json!({
+            "took": took, "timed_out": timed_out,
+            "_shards": { "total": shards, "successful": shards - failed, "failed": failed },
+            "hits": { "total": { "value": total }, "hits": events },
+            "aggregations": {
+                "by_index": { "buckets": by_index }, "iocs": { "buckets": buckets },
+                "first": bound(first), "last": bound(last)
+            }
+        }))
+    }
+
+    /// Did complete searches for this IOC cover all of the index's time?
+    fn was_covered(&self, index: &Index, ioc: &str, start: i64, end: i64) -> bool {
+        (0..index.shards).all(|shard| {
+            let mut parts: Vec<(i64, i64)> = self
+                .covered
+                .get(&index.original)
+                .into_iter()
+                .flatten()
+                .filter(|part| part.shard.is_none_or(|n| n == shard))
+                .filter(|part| part.iocs.contains(ioc))
+                .map(|part| (part.from, part.to))
+                .collect();
+            parts.sort();
+            let mut reached = index.first.max(start);
+            for (from, to) in parts {
+                if from <= reached {
+                    reached = reached.max(to);
+                }
+            }
+            reached > index.last.min(end)
+        })
+    }
+
+    /// Everything wrong with a report's claims. `all` is every index that was
+    /// in scope when the hunt began, including any deleted since.
+    pub fn false_claims(&self, report: &Value, all: &[Index], iocs: &[Ioc], start: i64, end: i64) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (ioc, result) in iocs.iter().zip(report["results"].as_array().unwrap()) {
+            let field = match ioc.kind {
+                Kind::Ip | Kind::Cidr => "source.ip",
+                Kind::Domain => "url.domain",
+                _ => "file.hash.sha256",
+            };
+            let in_scope: Vec<&Index> = all
+                .iter()
+                .filter(|index| index.first <= end && index.last >= start && index.fields.contains(&field))
+                .collect();
+            let planted = in_scope
+                .iter()
+                .flat_map(|index| &index.hits)
+                .filter(|hit| hit.ioc == ioc.value && (start..=end).contains(&hit.time))
+                .count() as u64;
+            let events = result["events"].as_u64().unwrap();
+            if result["result"] == "no match" && planted > 0 {
+                wrong.push(format!("{}: no match, but {planted} events were there", ioc.value));
+            }
+            if result["result"] == "no match" || result["coverage"] == "complete" {
+                for index in &in_scope {
+                    if !self.was_covered(index, &ioc.value, start, end) {
+                        wrong.push(format!("{}: {}, but {} was not searched", ioc.value, result["result"], index.original));
+                    }
+                }
+                if events != planted {
+                    wrong.push(format!("{}: {events} events reported, {planted} planted", ioc.value));
+                }
+            }
+            if events > planted {
+                wrong.push(format!("{}: {events} events reported, only {planted} planted", ioc.value));
+            }
+        }
+        wrong
+    }
+}
+
+/// Every IOC a query looks for
+fn values(query: &Value, found: &mut BTreeSet<String>) {
+    match query {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    "term" => {
+                        for value in value.as_object().unwrap().values() {
+                            let text = value.as_str().or(value["value"].as_str()).unwrap();
+                            found.insert(text.to_string());
+                        }
+                    }
+                    _ => values(value, found),
+                }
+            }
+        }
+        Value::Array(list) => list.iter().for_each(|value| values(value, found)),
+        _ => {}
+    }
+}
+
+/// 200 data streams, with one index each per day: today is hot, a week is
+/// warm, up to day 30 is cold and up to day 90 is frozen.
+pub fn big_cluster(streams: usize, days: i64, end: i64) -> Vec<Index> {
+    let mut indices = Vec::new();
+    for stream in 0..streams {
+        for age in 0..days {
+            let tier = match age {
+                0 => "hot",
+                1..=6 => "warm",
+                7..=29 => "cold",
+                _ => "frozen",
+            };
+            let first = end - (age + 1) * DAY;
+            let name = format!(".ds-logs-source{stream:03}.events-prod-2026.01.01-{:06}", days - age);
+            indices.push(Index::new(&name, tier, first, first + DAY - 1));
+        }
+    }
+    indices
+}

@@ -6,11 +6,24 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// `answer` gets the path and body of each
-/// request, and returns a status and a reply.
+/// `answer` gets the path and body of each request, and returns a status and a
+/// reply. The body is an array if there are several lines, or none.
 pub async fn fake<F>(answer: F) -> Elastic
 where
     F: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+{
+    fake_text(move |path, body| {
+        // _msearch sends one JSON value per line
+        let mut lines: Vec<Value> = body.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        answer(path, &if lines.len() == 1 { lines.remove(0) } else { lines.into() })
+    })
+    .await
+}
+
+/// The same, with the body as text.
+pub async fn fake_text<F>(answer: F) -> Elastic
+where
+    F: Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -42,7 +55,7 @@ where
                     let n = socket.read(&mut buffer).await.unwrap();
                     data.extend_from_slice(&buffer[..n]);
                 }
-                let body = serde_json::from_slice(&data[body_start..]).unwrap_or(Value::Null);
+                let body = String::from_utf8_lossy(&data[body_start..]);
                 let path = head.split(' ').nth(1).unwrap();
                 let (status, reply) = answer(path, &body);
                 let reply = reply.to_string();
@@ -54,5 +67,5 @@ where
             });
         }
     });
-    Elastic::new(reqwest::Client::new(), &url, "test".into(), std::time::Duration::from_millis(1), 4)
+    Elastic::new(reqwest::Client::new(), &url, "test".into(), std::time::Duration::from_millis(1), crate::queue::Queue::start(4, 4))
 }

@@ -474,6 +474,10 @@ async fn create(
     let scope = Scope { target, start, end, iocs, search_message: new.search_message };
 
     let mut hunts = server.hunts();
+    // A plan of a large cluster takes megabytes, and an old one is never used
+    for entry in hunts.values_mut() {
+        entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
+    }
     let mut time = Utc::now();
     let id = loop {
         let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
@@ -745,7 +749,15 @@ mod tests {
             return json!({ "day": settings, "partial-old": settings });
         }
         if path.contains("_field_caps") {
-            return json!({ "fields": { "source.ip": { "ip": { "searchable": true } } } });
+            return json!({ "indices": names, "fields": { "source.ip": { "ip": { "searchable": true } } } });
+        }
+        if path.contains("_msearch") {
+            let time = json!({ "value": HOUR });
+            let reply = json!({
+                "status": 200, "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 },
+                "hits": { "total": { "value": 1 } }, "aggregations": { "first": time, "last": time }
+            });
+            return json!({ "responses": vec![reply; body.as_array().unwrap().len() / 2] });
         }
         if path.contains("_search_shards") {
             let shards: Vec<Value> = names
@@ -766,15 +778,12 @@ mod tests {
         let undated = !body["query"]["bool"]["must_not"].is_null();
         let count = if undated { 0 } else { names.len() };
         let time = json!({ "value": HOUR });
-        let by_index: Vec<Value> =
-            names.iter().map(|name| json!({ "key": name, "doc_count": 1, "first": time, "last": time })).collect();
         let hit = json!({ "_index": names[0], "_id": "1", "_source": { "@timestamp": "t", "note": "say \"hi\"" } });
         json!({
             "timed_out": false,
             "_shards": { "total": 1, "successful": 1, "failed": 0 },
             "hits": { "total": { "value": count }, "hits": [hit] },
             "aggregations": {
-                "by_index": { "buckets": by_index },
                 "iocs": { "buckets": {
                     "0": { "doc_count": 1, "first": time, "last": time }, "1": { "doc_count": 0 }
                 }}
@@ -795,7 +804,7 @@ mod tests {
     }
 
     async fn listen(elastic: Elastic, dir: &Path) -> String {
-        let limits = Limits { parallel: 4, timeout: 60 };
+        let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
         let server = Server::open(elastic, dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
@@ -966,7 +975,7 @@ mod tests {
             (200, answer(path, body))
         })
         .await;
-        let elastic = Elastic { slots: Arc::new(tokio::sync::Semaphore::new(2)), ..elastic };
+        let elastic = Elastic { queue: crate::queue::Queue::start(2, 2), ..elastic };
         let test = Test::new("limit", elastic).await;
         let mut hunts = Vec::new();
         for _ in 0..6 {

@@ -1,0 +1,349 @@
+//! Hunts at the size of a real cluster, against the simulated one in sim.rs.
+
+use crate::Elastic;
+use crate::hunt::{self, Ready, Tiers};
+use crate::ioc::{self, Ioc};
+use crate::journal::{Journal, Scope};
+use crate::plan::{self, Limits};
+use crate::sim::{self, DAY, HOUR, Hit, Index, Move, Trouble, World};
+use chrono::{DateTime, Utc};
+use futures::{StreamExt, stream};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const END: i64 = 200 * DAY;
+
+struct Case {
+    scope: Scope,
+    path: PathBuf,
+    limits: Limits,
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn ip(n: usize) -> String {
+    format!("198.51.100.{n}")
+}
+
+fn result<'a>(report: &'a Value, ioc: &str) -> &'a Value {
+    report["results"].as_array().unwrap().iter().find(|result| result["ioc"] == ioc).unwrap()
+}
+
+/// 100 IOCs of three kinds
+fn hundred() -> Vec<Ioc> {
+    let list: Vec<String> = (0..40)
+        .map(ip)
+        .chain((0..40).map(|n| format!("bad{n}.example")))
+        .chain((0..20).map(|n| format!("{n:064x}")))
+        .collect();
+    ioc::parse_list(&list.join("\n")).unwrap()
+}
+
+impl Case {
+    fn new(name: &str, iocs: Vec<Ioc>, days: i64) -> Self {
+        let time = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let path = std::env::temp_dir().join(format!("lauger-scale-{}-{name}.ndjson", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let scope =
+            Scope { target: ".ds-logs-*".into(), start: time(END - days * DAY), end: time(END - 1), iocs, search_message: false };
+        Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 } }
+    }
+
+    /// Hunt, or carry on if there is a results file.
+    async fn hunt(&self, elastic: &Elastic, exclude: &[&str]) -> anyhow::Result<Value> {
+        self.search(elastic, self.plan(elastic).await?, exclude).await
+    }
+
+    async fn plan(&self, elastic: &Elastic) -> anyhow::Result<Ready> {
+        let (scope, journal) = if self.path.exists() {
+            hunt::read_results(&self.path)?
+        } else {
+            (self.scope.clone(), Journal::new(&self.scope))
+        };
+        hunt::prepare(elastic, scope, journal, &self.limits).await
+    }
+
+    async fn search(&self, elastic: &Elastic, ready: Ready, exclude: &[&str]) -> anyhow::Result<Value> {
+        let exclude: Vec<String> = exclude.iter().map(|tier| tier.to_string()).collect();
+        let tiers = Tiers { exclude: &exclude, ..Default::default() };
+        let done = hunt::search(elastic, ready, &self.path, &self.limits, tiers, None, |_, _| {}).await?;
+        Ok(done.report)
+    }
+
+    fn check(&self, world: &World, report: &Value, all: &[Index]) {
+        let (start, end) = (self.scope.start.timestamp_millis(), self.scope.end.timestamp_millis());
+        let wrong = world.false_claims(report, all, &self.scope.iocs, start, end);
+        assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planning_a_big_cluster_reads_no_frozen_events() {
+    let (sim, elastic) = sim::start(World { indices: sim::big_cluster(200, 90, END), ..Default::default() }).await;
+    let case = Case::new("plan", hundred(), 180);
+    let plan = plan::fetch(&elastic, &case.scope.target, case.scope.start, case.scope.end, &case.limits).await.unwrap();
+    let world = sim.lock().unwrap();
+    println!("plan: {:?}, events read {:?}", world.requests, world.events_read);
+    assert_eq!(plan.rows.len(), 18_000);
+    assert_eq!(world.events_read.get("frozen"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_hunt_finishes_without_a_request_per_field_lookup() {
+    let mut indices = sim::big_cluster(30, 90, END);
+    indices[17].hits.push(Hit { time: END - 18 * DAY + HOUR, ioc: ip(3), shard: 0 });
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let case = Case::new("big", hundred(), 180);
+    let start = std::time::Instant::now();
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    let world = sim.lock().unwrap();
+    println!("hunt: {:?} in {:?}", world.requests, start.elapsed());
+    assert_eq!(report["coverage"], "complete");
+    assert!(world.total_requests() < 2_700 * 11 / 10, "{} requests", world.total_requests());
+    case.check(&world, &report, &all);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_broken_index_does_not_stop_the_hunt() {
+    let mut indices = sim::big_cluster(20, 30, END);
+    indices[100].trouble.push(Trouble::Red);
+    indices[200].trouble.push(Trouble::Closed);
+    indices[5].hits.push(Hit { time: END - 6 * DAY, ioc: ip(3), shard: 0 });
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let case = Case::new("broken", hundred(), 30);
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    assert_eq!(report["coverage"], "partial");
+    assert_eq!(report["not_searched_count"], 2, "{}", report["not_searched"]);
+    case.check(&sim.lock().unwrap(), &report, &all);
+
+    for index in &mut sim.lock().unwrap().indices {
+        index.trouble.clear();
+    }
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    assert_eq!(report["coverage"], "complete");
+    case.check(&sim.lock().unwrap(), &report, &all);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_index_does_not_eat_the_night() {
+    let mut indices = sim::big_cluster(1, 30, END);
+    indices[20].trouble.push(Trouble::Stuck(0, END));
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let case = Case::new("stuck", hundred(), 30);
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    assert_eq!(report["coverage"], "partial");
+    let timeouts = sim.lock().unwrap().timeouts;
+    println!("{timeouts} timeouts, {} minutes", timeouts * case.limits.timeout as usize / 60);
+    assert!(timeouts < 60, "{timeouts} timeouts of a minute each");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slice_sizes_are_learned() {
+    let mut indices = sim::big_cluster(1, 90, END);
+    for index in &mut indices {
+        if index.tier == "frozen" {
+            index.trouble.push(Trouble::Slow(HOUR));
+        }
+    }
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let case = Case::new("learned", hundred(), 90);
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    let world = sim.lock().unwrap();
+    println!("{} timeouts in {:?}", world.timeouts, world.requests);
+    assert_eq!(report["coverage"], "complete");
+    case.check(&world, &report, &all);
+    assert!(world.timeouts < 400, "{} timeouts", world.timeouts);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_deleted_before_a_resume_is_not_no_match() {
+    let indices = sim::big_cluster(3, 40, END);
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let case = Case::new("deleted", hundred(), 40);
+    let report = case.hunt(&elastic, &["frozen"]).await.unwrap();
+    case.check(&sim.lock().unwrap(), &report, &all);
+    // Overnight, retention deletes an index that was never searched
+    sim.lock().unwrap().delete(&all[39].original);
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    case.check(&sim.lock().unwrap(), &report, &all);
+    assert_eq!(report["coverage"], "partial");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_that_moves_to_an_excluded_tier_is_left_alone() {
+    let indices = sim::big_cluster(4, 30, END);
+    let all = indices.clone();
+    let moves = all.iter().filter(|index| index.tier == "cold").map(|i| (40, i.original.clone(), Move::Tier("frozen")));
+    let (sim, elastic) =
+        sim::start(World { moves: moves.collect(), indices, ..Default::default() }).await;
+    let case = Case::new("moves", hundred(), 30);
+    let report = case.hunt(&elastic, &["frozen"]).await.unwrap();
+    let world = sim.lock().unwrap();
+    assert!(world.moves.is_empty());
+    assert_eq!(world.frozen_searches, 0, "frozen was searched after a no");
+    assert_eq!(report["coverage"], "partial");
+    case.check(&world, &report, &all);
+}
+
+/// A small, repeatable source of random numbers
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % limit
+    }
+}
+
+/// Everything going wrong at once, many times over. Whatever happens, lauger
+/// may only claim what the cluster knows it searched.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_false_claims_whatever_goes_wrong() {
+    // LAUGER_SEEDS=100..200 tries others
+    let seeds = std::env::var("LAUGER_SEEDS").unwrap_or("0..16".into());
+    let (first, last) = seeds.split_once("..").unwrap();
+    stream::iter(first.parse().unwrap()..last.parse().unwrap())
+        .for_each_concurrent(8, |seed| async move { tokio::spawn(chaos(seed)).await.unwrap() })
+        .await;
+}
+
+async fn chaos(seed: u64) {
+    let mut random = Random(seed);
+    let mut indices = sim::big_cluster(6, 40, END);
+    let mut moves = Vec::new();
+    for index in &mut indices {
+        index.shards = 1 + random.below(3);
+        if random.below(3) == 0 {
+            index.fields.retain(|field| *field != "url.domain");
+        }
+        if random.below(4) == 0 {
+            let ioc = [ip(random.below(6)), format!("bad{}.example", random.below(6))][random.below(2)].clone();
+            if ioc.starts_with("198") || index.fields.contains(&"url.domain") {
+                let time = index.first + random.below(DAY as usize) as i64;
+                index.hits.push(Hit { time, ioc, shard: random.below(index.shards) });
+            }
+        }
+        match random.below(40) {
+            0 => index.trouble.push(Trouble::Slow(HOUR * (1 + random.below(12) as i64))),
+            1 => {
+                let from = index.first + random.below(20) as i64 * HOUR;
+                index.trouble.push(Trouble::Stuck(from, from + HOUR));
+            }
+            2 => index.trouble.push(Trouble::BadShard(0, random.below(12) as u32)),
+            3 => index.trouble.push(Trouble::BadShard(index.shards - 1, u32::MAX)),
+            4 => index.trouble.push(Trouble::Red),
+            5 => index.trouble.push(Trouble::Closed),
+            _ => {}
+        }
+        if random.below(10) == 0 {
+            let next = match index.tier {
+                "hot" => Move::Tier("warm"),
+                "warm" => Move::Tier("cold"),
+                "cold" => Move::Tier("frozen"),
+                _ => Move::Delete,
+            };
+            moves.push((20 + random.below(300), index.original.clone(), next));
+        }
+    }
+    let world = World { indices, moves, busy_every: 5 + random.below(20), ..Default::default() };
+    let (sim, elastic) = sim::start(world).await;
+    let case = Case::new(&format!("chaos{seed}"), hundred(), 40);
+    let exclude: &[&str] = if seed % 3 == 0 { &["frozen"] } else { &[] };
+    let ready = case.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+    // What is deleted before a plan is finished was never in scope
+    let all = sim.lock().unwrap().indices.clone();
+    let report = case.search(&elastic, ready, exclude).await.unwrap();
+    println!("seed {seed}: {}", report["coverage"]);
+    case.check(&sim.lock().unwrap(), &report, &all);
+
+    // The cluster recovers, and the hunter carries on
+    for index in &mut sim.lock().unwrap().indices {
+        index.trouble.clear();
+    }
+    sim.lock().unwrap().busy_every = 0;
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    case.check(&sim.lock().unwrap(), &report, &all);
+    let deleted = all.len() > sim.lock().unwrap().indices.len();
+    println!("seed {seed}: then {}", report["coverage"]);
+    assert!(deleted || report["coverage"] == "complete", "seed {seed}: {}", report["not_searched"]);
+}
+
+/// A hunt that only needs hot data must not wait behind many that are busy
+/// with slow frozen data.
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_hunts_do_not_wait_for_frozen_ones() {
+    let frozen_delay = Duration::from_millis(100);
+    let mut indices = sim::big_cluster(4, 90, END);
+    indices[90].hits.push(Hit { time: END - HOUR, ioc: ip(3), shard: 0 });
+    let (_sim, elastic) = sim::start(World { indices, frozen_delay, ..Default::default() }).await;
+    let mut others = Vec::new();
+    for n in 0..39 {
+        let elastic = elastic.share();
+        others.push(tokio::spawn(async move {
+            let mut case = Case::new(&format!("frozen{n}"), hundred(), 90);
+            case.scope.end = DateTime::from_timestamp_millis(END - 31 * DAY).unwrap();
+            case.hunt(&elastic, &[]).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let start = Instant::now();
+    let case = Case::new("quick", hundred(), 7);
+    let report = case.hunt(&elastic.share(), &[]).await.unwrap();
+    println!("quick hunt took {:?}", start.elapsed());
+    assert_eq!(result(&report, &ip(3))["result"], "match");
+    assert!(others.iter().all(|other| !other.is_finished()), "the others were not slow enough for this test");
+    others.iter().for_each(|other| other.abort());
+    // Its 34 requests would take 17 seconds or more if they took turns with frozen searches
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+}
+
+/// Events of a noisy IOC are saved without holding them all in memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn noisy_iocs_are_cut_to_fit_in_memory() {
+    let mut indices = sim::big_cluster(1, 2, END);
+    for n in 0..12_000 {
+        indices[0].hits.push(Hit { time: END - DAY + n * 7_000, ioc: ip(3), shard: 0 });
+    }
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, event_size: 8_000, ..Default::default() }).await;
+    let case = Case::new("noisy", hundred(), 2);
+    let report = case.hunt(&elastic, &[]).await.unwrap();
+    let world = sim.lock().unwrap();
+    println!("largest reply: {} MB", world.largest_reply >> 20);
+    assert!(world.largest_reply < 40 << 20, "{} bytes", world.largest_reply);
+    let result = result(&report, &ip(3));
+    assert_eq!((&result["events"], &result["events_saved"]), (&json!(12_000), &json!(10_000)));
+    case.check(&world, &report, &all);
+}
+
+/// Not a test: a server with a large simulated cluster behind it, for trying
+/// the page by hand. Run with: cargo test big_server -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn big_server() {
+    let mut indices = sim::big_cluster(200, 90, Utc::now().timestamp_millis());
+    for (n, index) in indices.iter_mut().enumerate() {
+        if n % 700 == 3 {
+            index.hits.push(Hit { time: index.first + HOUR, ioc: ip(n % 7), shard: 0 });
+        }
+        match n % 3_000 {
+            100 => index.trouble.push(Trouble::Red),
+            200 => index.trouble.push(Trouble::BadShard(0, u32::MAX)),
+            _ => {}
+        }
+    }
+    let frozen_delay = Duration::from_millis(20);
+    let (_sim, elastic) = sim::start(World { indices, frozen_delay, ..Default::default() }).await;
+    let dir = std::env::temp_dir().join(format!("lauger-big-server-{}", std::process::id()));
+    let limits = Limits { parallel: 8, frozen: 4, timeout: 60 };
+    crate::api::serve(elastic, 8099, dir, limits, vec!["frozen".into()]).await.unwrap();
+}
