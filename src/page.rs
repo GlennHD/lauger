@@ -19,6 +19,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
             get(|| async { file("text/javascript", include_str!("../web/investigations.js")) }),
         )
         .route("/expiry.js", get(|| async { file("text/javascript", include_str!("../web/expiry.js")) }))
+        .route("/notify.js", get(|| async { file("text/javascript", include_str!("../web/notify.js")) }))
         .route("/restart.js", get(|| async { file("text/javascript", include_str!("../web/restart.js")) }))
         .route("/metrics.js", get(|| async { file("text/javascript", include_str!("../web/metrics.js")) }))
         .route("/style.css", get(|| async { file("text/css", include_str!("../web/style.css")) }))

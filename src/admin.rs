@@ -383,17 +383,21 @@ async fn stop(
 ) -> Reply<(StatusCode, Json<Value>)> {
     let notice = notice(&caller, &body?.0.reason)?;
     server.open_search(&id).await?;
-    let mut searches = server.searches();
-    let entry = server.find(&mut searches, &id)?;
-    entry.check_active()?;
-    // Even if none of this can be written, because a full disk is a reason to stop one
-    let mut details = entry.audit_details(&id);
-    details["reason"] = json!(notice.reason);
-    server.audit.try_write(&caller.who, Action::StopOther, Outcome::Success, details);
-    entry.stop();
-    entry.stopped_by = Some(notice);
-    save(&server.store, &id, Kind::Stopped, entry.stopped_by.as_ref()).map_err(not_saved)?;
-    Ok((StatusCode::ACCEPTED, Json(entry.summary(&id, &caller))))
+    {
+        let mut searches = server.searches();
+        let entry = server.find(&mut searches, &id)?;
+        entry.check_active()?;
+        // Even if none of this can be written, because a full disk is a reason to stop one
+        let mut details = entry.audit_details(&id);
+        details["reason"] = json!(notice.reason);
+        server.audit.try_write(&caller.who, Action::StopOther, Outcome::Success, details);
+        entry.stop();
+        entry.stopped_by = Some(notice);
+        save(&server.store, &id, Kind::Stopped, entry.stopped_by.as_ref()).map_err(not_saved)?;
+    }
+    // Only now, because Elasticsearch may be slow to answer
+    server.learn(&id, &caller).await?;
+    Ok((StatusCode::ACCEPTED, Json(server.find(&mut server.searches(), &id)?.summary(&id, &caller))))
 }
 
 #[derive(Deserialize)]
@@ -414,7 +418,7 @@ async fn change_priority(
 ) -> Reply<Json<Value>> {
     let Json(Priority { low, reason }) = body?;
     let notice = if low { Some(notice(&caller, &reason)?) } else { None };
-    server.open_search(&id).await?;
+    server.learn(&id, &caller).await?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     if low && entry.state == State::Complete {

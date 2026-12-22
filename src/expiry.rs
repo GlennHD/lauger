@@ -559,8 +559,8 @@ fn preview(server: &Server, analyst: &Analyst, days: u32, now: i64) -> Result<Pr
     server.store.read(|db| {
         let past = stored(db, None)?.into_iter().filter(|search| search.is_past(upto));
         let (kept, due): (Vec<Stored>, Vec<Stored>) = past.partition(|search| search.is_kept(first_removal));
-        let others = due.iter().filter(|search| !analyst.trusts(&search.owner)).filter_map(|search| search.sources);
-        Ok(Preview { first_removal, upto, kept: kept.len(), sources: Sources::read(db, others)?, due })
+        let unsure = due.iter().filter(|search| analyst.needs_check(&search.owner)).filter_map(|search| search.sources);
+        Ok(Preview { first_removal, upto, kept: kept.len(), sources: Sources::read(db, unsure)?, due })
     })
 }
 

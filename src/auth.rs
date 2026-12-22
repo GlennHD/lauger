@@ -21,9 +21,9 @@ use base64::Engine;
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use ipnet::IpNet;
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 /// A session ends this long after signing in, or after its last request
 const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const SESSION_IDLE: Duration = Duration::from_secs(60 * 60);
+/// The page sends this header with what it asks by itself, on every page. Such a request
+/// does not keep a session open, or one that nobody uses would never end.
+const BY_ITSELF: &str = "x-lauger-by-itself";
 /// How often to ask Elasticsearch whether a session's access still works
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// Failed sign-ins allowed in this window. The limit per user name is low, so
@@ -130,6 +133,55 @@ fn is_this_computer(host: &str) -> bool {
     ["127.0.0.1", "localhost", "[::1]"].contains(&host)
 }
 
+/// The data that a search touched, by `search::source_name`. Who may see its results
+/// depends on this.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Data {
+    pub names: BTreeSet<String>,
+    /// Those that Elasticsearch did not call readable when the owner searched them. It
+    /// only goes by names, so that includes data they read through an alias. It can't
+    /// say either whether they lost access to these.
+    pub unconfirmed: BTreeSet<String>,
+}
+
+impl Data {
+    /// From the report of a search
+    pub fn of(report: &Value) -> Self {
+        let names = |field: &str| {
+            let names = report[field].as_array().into_iter().flatten();
+            names.filter_map(|name| name.as_str().map(String::from)).collect()
+        };
+        Self { names: names("sources"), unconfirmed: names("unconfirmed_sources") }
+    }
+}
+
+/// What someone can read of a data stream or index
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reads {
+    Everything,
+    /// A role hides some documents or fields, here or elsewhere
+    Part,
+    Nothing,
+}
+
+/// Ask Elasticsearch which of these the user can read. Those it says nothing about are left out.
+async fn readable(elastic: &Elastic, names: &BTreeSet<String>) -> Result<BTreeMap<String, bool>> {
+    let question = json!({ "index": [{ "names": names, "privileges": ["read"] }] });
+    let ask = elastic.post_once("_security/user/_has_privileges", &question);
+    let reply = tokio::time::timeout(CHECK_TIMEOUT, ask).await??;
+    Ok(names.iter().filter_map(|name| Some((name.clone(), reply["index"][name]["read"].as_bool()?))).collect())
+}
+
+/// Those of the names that Elasticsearch doesn't call readable, for `Data`
+pub async fn unconfirmed(elastic: &Elastic, mut names: BTreeSet<String>) -> BTreeSet<String> {
+    if !names.is_empty()
+        && let Ok(readable) = readable(elastic, &names).await
+    {
+        names.retain(|name| readable.get(name) != Some(&true));
+    }
+    names
+}
+
 /// The person making a request
 pub struct Analyst {
     /// Shown on the page. None without sign-in.
@@ -143,8 +195,8 @@ pub struct Analyst {
     pub elastic: Elastic,
     /// The same access, without waiting for running searches
     checks: Elastic,
-    /// Data they can or can't read, and when that was checked
-    readable: Mutex<HashMap<String, (Instant, bool)>>,
+    /// What they can read, and when that was checked
+    readable: Mutex<HashMap<String, (Instant, Reads)>>,
 }
 
 impl Analyst {
@@ -171,8 +223,7 @@ impl Analyst {
         old.chain([self.owner.clone()]).filter(|owner| self.owns(owner)).collect()
     }
 
-    /// Can they see this owner's results without a check? Only their own, and not after
-    /// the name was linked to another.
+    /// Are this owner's results theirs? Not after the name was linked to another.
     pub fn trusts(&self, owner: &Option<String>) -> bool {
         *owner == self.owner && owner.as_ref().is_none_or(|owner| !self.links.is_linked(owner))
     }
@@ -186,16 +237,29 @@ impl Analyst {
         Who { name: self.name.clone(), owner: self.owner.clone(), address: Some(address) }
     }
 
-    /// Can they read all of this data? Only `learn` finds out.
-    pub fn can_read(&self, sources: &BTreeSet<String>) -> bool {
-        let readable = lock(&self.readable);
-        !sources.is_empty() && sources.iter().all(|name| matches!(readable.get(name), Some((_, true))))
+    /// Must `learn` run before `can_read`? Not without sign-in, where everything that was
+    /// searched without it belongs to whoever has the API key.
+    pub fn needs_check(&self, owner: &Option<String>) -> bool {
+        self.owner.is_some() || !self.trusts(owner)
+    }
+
+    /// Can they see the results of a search of this data, made by this owner? Others must
+    /// be able to read all of it. The owner has seen the results already, but not
+    /// after losing access to any of it. Only `learn` finds out.
+    pub fn can_read(&self, owner: &Option<String>, data: &Data) -> bool {
+        let known = lock(&self.readable);
+        let reads = |name: &String| known.get(name).map(|(_, reads)| *reads);
+        if !self.trusts(owner) {
+            return !data.names.is_empty() && data.names.iter().all(|name| reads(name) == Some(Reads::Everything));
+        }
+        !self.needs_check(owner)
+            || !data.names.difference(&data.unconfirmed).any(|name| reads(name) == Some(Reads::Nothing))
     }
 
     /// Ask Elasticsearch which of these data streams and indices they can read.
-    /// If it doesn't answer, the answer is no.
+    /// What it doesn't answer stays unknown, and is asked again the next time.
     pub async fn learn(&self, sources: BTreeSet<String>) {
-        let new: Vec<String> = {
+        let new: BTreeSet<String> = {
             let mut readable = lock(&self.readable);
             readable.retain(|_, (checked, _)| checked.elapsed() < READABLE_LIFETIME);
             sources.into_iter().filter(|name| !readable.contains_key(name)).collect()
@@ -203,25 +267,25 @@ impl Analyst {
         if new.is_empty() {
             return;
         }
-        let question = json!({ "index": [{ "names": new, "privileges": ["read"] }] });
+        let Ok(answer) = readable(&self.checks, &new).await else {
+            return;
+        };
         let ask = async {
-            let answer = self.checks.post_once("_security/user/_has_privileges", &question).await?;
             // A role can also hide some documents or fields. The first answer
             // doesn't say so, and saved results can't be filtered afterwards.
             let roles = self.checks.get_once("_security/user/_privileges").await?;
             let roles = roles["indices"].as_array().context("no index privileges in the reply")?.clone();
             let set = |value: &Value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty());
             let sees_all = !roles.iter().any(|role| set(&role["query"]) || set(&role["field_security"]));
-            Ok::<_, anyhow::Error>((answer, sees_all))
+            Ok::<_, anyhow::Error>(if sees_all { Reads::Everything } else { Reads::Part })
         };
-        if let Ok(Ok((answer, sees_all))) = tokio::time::timeout(CHECK_TIMEOUT, ask).await {
-            let now = Instant::now();
-            let answers = new.into_iter().map(|name| {
-                let can = sees_all && answer["index"][&name]["read"] == json!(true);
-                (name, (now, can))
-            });
-            lock(&self.readable).extend(answers);
-        }
+        let most = tokio::time::timeout(CHECK_TIMEOUT, ask).await.ok().and_then(Result::ok);
+        let now = Instant::now();
+        let answers = answer.into_iter().filter_map(|(name, can)| {
+            let reads = if can { most? } else { Reads::Nothing };
+            Some((name, (now, reads)))
+        });
+        lock(&self.readable).extend(answers);
     }
 }
 
@@ -401,7 +465,9 @@ impl SignIn {
                 sessions.remove(token);
                 return None;
             }
-            session.used = Instant::now();
+            if !headers.contains_key(BY_ITSELF) {
+                session.used = Instant::now();
+            }
             let check = session.checked.elapsed() > RECHECK;
             if check {
                 session.checked = Instant::now();
@@ -695,7 +761,12 @@ pub async fn sign_in(
         }
         Err(problem) => {
             server.forgive(&keys);
-            return error(StatusCode::BAD_GATEWAY, format!("could not check the sign-in: {problem:#}"));
+            // The details can say where Elasticsearch is, and anyone can get here
+            eprintln!("Could not check a sign-in from {client}: {problem:#}");
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Elasticsearch could not check the sign-in. The server's output says why.",
+            );
         }
     };
     server.forgive(&keys);
@@ -999,6 +1070,28 @@ mod tests {
         assert!(key("a\r\nb").header().is_err());
     }
 
+    #[tokio::test]
+    async fn what_the_page_asks_by_itself_keeps_no_session_open() {
+        let elastic = crate::fake::fake(|_, _| (500, Value::Null)).await;
+        let Access::SignIn(server) = Access::sign_in(elastic.share(), false, None, None).unwrap() else {
+            panic!("no sign-in");
+        };
+        let analyst = Arc::new(Analyst::new(Some("bob".into()), Some("native1/bob".into()), false, elastic));
+        let began = Instant::now();
+        let session = Session { analyst, began, used: began, checked: began };
+        lock(&server.sessions).insert("secret".into(), session);
+        let used = || lock(&server.sessions)["secret"].used;
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", format!("{}=secret", server.cookie_name()).parse().unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        headers.insert(BY_ITSELF, "1".parse().unwrap());
+        assert!(server.analyst(&headers).await.is_some());
+        assert_eq!(used(), began);
+        headers.remove(BY_ITSELF);
+        assert!(server.analyst(&headers).await.is_some());
+        assert!(used() > began);
+    }
+
     #[test]
     fn hosts_and_origins_are_checked() {
         let check = |method: Method, uri: &str, headers: &[(&'static str, &str)], https| {
@@ -1155,7 +1248,7 @@ mod tests {
         let can_read = async |names: &[&str]| {
             let analyst = Analyst::new(None, None, false, elastic.share());
             analyst.learn(set(names)).await;
-            analyst.can_read(&set(names))
+            analyst.can_read(&Some("native1/bob".into()), &Data { names: set(names), ..Data::default() })
         };
         assert!(can_read(&["logs"]).await);
         assert!(!can_read(&["logs", "hr"]).await);

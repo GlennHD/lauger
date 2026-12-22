@@ -107,6 +107,7 @@ pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) ->
     let end = Utc::now();
     let start = end - TimeDelta::days(days);
 
+    check_patterns(elastic, target, limits).await?;
     let plan = fetch(elastic, target, start, end, limits).await?;
     println!("Plan for {target}, {} to {}\n", show(start), show(end));
     print(&plan);
@@ -156,6 +157,24 @@ pub fn split_target(target: &str) -> Vec<String> {
         .into_iter()
         .map(|group| group.iter().map(String::as_str).chain(excluded.iter().copied()).collect::<Vec<_>>().join(","))
         .collect()
+}
+
+/// Of several patterns, Elasticsearch quietly ignores one that matches nothing, or nothing
+/// that this analyst can see. The search would then say "no match" without it.
+pub async fn check_patterns(elastic: &Elastic, target: &str, limits: &Limits) -> Result<()> {
+    let wanted: Vec<&str> = target.split(',').filter(|name| !name.starts_with('-')).collect();
+    if wanted.len() == 1 {
+        return Ok(());
+    }
+    let patterns: Vec<String> = wanted.into_iter().filter(|name| name.contains('*')).map(String::from).collect();
+    let mut checks = stream::iter(patterns)
+        .map(|pattern| async move { Ok::<_, Error>((list(elastic, &pattern).await?.is_empty(), pattern)) })
+        .buffer_unordered(limits.parallel);
+    while let Some(check) = checks.next().await {
+        let (is_empty, pattern) = check?;
+        ensure!(!is_empty, "no indices match {pattern}: check the name and your access to it, or leave it out");
+    }
+    Ok(())
 }
 
 /// Look up the indices in small groups. ILM can rename, create or delete an
@@ -691,6 +710,21 @@ mod tests {
             );
             assert_eq!((row.events, row.bytes, row.first.timestamp_millis()), (200, 2048, FIRST));
         }
+    }
+
+    #[tokio::test]
+    async fn every_pattern_must_match_something() {
+        // Elasticsearch says nothing about the pattern that matches nothing
+        let elastic = fake_text(|_, path, body| {
+            let there: Vec<&str> = if path.starts_with("/logs-dns-*/") { vec![] } else { vec!["logs-web-1"] };
+            (200, answer(path, body, &there))
+        })
+        .await;
+        let limits = Limits { parallel: 2, frozen: 1, timeout: 60 };
+        let check = async |target: &str| check_patterns(&elastic, target, &limits).await;
+        let error = check("logs-web-*,logs-dns-*").await.unwrap_err().to_string();
+        assert!(error.contains("no indices match logs-dns-*:"), "{error}");
+        assert!(check("logs-web-*,logs-app-*,-logs-dns-*").await.is_ok());
     }
 
     #[tokio::test]

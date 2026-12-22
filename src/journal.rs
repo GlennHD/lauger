@@ -100,6 +100,8 @@ pub struct Journal {
     pub found: Vec<Found>,
     /// Every index in scope so far, by original name, and the time it covers
     pub planned: BTreeMap<String, Slice>,
+    /// See `auth::Data`
+    pub unconfirmed: BTreeSet<String>,
     /// Matching events in each index, by original name and the place of the IOC
     pub matches: BTreeMap<String, BTreeMap<usize, u64>>,
     /// Indices with results from an earlier search, and which one searched them
@@ -255,6 +257,8 @@ impl Journal {
                 Ok(true)
             }
             Some("plan") => {
+                let unconfirmed = record["unconfirmed"].as_array().into_iter().flatten();
+                self.unconfirmed = unconfirmed.filter_map(|name| name.as_str().map(String::from)).collect();
                 for index in record["indices"].as_array().context("no indices")? {
                     let name = index["index"].as_str().context("no index")?;
                     let slice = Slice { from: millis(&index["from"])?, to: millis(&index["to"])? };

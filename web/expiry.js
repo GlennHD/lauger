@@ -35,7 +35,7 @@ function expiryNotices({ id, report, expiry }) {
   if (removed) {
     out.push(el("div", { className: "notice" },
       el("p", {}, el("strong", {}, `${plural(removed, "saved event")} expired and ${removed === 1 ? "was" : "were"} removed${report.events_removed_at ? ` by ${day(report.events_removed_at)}` : ""}. `),
-        "They did match. The results, counts and coverage are from when the data was searched, and have not changed."),
+        `${removed === 1 ? "It" : "They"} did match. The results, counts and coverage are from when the data was searched, and have not changed.`),
       el("p", {}, "To see such events, look in Kibana, or use Change and search again.")));
   }
   if (expiry) {
@@ -85,7 +85,7 @@ async function drawExpiry(part, days = null) {
       el("p", { className: "hint", id: "hint-expiry" }, "Counted from when lauger read them. Searches in open investigations, and those that someone chose to keep, are left alone.")),
     el("p", { className: "actions" }, look, state.days && off)),
     ...(days ? expiryPreview(preview, state, days, again) : []),
-    ...(kept.length ? [el("h3", {}, "Kept longer"), table(["What", "Until", "Reason", "By", el("th", {}, el("span", { className: "unseen" }, "Actions"))], kept.map((one) => {
+    ...(kept.length ? [el("h3", { className: "kept" }, "Kept longer"), table(["What", "Until", "Reason", "By", el("th", {}, el("span", { className: "unseen" }, "Actions"))], kept.map((one) => {
       const path = `${one.kind === "search" ? "searches" : "investigations"}/${one.id}`;
       const end = iconButton("trash-2", "Let its events expire as usual", () => act(end, async () => {
         await api(`${path}/keep`, { until: null });

@@ -12,8 +12,8 @@ lauger only reads from Elasticsearch. It does not enrich or score IOCs.
 
 > **Status:** early. It has been tried on small Elasticsearch 9.5 clusters, with real
 > cold and frozen data, and on a simulated large one. It has not been tried on a real
-> cluster at production scale. Sign-in for teams is new, and has not had an
-> independent security review. See [Limits](#limits).
+> cluster at production scale. Claude, the AI that helped write it, has reviewed its
+> security, but no independent person has. See [Limits](#limits).
 
 ## Set up
 
@@ -110,7 +110,7 @@ lauger search "logs-*" --iocs iocs.txt --last 180d
 ```
 
 - Data streams, single indices and patterns all work, separated by commas. Quote
-  patterns.
+  patterns. If one of several matches nothing you can see, lauger stops and names it.
 - Faster tiers are searched first. lauger asks before searching the frozen tier.
   Use `--yes` to search it without asking, or `--no` to leave it out.
 - `--confirm cold,frozen` changes which tiers it asks about.
@@ -227,6 +227,11 @@ Searches run on the server, so you can close the tab and come back. If the serve
 stops, unfinished searches can be carried on after it restarts. Results are saved in
 the `searches` folder, or the one given with `--dir`. See [Stored data](#stored-data).
 
+The bell tells you when a search ends, needs a choice or finds its first match, and the
+title of the tab shows the state of the open search. On a colleague's search, select
+**Tell me when this search ends**. You hear about matches only if you may read the data.
+If nobody uses the page for an hour, it signs out, and the title says **Sign in**.
+
 In the results you can sort, filter, see matches over time, and open events to
 filter for or filter out their values. **Show query** gives you the search as one
 Elasticsearch request for Kibana. **Change and search again** starts from the same
@@ -322,6 +327,7 @@ admin can:
   same person. A wrong link shows nobody any results, because results under a linked
   name need read access from everyone, and it can be removed.
 
+- **Let saved events expire,** as [below](#expiry-of-saved-events).
 - **Read the [audit log](AUDIT.md),** to see who searched, opened or exported what. That
   they looked is in the log too.
 
@@ -411,6 +417,32 @@ saves, such as templates, investigations and settings.
 - **From versions before the database,** `templates.json` and `metrics.json` are taken
   over once and then no longer used.
 
+### Expiry of saved events
+
+Results files hold copies of the events that matched, and lauger keeps them until an admin
+sets a limit. On the **Admin** page, enter a number of days and choose **Show what this
+would remove**. Only then can you turn it on. Nothing in Elasticsearch ever changes.
+
+- **What goes:** the saved events that lauger read longer ago than the limit. This can't
+  be undone.
+- **What stays:** what was searched and what was not, which IOCs matched, how often, in
+  which fields, and when first and last. So a match stays a match, "searched before" still
+  works, and pages and files say that events were removed. There is no setting to remove these
+  too. An IOC can itself say something about a person, so check whether your rules allow that.
+- **When:** the first events go 7 days after the limit was set or made shorter, and then
+  every hour. The page of a search shows its date.
+- **Keeping events longer:** whoever can see the results can choose **Keep them longer**, with
+  a reason and for up to a year at a time. Admins see what is kept, and can end it.
+- **Investigations:** searches in an open one are left alone, and for 14 days after it was closed.
+  After that, a closed one can be kept in the same way.
+- **"Search new data"** copies events from the earlier search. They expire as early as the
+  originals do.
+- **Other copies are not touched:** backups, and files that people downloaded. Delete old
+  backups yourself. A restored backup brings back its events, until they expire again.
+
+Without `--admin-role`, nothing expires. If the events of a search can't be removed, for example
+because its file is damaged, the Admin page says so.
+
 ### Back up and restore
 
 ```
@@ -468,6 +500,9 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
   spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
   there is none.
+- **Other ways to write a value.** A domain that a log stores with a dot at the end
+  (`bad.example.`, as some DNS servers do), and an IPv4 address stored as
+  `::ffff:198.51.100.7` in a text field, are not found.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
@@ -501,9 +536,11 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   page shares one API key and sees every search made that way. Do not put it on a
   network through a proxy or tunnel.
 - **Sign-in protects the page, not the server.** Whoever runs the server can read
-  the results files, and the credentials in its memory. Saved results stay
-  readable to their owner, even if they later lose access to that data but can
-  still sign in.
+  the results files, and the credentials in its memory.
+- **Saved results are checked by name.** An analyst who can no longer read some of the
+  data can't open their old results of it either, within 5 minutes. lauger can't see
+  that for data they could only read through an alias, or if they now see fewer
+  documents or fields of it.
 - **IOCs are shared.** Everyone who can sign in sees the IOCs, comments and filters
   of every search, so keep secrets out of them.
 - **Single sign-on is only tested with Keycloak,** through a real Elasticsearch. Okta,

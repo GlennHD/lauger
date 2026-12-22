@@ -31,10 +31,11 @@ signed in.
 
 Everyone sees every search. Each has `owner` (a name, or null if it was made without
 sign-in), `yours`, and `can_read`: whether you may see its results. You may see
-those of your own searches, and of others if Elasticsearch lets you read all the data
-they covered. If not, `matches`, `plan` and `message` are null, `report` has only
-`coverage`, `progress`, `tiers` and `not_searched_count`, and `events`, `timeline`,
-`events.csv` and `file` reply 403. So do `start` and `stop` on searches that aren't yours.
+those of your own searches, unless Elasticsearch says that you can't read some of that
+data any more, and of others if Elasticsearch lets you read all the data they covered.
+If not, `matches`, `plan` and `message` are null, `report` has only `coverage`,
+`progress`, `tiers` and `not_searched_count`, and `events`, `timeline`, `events.csv` and
+`file` reply 403. So do `start` and `stop` on searches that aren't yours.
 
 If Elasticsearch stops accepting the credentials of a running search, the search
 becomes `failed`. After signing in again, `start` searches what is missing.
@@ -102,6 +103,18 @@ matches or events that they have no access to.
   everyone who has made a search or template.
 - `POST /api/admin/names/remove` takes `{"old": "native1/bob"}`.
 
+- `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
+  nothing: `{"days": null, "starts": null, "set_by": null, "set_at": null, "kept": [...],
+  "last": null, "preview": {"first_removal": "...", "read_before": "...", "searches": 12,
+  "events": 3400, "bytes": 5242880, "hidden_searches": 2, "kept_searches": 1, "oldest":
+  [...]}}`. `days` is the limit now, null if events never expire. `searches` are past the
+  limit on `first_removal` and not kept. `events` and `bytes` leave out the
+  `hidden_searches`, whose data you can't read: they may have events that would go too.
+  `last` is the last removal, with its `problems`.
+- `POST /api/admin/expiry` takes `{"days": 90, "seen": 12}`, with the `searches` of the
+  preview that the admin saw, or `{"days": null}` to turn it off. Replies 409 if it would
+  now remove the events of more searches than that. Removed events can't be brought back.
+
 Everyone sees the reasons: a search has `stopped_by` and `low_priority`, each null or
 `{"by": "grace", "reason": "...", "time": "..."}`.
 
@@ -123,6 +136,35 @@ and 507 when its disk is nearly full.
 `{"action": "resume"}` carries on with all of them, with the tiers chosen before, and
 `{"action": "dismiss"}` takes them off the list. A search for which data has since
 moved to a tier that needs a choice stays `ready` until it is started.
+
+## Notifications
+
+`GET /api/notifications` replies with the latest news about your own searches and those
+you follow, newest first, at most 50 and from the last 30 days:
+
+```json
+{
+  "notifications": [
+    { "id": 1798016400123, "time": "2026-12-23T09:00:00.123+00:00", "kind": "partial", "read": false, "search": {...} }
+  ],
+  "following": ["20261222T031500123Z"]
+}
+```
+
+- Each search has at most one, about the last thing that happened. `search` is what
+  `GET /api/searches` says about it now, with the same rules for who sees `matches` and
+  `message`.
+- `kind` is `complete`, `partial`, `failed`, `stopped`, `ready` (it was started, but needs
+  a choice about a tier) or `match`: it is still searching, and found its first match.
+  If it repeats an earlier search, only events that the earlier one did not have count.
+- Without read access to the data there is no `match`, and nothing says so.
+- You get no `stopped` for your own search, unless an admin stopped it.
+- `POST /api/notifications/read` takes `{"ids": [1798016400123]}`, at most 50.
+- `POST /api/searches/{id}/follow` takes `{"follow": true}` or `false`, for a colleague's
+  search. It gives no access to results.
+
+A request with the header `X-Lauger-By-Itself` does not count as using the session. The
+page sends it when it asks for notifications, so that a forgotten tab is still signed out.
 
 ## GET /api/targets
 
@@ -510,6 +552,14 @@ Poll this while the search is `planning` or `searching`.
   `not_searched_count` counts all of them.
 - `work`: what the metrics count, over all runs of the search. Null in older files
   that did not record it.
+- `expiry` (next to `report`): when the saved events will be removed: `{"days": 90, "removal":
+  "...", "in_open_investigation": false, "kept": {"until": "...", "by": "bob", "reason": "...",
+  "time": "..."}}`. `removal` is null while it is in an open investigation, and `kept` is null
+  if nobody chose to. All of it is null if no events are saved, if events never
+  expire, or if you may not see the results.
+- `events_removed`: how many saved events of a result expired. They did match and are still
+  counted in `events`, but no longer in `events_saved`. Never show them as if there
+  were none. `report.events_removed_at` is when that last happened, or null.
 - `undated_events`: matching events without an `@timestamp`, which are not in the
   results. If there are any, coverage is partial. Null if they have not been checked.
 
@@ -564,6 +614,8 @@ The new search has the id of the old one in `earlier`, and its plan and report t
   search are used if nothing changed.
 - `gone`: indices of the earlier search without data in this range now. The new search
   says nothing about them.
+- `new_matches`: only in the report. How many IOCs have matching events so far that the
+  earlier search did not have.
 - `plan.left`: `tiers` and `total` like those of the plan, for what is still to search.
 - `report.results[].new_events`: matching events that the earlier search did not have, once
   the search is finished.
@@ -597,17 +649,20 @@ letter) and `after` (the `next` of the page before).
 ```
 
 `next` is null on the last page. While a search is searching, more may still come.
+`events_removed` is how many more there were for this IOC, or for all, that expired.
 
 ## GET /api/searches/{id}/events.csv
 
 The same events as a CSV download, with optional `ioc` and `filters`. Columns: `timestamp`,
-`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON).
+`ioc`, `ioc_type`, `comment`, `index`, `id`, `event` (the whole event as JSON). For events
+that expired there is one line for each IOC, with `NOT IN THIS FILE` and their number as `event`.
 
 ## GET /api/searches/{id}/timeline
 
 How many saved events there are in each step of time, with optional `ioc` and
 `filters`: `{"from": "...", "step_ms": 86400000, "counts": [0, 4], "events": 4,
-"unplaced": 0}`. `unplaced` events have no usable time.
+"unplaced": 0}`. `unplaced` events have no usable time. `events_removed` expired
+and are not in the counts.
 
 ## GET /api/searches/{id}/query
 
@@ -617,6 +672,13 @@ The whole search as one Elasticsearch request, to check it or run it in Kibana:
 ## GET /api/searches/{id}/file
 
 The whole results file (NDJSON), which `lauger search --resume` also accepts.
+
+## POST /api/searches/{id}/keep
+
+`{"until": "2027-07-01T00:00:00Z", "reason": "..."}` keeps its saved events until then, at
+most 366 days from now, or `{"until": null}` lets them expire as usual. Needs access to the
+results. Admins can end it without that. Replies `{"kept": ...}`, as in the search.
+`POST /api/investigations/{id}/keep` does the same for all searches in an investigation.
 
 ## Investigations
 
@@ -680,5 +742,7 @@ hand on, and `report.csv` as a table of IOCs.
   @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
 - `events` is the most that one search saw, because searches can overlap.
 - `filters` and `left_out` (fields) are what all of the searches have in common.
+- `events_removed_at`: when saved events of these searches last expired, or null. Results
+  and counts still include them.
 - `gaps` of a result is the place of its list in `gaps`.
 - `part` is `counted`, `running`, `nothing searched`, `hidden` or `lost`.

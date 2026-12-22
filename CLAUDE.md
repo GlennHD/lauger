@@ -104,8 +104,13 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   started search is `waiting` until `admin::begin_waiting` gives it a turn, so call
   that whenever one starts or ends.
 - User names change, and admins can link old ones to new ones (`src/links.rs`). Ask
-  `Analyst::owns` whether a search is theirs, and `Analyst::trusts` whether they may see
-  results without `can_read` or start it. Never compare owners directly.
+  `Analyst::owns` whether a search is theirs, `Analyst::trusts` whether they may start it,
+  and `Analyst::can_read` whether they may see results. Never compare owners directly.
+- `can_read` only knows what `Analyst::learn` asked before. Owners are asked about too,
+  because they can lose access. The "plan" record has the data that Elasticsearch didn't
+  call readable when it was searched ("unconfirmed"), where that can't be noticed.
+- A results file can end anywhere, also between events and the record that says where
+  they are from. So the access check counts every index in its plans.
 - With `--sign-in` (`src/auth.rs`), analysts use their own Elasticsearch access and
   lauger searches as them. Credentials and sessions are only in memory: never
   write them to disk, logs or errors. Each search has an owner in its results file.
@@ -141,6 +146,15 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `Server.searches` holds only searches that are running or planned, or were used in the last
   minutes. Call `Server::open_search` before `find`, and ask `src/history.rs` for
   anything about all searches.
+- Notifications (`src/notify.rs`, `web/notify.js`) keep one line for each search: its last
+  news. What else they say comes from `Server::summaries`, like the list of searches, so
+  the access rules are the same. A match is left out for whoever can't read the data. What
+  the page asks by itself must not keep a session open (`BY_ITSELF` in `src/auth.rs`).
+- Expiry (`src/expiry.rs`, `web/expiry.js`) removes saved events from results files, and
+  nothing else: counts and coverage stay, and "searched" records say how many events were
+  removed. It is off until an admin has seen a preview. Age counts from when lauger read an event
+  from Elasticsearch, so copied records have `read`. Anything new that saves events, or
+  shows that there are none, must know about `events_removed`.
 - An investigation (`src/investigations.rs`, `web/investigations.js`) only stores what people
   write, and which searches are in it. `src/combined.rs` works out what these covered
   together, from their results files, each time. An IOC is only "no match" if they

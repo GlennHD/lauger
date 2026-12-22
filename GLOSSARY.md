@@ -55,6 +55,13 @@ out without searching, which is not a gap.
 | not changed * | Nothing was written to the index since the earlier search, and it would be searched in the same way. So its results are used again. |
 | new events * | Matching events that the earlier search did not have. Their `@timestamp` can be old. |
 
+## Notifications
+
+| Term | Meaning |
+|---|---|
+| notification * | The last thing that happened to a search: it ended, needs a choice, or found something while it was still searching. |
+| follow * | Get notifications about a colleague's search. Gives no access to its results. |
+
 ## Investigations
 
 | Term | Meaning |
@@ -80,6 +87,9 @@ out without searching, which is not a gap.
 | Term | Meaning |
 |---|---|
 | admin * | An analyst who has the Elasticsearch role that `--admin-role` names. Can stop any search and set limits, but reads no more data than before. |
+| expiry * | Removing the copies of events in results files after a number of days that an admin sets. Results, counts and coverage stay. |
+| expired * | Said of an event that matched and was saved, but whose copy was removed since. It never means that there was no match. |
+| kept * | Said of a search or investigation whose saved events don't expire until a date, because someone gave a reason. |
 | linked name * | An old user name whose searches and templates belong to a new one, because an admin said they are the same person. Gives no access to results. |
 | frozen hours * | The hours, in UTC, in which frozen data may be searched. An admin sets them. |
 | low priority * | An admin decided that all other searches go before this one. |

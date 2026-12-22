@@ -52,6 +52,9 @@ never deletes it.
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |
 | `open-report` | Someone was shown the combined results of an investigation, with the searches whose results they saw |
 | `export-report` | Someone downloaded that as a report or CSV, with the same |
+| `change-expiry` | An admin changed after how many days saved events are removed, or turned that off, with the limit before |
+| `keep-events` | Someone chose to keep the saved events of a search or investigation longer, with the date and reason, or ended that |
+| `remove-events` | The saved events of a search expired. Written before they are removed, by lauger itself, and also if the search had none: otherwise the log would say which searches had matches |
 | `open-audit-log` | An admin read this log, with what they looked for |
 | `start-server` | lauger started |
 
@@ -98,6 +101,8 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
 - **Sign-ins that never reached Elasticsearch,** because there were too many failures
   or Elasticsearch did not answer. The failures before them are there.
 - **Sessions that ran out.** Only signing out is written.
+- **Which notifications someone got or read, and which searches they follow.** They say no more
+  than the list of searches.
 - **The lists of searches and investigations, metrics, templates and queries.** They show no events, though
   the list says how many IOCs matched, to those with access.
 - **Searches from the command line.**

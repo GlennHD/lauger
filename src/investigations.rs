@@ -887,9 +887,9 @@ async fn put_together(server: &Arc<Server>, caller: &Caller, id: i64) -> Reply<C
         }))
     });
     let read = read.await??;
-    let others = read.iter().filter_map(|(_, evidence, _)| evidence.as_ref());
-    let others = others.filter(|evidence| !caller.trusts(&evidence.scope.owner));
-    caller.learn(others.flat_map(|evidence| evidence.sources.iter().cloned()).collect()).await;
+    let unsure = read.iter().filter_map(|(_, evidence, _)| evidence.as_ref());
+    let unsure = unsure.filter(|evidence| caller.needs_check(&evidence.scope.owner));
+    caller.learn(unsure.flat_map(|evidence| evidence.data.names.iter().cloned()).collect()).await;
     let who = caller.clone();
     blocking(move || {
         let inputs = read.into_iter().map(|(id, evidence, state)| Input::new(id, evidence, state, &who));
