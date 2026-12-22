@@ -21,6 +21,8 @@ struct Case {
     scope: Scope,
     path: PathBuf,
     limits: Limits,
+    /// The results file of the search that this one follows
+    earlier: Option<PathBuf>,
 }
 
 impl Drop for Case {
@@ -60,9 +62,10 @@ impl Case {
             rules: Default::default(),
             filters: Vec::new(),
             search_message: false,
+            earlier: None,
             owner: None,
         };
-        Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 } }
+        Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 }, earlier: None }
     }
 
     /// Search, or carry on if there is a results file.
@@ -76,7 +79,7 @@ impl Case {
         } else {
             (self.scope.clone(), Journal::new(&self.scope))
         };
-        search::prepare(elastic, scope, journal, &self.limits).await
+        search::prepare(elastic, scope, journal, &self.limits, self.earlier.as_deref()).await
     }
 
     async fn search_ready(&self, elastic: &Elastic, ready: Ready, exclude: &[&str]) -> anyhow::Result<Value> {

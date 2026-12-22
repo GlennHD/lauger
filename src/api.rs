@@ -16,7 +16,7 @@ use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::metrics::{self, Past, Setting, Totals};
 use crate::page;
-use crate::plan::{self, Limits};
+use crate::plan::{self, Limits, Plan};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::Store;
@@ -209,6 +209,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}", get(show))
         .route("/api/searches/{id}/start", post(start))
         .route("/api/searches/{id}/stop", post(stop))
+        .route("/api/searches/{id}/again", post(again))
         .route("/api/searches/{id}/events", get(events))
         .route("/api/searches/{id}/query", get(whole_query))
         .route("/api/searches/{id}/timeline", get(timeline))
@@ -253,7 +254,7 @@ impl Server {
             let Some(id) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".ndjson")) else {
                 continue;
             };
-            if !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+            if !is_id(id) {
                 eprintln!("Ignoring {}: unexpected characters in its name", path.display());
                 continue;
             }
@@ -394,6 +395,10 @@ impl Server {
         plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
         plan["needs_choice"] = json!(self.needs_choice(ready));
         plan["fields"] = ready.survey.record();
+        if ready.reuse.is_some() {
+            plan["earlier"] = ready.reuse_record();
+            plan["left"] = plan::summary(&Plan { rows: ready.left(), ..Default::default() });
+        }
         plan
     }
 
@@ -461,7 +466,9 @@ impl Server {
                 let path = path.clone();
                 // Files can be large, so read them where waiting is allowed
                 let (scope, journal) = tokio::task::spawn_blocking(move || search::read_results(&path)).await??;
-                search::prepare(elastic, scope, journal, &self.limits).await?
+                // A file from the command line can name one by its path, which means nothing here
+                let earlier = scope.earlier.as_deref().filter(|id| is_id(id)).map(|id| self.path(id));
+                search::prepare(elastic, scope, journal, &self.limits, earlier.as_deref()).await?
             }
         };
 
@@ -496,6 +503,11 @@ impl Server {
         *progress.lock().unwrap_or_else(PoisonError::into_inner) = finished.report;
         Ok((state, None))
     }
+}
+
+/// Is this safe as part of a file name?
+fn is_id(text: &str) -> bool {
+    text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 fn state_of(report: &Value) -> State {
@@ -589,7 +601,7 @@ impl Entry {
             "message": self.message.as_ref().filter(|_| can_read),
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
-            "search_message": self.scope.search_message, "filters": self.scope.filters, "fields": self.scope.rules,
+            "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
     }
@@ -1055,44 +1067,73 @@ async fn create(
         rules: new.fields,
         filters: new.filters,
         search_message: new.search_message,
+        earlier: None,
         owner: caller.owner.clone(),
     };
+    server.make(&caller, scope)
+}
 
-    let mut searches = server.searches();
-    // A plan of a large cluster takes megabytes, and an old one is never used
-    for entry in searches.values_mut() {
-        entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
-    }
-    let mut time = Utc::now();
-    let id = loop {
-        let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
-        if !searches.contains_key(&id) && !server.path(&id).exists() {
-            break id;
+impl Server {
+    /// Save a new search and start planning it.
+    fn make(self: &Arc<Self>, caller: &Caller, scope: Scope) -> Reply<(StatusCode, Json<Value>)> {
+        let mut searches = self.searches();
+        // A plan of a large cluster takes megabytes, and an old one is never used
+        for entry in searches.values_mut() {
+            entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
         }
-        time += TimeDelta::milliseconds(1);
-    };
-    // From here on, a restart can't make it disappear
-    let path = server.path(&id);
-    search::create_results(&path, &scope)
-        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}")))?;
-    let entry = Entry::new(scope);
-    let mut details = entry.audit_details(&id);
-    let Scope { target, start, end, iocs, filters, search_message, .. } = &entry.scope;
-    // The results file has the IOCs and filters
-    details["search"]["target"] = json!(target);
-    details["search"]["from"] = json!(iso(start.timestamp_millis()));
-    details["search"]["to"] = json!(iso(end.timestamp_millis()));
-    details["search"]["iocs"] = json!(iocs.len());
-    details["search"]["filters"] = json!(filters.len());
-    details["search"]["search_message"] = json!(search_message);
-    if let Err(refused) = server.record(&caller, Action::CreateSearch, details) {
-        let _ = std::fs::remove_file(&path);
-        return Err(refused);
+        let mut time = Utc::now();
+        let id = loop {
+            let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
+            if !searches.contains_key(&id) && !self.path(&id).exists() {
+                break id;
+            }
+            time += TimeDelta::milliseconds(1);
+        };
+        // From here on, a restart can't make it disappear
+        let path = self.path(&id);
+        search::create_results(&path, &scope).map_err(|error| {
+            failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}"))
+        })?;
+        let entry = Entry::new(scope);
+        let mut details = entry.audit_details(&id);
+        let Scope { target, start, end, iocs, filters, search_message, earlier, .. } = &entry.scope;
+        // The results file has the IOCs and filters
+        details["search"]["target"] = json!(target);
+        details["search"]["from"] = json!(iso(start.timestamp_millis()));
+        details["search"]["to"] = json!(iso(end.timestamp_millis()));
+        details["search"]["iocs"] = json!(iocs.len());
+        details["search"]["filters"] = json!(filters.len());
+        details["search"]["search_message"] = json!(search_message);
+        if let Some(earlier) = earlier {
+            details["search"]["earlier"] = json!(earlier);
+        }
+        if let Err(refused) = self.record(caller, Action::CreateSearch, details) {
+            let _ = std::fs::remove_file(&path);
+            return Err(refused);
+        }
+        let entry = searches.entry(id.clone()).or_insert(entry);
+        self.remember(&id);
+        self.run(caller, &id, entry, None);
+        Ok((StatusCode::CREATED, Json(entry.record(&id, caller))))
     }
-    let entry = searches.entry(id.clone()).or_insert(entry);
-    server.remember(&id);
-    server.run(&caller, &id, entry, None);
-    Ok((StatusCode::CREATED, Json(entry.record(&id, &caller))))
+}
+
+/// Search for the same again, up to now, without the data that has not changed since
+async fn again(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    let scope = {
+        let mut searches = server.searches();
+        // Its results go into the new search, and someone else could read other data
+        let entry = server.find_own(&mut searches, &id, &caller, Action::CreateSearch)?;
+        if matches!(entry.state, State::Planning | State::Ready | State::Searching) {
+            return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
+        }
+        entry.scope.follow(&id, Utc::now())
+    };
+    server.make(&caller, scope)
 }
 
 #[derive(Deserialize)]

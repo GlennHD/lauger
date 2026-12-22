@@ -19,6 +19,8 @@ pub struct Work {
     sizes: BTreeMap<String, Size>,
     /// Indices that were finished, by original name
     done: BTreeSet<String>,
+    /// Indices whose results come from an earlier search, which already counted them
+    reused: BTreeSet<String>,
     /// Slices of time that were too much for one search of an index, and whether
     /// that is because they timed out. If not, one no larger just had.
     cuts: BTreeMap<(String, i64, i64), bool>,
@@ -50,6 +52,10 @@ impl Work {
         self.done.insert(index.into());
     }
 
+    pub fn reuse(&mut self, index: &str) {
+        self.reused.insert(index.into());
+    }
+
     pub fn cut(&mut self, index: &str, from: i64, to: i64, timed_out: bool) {
         *self.cuts.entry((index.into(), from, to)).or_default() |= timed_out;
     }
@@ -62,12 +68,16 @@ impl Work {
         if self.sizes.is_empty() && !done.is_empty() {
             return Value::Null;
         }
-        let mut tiers: BTreeMap<&str, Sum> = BTreeMap::new();
-        for size in done.difference(unmapped).filter_map(|index| self.sizes.get(*index)) {
-            tiers.entry(&size.tier).or_default().add(1, size.events, size.bytes.unwrap_or(0));
-        }
+        let sums = |reused: bool| -> Vec<Value> {
+            let mut tiers: BTreeMap<&str, Sum> = BTreeMap::new();
+            let wanted = done.difference(unmapped).filter(|index| self.reused.contains(**index) == reused);
+            for size in wanted.filter_map(|index| self.sizes.get(*index)) {
+                tiers.entry(&size.tier).or_default().add(1, size.events, size.bytes.unwrap_or(0));
+            }
+            tiers.iter().map(|(tier, sum)| sum.record(tier)).collect()
+        };
         json!({
-            "tiers": tiers.iter().map(|(tier, sum)| sum.record(tier)).collect::<Vec<_>>(),
+            "tiers": sums(false), "reused": sums(true),
             "timeouts": self.cuts.values().filter(|timed_out| **timed_out).count(),
             "queries_avoided": least_cuts(self.cuts.keys().map(|(_, from, to)| (*from, *to)))
         })
@@ -371,7 +381,7 @@ mod tests {
         assert_eq!(
             record,
             json!({
-                "tiers": [{ "tier": "hot", "indices": 2, "events": 12, "bytes": 120 }],
+                "tiers": [{ "tier": "hot", "indices": 2, "events": 12, "bytes": 120 }], "reused": [],
                 "timeouts": 1, "queries_avoided": 1
             })
         );

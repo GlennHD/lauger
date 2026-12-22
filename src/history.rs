@@ -844,6 +844,7 @@ mod tests {
             rules: Default::default(),
             filters: vec![Filter { field: "host.name".into(), operator: Operator::Exists, values: Vec::new() }],
             search_message: false,
+            earlier: None,
             owner: owner.map(String::from),
         };
         let kinds: Vec<&str> = groups(&scope).iter().map(|group| group.kind.name()).collect();

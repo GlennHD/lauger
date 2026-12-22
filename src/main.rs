@@ -15,6 +15,7 @@ mod page;
 mod plan;
 mod queue;
 mod request;
+mod reuse;
 #[cfg(test)]
 mod scale;
 mod search;
@@ -60,18 +61,22 @@ enum Command {
     /// Search for IOCs, and report anything that was not searched
     Search {
         /// Data stream or index pattern (quote patterns: "logs-*")
-        #[arg(value_parser = parse_target, required_unless_present = "resume")]
+        #[arg(value_parser = parse_target, required_unless_present_any = ["resume", "again"])]
         target: Option<String>,
         /// File of IPs, IP ranges, domains and file hashes, one per line
-        #[arg(long, value_name = "FILE", required_unless_present = "resume")]
+        #[arg(long, value_name = "FILE", required_unless_present_any = ["resume", "again"])]
         iocs: Option<PathBuf>,
         /// How far back to look, in days, such as 180d
-        #[arg(long, value_name = "DAYS", value_parser = parse_days, required_unless_present = "resume")]
+        #[arg(long, value_name = "DAYS", value_parser = parse_days, required_unless_present_any = ["resume", "again"])]
         last: Option<i64>,
         /// Carry on with a stopped or partial search, using its results file
         #[arg(long, value_name = "FILE",
-              conflicts_with_all = ["target", "iocs", "last", "out", "search_message", "fields", "leave_out"])]
+              conflicts_with_all = ["again", "target", "iocs", "last", "out", "search_message", "fields", "leave_out"])]
         resume: Option<PathBuf>,
+        /// Do an earlier search again, up to now. Data that has not changed since is not searched again
+        #[arg(long, value_name = "FILE",
+              conflicts_with_all = ["target", "iocs", "last", "search_message", "fields", "leave_out"])]
+        again: Option<PathBuf>,
         /// Where to save matching events [default: lauger-search-<time>.ndjson]
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
@@ -533,11 +538,12 @@ async fn main() -> Result<()> {
             let elastic = Elastic::from_env(&plan::Limits { parallel: 1, frozen: 1, timeout: 60 })?;
             fields::print_target(&elastic, &target, &rules).await
         }
-        Command::Search { resume, target, iocs, last, out, limits, confirm, search_message, rules, yes, no } => {
+        Command::Search { resume, again, target, iocs, last, out, limits, confirm, search_message, rules, yes, no } => {
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
             let options = search::Options {
                 resume,
+                again,
                 target,
                 iocs,
                 days: last,
@@ -658,6 +664,8 @@ mod tests {
         assert!(parse(&search[..5]).is_err());
         assert!(parse(&["lauger", "search", "--resume", "r.ndjson"]).is_ok());
         assert!(parse(&["lauger", "search", "--resume", "r.ndjson", "--last", "7d"]).is_err());
+        assert!(parse(&["lauger", "search", "--again", "r.ndjson", "--out", "new.ndjson"]).is_ok());
+        assert!(parse(&["lauger", "search", "--again", "r.ndjson", "--resume", "r.ndjson"]).is_err());
     }
 
     #[test]
