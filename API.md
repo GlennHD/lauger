@@ -29,7 +29,8 @@ There are no queue positions. All running hunts share one limit on searches
 ## GET /api/targets
 
 What there is to search. `patterns` group standalone indices whose names differ
-only by a date or number.
+only by a date or number. Data streams whose names start with a dot belong to
+Elastic itself and are left out, but can still be typed as a target.
 
 ```json
 {
