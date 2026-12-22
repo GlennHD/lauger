@@ -116,6 +116,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   it writes, so a new request needs a line there.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
+- `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
+  name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
+  restart cut off.
 - Results files in `searches/` are the only truth about what was searched and found. A
   finished one ends with a "report" record; one without it was cut off and can be
   resumed. The file exists from the moment a search is made, and a "failed" record

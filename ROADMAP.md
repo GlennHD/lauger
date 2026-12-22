@@ -14,7 +14,6 @@ everything works without internet access or paid services.
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
 | 7 | [Investigations](#7-investigations) | L | | now |
 | 8 | [Search only new data](#8-search-only-new-data) | M | | now |
-| 9 | [Packaging and monitoring](#9-packaging-and-monitoring) | M | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
@@ -87,34 +86,6 @@ starts where the last ended, and the page shows both ranges together.
 
 **Test.** On the simulated cluster, add events between the searches, some late. The
 combined claim must never cover more than what was read.
-
-### 9. Packaging and monitoring
-
-**Problem.** There is no supported way to install, upgrade or watch lauger.
-
-**What the analyst sees.** It stays up. After a restart, a notice lists their stopped
-searches with one button to carry on with all of them.
-
-**Design.**
-
-- A container image without root, with a read-only file system and one volume. Also a
-  plain Linux program with a systemd unit for EC2. Both install without internet.
-- An example for AWS: a load balancer, one server and an encrypted EBS volume.
-- For Kubernetes, exactly one replica that stops before the new one starts, because
-  the folder is locked. A Helm chart can wait.
-- `/health` says that the program runs, and `/ready` that the disk can be written.
-  `/ready` must also check the database. If Elasticsearch is down, say so there but stay ready, or a load
-  balancer would take the page away too.
-- Counters in Prometheus' text format on a separate address: requests by tier, errors,
-  time spent waiting, running searches, free disk space.
-- On a stop signal, take no new work and finish writing.
-- Refuse new searches when the disk is nearly full.
-
-**Files.** New `Dockerfile`, `deploy/`, `src/monitor.rs`. `src/main.rs`, and `serve` in
-`src/api.rs`.
-
-**Test.** Build the image and run a search in it. Stop it during one, upgrade, carry on,
-and compare with a search that was never stopped. Fill the disk.
 
 ### 10. Expiry
 

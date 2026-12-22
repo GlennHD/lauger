@@ -1,0 +1,34 @@
+# lauger as a systemd service, for example on EC2. See aws.md in this folder.
+[Unit]
+Description=lauger, IOC searches in Elasticsearch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lauger
+Group=lauger
+# ELASTIC_URL, and ELASTIC_SSO_USER and ELASTIC_SSO_PASSWORD for single sign-on
+EnvironmentFile=/etc/lauger/env
+# Change the address, the public name and the load balancer's subnets
+ExecStart=/usr/local/bin/lauger serve --sign-in --listen 0.0.0.0 --port 8080 \
+    --public-url https://lauger.example.com --proxy 10.0.0.0/16 \
+    --dir /var/lib/lauger/searches --monitor 0.0.0.0:9100
+WorkingDirectory=/var/lib/lauger
+StateDirectory=lauger
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+# Time to write what running searches have found
+TimeoutStopSec=60
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

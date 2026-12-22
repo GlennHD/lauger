@@ -1,0 +1,6 @@
+# Only what the build needs, so that .env, keys and results stay out of it
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!web
