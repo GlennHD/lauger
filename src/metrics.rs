@@ -417,7 +417,12 @@ mod tests {
         let (iocs, new, mut old) = (iocs(), report(100), report(0));
         old.as_object_mut().unwrap().remove("work");
         let past = |day: &str, report| Past {
-            created: Some(date(day)), owner: Some("a/ann"), iocs: &iocs, filtered: false, report, can_read: true,
+            created: Some(date(day)),
+            owner: Some("a/ann"),
+            iocs: &iocs,
+            filtered: false,
+            report,
+            can_read: true,
         };
         let mut totals = Totals::new(date("2026-12-22"), Some(7));
         totals.add(past("2026-12-22", &new));
@@ -439,18 +444,28 @@ mod tests {
         assert_eq!(record["left_out"], json!({ "too_old": 1, "filtered": 1, "undated": 0 }));
         let steps = record["steps"].as_array().unwrap();
         assert_eq!((steps.len(), &record["unit"]), (7, &json!("day")));
-        assert_eq!(steps[4], json!({ "from": "2026-12-20", "searches": 2, "events": 100, "iocs": 4, "queries_avoided": 4 }));
+        assert_eq!(
+            steps[4],
+            json!({ "from": "2026-12-20", "searches": 2, "events": 100, "iocs": 4, "queries_avoided": 4 })
+        );
     }
 
     #[test]
     fn long_ranges_have_wider_steps() {
         let (iocs, report) = (iocs(), report(1));
-        for (days, first, unit, count) in
-            [(Some(30), "2026-12-01", "day", 30), (Some(90), "2026-12-01", "week", 14), (None, "2025-01-31", "month", 24)]
-        {
+        for (days, first, unit, count) in [
+            (Some(30), "2026-12-01", "day", 30),
+            (Some(90), "2026-12-01", "week", 14),
+            (None, "2025-01-31", "month", 24),
+        ] {
             let mut totals = Totals::new(date("2026-12-22"), days);
             totals.add(Past {
-                created: Some(date(first)), owner: None, iocs: &iocs, filtered: false, report: &report, can_read: true,
+                created: Some(date(first)),
+                owner: None,
+                iocs: &iocs,
+                filtered: false,
+                report: &report,
+                can_read: true,
             });
             let record = totals.record(&Setting::default());
             let steps = record["steps"].as_array().unwrap();

@@ -338,10 +338,7 @@ pub async fn search(
         check_undated.remove(&row.name);
     }
     check_undated.extend(
-        plan.empty
-            .iter()
-            .filter(|index| !exclude.iter().any(|tier| index.is_on(tier)))
-            .map(|index| index.name.clone()),
+        plan.empty.iter().filter(|index| !exclude.iter().any(|tier| index.is_on(tier))).map(|index| index.name.clone()),
     );
 
     // Matches from indices that are gone by now still count
@@ -355,8 +352,7 @@ pub async fn search(
     search.progress = progress;
     search.excluded = exclude.to_vec();
     search.total = plan.rows.len() - excluded.len();
-    search.tiers =
-        plan.rows.iter().map(|row| (original_name(&row.name).to_string(), row.actual.clone())).collect();
+    search.tiers = plan.rows.iter().map(|row| (original_name(&row.name).to_string(), row.actual.clone())).collect();
     // Indices finished earlier may have been deleted since
     let tiers = &search.tiers;
     search.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
@@ -391,11 +387,9 @@ fn is_on_any(row: &Row, tiers: &[String]) -> bool {
 /// still had to search, but that are not there any more.
 fn save_plan(file: &mut File, scope: &Scope, journal: &Journal, plan: &Plan) -> Result<BTreeMap<String, Slice>> {
     let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
-    let mut now: BTreeMap<&str, Slice> =
-        plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
+    let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
     now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
-    let sizes: BTreeMap<&str, Size> =
-        plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
+    let sizes: BTreeMap<&str, Size> = plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
     let indices: Vec<Value> = now
         .iter()
         .map(|(index, slice)| {
@@ -434,16 +428,14 @@ fn open_results(path: &Path, scope: &Scope, journal: &Journal) -> Result<File> {
 /// Create the results file of a new search, which so far says only what was asked for.
 pub fn create_results(path: &Path, scope: &Scope) -> Result<File> {
     // create_new refuses to overwrite the results of an earlier search
-    let mut file =
-        store::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
+    let mut file = store::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
     writeln!(file, "{}", scope.record())?;
     Ok(file)
 }
 
 /// Read the results file of an earlier search.
 pub fn read_results(path: &Path) -> Result<(Scope, Journal)> {
-    journal::read(BufReader::new(open(path)?))
-        .with_context(|| format!("could not resume from {}", path.display()))
+    journal::read(BufReader::new(open(path)?)).with_context(|| format!("could not resume from {}", path.display()))
 }
 
 /// The report of a search that was cut off, from its results file. Which tiers
@@ -513,12 +505,13 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     let heavy: Vec<Row> = left.into_iter().filter(|row| is_on_any(row, &options.confirm)).collect();
     let search_heavy = confirm_tiers(&heavy, options)?;
 
-    let path = options.resume.clone().or(options.out.clone()).unwrap_or_else(|| {
-        PathBuf::from(format!("lauger-search-{}.ndjson", scope.end.format("%Y%m%dT%H%M%SZ")))
-    });
+    let path = options
+        .resume
+        .clone()
+        .or(options.out.clone())
+        .unwrap_or_else(|| PathBuf::from(format!("lauger-search-{}.ndjson", scope.end.format("%Y%m%dT%H%M%SZ"))));
     let search_message = scope.search_message;
-    let tiers =
-        Tiers { exclude: if search_heavy { &[] } else { &options.confirm }, last: &options.confirm };
+    let tiers = Tiers { exclude: if search_heavy { &[] } else { &options.confirm }, last: &options.confirm };
     let Finished { iocs, results, undated, .. } =
         search(elastic, ready, &path, &options.limits, tiers, None, |iocs, results| {
             println!("\nRESULTS SO FAR, before searching {}:", options.confirm.join("/"));
@@ -587,11 +580,7 @@ fn report<W>(
         let group = if gap.why == Why::Excluded { &mut excluded } else { &mut partial };
         group.insert(original_name(&gap.index));
     }
-    let waiting: BTreeSet<&str> = results
-        .failed_pieces
-        .iter()
-        .map(|piece| original_name(&piece.index))
-        .collect();
+    let waiting: BTreeSet<&str> = results.failed_pieces.iter().map(|piece| original_name(&piece.index)).collect();
     let mut by_tier: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
     for (index, tier) in tiers {
         let counts = by_tier.entry(tier).or_default();
@@ -614,9 +603,11 @@ fn report<W>(
         .collect();
     let tiers: Vec<Value> = by_tier
         .iter()
-        .map(|(tier, [indices, searched, partial, excluded])| json!({
-            "tier": tier, "indices": indices, "searched": searched, "partial": partial, "excluded": excluded
-        }))
+        .map(|(tier, [indices, searched, partial, excluded])| {
+            json!({
+                "tier": tier, "indices": indices, "searched": searched, "partial": partial, "excluded": excluded
+            })
+        })
         .collect();
     let unmapped: Vec<Value> = unmapped_counts(results)
         .iter()
@@ -692,8 +683,7 @@ fn without_fields<W>(results: &Results<W>) -> BTreeMap<Group, usize> {
 
 fn new_search(options: &Options) -> Result<(Scope, Journal)> {
     let path = options.iocs.as_ref().context("no IOC list given")?;
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
+    let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
     let end = Utc::now();
     let scope = Scope {
         target: options.target.clone().context("no target given")?,
@@ -826,7 +816,8 @@ impl<W> Results<W> {
                 .then(a.slice.from.cmp(&b.slice.from))
         });
         self.gaps.dedup_by(|next, gap| {
-            let same = (&gap.index, &gap.groups, gap.why, &gap.detail) == (&next.index, &next.groups, next.why, &next.detail)
+            let same = (&gap.index, &gap.groups, gap.why, &gap.detail)
+                == (&next.index, &next.groups, next.why, &next.detail)
                 && next.slice.from <= gap.slice.to;
             if same {
                 gap.slice.to = gap.slice.to.max(next.slice.to);
@@ -1048,11 +1039,14 @@ impl<'a, W: Write> Search<'a, W> {
                         let problem = match &unseen {
                             Ok(unseen) => {
                                 let wants = |name: &str, kind: &str| self.lookup.wants(group, name, kind);
-                                let more = unseen.iter().filter_map(|one| one.problem(group.kind, &usable.fields, wants));
+                                let more =
+                                    unseen.iter().filter_map(|one| one.problem(group.kind, &usable.fields, wants));
                                 let all: Vec<String> = usable.problem.iter().cloned().chain(more).collect();
                                 (!all.is_empty()).then(|| (Why::NotSearchable, all.join("; ")))
                             }
-                            Err(e) => Some((Why::from(e), format!("could not check for values that are not indexed: {e:#}"))),
+                            Err(e) => {
+                                Some((Why::from(e), format!("could not check for values that are not indexed: {e:#}")))
+                            }
                         };
                         (usable, problem)
                     }
@@ -1093,9 +1087,7 @@ impl<'a, W: Write> Search<'a, W> {
                 .iter()
                 .enumerate()
                 .filter(|(_, ioc)| earlier.is_none_or(|earlier| earlier.groups.contains(&ioc.group)))
-                .filter_map(|(i, ioc)| {
-                    Some((number * BATCH + i, ioc.query(fields.get(&ioc.group)?)?))
-                })
+                .filter_map(|(i, ioc)| Some((number * BATCH + i, ioc.query(fields.get(&ioc.group)?)?)))
                 .collect();
             if batch.is_empty() {
                 continue;
@@ -1161,8 +1153,7 @@ impl<'a, W: Write> Search<'a, W> {
     /// Note that a piece was too much for one search.
     fn save_cut(&self, piece: &Piece, timed_out: bool) -> Result<()> {
         let (index, Slice { from, to }) = (original_name(&piece.index), piece.slice);
-        let record =
-            json!({ "type": "cut", "index": index, "from": iso(from), "to": iso(to), "timed_out": timed_out });
+        let record = json!({ "type": "cut", "index": index, "from": iso(from), "to": iso(to), "timed_out": timed_out });
         let mut results = self.results.lock().expect("a search panicked");
         results.work.cut(index, from, to, timed_out);
         writeln!(results.out, "{record}").context("could not save results")
@@ -1252,7 +1243,13 @@ impl<'a, W: Write> Search<'a, W> {
             {
                 if let Some(tier) = self.moved_to_excluded(&name) {
                     finished = false;
-                    self.add_gap(&name, self.groups_in(&piece), *slice, Why::Excluded, format!("moved to the {tier} tier"));
+                    self.add_gap(
+                        &name,
+                        self.groups_in(&piece),
+                        *slice,
+                        Why::Excluded,
+                        format!("moved to the {tier} tier"),
+                    );
                     continue;
                 }
                 renames += 1;
@@ -1546,7 +1543,6 @@ impl<'a, W: Write> Search<'a, W> {
         gaps.push(Gap { index: index.to_string(), groups, slice, why, detail });
     }
 
-
     /// ILM adds a prefix when an index becomes cold or frozen. Find the index
     /// in the target that holds the same data under its new name.
     async fn find_renamed(&self, old: &str) -> Result<(String, usize)> {
@@ -1614,7 +1610,10 @@ impl<'a, W: Write> Search<'a, W> {
                     queue.push((group, 0));
                 }
                 Err(error) if is_missing(&error) => moved.append(&mut group),
-                Err(error) if (error.is::<ShardsFailed>() || is_too_heavy(&error)) && self.elastic.wait(tries, &error).await => {
+                Err(error)
+                    if (error.is::<ShardsFailed>() || is_too_heavy(&error))
+                        && self.elastic.wait(tries, &error).await =>
+                {
                     queue.push((group, tries + 1));
                 }
                 Err(error) => return Err(error.context(group.remove(0))),
@@ -1645,8 +1644,12 @@ impl<'a, W: Write> Search<'a, W> {
         let mut counts = Undated::new();
         for (fields, names) in alike {
             let fields: BTreeMap<&Group, Vec<Field>> = groups.iter().zip(fields).collect();
-            let queries: Vec<(usize, Value)> =
-                self.iocs.iter().enumerate().filter_map(|(i, ioc)| Some((i, ioc.query(&fields[&ioc.group])?))).collect();
+            let queries: Vec<(usize, Value)> = self
+                .iocs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, ioc)| Some((i, ioc.query(&fields[&ioc.group])?)))
+                .collect();
             let mut queue: Vec<&[(usize, Value)]> = queries.chunks(BATCH).collect();
             while let Some(batch) = queue.pop() {
                 let (first, second) = batch.split_at(batch.len() / 2);
@@ -1715,7 +1718,9 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
         } else if let Some((field, term)) = inner["term"].as_object().and_then(|term| term.iter().next()) {
             match (term.as_str(), term["value"].as_str()) {
                 (Some(value), _) => drop(exact.entry((path, field)).or_default().insert(value)),
-                (_, Some(value)) => patterns.entry((path, field, "", true)).or_default().push(value.replace('.', "\\.")),
+                (_, Some(value)) => {
+                    patterns.entry((path, field, "", true)).or_default().push(value.replace('.', "\\."))
+                }
                 _ => any.push(clause.clone()),
             }
         } else {
@@ -1789,7 +1794,9 @@ fn is_heavy(query: &Value) -> bool {
 
 /// How many clauses `any_of` turns into patterns
 fn patterns(batch: &[(usize, Value)]) -> usize {
-    let any_case = |clause: &Value| unwrap_nested(clause).1["term"].as_object().is_some_and(|term| term.values().any(Value::is_object));
+    let any_case = |clause: &Value| {
+        unwrap_nested(clause).1["term"].as_object().is_some_and(|term| term.values().any(Value::is_object))
+    };
     let is_pattern = |clause: &&Value| wildcard(clause).or(regexp(clause)).is_some() || any_case(clause);
     batch.iter().flat_map(|(_, query)| clauses(query)).filter(is_pattern).count()
 }
@@ -1869,7 +1876,6 @@ fn events_of(range: &[Value], query: &Value, size: u64) -> Value {
         "query": all_of(range, with_names(query))
     })
 }
-
 
 /// The time this index covers. The plan's times are whole milliseconds, so
 /// adding one keeps the last event.
@@ -1983,19 +1989,26 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     println!("\nCoverage: {}", if covered { "complete" } else { "partial" });
     for (label, count) in unmapped_counts(results) {
         let filter = if results.filtered { ", or lack a field that the filters need," } else { "," };
-        println!("  {count} of {} indices have no {label} fields{filter} so \"no match\" says nothing about them.", results.done.len());
+        println!(
+            "  {count} of {} indices have no {label} fields{filter} so \"no match\" says nothing about them.",
+            results.done.len()
+        );
     }
     if results.gaps.is_empty() {
         return;
     }
     println!("\nNot searched (a count with a + is a minimum)");
-    let (excluded, problems): (Vec<&Gap>, Vec<&Gap>) =
-        results.gaps.iter().partition(|gap| gap.why == Why::Excluded);
+    let (excluded, problems): (Vec<&Gap>, Vec<&Gap>) = results.gaps.iter().partition(|gap| gap.why == Why::Excluded);
     for gap in problems.iter().take(GAPS_SHOWN) {
         let kinds = type_names(&gap.groups);
         println!(
             "  {}: {}, {} to {}, for {} ({})",
-            gap.why.name(), gap.index, show(gap.slice.from), show(gap.slice.to), kinds.join("/"), gap.detail
+            gap.why.name(),
+            gap.index,
+            show(gap.slice.from),
+            show(gap.slice.to),
+            kinds.join("/"),
+            gap.detail
         );
     }
     if problems.len() > GAPS_SHOWN {
@@ -2016,9 +2029,9 @@ fn print_undated(undated: &Result<u64>) {
     match undated {
         Ok(0) => {}
         Ok(1) => println!("\nWARNING: 1 matching event has no @timestamp, so it is not in the results above."),
-        Ok(count) => println!(
-            "\nWARNING: {count} matching events have no @timestamp, so they are not in the results above."
-        ),
+        Ok(count) => {
+            println!("\nWARNING: {count} matching events have no @timestamp, so they are not in the results above.")
+        }
         Err(error) => println!("\nWARNING: events without an @timestamp were not checked: {error:#}"),
     }
 }
@@ -2054,19 +2067,26 @@ mod tests {
     /// One event at `at`, matching the first IOC
     fn search_reply(body: &Value, at: i64) -> Value {
         let range = &body["query"]["bool"]["filter"][0]["range"]["@timestamp"];
-        let inside = range["gte"].as_i64().is_some_and(|from| from <= at)
-            && range["lt"].as_i64().is_some_and(|to| at < to);
+        let inside =
+            range["gte"].as_i64().is_some_and(|from| from <= at) && range["lt"].as_i64().is_some_and(|to| at < to);
         let count = u64::from(inside);
         let mut buckets = serde_json::Map::new();
         if let Some(filters) = body["aggs"]["iocs"]["filters"]["filters"].as_object() {
             for name in filters.keys() {
                 let count = if name == "0" { count } else { 0 };
-                buckets.insert(name.clone(), json!({
-                    "doc_count": count, "first": { "value": at }, "last": { "value": at }
-                }));
+                buckets.insert(
+                    name.clone(),
+                    json!({
+                        "doc_count": count, "first": { "value": at }, "last": { "value": at }
+                    }),
+                );
             }
         }
-        let hits = if inside { vec![json!({ "_index": "i", "_id": "1", "_source": {}, "matched_queries": ["destination.ip"] })] } else { vec![] };
+        let hits = if inside {
+            vec![json!({ "_index": "i", "_id": "1", "_source": {}, "matched_queries": ["destination.ip"] })]
+        } else {
+            vec![]
+        };
         json!({
             "timed_out": false,
             "_shards": { "total": 1, "successful": 1, "failed": 0 },
@@ -2125,20 +2145,30 @@ mod tests {
     #[tokio::test]
     async fn finds_and_saves_events() {
         let elastic = fake(|path, body| {
-            (200, if path.contains("_settings") {
-                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
-            } else if path.contains("_field_caps") {
-                ip_caps()
-            } else {
-                search_reply(body, HOUR)
-            })
+            (
+                200,
+                if path.contains("_settings") {
+                    json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+                } else if path.contains("_field_caps") {
+                    ip_caps()
+                } else {
+                    search_reply(body, HOUR)
+                },
+            )
         })
         .await;
         let (verdicts, results, undated) = search(&elastic, TWO_IPS).await;
         assert_eq!(verdicts, [Verdict::Match, Verdict::NoMatch]);
-        assert_eq!(results.found[0], Found {
-            count: 1, first: HOUR, last: HOUR, saved: 1, fields: BTreeMap::from([("destination.ip".into(), 1)])
-        });
+        assert_eq!(
+            results.found[0],
+            Found {
+                count: 1,
+                first: HOUR,
+                last: HOUR,
+                saved: 1,
+                fields: BTreeMap::from([("destination.ip".into(), 1)])
+            }
+        );
         assert_eq!(String::from_utf8(results.out).unwrap().lines().count(), 6); // event, searched, index done, two results, report
         assert_eq!(undated.unwrap(), 0);
     }
@@ -2320,7 +2350,10 @@ mod tests {
         search.search_all(vec![Row { shards: 3, ..row("partial-day") }]).await.unwrap();
         let (results, _) = search.finish(&BTreeSet::new()).await.unwrap();
         assert!(results.gaps.is_empty());
-        assert_eq!(results.found[0], Found { count: 2, first: HOUR, last: 2 * HOUR, saved: 2, fields: results.found[0].fields.clone() });
+        assert_eq!(
+            results.found[0],
+            Found { count: 2, first: HOUR, last: 2 * HOUR, saved: 2, fields: results.found[0].fields.clone() }
+        );
         let (_, journal) = journal::read(results.out.as_slice()).unwrap();
         assert!(journal.done.contains_key("day"));
         assert_eq!(String::from_utf8(results.out).unwrap().matches("\"type\":\"event\"").count(), 2);
@@ -2379,13 +2412,16 @@ mod tests {
     #[tokio::test]
     async fn a_kind_no_index_has_a_field_for_is_partial() {
         let elastic = fake(|path, body| {
-            (200, if path.contains("_settings") {
-                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
-            } else if path.contains("_field_caps") {
-                ip_caps()
-            } else {
-                search_reply(body, -1)
-            })
+            (
+                200,
+                if path.contains("_settings") {
+                    json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+                } else if path.contains("_field_caps") {
+                    ip_caps()
+                } else {
+                    search_reply(body, -1)
+                },
+            )
         })
         .await;
         let (verdicts, _, _) = search(&elastic, "198.51.100.1\nbad.example").await;
@@ -2395,15 +2431,18 @@ mod tests {
     #[tokio::test]
     async fn one_index_with_the_field_is_enough_for_no_match() {
         let elastic = fake(|path, body| {
-            (200, if path.starts_with("/dns/_field_caps") {
-                json!({ "indices": ["dns"], "fields": { "url.domain": { "keyword": { "searchable": true } } } })
-            } else if path.contains("_field_caps") {
-                ip_caps()
-            } else if path.contains("_settings") {
-                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
-            } else {
-                search_reply(body, -1)
-            })
+            (
+                200,
+                if path.starts_with("/dns/_field_caps") {
+                    json!({ "indices": ["dns"], "fields": { "url.domain": { "keyword": { "searchable": true } } } })
+                } else if path.contains("_field_caps") {
+                    ip_caps()
+                } else if path.contains("_settings") {
+                    json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+                } else {
+                    search_reply(body, -1)
+                },
+            )
         })
         .await;
         let iocs = ioc::parse_list("bad.example").unwrap();
@@ -2420,9 +2459,16 @@ mod tests {
     async fn narrowed_fields_are_covered_on_their_own() {
         // Only destination.ip is mapped, so the second IOC was never searched for
         let elastic = fake(|path, body| {
-            (200, if path.contains("_settings") {
-                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
-            } else if path.contains("_field_caps") { ip_caps() } else { search_reply(body, -1) })
+            (
+                200,
+                if path.contains("_settings") {
+                    json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+                } else if path.contains("_field_caps") {
+                    ip_caps()
+                } else {
+                    search_reply(body, -1)
+                },
+            )
         })
         .await;
         let mut iocs = ioc::parse_list(TWO_IPS).unwrap();
@@ -2436,17 +2482,19 @@ mod tests {
         assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
     }
 
-
     #[tokio::test]
     async fn a_filter_no_index_can_apply_is_not_no_match() {
         let elastic = fake(|path, body| {
-            (200, if path.contains("_settings") {
-                json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
-            } else if path.contains("_field_caps") {
-                ip_caps()
-            } else {
-                search_reply(body, -1)
-            })
+            (
+                200,
+                if path.contains("_settings") {
+                    json!({ "day": { "settings": { "index.number_of_shards": "1" } } })
+                } else if path.contains("_field_caps") {
+                    ip_caps()
+                } else {
+                    search_reply(body, -1)
+                },
+            )
         })
         .await;
         let mut scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
@@ -2467,7 +2515,8 @@ mod tests {
         let query = any_of(&batch);
         let any = query["bool"]["should"].as_array().unwrap();
         for field in names {
-            let patterns: Vec<&str> = any.iter().filter_map(|clause| clause["regexp"][field]["value"].as_str()).collect();
+            let patterns: Vec<&str> =
+                any.iter().filter_map(|clause| clause["regexp"][field]["value"].as_str()).collect();
             // Two for the domains, and two for what is below them
             assert_eq!(patterns.len(), 4);
             assert!(patterns.iter().all(|pattern| pattern.len() <= 1_000));
@@ -2497,7 +2546,10 @@ mod tests {
         // bad33.example has a subdomain in the data
         let elastic = fake(|path, body| {
             if path.contains("_field_caps") {
-                return (200, json!({ "indices": ["day"], "fields": { "url.domain": { "keyword": { "searchable": true } } } }));
+                return (
+                    200,
+                    json!({ "indices": ["day"], "fields": { "url.domain": { "keyword": { "searchable": true } } } }),
+                );
             }
             let text = body["query"].to_string();
             let hit = u32::from(text.contains("bad33\\\\.example") || text.contains("*.bad33.example"));
@@ -2507,10 +2559,13 @@ mod tests {
             });
             if let Some(filters) = body["aggs"]["iocs"]["filters"]["filters"].as_object() {
                 assert!(filters.len() <= FEW, "{} domains at once", filters.len());
-                let buckets: Value = filters.iter().map(|(i, query)| {
-                    let count = u32::from(query.to_string().contains("bad33"));
-                    (i.clone(), json!({ "doc_count": count, "first": { "value": 5 }, "last": { "value": 5 } }))
-                }).collect();
+                let buckets: Value = filters
+                    .iter()
+                    .map(|(i, query)| {
+                        let count = u32::from(query.to_string().contains("bad33"));
+                        (i.clone(), json!({ "doc_count": count, "first": { "value": 5 }, "last": { "value": 5 } }))
+                    })
+                    .collect();
                 reply["aggregations"]["iocs"]["buckets"] = buckets;
             }
             (200, reply)
@@ -2535,11 +2590,14 @@ mod tests {
         scope.filters = vec![filter.clone()];
         let slice = Slice { from: 0, to: 1 };
         let used = in_scope(slice, &scope.filters);
-        for query in [any_ioc(&used, &[]), events_of(&used, &json!({}), 1)["query"].clone(), whole_query(&scope, &Value::Null)["query"].clone()] {
+        for query in [
+            any_ioc(&used, &[]),
+            events_of(&used, &json!({}), 1)["query"].clone(),
+            whole_query(&scope, &Value::Null)["query"].clone(),
+        ] {
             assert_eq!(query["bool"]["filter"][1], filter.query());
         }
     }
-
 
     #[tokio::test]
     async fn matches_without_a_time_are_not_no_match() {
@@ -2565,11 +2623,14 @@ mod tests {
     #[tokio::test]
     async fn fields_that_could_not_be_read_are_not_unmapped() {
         let elastic = fake(|path, body| {
-            (200, if path.contains("_field_caps") {
-                json!({ "indices": [], "fields": {}, "failed_indices": 1 })
-            } else {
-                search_reply(body, -1)
-            })
+            (
+                200,
+                if path.contains("_field_caps") {
+                    json!({ "indices": [], "fields": {}, "failed_indices": 1 })
+                } else {
+                    search_reply(body, -1)
+                },
+            )
         })
         .await;
         let (verdicts, results, _) = search(&elastic, TWO_IPS).await;
@@ -2579,7 +2640,8 @@ mod tests {
 
     #[test]
     fn original_names_lose_what_ilm_added() {
-        for name in ["logs-1", "partial-logs-1", "restored-logs-1", "shrink-x1y2-logs-1", "partial-shrink-x1y2-logs-1"] {
+        for name in ["logs-1", "partial-logs-1", "restored-logs-1", "shrink-x1y2-logs-1", "partial-shrink-x1y2-logs-1"]
+        {
             assert_eq!(original_name(name), "logs-1");
         }
         assert_eq!(original_name("shrink-wrap"), "shrink-wrap");
@@ -2613,10 +2675,9 @@ mod tests {
 
     #[tokio::test]
     async fn excluded_tiers_are_partial_but_the_rest_is_searched() {
-        let elastic = fake(|path, body| {
-            (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, HOUR) })
-        })
-        .await;
+        let elastic =
+            fake(|path, body| (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, HOUR) }))
+                .await;
         let iocs = ioc::parse_list(TWO_IPS).unwrap();
         let options = options();
         let scope = scope(&iocs);
@@ -2667,9 +2728,12 @@ mod tests {
 
     #[test]
     fn errors_say_what_was_wrong_with_the_search() {
-        let error = HttpError::new(400, &json!({ "error": {
+        let error = HttpError::new(
+            400,
+            &json!({ "error": {
             "type": "search_phase_execution_exception", "reason": "all shards failed", "root_cause": [{ "reason": "bad pattern" }]
-        } }));
+        } }),
+        );
         assert_eq!(error.reason, "all shards failed: bad pattern");
     }
 }

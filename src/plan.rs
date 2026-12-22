@@ -1,7 +1,7 @@
 //! The `plan` command: which indices a search would cover, and where they live.
 
-use crate::{Elastic, is_busy, is_one_index};
 use crate::request::{self, Slice, is_timeout};
+use crate::{Elastic, is_busy, is_one_index};
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
@@ -62,8 +62,7 @@ impl Empty {
 }
 
 fn is_on(name: &str, actual: &str, tier: &str) -> bool {
-    actual.split(['+', '/']).any(|actual| actual == tier)
-        || (tier == "frozen" && name.starts_with("partial-"))
+    actual.split(['+', '/']).any(|actual| actual == tier) || (tier == "frozen" && name.starts_with("partial-"))
 }
 
 /// How hard to lean on the cluster
@@ -183,8 +182,7 @@ pub async fn fetch(
             .chain(plan.empty.iter().map(|index| index.name.as_str()))
             .chain(failures.iter().filter(|(_, (tries, _))| *tries >= MAX_TRIES).map(|(name, _)| name.as_str()))
             .collect();
-        let pending: Vec<String> =
-            listed.keys().filter(|name| !known.contains(name.as_str())).cloned().collect();
+        let pending: Vec<String> = listed.keys().filter(|name| !known.contains(name.as_str())).cloned().collect();
         if pending.is_empty() {
             if plan.rows.is_empty()
                 && plan.empty.is_empty()
@@ -567,10 +565,8 @@ mod tests {
     }
 
     fn shards(names: &[&str], role: &str) -> Value {
-        let groups: Vec<Value> = names
-            .iter()
-            .map(|name| json!([{ "primary": true, "node": "n1", "index": name }]))
-            .collect();
+        let groups: Vec<Value> =
+            names.iter().map(|name| json!([{ "primary": true, "node": "n1", "index": name }])).collect();
         json!({ "nodes": { "n1": { "roles": [role] } }, "shards": groups })
     }
 
@@ -578,8 +574,7 @@ mod tests {
     fn stats(names: &[&str]) -> Value {
         let store = json!({ "size_in_bytes": 0, "total_data_set_size_in_bytes": 2048 });
         let index = json!({ "primaries": { "store": store } });
-        let indices: Value =
-            names.iter().map(|name| (name.to_string(), index.clone())).collect();
+        let indices: Value = names.iter().map(|name| (name.to_string(), index.clone())).collect();
         json!({ "_shards": { "failed": 0 }, "indices": indices })
     }
 
@@ -676,7 +671,10 @@ mod tests {
                 fake_text(move |_, path, body| (200, answer_on(&format!("data_{tier}"), path, body, &[&listed]))).await;
             let plan = plan(&elastic).await.unwrap();
             let row = &plan.rows[0];
-            assert_eq!((row.name.as_str(), row.actual.as_str(), row.requested.as_str()), (name.as_str(), tier, "warm,hot"));
+            assert_eq!(
+                (row.name.as_str(), row.actual.as_str(), row.requested.as_str()),
+                (name.as_str(), tier, "warm,hot")
+            );
             assert_eq!((row.events, row.bytes, row.first.timestamp_millis()), (200, 2048, FIRST));
         }
     }

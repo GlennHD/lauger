@@ -89,10 +89,14 @@ pub fn read(text: &str, columns: Option<&[Use]>, now: DateTime<Utc>) -> Result<I
     let start = text.trim_start();
     ensure!(!start.is_empty(), "the file is empty");
     ensure!(!text.contains('\0'), "this is not a text file. CSV and JSON files must be UTF-8");
-    ensure!(!start.starts_with('<'), "XML files are not supported, such as STIX 1 or MISP XML. Export STIX 2.1, MISP JSON or CSV");
+    ensure!(
+        !start.starts_with('<'),
+        "XML files are not supported, such as STIX 1 or MISP XML. Export STIX 2.1, MISP JSON or CSV"
+    );
     let mut import = Import::default();
     // A CSV file can start with "[", as in "[.]" or a heading, so it must look like JSON
-    let json_like = start.starts_with('{') || (start.starts_with('[') && start[1..].trim_start().starts_with(['{', ']']));
+    let json_like =
+        start.starts_with('{') || (start.starts_with('[') && start[1..].trim_start().starts_with(['{', ']']));
     if json_like {
         ensure!(columns.is_none(), "columns can only be chosen for CSV files");
         let value: Value = serde_json::from_str(text).context("the file is not valid JSON, or is nested too deeply")?;
@@ -110,7 +114,9 @@ pub fn read(text: &str, columns: Option<&[Use]>, now: DateTime<Utc>) -> Result<I
 /// File contents shown to people must stay on one line, and must not be able to
 /// move the cursor of a terminal or reorder the text around them.
 fn clean(text: &str, max: usize) -> String {
-    let odd = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let odd = |c: char| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
     let text: String = text.chars().map(|c| if odd(c) { ' ' } else { c }).collect();
     match text.trim().char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text.trim()[..end]),
@@ -179,7 +185,9 @@ impl Import {
     fn json(&mut self, value: &Value, now: DateTime<Utc>) -> Result<()> {
         let items: &[Value] = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
         let stix = |item: &Value| {
-            item["type"] == "bundle" || item["type"] == "indicator" || item["objects"].is_array()
+            item["type"] == "bundle"
+                || item["type"] == "indicator"
+                || item["objects"].is_array()
                 || (item["type"].is_string() && item["id"].as_str().is_some_and(|id| id.contains("--")))
         };
         if items.iter().any(stix) {
@@ -212,7 +220,11 @@ impl Import {
         if let Some(reply) = value.get("response") {
             for (i, item) in reply.as_array().map_or(std::slice::from_ref(reply), Vec::as_slice).iter().enumerate() {
                 if !self.misp(&format!("result {}", i + 1), item, depth + 1) {
-                    self.problem(&format!("result {}", i + 1), &item.to_string(), "this is not a MISP event or attribute");
+                    self.problem(
+                        &format!("result {}", i + 1),
+                        &item.to_string(),
+                        "this is not a MISP event or attribute",
+                    );
                 }
             }
             return true;
@@ -229,7 +241,8 @@ impl Import {
         self.attributes(&format!("{place}attribute"), &event["Attribute"], info.as_deref(), &[]);
         for (i, object) in self.list("MISP object", &event["Object"]).iter().enumerate() {
             let name = object["name"].as_str().unwrap_or("object");
-            let marks = if flag(&object["deleted"]) == Some(true) { vec!["deleted in MISP".to_string()] } else { vec![] };
+            let marks =
+                if flag(&object["deleted"]) == Some(true) { vec!["deleted in MISP".to_string()] } else { vec![] };
             let at = format!("{place}{} object {}, attribute", clean(name, 40), i + 1);
             self.attributes(&at, &object["Attribute"], info.as_deref(), &marks);
         }
@@ -272,7 +285,8 @@ impl Import {
         let text = |key: &str| attribute.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default();
         let (kind, value) = (text("type"), text("value"));
         // A search for attributes puts the event inside each of them
-        let own_info = attribute.get("Event").and_then(|event| event["info"].as_str()).map(|info| format!("MISP: {info}"));
+        let own_info =
+            attribute.get("Event").and_then(|event| event["info"].as_str()).map(|info| format!("MISP: {info}"));
         let csv_info = || (!text("event_info").is_empty()).then(|| format!("MISP: {}", text("event_info")));
         let own_info = own_info.or_else(csv_info);
         let mut context = About { marks: marks.to_vec(), ..About::default() };
@@ -429,12 +443,8 @@ impl Import {
     fn csv(&mut self, text: &str, columns: Option<&[Use]>) -> Result<()> {
         let first = text.lines().find(|line| !line.trim().is_empty() && !line.starts_with('#')).unwrap_or_default();
         // The separator that the first line has most of
-        let separator = b",\t;"
-            .iter()
-            .copied()
-            .rev()
-            .max_by_key(|&c| first.bytes().filter(|&b| b == c).count())
-            .unwrap_or(b',');
+        let separator =
+            b",\t;".iter().copied().rev().max_by_key(|&c| first.bytes().filter(|&b| b == c).count()).unwrap_or(b',');
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(separator)
             .has_headers(false)
@@ -450,15 +460,18 @@ impl Import {
         for record in reader.records() {
             let record = record.context("the file could not be read as CSV")?;
             let looked_from = record.position().map_or(0, |position| position.byte());
-            while let Some(passed) =
-                lines.next_if(|next| byte < looked_from || next.trim_end_matches(['\r', '\n']).is_empty() || next.starts_with('#'))
-            {
+            while let Some(passed) = lines.next_if(|next| {
+                byte < looked_from || next.trim_end_matches(['\r', '\n']).is_empty() || next.starts_with('#')
+            }) {
                 (line, byte) = (line + 1, byte + passed.len() as u64);
             }
             if record.iter().any(|cell| !cell.is_empty()) {
                 rows.push((line, record.iter().map(String::from).collect()));
             }
-            ensure!(rows.len() <= MAX_ENTRIES + 1, "the file has more than {MAX_ENTRIES} rows. Split it into smaller files");
+            ensure!(
+                rows.len() <= MAX_ENTRIES + 1,
+                "the file has more than {MAX_ENTRIES} rows. Split it into smaller files"
+            );
         }
         let width = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
         ensure!(width > 0, "the file has no rows");
@@ -545,10 +558,13 @@ impl Import {
             let mut context = About::default();
             for i in (0..width).filter(|&i| used[i] == Use::Comment && !cell(i).is_empty()) {
                 let name = name(i);
-                let plain_comment = !heading || ["comment", "comments", "note", "notes", "description", "context"].contains(&plain(&name).as_str());
+                let plain_comment = !heading
+                    || ["comment", "comments", "note", "notes", "description", "context"]
+                        .contains(&plain(&name).as_str());
                 context.comment.push(if plain_comment { cell(i).to_string() } else { format!("{name}: {}", cell(i)) });
             }
-            let values: Vec<&str> = (0..width).filter(|&i| used[i] == Use::Ioc).map(cell).filter(|cell| !cell.is_empty()).collect();
+            let values: Vec<&str> =
+                (0..width).filter(|&i| used[i] == Use::Ioc).map(cell).filter(|cell| !cell.is_empty()).collect();
             if values.is_empty() && !used.contains(&Use::Ioc) {
                 continue; // the note above says so once
             }
@@ -647,7 +663,8 @@ fn guess(headings: &[String], cells: impl Fn(usize) -> Vec<String>) -> Vec<Use> 
             let cells = cells(i);
             let iocs = cells.iter().filter(|cell| is_ioc(cell)).count();
             // A heading can say so, however many of the values are mistyped
-            let named = ["ioc", "iocs", "indicator", "indicators", "value", "observable"].contains(&headings[i].as_str());
+            let named =
+                ["ioc", "iocs", "indicator", "indicators", "value", "observable"].contains(&headings[i].as_str());
             if named || (iocs > 0 && iocs * 2 >= cells.len()) { Use::Ioc } else { Use::Comment }
         })
         .collect();
@@ -799,7 +816,13 @@ impl Pattern {
     }
 
     fn one(&mut self) -> Result<Vec<PatternValue>, String> {
-        let close = if self.eat('[') { Some(']') } else if self.eat('(') { Some(')') } else { None };
+        let close = if self.eat('[') {
+            Some(']')
+        } else if self.eat('(') {
+            Some(')')
+        } else {
+            None
+        };
         let values = match close {
             Some(close) => {
                 self.depth += 1;
@@ -857,7 +880,10 @@ impl Pattern {
         if operator == "ISSUBSET" && kind != "ip" {
             return Ok(vec![Err("ISSUBSET is only supported for IP ranges".into())]);
         }
-        Ok(values.into_iter().map(|value| value.map(|value| (kind, value)).ok_or("the value is not text".into())).collect())
+        Ok(values
+            .into_iter()
+            .map(|value| value.map(|value| (kind, value)).ok_or("the value is not text".into()))
+            .collect())
     }
 
     /// An object path, such as `file:hashes.'SHA-256'`
@@ -898,7 +924,9 @@ impl Pattern {
 
 fn path_kind(path: &str) -> Option<&'static str> {
     match path {
-        "ipv4-addr:value" | "ipv6-addr:value" | "network-traffic:src_ref.value" | "network-traffic:dst_ref.value" => Some("ip"),
+        "ipv4-addr:value" | "ipv6-addr:value" | "network-traffic:src_ref.value" | "network-traffic:dst_ref.value" => {
+            Some("ip")
+        }
         "domain-name:value" => Some("domain"),
         "url:value" => Some(""),
         _ => hash_kind(path.strip_prefix("file:hashes.")?),
@@ -945,7 +973,8 @@ pub fn run(args: &Args) -> Result<()> {
     eprint!("{}", import.summary());
     match &args.out {
         Some(path) => {
-            let mut file = std::fs::File::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
+            let mut file =
+                std::fs::File::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
             file.write_all(import.as_list().as_bytes())?;
             eprintln!("Wrote {}. Check it, then search with --iocs.", path.display());
         }

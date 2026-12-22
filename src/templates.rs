@@ -97,7 +97,10 @@ pub fn save(
         }
         let id = match id {
             Some(id) => {
-                db.execute("UPDATE template SET name = ?2, target = ?3, fields = ?4 WHERE id = ?1", params![id, name, target, fields_text])?;
+                db.execute(
+                    "UPDATE template SET name = ?2, target = ?3, fields = ?4 WHERE id = ?1",
+                    params![id, name, target, fields_text],
+                )?;
                 id
             }
             None => {

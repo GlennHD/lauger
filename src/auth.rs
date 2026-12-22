@@ -6,16 +6,16 @@
 //! sessions are only ever held in memory, so a restart signs everyone out.
 
 use crate::audit::{Action, Audit, Outcome, Who};
-use crate::sso::{self, Auth, Kind, Realm};
 use crate::queue::Queue;
+use crate::sso::{self, Auth, Kind, Realm};
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
-use axum::{Extension, Form, Json};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Request, State as Shared};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
+use axum::{Extension, Form, Json};
 use base64::Engine;
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use ipnet::IpNet;
@@ -261,7 +261,12 @@ impl Access {
 
     /// `https` is about this server itself. `sso` comes with the credentials of
     /// lauger's own account.
-    pub fn sign_in(elastic: Elastic, https: bool, proxy: Option<Proxy>, sso: Option<(Vec<Realm>, Credentials)>) -> Result<Self> {
+    pub fn sign_in(
+        elastic: Elastic,
+        https: bool,
+        proxy: Option<Proxy>,
+        sso: Option<(Vec<Realm>, Credentials)>,
+    ) -> Result<Self> {
         let elastic = elastic.with_auth(String::new());
         let checks = unlimited(&elastic);
         let sso = match sso {
@@ -354,7 +359,9 @@ impl SignIn {
             // Anyone in a company directory may be able to sign in, but every analyst
             // sees the IOCs of every search. API keys never list roles.
             if user["authentication_type"] != "api_key" && user["roles"].as_array().is_some_and(Vec::is_empty) {
-                return Err(HttpError { status: 403, kind: String::new(), reason: "this user has no role".into() }.into());
+                return Err(
+                    HttpError { status: 403, kind: String::new(), reason: "this user has no role".into() }.into()
+                );
             }
             match user["authentication_type"].as_str() {
                 // Only tokens that lauger was given itself
@@ -379,7 +386,10 @@ impl SignIn {
                     let label = user["api_key"]["name"].as_str().unwrap_or(id);
                     Ok(Identity { name: format!("{username} (API key {label})"), owner: format!("_es_api_key/{id}") })
                 }
-                _ => Err(HttpError { status: 401, kind: String::new(), reason: "not a user or an API key".into() }.into()),
+                _ => {
+                    Err(HttpError { status: 401, kind: String::new(), reason: "not a user or an API key".into() }
+                        .into())
+                }
             }
         };
         tokio::time::timeout(CHECK_TIMEOUT, ask).await.context("Elasticsearch took too long to answer")?
@@ -554,7 +564,8 @@ pub async fn session(Shared(access): Shared<Arc<Access>>, headers: HeaderMap) ->
 
 fn too_many(wait: Duration) -> Response {
     let minutes = wait.as_secs().div_ceil(60).max(1);
-    let mut reply = error(StatusCode::TOO_MANY_REQUESTS, format!("too many failed sign-ins; try again in {minutes} min"));
+    let mut reply =
+        error(StatusCode::TOO_MANY_REQUESTS, format!("too many failed sign-ins; try again in {minutes} min"));
     reply.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
     reply
 }
@@ -590,7 +601,10 @@ pub async fn sign_in(
             // Without the user name, because people type passwords there by mistake
             let who = Who { address: Some(client), ..Default::default() };
             audit.try_write(&who, Action::SignIn, Outcome::Failure, json!({ "sign_in": credentials.method() }));
-            return error(StatusCode::UNAUTHORIZED, "Elasticsearch did not accept that sign-in, or you have no role there");
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "Elasticsearch did not accept that sign-in, or you have no role there",
+            );
         }
         Err(problem) => {
             server.forgive(&keys);
@@ -639,7 +653,10 @@ pub async fn begin_sso(
         Ok(Ok(request)) => request,
         Ok(Err(problem)) => {
             eprintln!("Single sign-on with realm {} can't start: {problem:#}", realm.name);
-            return error(StatusCode::BAD_GATEWAY, "Elasticsearch could not start the sign-in. The server's output says why.");
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Elasticsearch could not start the sign-in. The server's output says why.",
+            );
         }
         Err(_) => return error(StatusCode::BAD_GATEWAY, "Elasticsearch took too long to answer"),
     };
@@ -725,7 +742,8 @@ async fn finish_sso(
     match sign_in.await {
         Ok(cookie) => {
             server.forgive(&[(format!("sso {}", address_key(client)), UNFINISHED_PER_ADDRESS)]);
-            (AppendHeaders([(header::SET_COOKIE, cookie), (header::SET_COOKIE, end)]), Redirect::to("/")).into_response()
+            (AppendHeaders([(header::SET_COOKIE, cookie), (header::SET_COOKIE, end)]), Redirect::to("/"))
+                .into_response()
         }
         Err(problem) => {
             eprintln!("Single sign-on with realm {} from {client} failed: {problem:#}", realm.name);
@@ -912,7 +930,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_sign_ins_are_limited() {
-        let Access::SignIn(server) = Access::sign_in(crate::fake::fake(|_, _| (500, Value::Null)).await, false, None, None).unwrap() else {
+        let Access::SignIn(server) =
+            Access::sign_in(crate::fake::fake(|_, _| (500, Value::Null)).await, false, None, None).unwrap()
+        else {
             unreachable!()
         };
         let keys = |user: &str, ip: &str| {
@@ -936,9 +956,14 @@ mod tests {
     async fn sessions_end_and_disabled_accounts_lose_them() {
         let status = Arc::new(Mutex::new(200));
         let answer = status.clone();
-        let elastic = crate::fake::fake(move |_, _| (*lock(&answer), json!({
-            "username": "bob", "authentication_type": "realm", "authentication_realm": { "name": "native1" }
-        })))
+        let elastic = crate::fake::fake(move |_, _| {
+            (
+                *lock(&answer),
+                json!({
+                    "username": "bob", "authentication_type": "realm", "authentication_realm": { "name": "native1" }
+                }),
+            )
+        })
         .await;
         let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
         let mut headers = HeaderMap::new();
@@ -967,10 +992,15 @@ mod tests {
     #[tokio::test]
     async fn users_without_a_role_are_refused() {
         for (roles, allowed) in [(json!(["analyst"]), true), (json!([]), false)] {
-            let elastic = crate::fake::fake(move |_, _| (200, json!({
-                "username": "bob", "roles": roles, "authentication_type": "realm",
-                "authentication_realm": { "name": "native1" }
-            })))
+            let elastic = crate::fake::fake(move |_, _| {
+                (
+                    200,
+                    json!({
+                        "username": "bob", "roles": roles, "authentication_type": "realm",
+                        "authentication_realm": { "name": "native1" }
+                    }),
+                )
+            })
             .await;
             let Access::SignIn(server) = Access::sign_in(elastic, false, None, None).unwrap() else { unreachable!() };
             let identity = server.identify(&"x".to_string().into()).await;

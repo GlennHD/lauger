@@ -40,9 +40,8 @@ struct Copied {
 
 /// Copy everything in a results folder to a new folder.
 pub fn backup(dir: &Path, to: &Path) -> Result<()> {
-    let list = copy_all(dir, to).with_context(|| {
-        format!("BACKUP INCOMPLETE: do not rely on what is in {}", to.display())
-    })?;
+    let list =
+        copy_all(dir, to).with_context(|| format!("BACKUP INCOMPLETE: do not rely on what is in {}", to.display()))?;
     println!("{} are saved in {}", describe(&list), to.display());
     Ok(())
 }
@@ -92,7 +91,9 @@ fn list_files(dir: &Path, prefix: &str, names: &mut Vec<String>) -> Result<()> {
     for entry in std::fs::read_dir(dir.join(prefix))? {
         let entry = entry?;
         let name = entry.file_name().into_string().ok().context("a file's name is not valid text")?;
-        if prefix.is_empty() && (name.starts_with(DATABASE) || name == LOCK || is_from_disk(&name)) || name.ends_with(".tmp") {
+        if prefix.is_empty() && (name.starts_with(DATABASE) || name == LOCK || is_from_disk(&name))
+            || name.ends_with(".tmp")
+        {
             continue;
         }
         let name = format!("{prefix}{name}");
@@ -231,7 +232,8 @@ fn copy_back(backup: &Backup, from: &Path, dir: &Path) -> Result<()> {
 
 /// Read a whole backup, and make sure that nothing is missing or damaged.
 fn check(from: &Path) -> Result<Backup> {
-    let list = std::fs::read(from.join(LIST)).with_context(|| format!("it has no {LIST}, so it is not a complete backup"))?;
+    let list =
+        std::fs::read(from.join(LIST)).with_context(|| format!("it has no {LIST}, so it is not a complete backup"))?;
     let backup: Backup = serde_json::from_slice(&list).with_context(|| format!("{LIST} is damaged"))?;
     ensure!(backup.version == VERSION, "it was made by a different version of lauger ({})", backup.lauger);
     for Copied { name, bytes, sha256, .. } in &backup.files {
@@ -248,7 +250,8 @@ fn check(from: &Path) -> Result<Backup> {
 }
 
 fn describe(backup: &Backup) -> String {
-    let searches = backup.files.iter().filter(|file| file.name.ends_with(".ndjson") && !file.name.contains('/')).count();
+    let searches =
+        backup.files.iter().filter(|file| file.name.ends_with(".ndjson") && !file.name.contains('/')).count();
     let bytes = backup.files.iter().map(|file| file.bytes).sum();
     format!("{searches} searches and {} other files ({})", backup.files.len() - searches, crate::plan::show_size(bytes))
 }

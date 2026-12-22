@@ -147,7 +147,9 @@ fn warn_about_old_files(db: &Connection, dir: &Path) -> Result<()> {
         };
         let changed = changed.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         if changed as i64 > upgraded {
-            eprintln!("WARNING: {name} is newer than its copy in {DATABASE}. If an older lauger changed it, those changes are not used.");
+            eprintln!(
+                "WARNING: {name} is newer than its copy in {DATABASE}. If an older lauger changed it, those changes are not used."
+            );
         }
     }
     Ok(())
@@ -250,7 +252,10 @@ pub fn lock(dir: &Path) -> Result<File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => {
-            bail!("another lauger server is using {}: stop it first, or choose another folder with --dir", dir.display())
+            bail!(
+                "another lauger server is using {}: stop it first, or choose another folder with --dir",
+                dir.display()
+            )
         }
         Err(TryLockError::Error(error)) => Err(error).with_context(|| format!("could not lock {}", dir.display())),
     }
@@ -365,7 +370,10 @@ mod tests {
         for _ in 0..2 {
             let store = Store::open(&dir.0).unwrap();
             let now = serde_json::to_value(templates::all(&store).unwrap()).unwrap();
-            assert_eq!((&now[0]["id"], &now[0]["owner"], &now[1]["name"]), (&json!(3), &json!("native1/bob"), &json!("DNS")));
+            assert_eq!(
+                (&now[0]["id"], &now[0]["owner"], &now[1]["name"]),
+                (&json!(3), &json!("native1/bob"), &json!("DNS"))
+            );
             assert_eq!(now[1]["fields"]["ip"]["add"], json!(["client"]));
             assert_eq!(now[0]["fields"], json!(Rules::default()));
             let setting: Setting = store.setting(metrics::SETTING).unwrap();
@@ -412,7 +420,8 @@ mod tests {
     #[test]
     fn a_failed_upgrade_changes_nothing() {
         let dir = TestDir::new("failed");
-        let save = |store: &Store| templates::save(store, None, "Web", "logs".into(), Default::default(), &None).unwrap();
+        let save =
+            |store: &Store| templates::save(store, None, "Web", "logs".into(), Default::default(), &None).unwrap();
         save(&Store::open(&dir.0).unwrap());
         let broken = [STEPS, &[("notes", break_halfway as Change)]].concat();
         for _ in 0..2 {
@@ -436,7 +445,8 @@ mod tests {
         Store::open_with(&dir.0, &[STEPS[0], ("notes", add_notes)]).unwrap();
         assert!(error(Store::open(&dir.0)).contains("different version"));
         std::fs::remove_file(dir.0.join(DATABASE)).unwrap();
-        std::fs::write(dir.0.join(DATABASE), "this is not a database, but is long enough to be read as one".repeat(20)).unwrap();
+        std::fs::write(dir.0.join(DATABASE), "this is not a database, but is long enough to be read as one".repeat(20))
+            .unwrap();
         assert!(error(Store::open(&dir.0)).contains("not a database"));
     }
 

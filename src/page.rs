@@ -24,7 +24,8 @@ fn file(kind: &str, text: &'static str) -> impl IntoResponse + use<> {
         // Log data is untrusted. Only our own files may run or load.
         (
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".into(),
+            "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+                .into(),
         ),
     ];
     (headers, text)

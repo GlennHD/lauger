@@ -4,14 +4,9 @@ mod auth;
 mod backup;
 #[cfg(test)]
 mod fake;
-#[cfg(test)]
-mod scale;
-#[cfg(test)]
-mod sim;
 mod fields;
 mod filter;
 mod import;
-mod search;
 mod ioc;
 mod journal;
 mod metrics;
@@ -19,6 +14,11 @@ mod page;
 mod plan;
 mod queue;
 mod request;
+#[cfg(test)]
+mod scale;
+mod search;
+#[cfg(test)]
+mod sim;
 mod sso;
 mod store;
 mod templates;
@@ -226,10 +226,8 @@ impl LimitArgs {
 
 /// Turn "365d" into 365.
 fn parse_days(text: &str) -> Result<i64, String> {
-    let days = text
-        .strip_suffix('d')
-        .and_then(|number| number.parse().ok())
-        .ok_or("use a number of days, such as 365d")?;
+    let days =
+        text.strip_suffix('d').and_then(|number| number.parse().ok()).ok_or("use a number of days, such as 365d")?;
     if !(1..=36_500).contains(&days) {
         return Err("must be between 1d and 36500d".into());
     }
@@ -268,11 +266,7 @@ impl HttpError {
         {
             reason = format!("{reason}: {cause}");
         }
-        Self {
-            status,
-            kind: error["type"].as_str().unwrap_or_default().into(),
-            reason,
-        }
+        Self { status, kind: error["type"].as_str().unwrap_or_default().into(), reason }
     }
 }
 
@@ -529,7 +523,8 @@ fn is_busy(error: &anyhow::Error) -> bool {
 /// Did the search need more memory than a node could spare, or more clauses than
 /// Elasticsearch accepts? Looking for fewer IOCs at once needs less of both.
 fn is_too_heavy(error: &anyhow::Error) -> bool {
-    let is_heavy = |reason: &str| reason.contains("Data too large") || (reason.contains("too many") && reason.contains("clauses"));
+    let is_heavy =
+        |reason: &str| reason.contains("Data too large") || (reason.contains("too many") && reason.contains("clauses"));
     error.downcast_ref::<HttpError>().is_some_and(|error| is_heavy(&error.reason))
         || error.downcast_ref::<request::ShardsFailed>().is_some_and(|error| is_heavy(&error.to_string()))
 }
@@ -578,9 +573,7 @@ async fn main() -> Result<()> {
                 yes,
                 no,
             };
-            search::run(&elastic, &options)
-                .await
-                .context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
+            search::run(&elastic, &options).await.context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
         }
         Command::Backup { folder, dir } => backup::backup(&dir, &folder),
         Command::Restore { folder, dir } => backup::restore(&folder, &dir),
@@ -593,8 +586,7 @@ async fn main() -> Result<()> {
                 tls: tls_cert.zip(tls_key),
                 proxy: public_url.map(|url| auth::Proxy::new(&url, proxy)).transpose()?,
             };
-            let elastic =
-                if sign_in { Elastic::without_key(&limits) } else { Elastic::from_env(&limits) }?;
+            let elastic = if sign_in { Elastic::without_key(&limits) } else { Elastic::from_env(&limits) }?;
             let sso = if sso.is_empty() {
                 None
             } else {

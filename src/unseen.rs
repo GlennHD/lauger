@@ -31,8 +31,8 @@ impl Unseen {
     pub fn problem(&self, kind: Kind, used: &[Field], wants: impl Fn(&str, &str) -> bool) -> Option<String> {
         match self {
             Unseen::Ignored { field, events, above } => {
-                let matters = used.iter().any(|used| used.name == *field)
-                    && above.is_none_or(|above| above < kind.longest());
+                let matters =
+                    used.iter().any(|used| used.name == *field) && above.is_none_or(|above| above < kind.longest());
                 matters.then(|| format!("{field} has values that Elasticsearch did not index, in {events} events"))
             }
             Unseen::Unmapped { field, kind } => {
@@ -44,7 +44,14 @@ impl Unseen {
 
 /// Look for them in one index. `caps` comes from `Lookup::fetch`, and says
 /// whether there is anything to look for, so most indices need no request.
-pub async fn find(elastic: &Elastic, index: &str, caps: &Value, used: &BTreeSet<Field>, slice: Slice, timeout: u64) -> Result<Vec<Unseen>> {
+pub async fn find(
+    elastic: &Elastic,
+    index: &str,
+    caps: &Value,
+    used: &BTreeSet<Field>,
+    slice: Slice,
+    timeout: u64,
+) -> Result<Vec<Unseen>> {
     let mut found = Vec::new();
     if caps["fields"]["_ignored"].is_object() {
         found.extend(ignored(elastic, index, caps, used, slice, timeout).await?);
@@ -63,7 +70,14 @@ pub async fn find(elastic: &Elastic, index: &str, caps: &Value, used: &BTreeSet<
 
 /// Fields with values that Elasticsearch did not index. It lists their names in
 /// the `_ignored` field of each event.
-async fn ignored(elastic: &Elastic, index: &str, caps: &Value, used: &BTreeSet<Field>, slice: Slice, timeout: u64) -> Result<Vec<Unseen>> {
+async fn ignored(
+    elastic: &Elastic,
+    index: &str,
+    caps: &Value,
+    used: &BTreeSet<Field>,
+    slice: Slice,
+    timeout: u64,
+) -> Result<Vec<Unseen>> {
     let body = json!({
         "size": 0, "query": range(slice),
         "aggs": { "ignored": { "terms": { "field": "_ignored", "size": MAX_FIELDS } } }
@@ -95,7 +109,8 @@ async fn ignored(elastic: &Elastic, index: &str, caps: &Value, used: &BTreeSet<F
     for Field { name, .. } in used {
         let (real, above) = stored.get(name).cloned().unwrap_or((name.clone(), None));
         // OpenTelemetry data can be searched without the "attributes." in front
-        let same = |ignored: &str| ignored == real || ignored.strip_suffix(name).is_some_and(|start| start.ends_with('.'));
+        let same =
+            |ignored: &str| ignored == real || ignored.strip_suffix(name).is_some_and(|start| start.ends_with('.'));
         for (ignored, events) in counts.iter().filter(|(ignored, _)| same(ignored)) {
             known.insert(*ignored);
             found.push(Unseen::Ignored { field: name.clone(), events: *events, above });
@@ -175,40 +190,57 @@ mod tests {
             (200, json!({ "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 }, "hits": { "hits": [{ "_source": event }] } }))
         })
         .await;
-        let caps = json!({ "hides_fields": true, "fields": { "source.ip": { "ip": {} }, "labels": { "flattened": {} } } });
+        let caps =
+            json!({ "hides_fields": true, "fields": { "source.ip": { "ip": {} }, "labels": { "flattened": {} } } });
         let found = find(&elastic, "day", &caps, &BTreeSet::new(), Slice { from: 0, to: 1 }, 1).await.unwrap();
         let unmapped = |field: &str, kind| Unseen::Unmapped { field: field.into(), kind };
         assert_eq!(found, [unmapped("flows.peer", "ip"), unmapped("query_name", "")]);
         let problem = |wanted: bool| found[0].problem(Kind::Ip, &[], |_, kind| wanted && kind == "ip");
-        assert_eq!((problem(true).unwrap().as_str(), problem(false)), ("flows.peer is not mapped, but events have it", None));
+        assert_eq!(
+            (problem(true).unwrap().as_str(), problem(false)),
+            ("flows.peer is not mapped, but events have it", None)
+        );
     }
 
     #[tokio::test]
     async fn ignored_values_are_a_problem_if_they_could_be_an_ioc() {
         let elastic = fake(|path, _| {
             if path.contains("_mapping/field") {
-                return (200, json!({ "day": { "mappings": {
+                return (
+                    200,
+                    json!({ "day": { "mappings": {
                     "dst_ip": { "mapping": { "dst_ip": { "type": "alias", "path": "f1" } } },
                     "url.domain": { "mapping": { "domain": { "type": "keyword", "ignore_above": 1024 } } },
                     "file_hash": { "mapping": { "file_hash": { "type": "keyword", "ignore_above": 50 } } }
-                } } }));
+                } } }),
+                );
             }
             let names = ["f1", "url.domain", "file_hash", "new_ip", "note"];
             let buckets = names.map(|name| json!({ "key": name, "doc_count": 3 }));
-            (200, json!({
-                "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 },
-                "aggregations": { "ignored": { "buckets": buckets } }
-            }))
+            (
+                200,
+                json!({
+                    "timed_out": false, "_shards": { "total": 1, "successful": 1, "failed": 0 },
+                    "aggregations": { "ignored": { "buckets": buckets } }
+                }),
+            )
         })
         .await;
         let caps = json!({ "fields": { "_ignored": { "_ignored": {} }, "note": { "text": {} } } });
         let used = [field("dst_ip", How::Ip), field("url.domain", How::Keyword), field("file_hash", How::Keyword)];
-        let found = find(&elastic, "day", &caps, &used.iter().cloned().collect(), Slice { from: 0, to: 1 }, 1).await.unwrap();
+        let found =
+            find(&elastic, "day", &caps, &used.iter().cloned().collect(), Slice { from: 0, to: 1 }, 1).await.unwrap();
         let problems = |kind, used: &[Field]| -> Vec<String> {
-            found.iter().filter_map(|one| one.problem(kind, used, |name, _| kind == Kind::Ip && name.ends_with("_ip"))).collect()
+            found
+                .iter()
+                .filter_map(|one| one.problem(kind, used, |name, _| kind == Kind::Ip && name.ends_with("_ip")))
+                .collect()
         };
         let why = "has values that Elasticsearch did not index, in 3 events";
-        assert_eq!(problems(Kind::Ip, &used[..1]), [format!("dst_ip {why}"), "new_ip is not mapped, but events have it".into()]);
+        assert_eq!(
+            problems(Kind::Ip, &used[..1]),
+            [format!("dst_ip {why}"), "new_ip is not mapped, but events have it".into()]
+        );
         assert!(problems(Kind::Domain, &used[1..2]).is_empty()); // only longer ones were left out
         assert_eq!(problems(Kind::Sha256, &used[2..]), [format!("file_hash {why}")]);
         assert!(problems(Kind::Md5, &used[2..]).is_empty());

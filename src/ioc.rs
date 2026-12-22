@@ -56,10 +56,9 @@ impl Group {
         // Older files call an exact domain just "domain"
         let kind_named = |kind| if kind == "domain" { Some(Kind::Domain) } else { Kind::from_name(kind) };
         match name.split_once(':') {
-            Some((kind, fields)) => Some(Self {
-                kind: kind_named(kind)?,
-                fields: fields.split(',').map(String::from).collect(),
-            }),
+            Some((kind, fields)) => {
+                Some(Self { kind: kind_named(kind)?, fields: fields.split(',').map(String::from).collect() })
+            }
             // Older files have only the type
             None => kind_named(name).map(|kind| {
                 let fields = if kind == Kind::Domain { WITH_REGISTERED } else { kind.fields() };
@@ -70,7 +69,8 @@ impl Group {
 
     /// What to call the fields in a report
     pub fn label(&self) -> String {
-        let is_wide = self.fields.len() >= self.kind.fields().len() && self.fields.iter().all(|field| self.kind.is_ours(field));
+        let is_wide =
+            self.fields.len() >= self.kind.fields().len() && self.fields.iter().all(|field| self.kind.is_ours(field));
         let automatic = self.fields.iter().any(|field| field == AUTOMATIC);
         if automatic || is_wide { self.kind.label().into() } else { self.fields.join("/") }
     }
@@ -179,7 +179,6 @@ impl Kind {
         }
     }
 
-
     /// The most characters an IOC of this kind can have in an event
     pub fn longest(self) -> u64 {
         match self {
@@ -256,7 +255,8 @@ fn check_row(row: &Row) -> Result<Ioc> {
     {
         // Text after an IOC is a comment, but it must not hide another IOC
         let words = rest.split(|c: char| c.is_whitespace() || ",;".contains(c));
-        if let Some(other) = words.map(|word| word.trim_matches(['(', ')', '"', '\''])).find(|word| parse(word).is_ok()) {
+        if let Some(other) = words.map(|word| word.trim_matches(['(', ')', '"', '\''])).find(|word| parse(word).is_ok())
+        {
             bail!("{other:?} is also an IOC. Put it on a row of its own, or move it to the comment");
         }
         let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "#-–—:|".contains(c));
@@ -291,7 +291,11 @@ fn in_order(kind: Kind, mut fields: BTreeSet<String>) -> Vec<String> {
 }
 
 fn join(a: &str, b: &str) -> String {
-    if a.is_empty() || b.is_empty() || a == b { format!("{}{}", a, if a == b { "" } else { b }) } else { format!("{a}; {b}") }
+    if a.is_empty() || b.is_empty() || a == b {
+        format!("{}{}", a, if a == b { "" } else { b })
+    } else {
+        format!("{a}; {b}")
+    }
 }
 
 /// The IOCs, sorted and without duplicates. A duplicate adds its fields and
@@ -327,11 +331,11 @@ pub fn parse_list(text: &str) -> Result<Vec<Ioc>> {
 
 /// Endings of file names that are not also top-level domains
 const FILE_ENDINGS: &[&str] = &[
-    "7z", "apk", "asp", "aspx", "bat", "bin", "bmp", "bz2", "cfg", "chm", "cmd", "conf", "cpl", "csv",
-    "dat", "dll", "dmg", "doc", "docm", "docx", "elf", "exe", "gif", "gz", "hta", "htm", "html", "img",
-    "ini", "iso", "jar", "jpeg", "jpg", "js", "jse", "json", "jsp", "lnk", "log", "msi", "ocx", "pdf",
-    "php", "pif", "png", "ppt", "pptm", "pptx", "ps1", "rar", "rtf", "scr", "sys", "tar", "tgz", "tmp",
-    "txt", "vbe", "vbs", "vhd", "vhdx", "wsf", "xls", "xlsb", "xlsm", "xlsx", "xml",
+    "7z", "apk", "asp", "aspx", "bat", "bin", "bmp", "bz2", "cfg", "chm", "cmd", "conf", "cpl", "csv", "dat", "dll",
+    "dmg", "doc", "docm", "docx", "elf", "exe", "gif", "gz", "hta", "htm", "html", "img", "ini", "iso", "jar", "jpeg",
+    "jpg", "js", "jse", "json", "jsp", "lnk", "log", "msi", "ocx", "pdf", "php", "pif", "png", "ppt", "pptm", "pptx",
+    "ps1", "rar", "rtf", "scr", "sys", "tar", "tgz", "tmp", "txt", "vbe", "vbs", "vhd", "vhdx", "wsf", "xls", "xlsb",
+    "xlsm", "xlsx", "xml",
 ];
 
 /// Reports often write IOCs as 203[.]0[.]113[.]7 so they can't be clicked
@@ -452,21 +456,23 @@ impl Ioc {
         };
         match (self.group.kind, field.how) {
             (kind, How::Text) if !kind.in_text() => Vec::new(),
-            (_, How::Text) => {
-                self.spellings().iter().map(|value| json!({ "match_phrase": { name: value } })).collect()
-            }
+            (_, How::Text) => self.spellings().iter().map(|value| json!({ "match_phrase": { name: value } })).collect(),
             (Kind::Ip | Kind::Cidr, How::Ip) => vec![json!({ "term": { name: self.value } })],
             (Kind::Ip, _) if !self.value.contains(':') => vec![json!({ "term": { name: self.value } })],
             (_, How::Ip) => Vec::new(),
-            (Kind::Cidr, _) => {
-                range_pattern(&self.value).map(|pattern| json!({ "regexp": { name: { "value": pattern } } })).into_iter().collect()
-            }
+            (Kind::Cidr, _) => range_pattern(&self.value)
+                .map(|pattern| json!({ "regexp": { name: { "value": pattern } } }))
+                .into_iter()
+                .collect(),
             (Kind::Subdomains, How::Runtime) => {
                 let pattern = format!("(.*\\.)?{}", any_case(&self.value[2..]));
                 vec![json!({ "regexp": { name: { "value": pattern } } })]
             }
             (Kind::Subdomains, _) => {
-                vec![term(&self.value[2..]), json!({ "wildcard": { name: { "value": self.value, "case_insensitive": true } } })]
+                vec![
+                    term(&self.value[2..]),
+                    json!({ "wildcard": { name: { "value": self.value, "case_insensitive": true } } }),
+                ]
             }
             _ => self.spellings().iter().map(|value| term(value)).collect(),
         }
@@ -554,7 +560,8 @@ mod tests {
 
     #[test]
     fn a_type_can_be_given() {
-        let types = |text| parse_list(text).unwrap().into_iter().map(|ioc| (ioc.group.kind, ioc.value)).collect::<Vec<_>>();
+        let types =
+            |text| parse_list(text).unwrap().into_iter().map(|ioc| (ioc.group.kind, ioc.value)).collect::<Vec<_>>();
         assert_eq!(types("invoice.exe,domain"), [(Kind::Subdomains, "*.invoice.exe".into())]);
         assert_eq!(types("bad.example,domain+exact"), [(Kind::Domain, "bad.example".into())]);
         assert_eq!(types("bad.example\tdomain+subdomains"), [(Kind::Subdomains, "*.bad.example".into())]);
@@ -599,7 +606,10 @@ mod tests {
     #[test]
     fn ips_stored_as_text_are_matched() {
         let query = |list: &str, how| one(list).query(&[field("dst_ip", how)]);
-        assert_eq!(query("203.0.113.7", How::Keyword).unwrap()["bool"]["should"][0]["term"]["dst_ip"], json!("203.0.113.7"));
+        assert_eq!(
+            query("203.0.113.7", How::Keyword).unwrap()["bool"]["should"][0]["term"]["dst_ip"],
+            json!("203.0.113.7")
+        );
         let v6 = query("2001:db8::1", How::Keyword).unwrap()["bool"]["should"].as_array().unwrap().len();
         assert_eq!(v6, 3);
         for (range, pattern) in [

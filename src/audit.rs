@@ -122,8 +122,12 @@ impl Audit {
                 File::options().write(true).open(&path)?.set_len(whole as u64)?;
             }
             state.file = state.file.max(name);
-            if let Some(line) = text[..whole].strip_suffix(b"\n").and_then(|text| text.rsplit(|&byte| byte == b'\n').next()) {
-                let number = number(line).with_context(|| format!("{} is damaged: move the audit folder away to begin a new log", path.display()))?;
+            if let Some(line) =
+                text[..whole].strip_suffix(b"\n").and_then(|text| text.rsplit(|&byte| byte == b'\n').next())
+            {
+                let number = number(line).with_context(|| {
+                    format!("{} is damaged: move the audit folder away to begin a new log", path.display())
+                })?;
                 state.last = Some((number, hash(line)));
                 break;
             }
@@ -143,9 +147,9 @@ impl Audit {
     /// is an object, and must not hold credentials or anything from an event.
     pub fn write(&self, who: &Who, action: Action, outcome: Outcome, details: Value) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let visit = action.is_repeated_by_pages().then(|| {
-            (who.owner.clone(), who.address, action, outcome, details["search"]["id"].to_string())
-        });
+        let visit = action
+            .is_repeated_by_pages()
+            .then(|| (who.owner.clone(), who.address, action, outcome, details["search"]["id"].to_string()));
         if let Some(visit) = &visit {
             state.opened.retain(|_, opened| opened.elapsed() < SAME_VISIT);
             if state.opened.contains_key(visit) {
@@ -199,7 +203,8 @@ fn line(
         "lauger": details
     });
     if let Some(owner) = &who.owner {
-        line["user"] = json!({ "id": owner, "name": who.name, "domain": owner.split_once('/').map(|(realm, _)| realm) });
+        line["user"] =
+            json!({ "id": owner, "name": who.name, "domain": owner.split_once('/').map(|(realm, _)| realm) });
     }
     if let Some(address) = who.address {
         line["source"] = json!({ "ip": address.to_canonical() });
@@ -271,12 +276,17 @@ pub fn check(dir: &Path) -> Result<Checked> {
                 }
                 Some(found) => {
                     if number != found.last + 1 {
-                        bail!("{}: number {number} follows {}, so lines were removed, added or moved", place(), found.last);
+                        bail!(
+                            "{}: number {number} follows {}, so lines were removed, added or moved",
+                            place(),
+                            found.last
+                        );
                     }
                     if previous != Some(&found.last_hash) {
                         bail!("{}: the line before it was changed", place());
                     }
-                    *found = Checked { lines: found.lines + 1, first: found.first, last: number, last_hash: hash(&line) };
+                    *found =
+                        Checked { lines: found.lines + 1, first: found.first, last: number, last_hash: hash(&line) };
                 }
             }
         }
@@ -292,7 +302,9 @@ pub fn run(dir: &Path) -> Result<()> {
         println!("Lines 1 to {} are not here. That is fine only if someone moved them away on purpose.", first - 1);
     }
     println!("Last line: {last}, SHA-256 {last_hash}");
-    println!("Compare it with a copy kept elsewhere: whoever can write these files could have made all of them again, or removed the end.");
+    println!(
+        "Compare it with a copy kept elsewhere: whoever can write these files could have made all of them again, or removed the end."
+    );
     Ok(())
 }
 
