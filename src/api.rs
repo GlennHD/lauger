@@ -4,14 +4,16 @@
 //! Each running hunt is its own task. They share one limit on searches, so many
 //! hunters can't overload the cluster. The results files are the only storage:
 //! after a restart, finished hunts are read back and unfinished ones can resume.
-//! Hunters only reach their own hunts (`Server::find`).
+//! Everyone sees every hunt, but its results only if Elasticsearch lets them
+//! read the data (`Server::check_access`).
 
-use crate::auth::{self, Access, Hunter, Web};
+use crate::auth::{self, Access, Credentials, Hunter, Web};
 use crate::hunt::{self, Progress, Ready, Tiers};
 use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope, iso};
 use crate::page;
+use crate::sso::Realm;
 use crate::plan::{self, Limits};
 use crate::{Elastic, parse_days, parse_target};
 use anyhow::{Context, Result, ensure};
@@ -28,7 +30,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
@@ -121,7 +123,14 @@ fn bad(error: impl std::fmt::Display) -> Failure {
 
 type Reply<T> = Result<T, Failure>;
 
-pub async fn serve(elastic: Elastic, web: Web, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<()> {
+pub async fn serve(
+    elastic: Elastic,
+    web: Web,
+    sso: Option<(Vec<Realm>, Credentials)>,
+    dir: PathBuf,
+    limits: Limits,
+    confirm: Vec<String>,
+) -> Result<()> {
     web.check(&elastic.url)?;
     let tls = match &web.tls {
         // The error says what is wrong with the files, but never shows the key
@@ -136,10 +145,8 @@ pub async fn serve(elastic: Elastic, web: Web, dir: PathBuf, limits: Limits, con
         .with_context(|| format!("could not listen on {}", web.listen))?;
     let address = listener.local_addr()?;
     let server = Server::open(dir, limits, confirm)?;
-    let access = if web.sign_in { Access::sign_in(elastic, tls.is_some()) } else { Access::local(elastic) };
-    if web.sign_in && server.hunts().values().any(|entry| entry.scope.owner.is_none()) {
-        println!("Hunts made without sign-in are hidden. Run without --sign-in to see them.");
-    }
+    let access =
+        if web.sign_in { Access::sign_in(elastic, tls.is_some(), web.proxy, sso)? } else { Access::local(elastic) };
     let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
     println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
     match tls {
@@ -158,6 +165,9 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/session", get(auth::session))
         .route("/api/sign-in", post(auth::sign_in).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/sign-out", post(auth::sign_out))
+        .route("/api/sso", post(auth::begin_sso))
+        .route("/sso/oidc", get(auth::finish_oidc))
+        .route("/sso/saml", post(auth::finish_saml))
         .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
@@ -178,6 +188,8 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(sign_in)
         .merge(page::router())
         .layer(middleware::from_fn_with_state(access, auth::guard))
+        // For load balancers, which ask without the right host name
+        .route("/health", get(|| async { "ok" }))
 }
 
 // Planning and searching
@@ -209,10 +221,38 @@ impl Server {
         self.hunts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A hunt, if it is this hunter's. Others look as if they don't exist.
-    fn find<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str, hunter: &Hunter) -> Reply<&'a mut Entry> {
-        let entry = hunts.get_mut(id).filter(|entry| entry.scope.owner == hunter.owner);
-        entry.ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such hunt"))
+    fn find<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
+        hunts.get_mut(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such hunt"))
+    }
+
+    /// Find a hunt to change it, which only its owner may do. It runs with their
+    /// access, so someone else's could add results they aren't allowed to see.
+    fn find_own<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str, hunter: &Hunter) -> Reply<&'a mut Entry> {
+        let entry = self.find(hunts, id)?;
+        if entry.scope.owner != hunter.owner {
+            let owner = entry.owner_name().unwrap_or("someone without sign-in".into());
+            return Err(failure(StatusCode::FORBIDDEN, format!("this hunt belongs to {owner}: hunt again to run it yourself")));
+        }
+        Ok(entry)
+    }
+
+    /// Everything that returns matches or events must call this first.
+    async fn check_access(&self, id: &str, hunter: &Hunter) -> Reply<()> {
+        self.learn(Some(id), hunter).await;
+        if self.find(&mut self.hunts(), id)?.can_read(hunter) {
+            return Ok(());
+        }
+        Err(failure(StatusCode::FORBIDDEN, "you need read access in Elasticsearch to all the data this hunt searched"))
+    }
+
+    /// Find out what the hunter can read, for one hunt or for all of them.
+    async fn learn(&self, id: Option<&str>, hunter: &Hunter) {
+        let sources: BTreeSet<String> = {
+            let hunts = self.hunts();
+            let wanted = hunts.iter().filter(|(name, _)| id.is_none_or(|id| id == *name)).map(|(_, entry)| entry);
+            wanted.filter(|entry| entry.scope.owner != hunter.owner).flat_map(Entry::sources).collect()
+        };
+        hunter.learn(sources).await;
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -371,13 +411,34 @@ impl Entry {
         }
     }
 
-    fn summary(&self, id: &str) -> Value {
+    /// The data it has touched. Unknown before the first search, and in files
+    /// from older versions.
+    fn sources(&self) -> BTreeSet<String> {
         let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
-        let matches = report["results"]
-            .as_array()
-            .map_or(0, |results| results.iter().filter(|record| record["result"] == "match").count());
+        let names = report["sources"].as_array().into_iter().flatten();
+        names.filter_map(|name| name.as_str().map(String::from)).collect()
+    }
+
+    fn can_read(&self, hunter: &Hunter) -> bool {
+        self.scope.owner == hunter.owner || hunter.can_read(&self.sources())
+    }
+
+    /// Owners are "<realm>/<user name>".
+    fn owner_name(&self) -> Option<String> {
+        let (realm, name) = self.scope.owner.as_deref()?.split_once('/')?;
+        Some(if realm == "_es_api_key" { format!("API key {name}") } else { name.into() })
+    }
+
+    fn summary(&self, id: &str, hunter: &Hunter) -> Value {
+        let can_read = self.can_read(hunter);
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = |results: &Vec<Value>| results.iter().filter(|record| record["result"] == "match").count();
+        let matches = can_read.then(|| report["results"].as_array().map_or(0, count));
         json!({
-            "id": id, "state": self.state.name(), "message": self.message,
+            "id": id, "state": self.state.name(),
+            "owner": self.owner_name(), "yours": self.scope.owner == hunter.owner, "can_read": can_read,
+            // Can hold names of data
+            "message": self.message.as_ref().filter(|_| can_read),
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
             "search_message": self.scope.search_message, "filters": self.scope.filters,
@@ -385,11 +446,23 @@ impl Entry {
         })
     }
 
-    fn record(&self, id: &str) -> Value {
-        let mut record = self.summary(id);
+    fn record(&self, id: &str, hunter: &Hunter) -> Value {
+        let mut record = self.summary(id, hunter);
         record["iocs"] = ioc_records(&self.scope.iocs);
-        record["plan"] = self.plan.clone();
-        record["report"] = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if record["can_read"] == json!(true) {
+            record["plan"] = self.plan.clone();
+            if let Some(report) = report.as_object_mut() {
+                report.remove("sources"); // long, and only for the check above
+            }
+        } else {
+            record["plan"] = Value::Null;
+            if let Some(report) = report.as_object_mut() {
+                let shown = ["coverage", "progress", "tiers", "not_searched_count"];
+                report.retain(|name, _| shown.contains(&name.as_str()));
+            }
+        }
+        record["report"] = report;
         record
     }
 }
@@ -608,17 +681,16 @@ async fn create(
     };
     let entry = hunts.entry(id.clone()).or_insert(Entry::new(scope));
     server.run(&hunter, &id, entry, None);
-    Ok((StatusCode::CREATED, Json(entry.record(&id))))
+    Ok((StatusCode::CREATED, Json(entry.record(&id, &hunter))))
 }
 
 async fn list(
     Shared(server): Shared<Arc<Server>>,
     Extension(hunter): Extension<Arc<Hunter>>,
 ) -> Json<Value> {
-    let hunts = server.hunts();
-    let own = hunts.iter().rev().filter(|(_, entry)| entry.scope.owner == hunter.owner);
-    let own: Vec<Value> = own.map(|(id, entry)| entry.summary(id)).collect();
-    Json(json!({ "hunts": own }))
+    server.learn(None, &hunter).await;
+    let hunts: Vec<Value> = server.hunts().iter().rev().map(|(id, entry)| entry.summary(id, &hunter)).collect();
+    Json(json!({ "hunts": hunts }))
 }
 
 async fn show(
@@ -626,7 +698,8 @@ async fn show(
     Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
-    Ok(Json(server.find(&mut server.hunts(), &id, &hunter)?.record(&id)))
+    server.learn(Some(&id), &hunter).await;
+    Ok(Json(server.find(&mut server.hunts(), &id)?.record(&id, &hunter)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -657,7 +730,7 @@ async fn start(
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
     let mut hunts = server.hunts();
-    let entry = server.find(&mut hunts, &id, &hunter)?;
+    let entry = server.find_own(&mut hunts, &id, &hunter)?;
     if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
         return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
     }
@@ -666,7 +739,7 @@ async fn start(
         return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
     }
     server.run(&hunter, &id, entry, Some(choices));
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &hunter))))
 }
 
 async fn stop(
@@ -675,14 +748,14 @@ async fn stop(
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let mut hunts = server.hunts();
-    let entry = server.find(&mut hunts, &id, &hunter)?;
+    let entry = server.find_own(&mut hunts, &id, &hunter)?;
     if !matches!(entry.state, State::Planning | State::Searching) {
         return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
     }
     if let Some(stop) = entry.stop.take() {
         let _ = stop.send(()); // an error means it has just finished
     }
-    Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
+    Ok((StatusCode::ACCEPTED, Json(entry.record(&id, &hunter))))
 }
 
 // Saved events
@@ -721,8 +794,8 @@ impl Wanted {
 }
 
 /// The results file, or None if the hunt has not searched anything yet
-fn find_file(server: &Server, id: &str, hunter: &Hunter) -> Reply<Option<PathBuf>> {
-    server.find(&mut server.hunts(), id, hunter)?;
+async fn find_file(server: &Server, id: &str, hunter: &Hunter) -> Reply<Option<PathBuf>> {
+    server.check_access(id, hunter).await?;
     let path = server.path(id);
     Ok(path.exists().then_some(path))
 }
@@ -738,7 +811,7 @@ async fn events(
     if !(1..=1000).contains(&limit) {
         return Err(bad("\"limit\" must be between 1 and 1000"));
     }
-    let Some(path) = find_file(&server, &id, &hunter)? else {
+    let Some(path) = find_file(&server, &id, &hunter).await? else {
         return Ok(Json(json!({ "events": [], "next": null })));
     };
     let wanted = Wanted::new(page.ioc, page.filters)?;
@@ -807,10 +880,10 @@ async fn timeline(
 ) -> Reply<Json<Value>> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &hunter)?;
+    let path = find_file(&server, &id, &hunter).await?;
     let (from, to) = {
         let mut hunts = server.hunts();
-        let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+        let scope = &server.find(&mut hunts, &id)?.scope;
         (scope.start.timestamp_millis(), scope.end.timestamp_millis())
     };
     let step = step(to - from);
@@ -858,11 +931,10 @@ fn event_time(value: &Value) -> Option<i64> {
 /// The hunt as one Elasticsearch search
 async fn whole_query(
     Shared(server): Shared<Arc<Server>>,
-    Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
     let mut hunts = server.hunts();
-    let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+    let scope = &server.find(&mut hunts, &id)?.scope;
     Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": hunt::whole_query(scope) })))
 }
 
@@ -874,10 +946,10 @@ async fn events_csv(
 ) -> Reply<Response> {
     let Query(only) = only?;
     let wanted = Wanted::new(only.ioc, only.filters)?;
-    let path = find_file(&server, &id, &hunter)?;
+    let path = find_file(&server, &id, &hunter).await?;
     let comments: HashMap<String, String> = {
         let mut hunts = server.hunts();
-        let iocs = &server.find(&mut hunts, &id, &hunter)?.scope.iocs;
+        let iocs = &server.find(&mut hunts, &id)?.scope.iocs;
         iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
@@ -927,7 +999,7 @@ async fn results_file(
     Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Response> {
-    let path = find_file(&server, &id, &hunter)?
+    let path = find_file(&server, &id, &hunter).await?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "the hunt has not searched anything yet"))?;
     Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;

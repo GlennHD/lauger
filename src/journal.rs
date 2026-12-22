@@ -26,7 +26,7 @@ pub struct Scope {
     /// Only events that pass all of these are searched
     pub filters: Vec<Filter>,
     pub search_message: bool,
-    /// Who may see the hunt on a server with sign-in
+    /// Who runs the hunt, on a server with sign-in
     pub owner: Option<String>,
 }
 

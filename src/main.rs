@@ -9,6 +9,7 @@ mod journal;
 mod page;
 mod plan;
 mod search;
+mod sso;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -91,6 +92,17 @@ enum Command {
         /// Private key of the certificate (PEM)
         #[arg(long, value_name = "FILE", requires = "tls_cert")]
         tls_key: Option<PathBuf>,
+        /// Address hunters open when a load balancer or proxy handles HTTPS
+        #[arg(long, value_name = "URL", requires_all = ["proxy", "sign_in"])]
+        public_url: Option<String>,
+        /// Where that proxy's connections come from, such as 10.0.0.0/16
+        #[arg(long, value_name = "NETWORKS", value_delimiter = ',', requires = "public_url",
+              value_parser = auth::parse_network)]
+        proxy: Vec<ipnet::IpNet>,
+        /// Realm in Elasticsearch for single sign-on: saml:<realm> or oidc:<realm>,
+        /// and =<label> to name its button. Can be repeated.
+        #[arg(long, value_name = "REALM", requires = "sign_in", value_parser = sso::parse_realm)]
+        sso: Vec<sso::Realm>,
         /// Folder for results files
         #[arg(long, value_name = "FOLDER", default_value = "hunts")]
         dir: PathBuf,
@@ -167,7 +179,7 @@ const MAX_RETRIES: u32 = 6;
 struct Elastic {
     client: Client,
     url: String,
-    auth: String,
+    auth: sso::Auth,
     first_wait: Duration,
     /// Set when retries ran out, so that later requests fail fast until one works
     down: AtomicBool,
@@ -204,7 +216,7 @@ impl Elastic {
     fn new(client: Client, url: &str, auth: String, first_wait: Duration, parallel: usize) -> Self {
         let url = url.trim_end_matches('/').to_string();
         let slots = Arc::new(Semaphore::new(parallel));
-        Self { client, url, auth, first_wait, down: AtomicBool::new(false), slots, refused: Notify::new() }
+        Self { client, url, auth: auth.into(), first_wait, down: AtomicBool::new(false), slots, refused: Notify::new() }
     }
 
     /// A client for another hunt, sharing the same limit.
@@ -213,11 +225,11 @@ impl Elastic {
     }
 
     /// The same, but with someone else's credentials.
-    fn with_auth(&self, auth: String) -> Self {
+    fn with_auth(&self, auth: impl Into<sso::Auth>) -> Self {
         Self {
             client: self.client.clone(),
             url: self.url.clone(),
-            auth,
+            auth: auth.into(),
             first_wait: self.first_wait,
             down: AtomicBool::new(false),
             slots: self.slots.clone(),
@@ -232,6 +244,11 @@ impl Elastic {
     /// Without trying again if the cluster is busy.
     async fn get_once(&self, path: &str) -> Result<Value> {
         self.send_once(self.client.get(format!("{}/{path}", self.url))).await
+    }
+
+    /// For Elasticsearch's sign-in and access checks, which are not searches.
+    async fn post_once(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send_once(self.client.post(format!("{}/{path}", self.url)).json(body)).await
     }
 
     /// Search an index, or only one of its shards.
@@ -276,9 +293,32 @@ impl Elastic {
 
     async fn send_once(&self, request: RequestBuilder) -> Result<Value> {
         let _slot = self.slots.acquire().await?; // given back when this function ends
+        let again = request.try_clone().filter(|_| self.auth.can_renew());
+        let mut result = self.send_as(request, None).await;
+        if let (Err((error, Some(refused))), Some(again)) = (&result, again)
+            && is_unauthorized(error)
+        {
+            result = self.send_as(again, Some(refused)).await; // with a new token
+        }
+        result.map_err(|(error, _)| {
+            if is_unauthorized(&error) {
+                self.refused.notify_one();
+            }
+            error
+        })
+    }
+
+    /// An error comes with the credentials that were used. `refused` are ones
+    /// that no longer work.
+    async fn send_as(&self, request: RequestBuilder, refused: Option<&str>) -> Result<Value, (anyhow::Error, Option<String>)> {
+        let auth = self.auth.header(refused).await.map_err(|error| (error, None))?;
+        self.exchange(request, &auth).await.map_err(|error| (error, Some(auth)))
+    }
+
+    async fn exchange(&self, request: RequestBuilder, auth: &str) -> Result<Value> {
         // without_url keeps the cluster address out of error messages
         let response = request
-            .header("Authorization", &self.auth)
+            .header("Authorization", auth)
             .send()
             .await
             .map_err(|e| e.without_url())
@@ -291,15 +331,16 @@ impl Elastic {
             .with_context(|| format!("the reply from Elasticsearch was cut off (HTTP {status})"))?;
         let body: Result<Value, _> = serde_json::from_slice(&body);
         if !status.is_success() {
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                self.refused.notify_one();
-            }
             // A proxy in front of Elasticsearch may not answer in JSON
             let reason = body.map_or("no details".into(), |body| body["error"]["reason"].to_string());
             return Err(HttpError { status: status.as_u16(), reason }.into());
         }
         body.context("unreadable reply from Elasticsearch")
     }
+}
+
+fn is_unauthorized(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<HttpError>().is_some_and(|error| error.status == 401)
 }
 
 /// Could the same request work a little later? Timeouts are not included,
@@ -341,12 +382,27 @@ async fn main() -> Result<()> {
                 .await
                 .context("HUNT INCOMPLETE: only \"match\" results can be relied on")
         }
-        Command::Serve { listen, port, sign_in, tls_cert, tls_key, dir, limits, confirm } => {
+        Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
             let limits = plan::Limits::from(limits);
-            let web = auth::Web { listen: SocketAddr::new(listen, port), sign_in, tls: tls_cert.zip(tls_key) };
+            let web = auth::Web {
+                listen: SocketAddr::new(listen, port),
+                sign_in,
+                tls: tls_cert.zip(tls_key),
+                proxy: public_url.map(|url| auth::Proxy::new(&url, proxy)).transpose()?,
+            };
             let elastic =
                 if sign_in { Elastic::without_key(limits.parallel) } else { Elastic::from_env(limits.parallel) }?;
-            api::serve(elastic, web, dir, limits, confirm).await
+            let sso = if sso.is_empty() {
+                None
+            } else {
+                let setting = |name| std::env::var(name).with_context(|| format!("--sso needs {name}"));
+                let account = auth::Credentials::Password {
+                    username: setting("ELASTIC_SSO_USER")?,
+                    password: setting("ELASTIC_SSO_PASSWORD")?,
+                };
+                Some((sso, account))
+            };
+            api::serve(elastic, web, sso, dir, limits, confirm).await
         }
     }
 }
