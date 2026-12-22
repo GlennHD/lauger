@@ -82,11 +82,11 @@ impl Templates {
         })
     }
 
-    pub fn delete(&self, id: u64, owner: &Option<String>) -> Result<(), Refusal> {
+    /// Returns the one it deleted.
+    pub fn delete(&self, id: u64, owner: &Option<String>) -> Result<Template, Refusal> {
         self.change(|list| {
             let place = find_own(list, id, owner)?;
-            list.remove(place);
-            Ok(())
+            Ok(list.remove(place))
         })
     }
 

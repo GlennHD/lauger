@@ -18,3 +18,4 @@ axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 getrandom = "0.4"
 base64 = "0.23"
 ipnet = "2"
+aws-lc-rs = "1"
