@@ -46,8 +46,11 @@ metrics took up to 0.4 seconds, and grow with the number of searches.
   that results were removed, never "no match".
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
-- **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The README lists these as
+- **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The guide for analysts lists these as
   not found.
+- **"Last 180 days" in an investigation.** Two searches made minutes apart start minutes apart,
+  so an IOC that is only in the later one is partial. Starting such ranges at midnight UTC
+  would fix this for searches of the same day. Until then, use fixed dates.
 - **Shared IOC lists** with versions, so that a search says which one it used.
 - **Scheduled searches.** These need credentials that work while nobody is signed in. See
   [the options](#options-for-scheduled-searches).
@@ -89,7 +92,7 @@ results, but no way into Elasticsearch. Every option but the first gives that up
 
 **Advice:** build 1 first. It is small, and since only new data is read, a click a week costs
 little. If searches must run unattended, choose 2 with a key limited to the data streams
-that scheduled searches need, and let only [admins](README.md#admins-and-limits) make
+that scheduled searches need, and let only [admins](docs/server.md#admins) make
 schedules. That is one key to watch and to replace. Choose 3 only if analysts have very
 different access.
 

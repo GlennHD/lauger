@@ -1637,7 +1637,7 @@ function foundIn(row, report) {
   const total = report.progress.total;
   const without = row.indices_without_fields;
   return el("td", { data: { tip: matched.map(([field, events]) => `${field}: ${plural(events, "saved event")}`).join("\n") || (row.automatic_fields ? "" : row.fields.join("\n")) } },
-    matched.length > 0 && el("span", { className: "mono" }, matched.map(([field]) => field).join(", ")),
+    matched.length > 0 && el("span", { className: "mono field-names" }, matched.flatMap(([field], i) => [i > 0 && ", ", ...field.split(/(?=\.)/).flatMap((part) => [el("wbr"), part])])),
     !row.automatic_fields && el("span", { className: "why" }, `${report.fields ? fieldsText(row) : `Looked in ${plural(row.fields.length, "field")}`}`),
     without > 0 && el("span", { className: "why" }, `${count(without)} of ${plural(total, "index has", "indices have")} no ${CLASS_WORDS[classOf(row.ioc_type)]} fields`));
 }

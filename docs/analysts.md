@@ -1,0 +1,152 @@
+# Guide for analysts
+
+How to search for IOCs, read the results and work on them with others. To set lauger up,
+see the [README](../README.md) for yourself, or [Run lauger for a team](server.md).
+
+If your team runs lauger, open its address and sign in with your own Elasticsearch
+access. You see only results from data that you can read.
+
+## Search
+
+![The search page, with IOCs in the table and data chosen](images/search.png)
+
+1. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP
+   ranges, domains, MD5, SHA-1 and SHA-256. `bad[.]example` works too. lauger fills
+   in the type and how it is matched, and you can change both.
+2. **Choose the data.** The data of your last search is already chosen.
+3. **Choose the time range,** and select **Search**.
+
+If the range includes frozen data, lauger asks whether to search it. It is slow and
+heavy, and without it, IOCs that had no match show as partial. To see what would be
+searched before anything is, select **Check coverage first**.
+
+You can close the tab, because searches run on the server. The bell tells you when one ends,
+needs a choice or finds its first match.
+
+Good to know:
+
+- **Domains include their subdomains,** unless you set **Match** to **Exact**, which is lighter to search.
+- **Under each IOC** you see whether anyone searched for it before, and what that covered.
+- **A warning** means that an IOC is in nearly every log, such as `8.8.8.8`. Remove it, or
+  search for it like any other.
+- **Import file** takes MISP exports (JSON or CSV), STIX 2 bundles and CSV files, up to 10 MB and 10,000
+  IOCs. Revoked, expired and similar IOCs are listed but not selected, and so are
+  URLs, because only their host can be searched. What can't be searched is listed with the reason.
+- **Filters,** such as `host.name is web-1`, search only some of the events.
+- **Fields** shows where lauger looks. It reads this from your data: every field of type `ip`, and common
+  names for domains and hashes. Add your own names or patterns, such as `*_ip`. `host.ip`, `observer.ip`
+  and `threat.*` are left out unless you add them, because they don't show what happened.
+- **Save as template** keeps the chosen data and fields under a name. Everyone can use it.
+- **Also search raw message text** is very heavy. Use it only for a few IOCs and a short range.
+
+## Read the results
+
+![Results: three IOCs with matches, their fields, events and times](images/results.png)
+
+| Result | Meaning |
+|---|---|
+| **match** | At least one event matched. With a plus sign, such as `4+`, there may be more, because not everything was searched. |
+| **no match** | No events matched, and everything in scope was searched. |
+| **partial** | No events have matched so far, but not everything in scope was searched. The IOC could still be there. |
+
+Below the results, **Coverage** says what was searched. Whatever was not is listed with the index, the
+time range and the reason: it timed out, failed, was excluded, is hidden by a role, or has a field that can't be
+searched.
+
+Open the events of an IOC to see them over time, and to filter by their values. **Show query** gives you
+the search as one Elasticsearch request for Kibana. You can download events as CSV.
+
+### Search again
+
+**Search again** offers what works for that search:
+
+- **Only the rest:** only what is missing, for example frozen data that you left out.
+- **Up to now:** the same IOCs and data, from the same start until now. It reads only what is new
+  or has changed since, and marks new events, such as "2 new". It also works on a colleague's search, if you can read all of its data.
+- **With changes:** the form filled in with the same settings. It reads everything again.
+
+lauger knows what has not changed because Elasticsearch numbers every write to an index. So an event that
+arrives late is found, however old it is. Two things go unnoticed: a runtime field with a new script but the
+same name, and a role that now shows other events, but exactly as many. If that could matter, use
+**With changes**.
+
+### What "no match" does not tell you
+
+- **Data that is gone or never arrived.** If the data starts well after the start of your range,
+  lauger says so, but does not look for gaps in the middle.
+- **Data you can't read.** Elasticsearch leaves out indices that you have no access to, so
+  lauger can't know about them. If a role hides some events or fields, the result is partial. One case
+  goes unnoticed: an API key with roles of its own, whose owner has a role that hides fields.
+- **Other fields.** lauger suggests fields that may hold IOCs, but it can't recognize every name. If only some indices
+  lack a field for a type of IOC, it names them and still says "no match".
+- **IPs in text fields that hold more than the address,** such as `198.51.100.7:443`, and IPv4 addresses written as `::ffff:198.51.100.7` there. An IPv6 range is only found in fields of type `ip`.
+- **Values that Elasticsearch did not index,** because they don't fit the field or are too long. lauger notices
+  most of these and says partial. It can miss rare ones in fields that are not mapped, and values that are too long
+  for a flattened field.
+- **Events without an `@timestamp`.** lauger warns if one matches, but leaves it out of the results.
+- **New events.** A search covers what was indexed when it started.
+
+## Work together
+
+**Everyone sees every search:** who ran it, its IOCs, range and coverage. Matches and events also need read access
+to all of its data. So keep secrets out of IOC comments. Only the owner can start a search, and only the owner or an
+admin can stop it.
+
+To hear when a colleague's search ends, open it and select **Tell me when this search ends**. To take over from them,
+choose **Search again**, then **Up to now**. That makes a search of your own.
+
+**Investigations** keep the searches about one incident together, with notes, people and a lead.
+
+![An investigation, with the results of its searches in one table](images/investigation.png)
+
+- **Start one** under **Investigations**, or from a search with **Add to an investigation**.
+- **Results of all searches** says "no match" only if the searches together covered the same data, times and fields for
+  that IOC. **Search again** there fills in the form with the IOCs that are still partial. Events are expected to arrive
+  within 3 days, so one that comes later can be missed between two searches.
+- **Use the same fixed dates** (**Between two times**) for searches that belong together. "Last 180 days" starts a bit later in
+  each search, so an IOC that is only in the later one shows as partial.
+- **Say what a match is,** suspicious or expected, with a reason.
+- **To hand over,** edit the investigation and change its lead.
+- **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.
+- **Download the report** as a web page to read or print, or as CSV.
+
+**Metrics** shows what lauger has done for the team, with an estimate of the time saved.
+
+If a search says that its events were removed, an admin has set a limit for how long they are kept. Its result
+still counts. **Keep them longer** prevents this for a search or a closed investigation.
+
+## Command line
+
+This uses the key in `.env`, as set up in the [README](../README.md#your-first-search). `lauger <command> --help` lists all options.
+
+```
+lauger plan "logs-*" --last 180d                      # what a search would cover
+lauger fields "logs-*"                                # which fields it would search
+lauger search "logs-*" --iocs iocs.txt --last 180d
+lauger search --resume lauger-search-....ndjson       # only what is missing
+lauger search --again lauger-search-....ndjson        # up to now, only what is new
+lauger import report.json --out iocs.txt              # from MISP, STIX or CSV
+```
+
+- **Data:** data streams, indices and patterns, separated by commas. Put patterns in quotes.
+- **Frozen data:** lauger asks first. `--yes` searches it without asking, and `--no` leaves it out.
+- **Results** are saved in `lauger-search-<time>.ndjson`, or the file given with `--out`.
+- **The exit code** is 0 only if everything in scope was searched. It does not say whether anything matched.
+- **Speed:** `--parallel 4` runs more requests at once, with more load on the cluster.
+- **Fields:** `--fields ip=station,*_peer` adds some, and `--leave-out ip=nat.*` leaves some out.
+
+An IOC list has one IOC per line. A type and a comment can follow, after commas:
+
+```
+# From a report
+203.0.113.7
+198.51.100.0/24
+bad[.]example[.]com
+www.bad.example,domain+exact,only this name
+setup.exe,domain,names that end like a file need the type
+44d88612fea8a8f36de82e1278abb02f
+```
+
+If lauger does not understand a line, it refuses the whole list, so that no IOC is silently dropped.
+
+The [glossary](../GLOSSARY.md) defines all the terms.

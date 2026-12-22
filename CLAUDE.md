@@ -129,6 +129,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   a field there. `src/repeats.rs` keeps a repeated request from making a second search.
 - Single sign-on (`src/sso.rs`) goes through Elasticsearch's SAML and OpenID Connect
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
+- `README.md` gets a new person to a first search, `docs/analysts.md` is for analysts and
+  `docs/server.md` for whoever runs the server. Say each thing in one of them, and change them, with
+  their screenshots, when the page or an option changes.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
   name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
   restart cut off.

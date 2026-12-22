@@ -57,7 +57,7 @@ of its own is refused with 400, so leave the header out.
 ### What a script can do
 
 - **It searches with the access of its key,** and needs the index privileges listed in the
-  [README](README.md#set-up). Make a key for each script, limited to the data it searches.
+  [server guide](docs/server.md#access-to-data). Make a key for each script, limited to the data it searches.
 - **The key is an analyst of its own.** Its searches belong to the key, not to the user who
   made it. That user sees their results if they can read all the data. Only the key can start
   them, and only the key or an admin can stop them.
@@ -235,7 +235,7 @@ These need no sign-in. `GET /health` replies `ok` while the program runs. `GET /
 replies `ok` if searches can be saved, and 503 if the results folder or its database
 can't be written, such as when the disk is full. If Elasticsearch did not answer the
 last request it still replies 200, and says so. Counters for a monitoring system are
-on a port of their own: see [deploy](deploy/README.md#health-checks-and-monitoring).
+on a port of their own: see [Monitoring](docs/server.md#monitoring).
 
 `POST /api/searches`, `.../start` and resuming reply 503 while the server is stopping,
 and 507 when its disk is nearly full.
@@ -713,7 +713,7 @@ search is theirs, and runs with their access.
 
 It makes and plans a new search, and replies 201 like `POST /api/searches`. Call `start`
 on that one. Results for indices that have not changed are copied from the earlier search,
-as described in the [README](README.md#search-only-new-data).
+as described in the [guide for analysts](docs/analysts.md#search-again).
 
 The new search has the id of the old one in `earlier`, and its plan and report tell more:
 
