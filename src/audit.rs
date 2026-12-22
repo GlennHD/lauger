@@ -51,6 +51,7 @@ pub enum Action {
     ChangeTemplate,
     DeleteTemplate,
     ChangeSetting,
+    ChangeCommonValues,
     /// By an admin, unlike the others
     StopOther,
     ChangePriority,
@@ -87,6 +88,7 @@ impl Action {
             Action::ChangeTemplate => ("change-template", "configuration", "change"),
             Action::DeleteTemplate => ("delete-template", "configuration", "deletion"),
             Action::ChangeSetting => ("change-setting", "configuration", "change"),
+            Action::ChangeCommonValues => ("change-common-values", "configuration", "change"),
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),
@@ -528,6 +530,7 @@ mod tests {
             (Wanted { search: text("a"), ..Default::default() }, vec![5, 4, 2]),
             (Wanted { user: text("BOB"), search: text("b"), ..Default::default() }, vec![3]),
             (Wanted { user: text("eve"), ..Default::default() }, vec![]),
+            (Wanted { user: text("api key"), ..Default::default() }, vec![]),
             (Wanted { action: text("start-server"), ..Default::default() }, vec![1]),
             (Wanted { outcome: text("failure"), ..Default::default() }, vec![]),
             (Wanted { to: NaiveDate::from_ymd_opt(2020, 1, 1), ..Default::default() }, vec![]),

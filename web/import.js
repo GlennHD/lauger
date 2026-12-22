@@ -26,7 +26,7 @@ function showImport(file, { format, iocs, problems, notes, columns }) {
   const add = el("button", { type: "button", className: "primary" });
   const counted = () => {
     const chosen = boxes.filter((box) => box.checked).length;
-    add.textContent = `Add ${plural(chosen, "IOC")} to the table`;
+    add.replaceChildren(icon("plus"), `Add ${plural(chosen, "IOC")} to the table`);
     add.disabled = !chosen;
     all.checked = chosen > 0 && chosen === boxes.length;
     all.indeterminate = chosen > 0 && chosen < boxes.length;
@@ -61,7 +61,7 @@ function showImport(file, { format, iocs, problems, notes, columns }) {
         problems.map(({ at, text: what, reason }) => [text(at), text(what, "mono"), text(reason)])))),
     iocs.length > 0 && el("div", { className: "preview" }, table([el("th", {}, all), "IOC", "Type", "Note", "Comment"],
       iocs.map((found, i) => [boxes[i], text(bare(found.ioc), "mono"), TYPES[found.ioc_type], text(found.mark, "mark text"), text(found.comment)]))),
-    el("p", { className: "buttons" }, add, el("button", { type: "button", onclick: () => $("dialog").close() }, "Cancel")),
+    el("p", { className: "buttons" }, add),
   ].filter(Boolean));
   // A change of columns draws the dialog again while it is open
   $("dialog").classList.add("wide");

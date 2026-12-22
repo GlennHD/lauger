@@ -1,5 +1,5 @@
 //! Search again, but only what an earlier search didn't cover: `search --again`, and
-//! "Search new data" on the page.
+//! "Search again", "Up to now" on the page.
 //!
 //! The new search has the same IOCs, fields and filters, and goes on to now. What the
 //! earlier one found in an index is copied into the new results file, if that index
