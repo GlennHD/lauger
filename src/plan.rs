@@ -18,6 +18,8 @@ struct Row {
     last: DateTime<Utc>,
     events: u64,
     shards: usize,
+    /// Size of the primary shards, including data kept only in a snapshot
+    bytes: u64,
 }
 
 #[derive(Debug)]
@@ -57,11 +59,12 @@ async fn fetch(
         ensure!(count > 0, "no indices match {target}");
 
         let shards = elastic.get(&format!("{target}/_search_shards")).await?;
+        let stats = elastic.get(&format!("{target}/_stats/store")).await?;
         let result = elastic.search(target, &query(start, end, count)).await?;
         let after = elastic.get(&settings_path).await?;
 
         if index_names(&before) == index_names(&after) {
-            return build(&before, &shards, &result);
+            return build(&before, &shards, &stats, &result);
         }
         eprintln!("Indices changed during the search (attempt {attempt} of {MAX_ATTEMPTS})");
     }
@@ -92,9 +95,10 @@ fn query(start: DateTime<Utc>, end: DateTime<Utc>, index_count: usize) -> Value 
     })
 }
 
-/// Combine the three replies, refusing if anything was not searched.
-fn build(settings: &Value, shards: &Value, result: &Value) -> Result<Plan> {
+/// Combine the four replies, refusing if anything was not searched.
+fn build(settings: &Value, shards: &Value, stats: &Value, result: &Value) -> Result<Plan> {
     check_complete(result)?;
+    ensure!(stats["_shards"]["failed"] == json!(0), "some shards did not report their size");
     let mut tiers = tiers_by_index(shards)?;
     let buckets = result["aggregations"]["by_index"]["buckets"]
         .as_array()
@@ -132,6 +136,8 @@ fn build(settings: &Value, shards: &Value, result: &Value) -> Result<Plan> {
             last: timestamp(&bucket["last"])?,
             events: bucket["doc_count"].as_u64().context("no event count")?,
             shards: shard_count,
+            bytes: data_size(&stats["indices"][name])
+                .with_context(|| format!("no data size for {name}"))?,
         });
     }
 
@@ -183,6 +189,25 @@ fn tiers_by_index(reply: &Value) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(tiers)
 }
 
+/// Frozen indices keep almost nothing on local disk, so "size_in_bytes" would
+/// be close to zero. The total data set size also counts the snapshot data
+/// that a search may have to fetch.
+fn data_size(index: &Value) -> Option<u64> {
+    index["primaries"]["store"]["total_data_set_size_in_bytes"].as_u64()
+}
+
+/// 1536 becomes "1.5 KB", counting in 1024s like Kibana does.
+fn show_size(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if size < 1024.0 {
+            return format!("{size:.1} {unit}");
+        }
+        size /= 1024.0;
+    }
+    format!("{size:.1} TB")
+}
+
 /// "data_cold,data_warm" becomes "cold,warm": first choice, then fallbacks.
 fn requested_tier(preference: Option<&str>) -> String {
     match preference {
@@ -222,38 +247,63 @@ fn show(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%MZ").to_string()
 }
 
+/// Sums for one tier, or for all of them.
+#[derive(Default)]
+struct Total {
+    indices: usize,
+    shards: usize,
+    events: u64,
+    bytes: u64,
+}
+
+impl Total {
+    fn add(&mut self, row: &Row) {
+        self.indices += 1;
+        self.shards += row.shards;
+        self.events += row.events;
+        self.bytes += row.bytes;
+    }
+
+    fn print(&self, label: &str) {
+        println!(
+            "{label:<10} {:>8} {:>8} {:>12} {:>10}",
+            self.indices,
+            self.shards,
+            self.events,
+            show_size(self.bytes)
+        );
+    }
+}
+
 fn print(plan: &Plan) {
     println!(
-        "{:<14} {:<8} {:<17}  {:<17} {:>10} {:>6}  INDEX",
-        "REQUESTED", "ACTUAL", "FIRST EVENT", "LAST EVENT", "EVENTS", "SHARDS"
+        "{:<14} {:<8} {:<17}  {:<17} {:>10} {:>6} {:>10}  INDEX",
+        "REQUESTED", "ACTUAL", "FIRST EVENT", "LAST EVENT", "EVENTS", "SHARDS", "SIZE"
     );
-    // tier -> (indices, shards, events)
-    let mut totals: BTreeMap<&str, (usize, usize, u64)> = BTreeMap::new();
+    let mut tiers: BTreeMap<&str, Total> = BTreeMap::new();
+    let mut all = Total::default();
     for row in &plan.rows {
         println!(
-            "{:<14} {:<8} {:<17}  {:<17} {:>10} {:>6}  {}",
+            "{:<14} {:<8} {:<17}  {:<17} {:>10} {:>6} {:>10}  {}",
             row.requested,
             row.actual,
             show(row.first),
             show(row.last),
             row.events,
             row.shards,
+            show_size(row.bytes),
             row.name
         );
-        let total = totals.entry(&row.actual).or_default();
-        total.0 += 1;
-        total.1 += row.shards;
-        total.2 += row.events;
+        tiers.entry(&row.actual).or_default().add(row);
+        all.add(row);
     }
 
-    println!("\nTotals by actual tier");
-    println!("{:<10} {:>8} {:>8} {:>12}", "TIER", "INDICES", "SHARDS", "EVENTS");
-    let mut all = (0, 0, 0);
-    for (tier, (indices, shards, events)) in totals {
-        println!("{tier:<10} {indices:>8} {shards:>8} {events:>12}");
-        all = (all.0 + indices, all.1 + shards, all.2 + events);
+    println!("\nTotals by actual tier (size is the whole index, primary shards only)");
+    println!("{:<10} {:>8} {:>8} {:>12} {:>10}", "TIER", "INDICES", "SHARDS", "EVENTS", "SIZE");
+    for (tier, total) in &tiers {
+        total.print(tier);
     }
-    println!("{:<10} {:>8} {:>8} {:>12}", "total", all.0, all.1, all.2);
+    all.print("total");
     if plan.empty > 0 {
         println!("\n{} more indices were searched and had no events in this range.", plan.empty);
     }
@@ -279,6 +329,15 @@ mod tests {
             .map(|name| json!([{ "primary": true, "node": "n1", "index": name }]))
             .collect();
         json!({ "nodes": { "n1": { "roles": [role] } }, "shards": groups })
+    }
+
+    /// Like a frozen index: nothing on local disk, 2048 bytes in the snapshot
+    fn stats(names: &[&str]) -> Value {
+        let store = json!({ "size_in_bytes": 0, "total_data_set_size_in_bytes": 2048 });
+        let index = json!({ "primaries": { "store": store } });
+        let indices: Value =
+            names.iter().map(|name| (name.to_string(), index.clone())).collect();
+        json!({ "_shards": { "failed": 0 }, "indices": indices })
     }
 
     /// A complete reply with 200 events in each named index
@@ -324,17 +383,18 @@ mod tests {
             let role = format!("data_{tier}");
             let names = [name.as_str()];
             let plan =
-                build(&settings(&names, &role), &shards(&names, &role), &result(&names)).unwrap();
+                build(&settings(&names, &role), &shards(&names, &role), &stats(&names), &result(&names)).unwrap();
             assert_eq!(plan.rows[0].name, name);
             assert_eq!(plan.rows[0].actual, tier);
             assert_eq!(plan.rows[0].events, 200);
+            assert_eq!(plan.rows[0].bytes, 2048);
         }
     }
 
     #[test]
     fn requested_and_actual_tier_can_differ() {
         let plan =
-            build(&settings(&[DAY], "data_warm,data_hot"), &shards(&[DAY], "data_hot"), &result(&[DAY]))
+            build(&settings(&[DAY], "data_warm,data_hot"), &shards(&[DAY], "data_hot"), &stats(&[DAY]), &result(&[DAY]))
                 .unwrap();
         assert_eq!(plan.rows[0].requested, "warm,hot");
         assert_eq!(plan.rows[0].actual, "hot");
@@ -344,7 +404,7 @@ mod tests {
     fn searched_but_empty_indices_are_counted() {
         let names = [DAY, "quiet"];
         let plan =
-            build(&settings(&names, "data_hot"), &shards(&names, "data_hot"), &result(&[DAY]))
+            build(&settings(&names, "data_hot"), &shards(&names, "data_hot"), &stats(&names), &result(&[DAY]))
                 .unwrap();
         assert_eq!((plan.rows.len(), plan.empty), (1, 1));
     }
@@ -358,7 +418,7 @@ mod tests {
         let mut missing = result(&[DAY]);
         missing["_shards"]["successful"] = json!(0);
         for bad in [timed_out, failed, missing, json!({})] {
-            assert!(build(&settings(&[DAY], "data_hot"), &shards(&[DAY], "data_hot"), &bad).is_err());
+            assert!(build(&settings(&[DAY], "data_hot"), &shards(&[DAY], "data_hot"), &stats(&[DAY]), &bad).is_err());
         }
     }
 
@@ -366,10 +426,29 @@ mod tests {
     fn unsearched_or_unlisted_indices_are_incomplete() {
         // "closed" is listed but has no searchable shards
         let listed = settings(&[DAY, "closed"], "data_hot");
-        assert!(build(&listed, &shards(&[DAY], "data_hot"), &result(&[DAY])).is_err());
+        assert!(build(&listed, &shards(&[DAY], "data_hot"), &stats(&[DAY]), &result(&[DAY])).is_err());
 
         // The search saw an index that is not in the list
         let found = result(&[DAY, "surprise"]);
-        assert!(build(&settings(&[DAY], "data_hot"), &shards(&[DAY], "data_hot"), &found).is_err());
+        assert!(build(&settings(&[DAY], "data_hot"), &shards(&[DAY], "data_hot"), &stats(&[DAY]), &found).is_err());
+    }
+
+    #[test]
+    fn missing_sizes_are_incomplete() {
+        let absent = json!({ "_shards": { "failed": 0 }, "indices": {} });
+        let mut failed = stats(&[DAY]);
+        failed["_shards"]["failed"] = json!(1);
+        for bad in [absent, failed] {
+            let (settings, shards) = (settings(&[DAY], "data_hot"), shards(&[DAY], "data_hot"));
+            assert!(build(&settings, &shards, &bad, &result(&[DAY])).is_err());
+        }
+    }
+
+    #[test]
+    fn sizes_are_readable() {
+        assert_eq!(show_size(0), "0.0 B");
+        assert_eq!(show_size(1536), "1.5 KB");
+        assert_eq!(show_size(5 * 1024 * 1024 * 1024), "5.0 GB");
+        assert_eq!(show_size(2048 * 1024 * 1024 * 1024), "2.0 TB");
     }
 }

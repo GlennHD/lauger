@@ -37,6 +37,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   (`partial-`). The old name stays as an alias for standalone indices.
 - `plan` lists indices before and after its search and retries if they changed.
 - Event counts and times cover only events inside `--last`.
+- Sizes are for the whole index (primary shards) and use
+  `total_data_set_size_in_bytes`, because frozen indices report almost no
+  local store size.
 - Events without an `@timestamp` cannot match a time range, so `plan` does not
   count them.
 
