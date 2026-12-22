@@ -11,7 +11,8 @@ fails, and tells you if any of the data was missed.
 lauger only reads from Elasticsearch. It does not enrich or score IOCs.
 
 > **Status:** early. It has been tried on one small Elasticsearch 9.5 cluster,
-> not yet at production scale. See [Limits](#limits).
+> not yet at production scale. Sign-in for teams is new, and has not had an
+> independent security review. See [Limits](#limits).
 
 ## Set up
 
@@ -120,6 +121,36 @@ the `hunts` folder.
 
 The page uses a JSON API, described in [API.md](API.md).
 
+### Share it with a team
+
+By default the page is for one person, on this computer only. To let others use
+it, turn on sign-in and HTTPS:
+
+```
+lauger serve --sign-in --listen 0.0.0.0 --port 8443 --tls-cert cert.pem --tls-key key.pem
+```
+
+lauger refuses to listen beyond this computer without both. `cert.pem` needs the
+name that hunters type in the browser, and any chain certificates.
+
+- **Hunters sign in with their own Elasticsearch access:** a user name and
+  password, or an API key. With single sign-on (SAML or OpenID Connect) there is no
+  password that lauger can use, so an API key is the only way.
+- **Elasticsearch decides what each hunter can see.** lauger searches as the
+  hunter and has no user list. Everyone needs the index privileges listed in
+  [Set up](#set-up). The server needs `ELASTIC_URL`, but no `ELASTIC_API_KEY`.
+- **Hunters see only their own hunts.** An API key that was given fewer
+  privileges than its user counts as a hunter of its own.
+- **Running hunts carry on** after the tab closes or the hunter signs out.
+  Credentials are only kept in the server's memory. After a restart, hunters sign
+  in again and carry on with their hunts themselves.
+- Sessions end after 12 hours, or 1 hour without use. Failed sign-ins are limited
+  to 4 per user name and 20 per address in 15 minutes.
+
+To try sign-in on one computer, use `lauger serve --sign-in`. Use a separate
+`--dir` for each cluster, because user names can mean different people there. A new
+certificate is picked up when the server restarts.
+
 ## What the results mean
 
 | Result | Meaning |
@@ -138,7 +169,7 @@ reason: it timed out, failed, was excluded, or has a field that can't be searche
 ### What "no match" does not tell you
 
 "No match" covers the fields that lauger searches, in the data that exists and
-that the API key can see. Check these before relying on it:
+that the API key or signed-in hunter can see. Check these before relying on it:
 
 - **Data that is gone or never arrived.** If the data starts well after the start
   of your range, lauger says so ("NO DATA before"), but the hunt can still be
@@ -165,9 +196,15 @@ that the API key can see. Check these before relying on it:
 
 - **Not proven at scale.** Large clusters, and hunts over real cold and frozen
   data, have not been tried yet.
-- **One user, one computer.** There is no sign-in. The page listens on
-  `127.0.0.1` only, and everyone who can open it shares one API key and sees every
-  hunt. Do not put it on a network through a proxy or tunnel.
+- **Without `--sign-in`, one user on one computer.** Everyone who can open the
+  page shares one API key and sees every hunt made that way. Do not put it on a
+  network through a proxy or tunnel.
+- **Sign-in protects the page, not the server.** Whoever runs the server can read
+  the results files, and the credentials in its memory. Saved results stay
+  readable to their hunter, even if they later lose access to that data but can
+  still sign in.
+- **No sharing.** Hunters can't show each other a hunt, except by sending the
+  downloaded file.
 - **No remote clusters.** Cross-cluster search targets such as `other:logs-*` are
   refused.
 - **Saved events are capped** at 10,000 per IOC. Counts still include them all.

@@ -5,6 +5,7 @@
 //! index that needs nothing more adds an "index_done" record. A resumed hunt
 //! trusts everything up to the last of these records and cuts off the rest.
 
+use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
 use crate::search::Slice;
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +23,11 @@ pub struct Scope {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub iocs: Vec<Ioc>,
+    /// Only events that pass all of these are searched
+    pub filters: Vec<Filter>,
     pub search_message: bool,
+    /// Who may see the hunt on a server with sign-in
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -67,7 +72,7 @@ impl Scope {
         json!({
             "type": "hunt", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
-            "search_message": self.search_message,
+            "search_message": self.search_message, "owner": self.owner, "filters": self.filters,
             "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
         })
     }
@@ -89,7 +94,12 @@ impl Scope {
             start: date("start")?,
             end: date("end")?,
             iocs: iocs.collect::<Result<_>>()?,
+            filters: match record.get("filters") {
+                Some(filters) => serde_json::from_value(filters.clone()).context("bad filters")?,
+                None => Vec::new(), // an older file
+            },
             search_message: record["search_message"].as_bool().context("a setting is missing")?,
+            owner: record["owner"].as_str().map(String::from),
         })
     }
 }
@@ -222,7 +232,13 @@ mod tests {
                 value: "198.51.100.1".into(),
                 comment: "C2, from a report".into(),
             }],
+            filters: vec![Filter {
+                field: "host.name".into(),
+                operator: crate::filter::Operator::Is,
+                values: vec!["web-1".into()],
+            }],
             search_message: false,
+            owner: Some("native1/bob".into()),
         }
     }
 

@@ -11,9 +11,33 @@
 <body>
 <header class="top">
   <a class="brand" href="#/">lauger</a>
-  <nav><a href="#/">New hunt</a><a href="#/hunts">Hunts</a></nav>
+  <nav id="nav" hidden><a href="#/">New hunt</a><a href="#/hunts">Hunts</a></nav>
+  <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button">Sign out</button></span>
 </header>
 <p id="error" class="error" role="alert" hidden></p>
+
+<main id="sign-in" class="narrow" hidden>
+  <h1>Sign in</h1>
+  <p class="sub">Use your own Elasticsearch access. You will see only the data it can read.</p>
+  <form id="sign-in-form">
+    <div class="ways" role="radiogroup" aria-label="Sign in with">
+      <label class="check"><input type="radio" name="way" value="password" checked> User name and password</label>
+      <label class="check"><input type="radio" name="way" value="key"> API key</label>
+    </div>
+    <div id="way-password">
+      <div class="field"><div class="label"><label for="username">User name</label></div>
+        <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+      <div class="field"><div class="label"><label for="password">Password</label></div>
+        <input id="password" type="password" autocomplete="current-password"></div>
+    </div>
+    <div id="way-key" class="field" hidden>
+      <div class="label"><label for="api-key">API key</label></div>
+      <input id="api-key" type="password" autocomplete="off">
+      <p class="hint">For single sign-on: create one in Kibana under your profile or Stack Management, API keys.</p>
+    </div>
+    <button id="sign-in-button" class="primary">Sign in</button>
+  </form>
+</main>
 
 <main id="new" hidden>
   <h1>New hunt</h1>

@@ -7,6 +7,7 @@
 //! recorded as a gap, and an IOC is only "no match" if it has no gaps and at
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
+use crate::filter::Filter;
 use crate::ioc::{self, Group, Ioc};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::plan::{self, Limits, Plan, Row};
@@ -132,6 +133,7 @@ struct Hunt<'a, W> {
     elastic: &'a Elastic,
     target: &'a str,
     iocs: &'a [Ioc],
+    filters: &'a [Filter],
     search_message: bool,
     earlier: Earlier,
     timeout: u64,
@@ -188,8 +190,8 @@ pub async fn prepare(elastic: &Elastic, scope: Scope, journal: Journal, limits: 
     Ok(Ready { scope, journal, plan })
 }
 
-/// A mistyped field would match nothing, and look like "no match". So a field
-/// the hunter added must exist somewhere in the target.
+/// A mistyped field would match nothing, and look like "no match". So fields
+/// the hunter added, and those in filters, must exist somewhere in the target.
 async fn check_added_fields(elastic: &Elastic, scope: &Scope) -> Result<()> {
     let added: BTreeSet<&str> = scope
         .iocs
@@ -197,6 +199,7 @@ async fn check_added_fields(elastic: &Elastic, scope: &Scope) -> Result<()> {
         .flat_map(|ioc| ioc.group.fields.iter().map(|field| (ioc.group.kind, field.as_str())))
         .filter(|(kind, field)| !kind.fields().contains(field))
         .map(|(_, field)| field)
+        .chain(scope.filters.iter().map(|filter| filter.field.as_str()))
         .collect();
     for field in added {
         let caps = elastic.get(&format!("{}/_field_caps?fields={field}", scope.target)).await?;
@@ -323,6 +326,9 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
         plan::show(scope.start),
         plan::show(scope.end)
     );
+    for filter in &scope.filters {
+        println!("Only events where {filter}");
+    }
     plan::print_totals(plan);
     print_data_start(&plan.rows, scope.start);
     let left = ready.left();
@@ -479,7 +485,9 @@ fn new_hunt(options: &Options) -> Result<(Scope, Journal)> {
         start: end - TimeDelta::days(options.days.context("no time range given")?),
         end,
         iocs: ioc::parse_list(&text)?,
+        filters: Vec::new(),
         search_message: options.search_message,
+        owner: None,
     };
     let journal = Journal::new(&scope);
     Ok((scope, journal))
@@ -584,6 +592,7 @@ impl<'a, W: Write> Hunt<'a, W> {
             elastic,
             target: &scope.target,
             iocs: &scope.iocs,
+            filters: &scope.filters,
             search_message: scope.search_message,
             earlier,
             timeout: limits.timeout,
@@ -820,7 +829,7 @@ impl<'a, W: Write> Hunt<'a, W> {
     /// Search one piece. All of it succeeds, or none of it counts.
     async fn search_piece(&self, piece: &Piece) -> Result<Vec<Match>> {
         let Piece { slice, batch, .. } = piece;
-        let range = range(*slice);
+        let range = in_scope(*slice, self.filters);
         let filter = any_ioc(&range, batch);
 
         // Most slices have no hits, so ask the cheapest question first
@@ -856,7 +865,7 @@ impl<'a, W: Write> Hunt<'a, W> {
         Ok(matches)
     }
 
-    async fn fetch_events(&self, piece: &Piece, range: &Value, query: &Value, wanted: u64) -> Result<Vec<Value>> {
+    async fn fetch_events(&self, piece: &Piece, range: &[Value], query: &Value, wanted: u64) -> Result<Vec<Value>> {
         if wanted == 0 {
             return Ok(Vec::new());
         }
@@ -879,7 +888,7 @@ impl<'a, W: Write> Hunt<'a, W> {
     /// A search that times out may still have seen matches. Save those, because
     /// a hunter wants to know. The piece stays a gap, so counts are minimums.
     async fn salvage(&self, piece: &Piece) -> Result<()> {
-        let range = range(piece.slice);
+        let range = in_scope(piece.slice, self.filters);
         let mut body = count_each(&any_ioc(&range, &piece.batch), &piece.batch);
         body["timeout"] = json!(format!("{}s", self.timeout));
         let Ok(reply) = self.elastic.search(&piece.index, piece.shard, &body).await else {
@@ -1005,11 +1014,12 @@ impl<'a, W: Write> Hunt<'a, W> {
                     ioc.query(&fields)
                 })
                 .collect();
+            let mut filter: Vec<Value> = self.filters.iter().map(Filter::query).collect();
+            filter.push(json!({ "bool": { "should": any, "minimum_should_match": 1 } }));
             let body = json!({
                 "size": 0, "track_total_hits": true,
                 "query": { "bool": {
-                    "must_not": { "exists": { "field": "@timestamp" } },
-                    "filter": { "bool": { "should": any, "minimum_should_match": 1 } }
+                    "must_not": { "exists": { "field": "@timestamp" } }, "filter": filter
                 }}
             });
             let mut queue = search::groups(names.clone());
@@ -1038,9 +1048,40 @@ fn range(slice: Slice) -> Value {
     }}})
 }
 
-fn any_ioc(range: &Value, batch: &[(usize, Value)]) -> Value {
+/// Events in this slice of time that pass the hunt's filters
+fn in_scope(slice: Slice, filters: &[Filter]) -> Vec<Value> {
+    std::iter::once(range(slice)).chain(filters.iter().map(Filter::query)).collect()
+}
+
+fn all_of(scope: &[Value], query: Value) -> Value {
+    json!({ "bool": { "filter": ([scope, &[query]].concat()) } })
+}
+
+fn any_ioc(range: &[Value], batch: &[(usize, Value)]) -> Value {
     let any: Vec<&Value> = batch.iter().map(|(_, query)| query).collect();
-    json!({ "bool": { "filter": [range, { "bool": { "should": any, "minimum_should_match": 1 } }] } })
+    all_of(range, json!({ "bool": { "should": any, "minimum_should_match": 1 } }))
+}
+
+/// Everything a hunt looks for as a single search, to run in Kibana or to check
+/// what lauger does. A hunt runs it in pieces, with the fields each index has.
+pub fn whole_query(scope: &Scope) -> Value {
+    let batch: Vec<(usize, Value)> = scope
+        .iocs
+        .iter()
+        .map(|ioc| {
+            let mut fields: Vec<&str> = ioc.group.fields.iter().map(String::as_str).collect();
+            if scope.search_message && ioc.group.kind.in_text() {
+                fields.push("message");
+            }
+            ioc.query(&fields)
+        })
+        .enumerate()
+        .collect();
+    let slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() };
+    json!({
+        "size": 100, "track_total_hits": true, "sort": [{ "@timestamp": "desc" }],
+        "query": any_ioc(&in_scope(slice, &scope.filters), &batch)
+    })
 }
 
 /// Count each IOC's matches, with the first and last time.
@@ -1058,10 +1099,10 @@ fn count_each(filter: &Value, batch: &[(usize, Value)]) -> Value {
     })
 }
 
-fn events_of(range: &Value, query: &Value, size: u64) -> Value {
+fn events_of(range: &[Value], query: &Value, size: u64) -> Value {
     json!({
         "size": size, "sort": [{ "@timestamp": "asc" }],
-        "query": { "bool": { "filter": [range, query] } }
+        "query": all_of(range, query.clone())
     })
 }
 
@@ -1265,7 +1306,9 @@ mod tests {
             start: DateTime::from_timestamp_millis(0).unwrap(),
             end: DateTime::from_timestamp_millis(4 * HOUR).unwrap(),
             iocs: iocs.to_vec(),
+            filters: Vec::new(),
             search_message: false,
+            owner: None,
         }
     }
 
@@ -1573,6 +1616,18 @@ mod tests {
         let (results, _) = hunt.finish(&BTreeSet::from(["day".to_string()])).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::NoMatch);
         assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
+    }
+
+    #[test]
+    fn filters_are_in_every_search() {
+        let filter = Filter { field: "host.name".into(), operator: crate::filter::Operator::Exists, values: Vec::new() };
+        let mut scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
+        scope.filters = vec![filter.clone()];
+        let slice = Slice { from: 0, to: 1 };
+        let used = in_scope(slice, &scope.filters);
+        for query in [any_ioc(&used, &[]), events_of(&used, &json!({}), 1)["query"].clone(), whole_query(&scope)["query"].clone()] {
+            assert_eq!(query["bool"]["filter"][1], filter.query());
+        }
     }
 
     #[tokio::test]

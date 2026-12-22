@@ -4,8 +4,11 @@
 //! Each running hunt is its own task. They share one limit on searches, so many
 //! hunters can't overload the cluster. The results files are the only storage:
 //! after a restart, finished hunts are read back and unfinished ones can resume.
+//! Hunters only reach their own hunts (`Server::find`).
 
+use crate::auth::{self, Access, Hunter, Web};
 use crate::hunt::{self, Progress, Ready, Tiers};
+use crate::filter::Filter;
 use crate::ioc::{self, Ioc};
 use crate::journal::{Journal, Scope, iso};
 use crate::page;
@@ -14,12 +17,13 @@ use crate::{Elastic, parse_days, parse_target};
 use anyhow::{Context, Result, ensure};
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path as UrlPath, Query, Request, State as Shared};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, State as Shared};
+use axum::http::{StatusCode, header};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_server::tls_rustls::RustlsConfig;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, stream};
 use serde::Deserialize;
@@ -27,6 +31,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -78,7 +83,6 @@ struct Entry {
 }
 
 struct Server {
-    elastic: Elastic,
     limits: Limits,
     /// Tiers the hunter must choose to search or exclude
     confirm: Vec<String>,
@@ -117,52 +121,69 @@ fn bad(error: impl std::fmt::Display) -> Failure {
 
 type Reply<T> = Result<T, Failure>;
 
-pub async fn serve(elastic: Elastic, port: u16, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<()> {
+pub async fn serve(elastic: Elastic, web: Web, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<()> {
+    web.check(&elastic.url)?;
+    let tls = match &web.tls {
+        // The error says what is wrong with the files, but never shows the key
+        Some((cert, key)) => {
+            Some(RustlsConfig::from_pem_file(cert, key).await.context("could not use the certificate and key")?)
+        }
+        None => None,
+    };
     // Taking the port first keeps two servers from sharing a folder by accident
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(web.listen)
         .await
-        .with_context(|| format!("could not listen on port {port}"))?;
-    let server = Server::open(elastic, dir, limits, confirm)?;
-    println!("lauger is running at http://{}", listener.local_addr()?);
-    axum::serve(listener, router(Arc::new(server))).await?;
+        .with_context(|| format!("could not listen on {}", web.listen))?;
+    let address = listener.local_addr()?;
+    let server = Server::open(dir, limits, confirm)?;
+    let access = if web.sign_in { Access::sign_in(elastic, tls.is_some()) } else { Access::local(elastic) };
+    if web.sign_in && server.hunts().values().any(|entry| entry.scope.owner.is_none()) {
+        println!("Hunts made without sign-in are hidden. Run without --sign-in to see them.");
+    }
+    let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
+    println!("lauger is running at http{}://{address}", if tls.is_some() { "s" } else { "" });
+    match tls {
+        Some(tls) => {
+            // Connections that never ask for anything must not pile up
+            let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?;
+            server.first_request_timeout(Duration::from_secs(30)).serve(app).await?
+        }
+        None => axum::serve(listener, app).await?,
+    }
     Ok(())
 }
 
-fn router(server: Arc<Server>) -> Router {
+fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
+    let sign_in = Router::new()
+        .route("/api/session", get(auth::session))
+        .route("/api/sign-in", post(auth::sign_in).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/sign-out", post(auth::sign_out))
+        .with_state(access.clone());
     Router::new()
         .route("/api/targets", get(targets))
+        .route("/api/fields", get(fields))
         .route("/api/iocs", post(check_iocs))
         .route("/api/hunts", get(list).post(create))
         .route("/api/hunts/{id}", get(show))
         .route("/api/hunts/{id}/start", post(start))
         .route("/api/hunts/{id}/stop", post(stop))
         .route("/api/hunts/{id}/events", get(events))
+        .route("/api/hunts/{id}/query", get(whole_query))
+        .route("/api/hunts/{id}/timeline", get(timeline))
         .route("/api/hunts/{id}/events.csv", get(events_csv))
         .route("/api/hunts/{id}/file", get(results_file))
         .with_state(server)
+        // Everything above needs a hunter. What follows does not.
+        .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
+        .merge(sign_in)
         .merge(page::router())
-        .layer(middleware::from_fn(local_only))
-}
-
-/// There is no sign-in, so refuse requests that another website makes through
-/// the hunter's browser, either directly (wrong Origin) or by pointing its own
-/// name at this computer (wrong Host).
-async fn local_only(headers: HeaderMap, request: Request, next: Next) -> Response {
-    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let host = text(header::HOST).unwrap_or_default();
-    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-    let same_origin =
-        !headers.contains_key(header::ORIGIN) || text(header::ORIGIN) == Some(&format!("http://{host}"));
-    if !["127.0.0.1", "localhost"].contains(&name) || !same_origin {
-        return failure(StatusCode::FORBIDDEN, "only requests from this computer are allowed").into_response();
-    }
-    next.run(request).await
+        .layer(middleware::from_fn_with_state(access, auth::guard))
 }
 
 // Planning and searching
 
 impl Server {
-    fn open(elastic: Elastic, dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
+    fn open(dir: PathBuf, limits: Limits, confirm: Vec<String>) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
         let mut hunts = BTreeMap::new();
         for file in std::fs::read_dir(&dir)? {
@@ -181,11 +202,17 @@ impl Server {
                 Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
             }
         }
-        Ok(Self { elastic, limits, confirm, dir, hunts: Mutex::new(hunts) })
+        Ok(Self { limits, confirm, dir, hunts: Mutex::new(hunts) })
     }
 
     fn hunts(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
         self.hunts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A hunt, if it is this hunter's. Others look as if they don't exist.
+    fn find<'a>(&self, hunts: &'a mut BTreeMap<String, Entry>, id: &str, hunter: &Hunter) -> Reply<&'a mut Entry> {
+        let entry = hunts.get_mut(id).filter(|entry| entry.scope.owner == hunter.owner);
+        entry.ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such hunt"))
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -210,19 +237,27 @@ impl Server {
 
     /// Run a hunt in the background, until it ends or is stopped. Without
     /// choices, only plan it. The caller has checked that it isn't running.
-    fn run(self: &Arc<Self>, id: &str, entry: &mut Entry, choices: Option<Choices>) {
+    /// The task keeps the hunter's access until it ends, even if they sign out.
+    fn run(self: &Arc<Self>, hunter: &Hunter, id: &str, entry: &mut Entry, choices: Option<Choices>) {
         let (stop, stopped) = oneshot::channel();
         entry.stop = Some(stop);
         entry.state = State::Planning;
         entry.message = None;
         let ready = entry.ready.take().filter(|(planned, _)| planned.elapsed() < PLAN_LIFETIME);
 
-        let (server, id) = (self.clone(), id.to_string());
+        let (server, id, elastic) = (self.clone(), id.to_string(), hunter.elastic.share());
+        let refused = match hunter.owner {
+            Some(_) => "Elasticsearch no longer accepts the sign-in this hunt was using: sign out and in, then start it again",
+            None => "Elasticsearch does not accept ELASTIC_API_KEY",
+        };
         tokio::spawn(async move {
-            let work = AssertUnwindSafe(server.work(&id, ready.map(|(_, ready)| ready), choices)).catch_unwind();
+            let work = AssertUnwindSafe(server.work(&elastic, &id, ready.map(|(_, ready)| ready), choices)).catch_unwind();
             // Whichever finishes first wins, and the other is dropped. A dropped
             // hunt closes its connections, so Elasticsearch cancels the searches.
             let (state, message) = tokio::select! {
+                biased;
+                // Going on would fail every search, and could lock the account
+                () = elastic.refused.notified() => (State::Failed, Some(refused.into())),
                 result = work => match result {
                     Ok(Ok(end)) => end,
                     Ok(Err(error)) => (State::Failed, Some(format!("{error:#}"))),
@@ -238,8 +273,13 @@ impl Server {
         });
     }
 
-    async fn work(&self, id: &str, ready: Option<Ready>, choices: Option<Choices>) -> Result<(State, Option<String>)> {
-        let elastic = self.elastic.share();
+    async fn work(
+        &self,
+        elastic: &Elastic,
+        id: &str,
+        ready: Option<Ready>,
+        choices: Option<Choices>,
+    ) -> Result<(State, Option<String>)> {
         let path = self.path(id);
         let ready = match ready {
             Some(ready) => ready,
@@ -253,7 +293,7 @@ impl Server {
                     let journal = Journal::new(&scope);
                     (scope, journal)
                 };
-                hunt::prepare(&elastic, scope, journal, &self.limits).await?
+                hunt::prepare(elastic, scope, journal, &self.limits).await?
             }
         };
 
@@ -285,7 +325,7 @@ impl Server {
         exclude.extend(self.confirm.iter().filter(|tier| !choices.contains_key(*tier)).cloned());
         let tiers = Tiers { exclude: &exclude, ..Default::default() };
         let finished =
-            hunt::search(&elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}).await?;
+            hunt::search(elastic, ready, &path, &self.limits, tiers, Some(progress.clone()), |_, _| {}).await?;
         let state = state_of(&finished.report);
         *progress.lock().unwrap_or_else(PoisonError::into_inner) = finished.report;
         Ok((state, None))
@@ -340,7 +380,7 @@ impl Entry {
             "id": id, "state": self.state.name(), "message": self.message,
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
-            "search_message": self.scope.search_message,
+            "search_message": self.scope.search_message, "filters": self.scope.filters,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
     }
@@ -367,14 +407,46 @@ fn ioc_record(ioc: &Ioc) -> Value {
 
 // Request handlers
 
-async fn targets(Shared(server): Shared<Arc<Server>>) -> Reply<Json<Value>> {
-    let reply = server
+async fn targets(Extension(hunter): Extension<Arc<Hunter>>) -> Reply<Json<Value>> {
+    let reply = hunter
         .elastic
         .share()
         .get("_resolve/index/*?expand_wildcards=open")
         .await
         .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
     Ok(Json(group_targets(&reply)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    target: String,
+}
+
+/// The fields that can be searched, for suggestions
+async fn fields(
+    Extension(hunter): Extension<Arc<Hunter>>,
+    target: Result<Query<Target>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let target = parse_target(&target?.0.target).map_err(bad)?;
+    let caps = hunter
+        .elastic
+        .share()
+        .get(&format!("{target}/_field_caps?fields=*&filters=-metadata,-parent,-nested"))
+        .await
+        .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    let fields: BTreeMap<&String, &str> = caps["fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, types)| types.as_object().is_some_and(|types| types.values().any(|cap| cap["searchable"] == true)))
+        .map(|(name, types)| {
+            let mut types = types.as_object().into_iter().flat_map(|types| types.keys()).filter(|name| *name != "unmapped");
+            let first = types.next().map_or("", String::as_str);
+            (name, if types.next().is_some() { "mixed" } else { first })
+        })
+        .collect();
+    Ok(Json(json!({ "fields": fields })))
 }
 
 /// Data streams, and the standalone indices grouped into patterns.
@@ -466,6 +538,8 @@ struct NewHunt {
     to: Option<String>,
     #[serde(default)]
     search_message: bool,
+    #[serde(default)]
+    filters: Vec<Filter>,
 }
 
 impl NewHunt {
@@ -492,6 +566,7 @@ impl NewHunt {
 
 async fn create(
     Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
     body: Result<Json<NewHunt>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
@@ -510,7 +585,16 @@ async fn create(
         return Err(bad("the IOC list is empty"));
     }
     let target = parse_target(&new.target).map_err(bad)?;
-    let scope = Scope { target, start, end, iocs, search_message: new.search_message };
+    new.filters.iter().try_for_each(Filter::check).map_err(bad)?;
+    let scope = Scope {
+        target,
+        start,
+        end,
+        iocs,
+        filters: new.filters,
+        search_message: new.search_message,
+        owner: hunter.owner.clone(),
+    };
 
     let mut hunts = server.hunts();
     let mut time = Utc::now();
@@ -522,21 +606,26 @@ async fn create(
         time += TimeDelta::milliseconds(1);
     };
     let entry = hunts.entry(id.clone()).or_insert(Entry::new(scope));
-    server.run(&id, entry, None);
+    server.run(&hunter, &id, entry, None);
     Ok((StatusCode::CREATED, Json(entry.record(&id))))
 }
 
-async fn list(Shared(server): Shared<Arc<Server>>) -> Json<Value> {
-    let hunts: Vec<Value> = server.hunts().iter().rev().map(|(id, entry)| entry.summary(id)).collect();
-    Json(json!({ "hunts": hunts }))
+async fn list(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+) -> Json<Value> {
+    let hunts = server.hunts();
+    let own = hunts.iter().rev().filter(|(_, entry)| entry.scope.owner == hunter.owner);
+    let own: Vec<Value> = own.map(|(id, entry)| entry.summary(id)).collect();
+    Json(json!({ "hunts": own }))
 }
 
-fn no_hunt() -> Failure {
-    failure(StatusCode::NOT_FOUND, "no such hunt")
-}
-
-async fn show(Shared(server): Shared<Arc<Server>>, UrlPath(id): UrlPath<String>) -> Reply<Json<Value>> {
-    Ok(Json(server.hunts().get(&id).ok_or_else(no_hunt)?.record(&id)))
+async fn show(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<Json<Value>> {
+    Ok(Json(server.find(&mut server.hunts(), &id, &hunter)?.record(&id)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -558,6 +647,7 @@ struct Start {
 
 async fn start(
     Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
     body: Result<Json<Start>, JsonRejection>,
 ) -> Reply<(StatusCode, Json<Value>)> {
@@ -566,7 +656,7 @@ async fn start(
         return Err(bad(format!("{tier:?} is not a tier: use hot, warm, cold or frozen")));
     }
     let mut hunts = server.hunts();
-    let entry = hunts.get_mut(&id).ok_or_else(no_hunt)?;
+    let entry = server.find(&mut hunts, &id, &hunter)?;
     if matches!(entry.state, State::Planning | State::Searching | State::Complete) {
         return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
     }
@@ -574,16 +664,17 @@ async fn start(
     if let Some(tier) = needed.iter().filter_map(Value::as_str).find(|tier| !choices.contains_key(*tier)) {
         return Err(failure(StatusCode::CONFLICT, format!("choose to search or exclude the {tier} tier")));
     }
-    server.run(&id, entry, Some(choices));
+    server.run(&hunter, &id, entry, Some(choices));
     Ok((StatusCode::ACCEPTED, Json(entry.record(&id))))
 }
 
 async fn stop(
     Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     let mut hunts = server.hunts();
-    let entry = hunts.get_mut(&id).ok_or_else(no_hunt)?;
+    let entry = server.find(&mut hunts, &id, &hunter)?;
     if !matches!(entry.state, State::Planning | State::Searching) {
         return Err(failure(StatusCode::CONFLICT, format!("the hunt is {}", entry.state.name())));
     }
@@ -599,22 +690,45 @@ async fn stop(
 #[serde(deny_unknown_fields)]
 struct Page {
     ioc: Option<String>,
+    filters: Option<String>,
     #[serde(default)]
     after: u64,
     limit: Option<usize>,
 }
 
-/// The results file, or None if the hunt has not searched anything yet
-fn find_file(server: &Server, id: &str) -> Reply<Option<PathBuf>> {
-    if !server.hunts().contains_key(id) {
-        return Err(no_hunt());
+/// Which saved events to show
+struct Wanted {
+    ioc: Option<String>,
+    filters: Vec<Filter>,
+}
+
+impl Wanted {
+    /// The filters are the same JSON as in a new hunt.
+    fn new(ioc: Option<String>, filters: Option<String>) -> Reply<Self> {
+        let filters: Vec<Filter> = match filters {
+            Some(text) => serde_json::from_str(&text).map_err(|error| bad(format!("bad filters: {error}")))?,
+            None => Vec::new(),
+        };
+        filters.iter().try_for_each(Filter::check).map_err(bad)?;
+        Ok(Self { ioc, filters })
     }
+
+    fn accepts(&self, record: &Value) -> bool {
+        self.ioc.as_ref().is_none_or(|ioc| record["ioc"] == *ioc)
+            && self.filters.iter().all(|filter| filter.accepts(&record["event"]))
+    }
+}
+
+/// The results file, or None if the hunt has not searched anything yet
+fn find_file(server: &Server, id: &str, hunter: &Hunter) -> Reply<Option<PathBuf>> {
+    server.find(&mut server.hunts(), id, hunter)?;
     let path = server.path(id);
     Ok(path.exists().then_some(path))
 }
 
 async fn events(
     Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
     page: Result<Query<Page>, QueryRejection>,
 ) -> Reply<Json<Value>> {
@@ -623,12 +737,13 @@ async fn events(
     if !(1..=1000).contains(&limit) {
         return Err(bad("\"limit\" must be between 1 and 1000"));
     }
-    let Some(path) = find_file(&server, &id)? else {
+    let Some(path) = find_file(&server, &id, &hunter)? else {
         return Ok(Json(json!({ "events": [], "next": null })));
     };
+    let wanted = Wanted::new(page.ioc, page.filters)?;
     let read = move || {
         let mut events = Vec::new();
-        let next = read_events(&path, page.after, page.ioc.as_deref(), |mut record| {
+        let next = read_events(&path, page.after, &wanted, |mut record| {
             if events.len() == limit {
                 return false;
             }
@@ -649,7 +764,7 @@ async fn events(
 
 /// Give each saved event from a position in the file onwards to `take`, until
 /// it returns false. Returns the position of the event it refused, if any.
-fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
+fn read_events(path: &Path, from: u64, wanted: &Wanted, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut file = BufReader::new(file);
@@ -665,7 +780,7 @@ fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(V
         // Checking that first saves reading the other records.
         if line.ends_with(b"\"type\":\"event\"}\n") {
             let record: Value = serde_json::from_slice(&line).context("not the start of a record")?;
-            if ioc.is_none_or(|ioc| record["ioc"] == ioc) && !take(record) {
+            if wanted.accepts(&record) && !take(record) {
                 return Ok(Some(position));
             }
         }
@@ -677,25 +792,98 @@ fn read_events(path: &Path, from: u64, ioc: Option<&str>, mut take: impl FnMut(V
 #[serde(deny_unknown_fields)]
 struct Only {
     ioc: Option<String>,
+    filters: Option<String>,
+}
+
+/// Saved events over time, in at most this many steps
+const STEPS: i64 = 60;
+
+async fn timeline(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<String>,
+    only: Result<Query<Only>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(only) = only?;
+    let wanted = Wanted::new(only.ioc, only.filters)?;
+    let path = find_file(&server, &id, &hunter)?;
+    let (from, to) = {
+        let mut hunts = server.hunts();
+        let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+        (scope.start.timestamp_millis(), scope.end.timestamp_millis())
+    };
+    let step = step(to - from);
+    let first = from.div_euclid(step);
+    let read = move || {
+        let mut counts = vec![0_u64; ((to - 1).div_euclid(step) - first + 1).max(1) as usize];
+        let (mut events, mut unplaced) = (0_u64, 0_u64);
+        if let Some(path) = path {
+            read_events(&path, 0, &wanted, |record| {
+                events += 1;
+                let time = event_time(&record["event"]["@timestamp"]);
+                let place = time.and_then(|time| usize::try_from(time.div_euclid(step) - first).ok());
+                match place.and_then(|place| counts.get_mut(place)) {
+                    Some(count) => *count += 1,
+                    None => unplaced += 1,
+                }
+                true
+            })?;
+        }
+        Ok::<_, anyhow::Error>(json!({
+            "from": iso(first * step), "step_ms": step, "counts": counts, "events": events, "unplaced": unplaced
+        }))
+    };
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(timeline)) => Ok(Json(timeline)),
+        Ok(Err(error)) => Err(failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))),
+        Err(error) => Err(failure(StatusCode::INTERNAL_SERVER_ERROR, error)),
+    }
+}
+
+/// A round length of time that cuts a range into few enough steps
+fn step(length: i64) -> i64 {
+    const MINUTE: i64 = 60_000;
+    let round = [1, 5, 15, 60, 180, 720, 1_440].map(|minutes| minutes * MINUTE);
+    let day = 1_440 * MINUTE;
+    round.into_iter().find(|step| length / step <= STEPS).unwrap_or_else(|| (length / STEPS / day + 1) * day)
+}
+
+/// Some sources log a date, others milliseconds since 1970
+fn event_time(value: &Value) -> Option<i64> {
+    let millis = value.as_i64().or_else(|| value.as_str()?.parse().ok());
+    millis.or_else(|| Some(DateTime::parse_from_rfc3339(value.as_str()?).ok()?.timestamp_millis()))
+}
+
+/// The hunt as one Elasticsearch search
+async fn whole_query(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<Json<Value>> {
+    let mut hunts = server.hunts();
+    let scope = &server.find(&mut hunts, &id, &hunter)?.scope;
+    Ok(Json(json!({ "request": format!("GET {}/_search", scope.target), "body": hunt::whole_query(scope) })))
 }
 
 async fn events_csv(
     Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
     UrlPath(id): UrlPath<String>,
     only: Result<Query<Only>, QueryRejection>,
 ) -> Reply<Response> {
-    let ioc = only?.0.ioc;
-    let path = find_file(&server, &id)?;
+    let Query(only) = only?;
+    let wanted = Wanted::new(only.ioc, only.filters)?;
+    let path = find_file(&server, &id, &hunter)?;
     let comments: HashMap<String, String> = {
-        let hunts = server.hunts();
-        let iocs = &hunts.get(&id).ok_or_else(no_hunt)?.scope.iocs;
+        let mut hunts = server.hunts();
+        let iocs = &server.find(&mut hunts, &id, &hunter)?.scope.iocs;
         iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect()
     };
     Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
         let mut text = String::from("timestamp,ioc,ioc_type,comment,index,id,event\r\n");
         let mut open = true;
         if let Some(path) = path {
-            read_events(&path, 0, ioc.as_deref(), |mut record| {
+            read_events(&path, 0, &wanted, |mut record| {
                 record["comment"] = json!(record["ioc"].as_str().and_then(|ioc| comments.get(ioc)));
                 text.push_str(&csv_line(&record));
                 if text.len() >= CHUNK {
@@ -733,8 +921,12 @@ fn csv_line(record: &Value) -> String {
     format!("{}\r\n", cells.join(","))
 }
 
-async fn results_file(Shared(server): Shared<Arc<Server>>, UrlPath(id): UrlPath<String>) -> Reply<Response> {
-    let path = find_file(&server, &id)?
+async fn results_file(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(hunter): Extension<Arc<Hunter>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<Response> {
+    let path = find_file(&server, &id, &hunter)?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "the hunt has not searched anything yet"))?;
     Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;
@@ -776,7 +968,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::fake;
+    use crate::fake::{fake, fake_with_auth};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const HOUR: i64 = 3_600_000;
@@ -841,11 +1033,16 @@ mod tests {
     }
 
     async fn listen(elastic: Elastic, dir: &Path) -> String {
+        listen_with(Access::local(elastic), dir).await
+    }
+
+    async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, timeout: 60 };
-        let server = Server::open(elastic, dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
+        let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router(Arc::new(server))).await });
+        let app = router(Arc::new(server), Arc::new(access)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
         url
     }
 
@@ -944,6 +1141,12 @@ mod tests {
         let other = test.get(&format!("{hunt}/events?ioc=198.51.100.2")).await;
         assert_eq!(other["events"], json!([]));
 
+        // [{"field":"note","operator":"is","values":["x"]}], as part of a URL
+        let filters = "%5B%7B%22field%22:%22note%22,%22operator%22:%22is%22,%22values%22:%5B%22x%22%5D%7D%5D";
+        assert_eq!(test.get(&format!("{hunt}/events?filters={filters}")).await["events"], json!([]));
+        let timeline = test.get(&format!("{hunt}/timeline")).await;
+        assert_eq!((&timeline["events"], &timeline["unplaced"]), (&json!(2), &json!(2)));
+        assert_eq!(test.get(&format!("{hunt}/query")).await["body"]["size"], 100);
         let csv = test.text(&format!("{hunt}/events.csv")).await;
         assert_eq!(csv.lines().count(), 3);
         assert!(csv.contains(r#""t","198.51.100.1","ip","","day","1","{""@timestamp"":""t"",""note"":""say \""hi\""""}""#), "{csv}");
@@ -1079,6 +1282,131 @@ mod tests {
         }
     }
 
+    /// A server with sign-in, where Elasticsearch knows bob and eve. `locked`
+    /// turns bob away.
+    async fn elastic_with_users(locked: Arc<AtomicBool>) -> Elastic {
+        fake_with_auth(move |auth, path, body| {
+            let user = match auth {
+                "Basic Ym9iOnB3" if !locked.load(Ordering::Relaxed) => "bob", // password "pw"
+                "Basic ZXZlOnB3" => "eve",
+                _ => return (401, Value::Null),
+            };
+            if path == "/_security/_authenticate" {
+                let realm = json!({ "name": "native1" });
+                return (200, json!({
+                    "username": user, "authentication_type": "realm", "authentication_realm": realm
+                }));
+            }
+            (200, answer(path, body))
+        })
+        .await
+    }
+
+    impl Test {
+        async fn with_sign_in(name: &str, elastic: Elastic) -> Self {
+            let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
+            Self { url: listen_with(Access::sign_in(elastic, false), &dir).await, dir, client: reqwest::Client::new() }
+        }
+
+        /// The same server in a browser of its own, signed in.
+        async fn browser(&self, user: &str) -> Self {
+            let reply = self
+                .client
+                .post(format!("{}/sign-in", self.url))
+                .json(&json!({ "username": user, "password": "pw" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), 200);
+            let cookie = reply.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert!(cookie.contains("HttpOnly; SameSite=Strict"), "{cookie}");
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("cookie", cookie.split(';').next().unwrap().parse().unwrap());
+            let client = reqwest::Client::builder().default_headers(headers).build().unwrap();
+            Self { url: self.url.clone(), dir: PathBuf::new(), client }
+        }
+
+        async fn status(&self, path: &str) -> u16 {
+            self.client.get(format!("{}/{path}", self.url)).send().await.unwrap().status().as_u16()
+        }
+    }
+
+    #[tokio::test]
+    async fn hunters_only_reach_their_own_hunts() {
+        let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
+        assert_eq!(test.get("session").await, json!({ "sign_in": true, "user": null }));
+        for path in ["targets", "hunts", "hunts/x", "hunts/x/events", "hunts/x/events.csv", "hunts/x/file"] {
+            assert_eq!(test.status(path).await, 401, "{path}");
+        }
+        for path in ["hunts", "iocs", "hunts/x/start", "hunts/x/stop"] {
+            assert_eq!(test.post(path, json!({})).await.0, 401, "{path}");
+        }
+
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        assert_eq!(bob.get("session").await["user"], "bob");
+        let hunt = bob.create().await;
+        bob.wait(&hunt, "ready").await;
+        bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&hunt, "complete").await;
+        assert_eq!(eve.get("hunts").await, json!({ "hunts": [] }));
+        for path in ["", "/events", "/events.csv", "/file"] {
+            assert_eq!(bob.status(&format!("{hunt}{path}")).await, 200, "{path}");
+            assert_eq!(eve.status(&format!("{hunt}{path}")).await, 404, "{path}");
+        }
+        for path in ["start", "stop"] {
+            assert_eq!(eve.post(&format!("{hunt}/{path}"), json!({})).await.0, 404, "{path}");
+        }
+
+        // Nothing secret reaches the disk, and a new server knows the owner
+        let file = bob.text(&format!("{hunt}/file")).await;
+        assert!(file.contains("native1/bob") && !file.contains("Basic") && !file.contains("Ym9iOnB3"));
+        let again = listen_with(Access::sign_in(elastic_with_users(Arc::default()).await, false), &test.dir).await;
+        let again = Test { url: again, dir: PathBuf::new(), client: test.client.clone() };
+        let old_session = Test { url: again.url.clone(), dir: PathBuf::new(), client: bob.client.clone() };
+        assert_eq!(old_session.status(&hunt).await, 401);
+        assert_eq!(again.browser("bob").await.status(&hunt).await, 200);
+        assert_eq!(again.browser("eve").await.status(&hunt).await, 404);
+        // Without sign-in, the key in .env must not add to someone's hunt
+        let local = listen(fake(|_, _| (500, Value::Null)).await, &test.dir).await;
+        let local = Test { url: local, dir: PathBuf::new(), client: test.client.clone() };
+        assert_eq!(local.status(&hunt).await, 404);
+    }
+
+    #[tokio::test]
+    async fn hunts_outlive_the_session_but_not_the_access() {
+        let locked = Arc::new(AtomicBool::new(false));
+        let test = Test::with_sign_in("outlive", elastic_with_users(locked.clone()).await).await;
+        let bob = test.browser("bob").await;
+        let hunt = bob.create().await;
+        assert_eq!(bob.post("sign-out", json!({})).await.0, 200);
+        assert_eq!(bob.status(&hunt).await, 401);
+        let bob = test.browser("bob").await;
+        bob.wait(&hunt, "ready").await;
+
+        locked.store(true, Ordering::Relaxed);
+        bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let failed = bob.wait(&hunt, "failed").await;
+        assert!(failed["message"].as_str().unwrap().contains("no longer accepts"), "{failed}");
+        locked.store(false, Ordering::Relaxed);
+        bob.post(&format!("{hunt}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        bob.wait(&hunt, "complete").await;
+    }
+
+    #[tokio::test]
+    async fn guessing_passwords_is_cut_off() {
+        let test = Test::with_sign_in("guess", elastic_with_users(Arc::default()).await).await;
+        let guess = |password: &str| json!({ "username": "bob", "password": password });
+        for _ in 0..4 {
+            assert_eq!(test.post("sign-in", guess("wrong")).await.0, 401);
+        }
+        assert_eq!(test.post("sign-in", guess("pw")).await.0, 429);
+        test.browser("eve").await;
+        let (status, reply) = test.post("sign-in", json!({ "username": "bob", "password": 12345 })).await;
+        assert_eq!(status, 400);
+        assert!(!reply.to_string().contains("12345"));
+    }
+
     #[test]
     fn standalone_indices_are_grouped() {
         let reply = json!({
@@ -1095,6 +1423,18 @@ mod tests {
                 "patterns": [{ "pattern": "plain", "indices": 1 }, { "pattern": "web-*", "indices": 2 }]
             })
         );
+    }
+
+    #[test]
+    fn timelines_have_round_steps() {
+        let day = 86_400_000;
+        assert_eq!(step(3_600_000), 60_000);
+        assert_eq!(step(7 * day), 3 * 3_600_000);
+        assert_eq!(step(30 * day), day / 2);
+        assert_eq!(step(180 * day), 4 * day);
+        assert_eq!(event_time(&json!("1970-01-01T00:00:01Z")), Some(1_000));
+        assert_eq!(event_time(&json!("5000")), Some(5_000));
+        assert_eq!(event_time(&json!("yesterday")), None);
     }
 
     #[test]

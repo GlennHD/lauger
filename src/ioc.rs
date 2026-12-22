@@ -1,5 +1,6 @@
 //! Reading an IOC list, and turning each IOC into an Elasticsearch query.
 
+use crate::filter::check_field;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -232,8 +233,7 @@ fn check_row(row: &Row) -> Result<Ioc> {
     let mut group = Group::standard(kind);
     if !row.fields.is_empty() {
         for field in &row.fields {
-            let valid = |c: char| c.is_ascii_alphanumeric() || "._-@".contains(c);
-            ensure!(!field.is_empty() && field.chars().all(valid), "{field:?} is not a field name");
+            check_field(field)?;
             ensure!(field != "message", "use the raw message text option to search message");
         }
         group.fields = in_order(kind, row.fields.iter().cloned().collect());
