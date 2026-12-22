@@ -5,8 +5,8 @@
 //! gives no access to data: matches still need `Server::check_access`. Without the
 //! role there are no admins and no limits but `--parallel`.
 
-use crate::api::{Entry, Failure, Reply, Server, State, bad, broken, failure};
-use crate::audit::{Action, Outcome};
+use crate::api::{Entry, Failure, Reply, Server, State, bad, blocking, broken, failure};
+use crate::audit::{self, Action, Outcome};
 use crate::auth::Caller;
 use crate::history;
 use crate::journal::iso;
@@ -15,8 +15,8 @@ use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
 use anyhow::Result;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path as UrlPath, Request, State as Shared};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Extension, Path as UrlPath, Query, Request, State as Shared};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -31,6 +31,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const SETTING: &str = "limits";
+/// Entries of the audit log in one reply
+const AUDIT_PAGE: usize = 100;
 const MAX_REASON: usize = 300;
 const MAX_SEARCHES: usize = 1_000;
 
@@ -190,12 +192,40 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/names", post(link_name))
         .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
         .with_state(server)
+}
+
+/// The audit log, newest first. Reading it is written down as well.
+async fn audit_log(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    wanted: Result<Query<audit::Wanted>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(wanted) = wanted?;
+    server.record(&caller, Action::OpenAudit, json!({ "looked_for": wanted }))?;
+    let dir = server.audit.dir.clone();
+    let audit::Page { lines, next, back_to, damaged } =
+        blocking(move || audit::read(&dir, &wanted, AUDIT_PAGE)).await?;
+    let entries: Vec<Value> = lines
+        .into_iter()
+        .map(|mut line| {
+            if let Some(details) = line["lauger"].as_object_mut() {
+                details.remove("previous_hash");
+            }
+            json!({
+                "number": line["event"]["sequence"], "time": line["@timestamp"], "user": line["user"]["id"],
+                "address": line["source"]["ip"], "action": line["event"]["action"],
+                "refused": line["event"]["outcome"] == "failure", "details": line["lauger"]
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "entries": entries, "next": next, "back_to": back_to, "damaged": damaged })))
 }
 
 /// Everything here is only for admins.
@@ -206,12 +236,13 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("priority") => Action::ChangePriority,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
+        Some("audit") => Action::OpenAudit,
         _ => Action::ChangeLimits,
     };
     let Some(caller) = caller else {
         return next.run(request).await;
     };
-    if request.method() == Method::POST {
+    if request.method() == Method::POST || action == Action::OpenAudit {
         let details = json!({ "request": request.uri().path() });
         server.audit.try_write(&caller.who, action, Outcome::Failure, details);
     }
