@@ -124,6 +124,8 @@ the fields to search and a comment. Change any of it, and add filters such as
 and select **Check coverage** to see what would be searched. If the range
 includes frozen data, choose whether to search it. Then select **Start search**.
 
+Point at an icon, or move to it with the Tab key, to see what it does.
+
 **Select all** picks everything you can search, or only what is shown while the list
 is filtered. **Save as template** keeps the selection under a name for later searches.
 Patterns in a template are matched again for each search, so they include new data.
@@ -317,3 +319,6 @@ cargo clippy --all-targets
 
 The tests use a fake Elasticsearch, so they need no cluster. [lab](lab/README.md) has
 a real one to run on your computer, with all four data tiers and single sign-on.
+
+The icons in `web/icons.svg` are from [Lucide](https://lucide.dev), under the licenses in
+that file. They are built into the program, so the page loads nothing from outside.

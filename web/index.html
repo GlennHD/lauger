@@ -11,8 +11,8 @@
 <body>
 <header class="top">
   <a class="brand" href="#/">lauger</a>
-  <nav id="nav" hidden><a href="#/">New search</a><a href="#/searches">Searches</a></nav>
-  <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button">Sign out</button></span>
+  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a></nav>
+  <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
 </header>
 <p id="error" class="error" role="alert" hidden></p>
 
@@ -36,7 +36,7 @@
       <input id="api-key" type="password" autocomplete="off">
       <p class="hint">You can create one in Kibana, under Stack Management, API keys.</p>
     </div>
-    <button id="sign-in-button" class="primary">Sign in</button>
+    <button id="sign-in-button" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-in"/></svg> Sign in</button>
   </form>
 </main>
 
@@ -53,24 +53,24 @@
       </div>
       <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256.</p>
       <p class="buttons sheet-buttons">
-        <button id="match-all" type="button" hidden></button>
-        <button id="remove-problems" type="button" hidden>Remove rows with problems</button>
-        <button id="clear-iocs" type="button" hidden>Clear table</button>
+        <button id="match-all" type="button" class="icon-only" hidden></button>
+        <button id="remove-problems" type="button" class="icon-only" aria-label="Remove rows with problems" data-tip="Remove rows with problems" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#eraser"/></svg></button>
+        <button id="clear-iocs" type="button" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#trash-2"/></svg> Clear table</button>
       </p>
     </section>
     <section class="field">
         <div class="label"><label for="find">Data streams and indices</label><span id="target-count"></span></div>
         <div class="template-row">
           <select id="template" aria-label="Template"></select>
-          <button id="save-template" type="button">Save as template</button>
-          <button id="edit-template" type="button" hidden>Edit template</button>
+          <button id="save-template" type="button" class="icon-only" aria-label="Save as template" data-tip="Save as template"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark-plus"/></svg></button>
+          <button id="edit-template" type="button" class="icon-only" aria-label="Edit template" data-tip="Edit template" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button>
         </div>
         <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
         <div id="picked" class="chips"></div>
         <p id="not-listed" class="hint warn" hidden></p>
         <div class="select-row">
-          <button id="select-all" type="button"></button>
-          <button id="select-none" type="button">Clear</button>
+          <button id="select-all" type="button" class="icon-only" aria-label="Select all" data-tip="Select all"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-checks"/></svg></button>
+          <button id="select-none" type="button" class="icon-only" aria-label="Clear the selection" data-tip="Clear the selection"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
           <span class="hint">System indices are left out. To add one, type its name.</span>
         </div>
         <div id="targets" class="targets"></div>
@@ -95,13 +95,14 @@
       </section>
       <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>
     </div>
-    <p class="actions"><button id="check" class="primary">Check coverage</button>
-      <span class="hint">Shows what the search would search. Nothing is searched for IOCs yet.</span></p>
+    <p class="actions"><button id="check" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search-check"/></svg> Check coverage</button>
+      <span class="hint">Shows what the search would cover. Nothing is searched for IOCs yet.</span></p>
   </form>
 </main>
 
 <datalist id="known-fields"></datalist>
 <dialog id="dialog"></dialog>
+<div id="tip" class="tip" popover="manual" aria-hidden="true"></div>
 <main id="searches" hidden></main>
 <main id="search" hidden></main>
 </body>
