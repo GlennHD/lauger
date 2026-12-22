@@ -421,8 +421,14 @@ pub struct SignIn {
     sessions: Mutex<HashMap<String, Session>>,
     /// Sent with requests, instead of a cookie
     keys: Keys,
-    /// Recent failed sign-ins, by user name and by address
-    failures: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Recent sign-ins that failed or have not ended, by user name and by address
+    failures: Mutex<HashMap<String, Vec<Attempt>>>,
+}
+
+struct Attempt {
+    began: Instant,
+    /// Elasticsearch did not accept it
+    refused: bool,
 }
 
 pub struct Sso {
@@ -607,11 +613,12 @@ impl SignIn {
             // Not counted with sign-ins, or a script with an old key could lock out the
             // people who share its address
             let limit = [(format!("keys from {}", address_key(client)), FAILURES_PER_ADDRESS)];
-            self.begin_attempt(&limit).map_err(too_many)?;
+            self.begin_in_turn(&limit).await.map_err(too_many)?;
             let auth = Auth::Fixed(header.clone());
             let identity = match self.identify_as(&auth, true).await {
                 Ok(identity) => identity,
                 Err(problem) if is_refusal(&problem) => {
+                    self.refuse(&limit);
                     println!("API key from {client} refused: {problem:#}");
                     return Ok(None);
                 }
@@ -722,27 +729,58 @@ impl SignIn {
     /// past the limit. If there were too many, returns how long to wait.
     fn begin_attempt(&self, keys: &[(String, usize)]) -> Result<(), Duration> {
         let mut failures = lock(&self.failures);
-        failures.retain(|_, times| {
-            times.retain(|time| time.elapsed() < FAILURE_WINDOW);
-            !times.is_empty()
+        failures.retain(|_, attempts| {
+            attempts.retain(|attempt| attempt.began.elapsed() < FAILURE_WINDOW);
+            !attempts.is_empty()
         });
         for (key, most) in keys {
-            if let Some(times) = failures.get(key).filter(|times| times.len() >= *most) {
-                return Err(FAILURE_WINDOW.saturating_sub(times[times.len() - most].elapsed()));
+            if let Some(attempts) = failures.get(key).filter(|attempts| attempts.len() >= *most) {
+                return Err(FAILURE_WINDOW.saturating_sub(attempts[attempts.len() - most].began.elapsed()));
             }
         }
         for (key, _) in keys {
-            failures.entry(key.clone()).or_default().push(Instant::now());
+            failures.entry(key.clone()).or_default().push(Attempt { began: Instant::now(), refused: false });
         }
         Ok(())
+    }
+
+    /// Like `begin_attempt`, but if the limit is only reached with sign-ins that have not
+    /// ended, wait for those. Otherwise a team that signs in at once from behind one
+    /// address, as after a restart, would be told about failed sign-ins it never had.
+    async fn begin_in_turn(&self, keys: &[(String, usize)]) -> Result<(), Duration> {
+        let start = Instant::now();
+        let refused = |(key, most): &(String, usize)| {
+            let failures = lock(&self.failures);
+            failures.get(key).is_some_and(|all| all.iter().filter(|attempt| attempt.refused).count() >= *most)
+        };
+        loop {
+            let begun = self.begin_attempt(keys);
+            if begun.is_ok() || keys.iter().any(refused) || start.elapsed() > CHECK_TIMEOUT {
+                return begun;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Elasticsearch did not accept what `begin_attempt` counted, so it stays.
+    fn refuse(&self, keys: &[(String, usize)]) {
+        let mut failures = lock(&self.failures);
+        for (key, _) in keys {
+            let open = failures.get_mut(key).and_then(|all| all.iter_mut().find(|attempt| !attempt.refused));
+            if let Some(attempt) = open {
+                attempt.refused = true;
+            }
+        }
     }
 
     /// Take back what `begin_attempt` counted.
     fn forgive(&self, keys: &[(String, usize)]) {
         let mut failures = lock(&self.failures);
         for (key, _) in keys {
-            if let Some(times) = failures.get_mut(key) {
-                times.pop();
+            if let Some(attempts) = failures.get_mut(key)
+                && let Some(open) = attempts.iter().rposition(|attempt| !attempt.refused)
+            {
+                attempts.remove(open);
             }
         }
     }
@@ -920,12 +958,13 @@ pub async fn sign_in(
     };
     let client = server.client(peer, &headers);
     let keys = limits(&credentials, client);
-    if let Err(wait) = server.begin_attempt(&keys) {
+    if let Err(wait) = server.begin_in_turn(&keys).await {
         return too_many(wait);
     }
     let identity = match server.identify(&auth).await {
         Ok(identity) => identity,
         Err(problem) if is_refusal(&problem) => {
+            server.refuse(&keys);
             println!("Sign-in from {client} refused: {problem:#}");
             // Without the user name, because people type passwords there by mistake
             let who = Who { address: Some(client), ..Default::default() };
@@ -1309,6 +1348,39 @@ mod tests {
         }
         assert!(server.begin_attempt(&keys("carol", "2001:db8::ffff")).is_err());
         assert!(server.begin_attempt(&keys("carol", "2001:db8:1::1")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_team_can_sign_in_at_once_from_one_address() {
+        let Access::SignIn(server) =
+            Access::sign_in(crate::fake::fake(|_, _| (500, Value::Null)).await, false, None, None).unwrap()
+        else {
+            unreachable!()
+        };
+        let limit = [("address 192.0.2.1".to_string(), FAILURES_PER_ADDRESS)];
+        // Only one of them has a wrong password
+        let sign_in = async |n: usize| {
+            let begun = server.begin_in_turn(&limit).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if n == 0 {
+                server.refuse(&limit)
+            } else {
+                server.forgive(&limit)
+            }
+            begun
+        };
+        let all = futures::future::join_all((0..3 * FAILURES_PER_ADDRESS).map(sign_in)).await;
+        assert!(all.iter().all(Result::is_ok), "{all:?}");
+        assert_eq!(lock(&server.failures)[&limit[0].0].len(), 1);
+
+        // Guessing is still cut off, and at once
+        for _ in 1..FAILURES_PER_ADDRESS {
+            server.begin_in_turn(&limit).await.unwrap();
+            server.refuse(&limit);
+        }
+        let start = Instant::now();
+        assert!(server.begin_in_turn(&limit).await.unwrap_err() > 14 * MINUTE);
+        assert!(start.elapsed() < CHECK_TIMEOUT);
     }
 
     #[tokio::test]

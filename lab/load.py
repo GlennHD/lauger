@@ -249,6 +249,8 @@ def together(works, action):
     threads = [threading.Thread(target=one, args=[work], daemon=True) for work in works]
     [thread.start() for thread in threads]
     [thread.join() for thread in threads]
+    for text in failed:
+        say("PROBLEM:", text)
     problems.extend(failed)
 
 
