@@ -39,8 +39,8 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div") };
-  $("admin").replaceChildren(el("h1", {}, "Admin"), adminParts.load, adminParts.limits);
+  adminParts = { load: el("div"), limits: el("div"), names: el("div") };
+  $("admin").replaceChildren(el("h1", {}, "Admin"), adminParts.load, adminParts.limits, adminParts.names);
   await refreshAdmin();
 }
 
@@ -55,9 +55,11 @@ async function refreshAdmin() {
     if (lost) { lost = false; showError(null); }
     const newLimits = adminState?.set_at !== latest.set_at;
     const first = !adminState;
+    const oldNames = JSON.stringify(adminState?.names);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
+    if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
   } catch (error) {
     if (mine !== visit) return;
     lost = true;
@@ -146,4 +148,48 @@ function drawLimits() {
       field("frozen_requests", "Of those, for frozen data", most.frozen_requests, `At most ${count(most.frozen_requests)}. Frozen data is slow, so the rest stays free for faster data.`)),
     el("p", { className: "actions" }, save, !limits.paused && pause,
       set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
+}
+
+/// User names that changed, for example with single sign-on
+function drawNames() {
+  const { names, owners } = adminState;
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const input = (id, label, hint, more = {}) => {
+    const box = el("input", { type: "text", id, autocomplete: "off", required: true, ...more });
+    box.setAttribute("aria-describedby", `hint-${id}`);
+    return [box, el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: id }, label)), box,
+      el("p", { className: "hint", id: `hint-${id}` }, hint))];
+  };
+  const [old, oldField] = input("old-name", "Old name", "As realm/user name. The names that own something are suggested.");
+  const [now, nowField] = input("new-name", "New name", "It is suggested once they have made a search with it.");
+  const [reason, reasonField] = input("name-reason", "Reason", "Such as how you made sure that both are the same person.", { maxLength: 300 });
+  for (const box of [old, now]) box.setAttribute("list", "owners");
+  const save = el("button", { className: "primary" }, icon("check"), "Link the names");
+  const rows = names.map((link) => {
+    const remove = iconButton("trash-2", `Remove the link from ${link.old}`, () => act(remove, async () => {
+      await api("admin/names/remove", { old: link.old });
+      await refreshAdmin();
+    }));
+    return [link.old, link.new, link.reason, `${link.by} on ${utc(link.time)} UTC`, el("td", {}, remove)];
+  });
+  adminParts.names.replaceChildren(
+    el("h2", {}, "Changed user names"),
+    el("p", { className: "sub" }, "Moving to single sign-on gives analysts a new name. Link the old one, and its searches and templates are theirs again. This gives nobody access to results: under a linked name, everyone needs read access to the data."),
+    ...(rows.length ? [table(["Old name", "New name", "Reason", "Linked by", el("th", {}, el("span", { className: "unseen" }, "Actions"))], rows)] : []),
+    el("form", { className: "limits", onsubmit: async (event) => {
+      event.preventDefault();
+      save.disabled = true;
+      try {
+        await api("admin/names", { old: old.value, new: now.value, reason: reason.value });
+        await refreshAdmin();
+      } catch (error) {
+        problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+        problem.hidden = false;
+      }
+      save.disabled = false;
+    } },
+    el("datalist", { id: "owners" }, owners.map((owner) => el("option", { value: owner }))),
+    el("fieldset", {}, el("legend", {}, "Link a name"), oldField, nowField, reasonField),
+    problem,
+    el("p", { className: "actions" }, save)));
 }

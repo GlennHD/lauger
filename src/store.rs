@@ -11,7 +11,7 @@
 //! store.write(|db| ...)   // a Transaction: an error undoes all of it
 //! ```
 
-use crate::{admin, history, metrics, templates};
+use crate::{admin, history, links, metrics, templates};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -40,6 +40,7 @@ const STEPS: &[(&str, Change)] = &[
     ("templates", templates::make_table),
     ("history", history::make_table),
     ("admin notices", admin::make_table),
+    ("owner links", links::make_table),
 ];
 
 pub struct Store {
@@ -425,8 +426,9 @@ mod tests {
     #[test]
     fn a_failed_upgrade_changes_nothing() {
         let dir = TestDir::new("failed");
-        let save =
-            |store: &Store| templates::save(store, None, "Web", "logs".into(), Default::default(), &None).unwrap();
+        let save = |store: &Store| {
+            templates::save(store, None, "Web", "logs".into(), Default::default(), &None, &Default::default()).unwrap()
+        };
         save(&Store::open(&dir.0).unwrap());
         let broken = [STEPS, &[("notes", break_halfway as Change)]].concat();
         for _ in 0..2 {
