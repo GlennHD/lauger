@@ -9,6 +9,7 @@ mod scale;
 mod sim;
 mod fields;
 mod filter;
+mod import;
 mod search;
 mod ioc;
 mod journal;
@@ -90,6 +91,8 @@ enum Command {
         #[arg(long)]
         no: bool,
     },
+    /// Turn a CSV, MISP or STIX file into an IOC list, to check and then search
+    Import(import::Args),
     /// Show which fields hold IPs, domains and hashes, and others that may
     Fields {
         /// Data stream or index pattern, such as logs-firewall.default
@@ -545,6 +548,7 @@ async fn main() -> Result<()> {
         }
         Command::Backup { folder, dir } => backup::backup(&dir, &folder),
         Command::Restore { folder, dir } => backup::restore(&folder, &dir),
+        Command::Import(args) => import::run(&args),
         Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
             let limits = limits.limits(8);
             let web = auth::Web {

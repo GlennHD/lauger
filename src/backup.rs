@@ -339,7 +339,7 @@ mod tests {
         let copy = |to: &Path, meanwhile: &mut dyn FnMut()| copy_file(&dir.0, to, "a.ndjson".into(), meanwhile);
 
         // A search that carries on cuts off the end of its file and writes on
-        let mut changes = ["{\"n\":1}\n{\"n\":3}\n", "{\"n\":1}\n", "{\"n\":1}\n{\"n\":4}\n{\"n\":5}\n"].into_iter();
+        let mut changes = ["{\"n\":1}\n{\"n\":3}\n", "{\"n\":1}\n", "{\"n\":4}\n{\"n\":5}\n"].into_iter();
         let mut last = "";
         copy(&to.0, &mut || {
             if let Some(text) = changes.next() {
