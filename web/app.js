@@ -154,7 +154,7 @@ let admin = false; // only decides what to show: the server checks each request
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = true;
   $("sign-in").hidden = false;
 }
 
@@ -1042,6 +1042,7 @@ async function createSearch() {
     target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
     fields: rules, search_message: $("message").checked, ...readRange(),
   });
+  await joinInvestigation(search.id);
   location.hash = `#/search/${search.id}`;
 }
 
@@ -1118,7 +1119,7 @@ let choices = {}; // tier -> true to search it
 let gapsOpen = false;
 let fieldsOpen = false;
 
-const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
+const parts = { head: el("div"), part: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
 
 function drawSearch(latest) {
   // Leave the page alone when nothing changed, so it can be read and clicked
@@ -1162,6 +1163,7 @@ function drawHead() {
       el("div", { className: "buttons" },
         iconButton("repeat", "Change and search again", () => searchAgain()),
         query,
+        investigationButton(search),
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         search.report?.results && link("file", "file-down", "Download results file"),
         ["planning", "waiting", "searching"].includes(search.state) && (search.yours !== false ? stop
@@ -1707,8 +1709,8 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches", "ioc", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search", "ioc", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
+  if (!["", "search", "searches", "ioc", "investigations", "investigation", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
+  for (const id of ["new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     if (link.hash === `#/${page}`) link.ariaCurrent = "page"; else link.removeAttribute("aria-current");
   });
@@ -1717,6 +1719,10 @@ function route() {
     drawSearches().catch(showError);
   } else if (page === "ioc") {
     drawHistory().catch(showError);
+  } else if (page === "investigations") {
+    openInvestigations().catch(showError);
+  } else if (page === "investigation") {
+    openInvestigation().catch(showError);
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
   } else if (page === "admin") {
@@ -1734,7 +1740,7 @@ function route() {
   }
 }
 
-$("search").append(parts.head, parts.notes, parts.choose, parts.report, parts.events);
+$("search").append(parts.head, parts.part, parts.notes, parts.choose, parts.report, parts.events);
 $("form").addEventListener("submit", (event) => {
   event.preventDefault();
   act($("check"), createSearch);

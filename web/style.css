@@ -273,3 +273,18 @@ details[open] > summary { margin-bottom: 10px; }
 #admin th { position: relative; } /* keeps the hidden heading inside the table */
 #admin .why { width: 34ch; }
 #admin * + form.limits, #admin .sub + * { margin-top: 16px; }
+
+/* Investigations */
+.inv-tools select { width: auto; max-width: 220px; padding: 7px 10px; }
+.inv-tags { margin: 8px 0; }
+.tag { padding: 1px 10px; border-radius: 99px; font-size: 13.5px; }
+.note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-card { margin-bottom: 12px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+.note-card .head { align-items: center; margin-bottom: 4px; }
+.note-card p { margin: 0; }
+.note-add { margin: 8px 0 0; }
+.inv-gaps { margin-bottom: 10px; }
+.choices .check { padding: 4px 0; }
+fieldset.choices { min-width: 0; margin: 0; max-height: 180px; }
+button.choice { display: flex; justify-content: space-between; width: 100%; margin-bottom: 6px; text-align: left; }
+#investigation th { position: relative; } /* keeps the hidden heading inside the table */
