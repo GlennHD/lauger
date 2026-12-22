@@ -20,7 +20,7 @@ use crate::journal::{self, Scope, iso};
 use crate::links::Links;
 use crate::metrics::{self, Setting, Totals};
 use crate::page;
-use crate::plan::{self, Limits};
+use crate::plan::{self, Limits, Plan};
 use crate::queue::{Load, Member, Watch};
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
@@ -292,6 +292,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route("/api/searches/{id}", get(show))
         .route("/api/searches/{id}/start", post(start))
         .route("/api/searches/{id}/stop", post(stop))
+        .route("/api/searches/{id}/again", post(again))
         .route("/api/searches/{id}/events", get(events))
         .route("/api/searches/{id}/query", get(whole_query))
         .route("/api/searches/{id}/timeline", get(timeline))
@@ -592,6 +593,10 @@ impl Server {
         plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
         plan["needs_choice"] = json!(self.needs_choice(ready));
         plan["fields"] = ready.survey.record();
+        if ready.reuse.is_some() {
+            plan["earlier"] = ready.reuse_record();
+            plan["left"] = plan::summary(&Plan { rows: ready.left(), ..Default::default() });
+        }
         plan
     }
 
@@ -687,7 +692,9 @@ impl Server {
                 let path = path.clone();
                 // Files can be large, so read them where waiting is allowed
                 let (scope, journal) = tokio::task::spawn_blocking(move || search::read_results(&path)).await??;
-                search::prepare(elastic, scope, journal, &self.limits).await?
+                // A file from the command line can name one by its path, which means nothing here
+                let earlier = scope.earlier.as_deref().filter(|id| is_id(id)).map(|id| self.path(id));
+                search::prepare(elastic, scope, journal, &self.limits, earlier.as_deref()).await?
             }
         };
 
@@ -868,7 +875,7 @@ impl Entry {
             "low_priority": self.low_priority, "rests_until": self.rests_until(),
             "target": self.scope.target,
             "from": iso(self.scope.start.timestamp_millis()), "to": iso(self.scope.end.timestamp_millis()),
-            "search_message": self.scope.search_message, "filters": self.scope.filters, "fields": self.scope.rules,
+            "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
         })
     }
@@ -1326,50 +1333,81 @@ async fn create(
         rules: new.fields,
         filters: new.filters,
         search_message: new.search_message,
+        earlier: None,
         owner: caller.owner.clone(),
     };
+    server.make(&caller, scope)
+}
 
-    let mut searches = server.searches();
-    // A plan of a large cluster takes megabytes, and an old one is never used
-    for entry in searches.values_mut() {
-        entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
-    }
-    let mut time = Utc::now();
-    let id = loop {
-        let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
-        if !searches.contains_key(&id) && !server.path(&id).exists() {
-            break id;
+impl Server {
+    /// Save a new search and start planning it.
+    fn make(self: &Arc<Self>, caller: &Caller, scope: Scope) -> Reply<(StatusCode, Json<Value>)> {
+        let mut searches = self.searches();
+        // A plan of a large cluster takes megabytes, and an old one is never used
+        for entry in searches.values_mut() {
+            entry.ready.take_if(|(planned, _)| planned.elapsed() >= PLAN_LIFETIME);
         }
-        time += TimeDelta::milliseconds(1);
+        let mut time = Utc::now();
+        let id = loop {
+            let id = time.format("%Y%m%dT%H%M%S%3fZ").to_string();
+            if !searches.contains_key(&id) && !self.path(&id).exists() {
+                break id;
+            }
+            time += TimeDelta::milliseconds(1);
+        };
+        // From here on, a restart can't make it disappear
+        let path = self.path(&id);
+        search::create_results(&path, &scope).map_err(|error| {
+            failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}"))
+        })?;
+        let entry = Entry::new(scope);
+        let mut details = entry.audit_details(&id);
+        let Scope { target, start, end, iocs, filters, search_message, earlier, .. } = &entry.scope;
+        // The results file has the IOCs and filters
+        details["search"]["target"] = json!(target);
+        details["search"]["from"] = json!(iso(start.timestamp_millis()));
+        details["search"]["to"] = json!(iso(end.timestamp_millis()));
+        details["search"]["iocs"] = json!(iocs.len());
+        details["search"]["filters"] = json!(filters.len());
+        details["search"]["search_message"] = json!(search_message);
+        if let Some(earlier) = earlier {
+            details["search"]["earlier"] = json!(earlier);
+        }
+        // A search that is not in the index would be missing from the list
+        let saved = history::save(&self.store, &id, &path)
+            .map_err(|error| broken(error.context("could not save the search")))
+            .and_then(|()| self.record(caller, Action::CreateSearch, details));
+        if let Err(refused) = saved {
+            let _ = std::fs::remove_file(&path);
+            if let Err(error) = history::forget(&self.store, &HashSet::from([id.as_str()])) {
+                eprintln!("Could not forget {id}, which was not made: {error:#}");
+            }
+            return Err(refused);
+        }
+        let entry = searches.entry(id.clone()).or_insert(entry);
+        self.run(caller, &id, entry, None);
+        Ok((StatusCode::CREATED, Json(entry.record(&id, caller))))
+    }
+}
+
+/// Search for the same again, up to now, without the data that has not changed since
+async fn again(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    server.open_search(&id).await?;
+    let scope = {
+        let mut searches = server.searches();
+        // Its results go into the new search, and someone else could read other data
+        let entry = server.find_own(&mut searches, &id, &caller, Action::CreateSearch)?;
+        if !matches!(entry.state, State::Stopped | State::Partial | State::Complete | State::Failed) {
+            return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
+        }
+        // It runs with the access of whoever asks, so it can't stay under an old name
+        Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Utc::now()) }
     };
-    // From here on, a restart can't make it disappear
-    let path = server.path(&id);
-    search::create_results(&path, &scope)
-        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}")))?;
-    let entry = Entry::new(scope);
-    let mut details = entry.audit_details(&id);
-    let Scope { target, start, end, iocs, filters, search_message, .. } = &entry.scope;
-    // The results file has the IOCs and filters
-    details["search"]["target"] = json!(target);
-    details["search"]["from"] = json!(iso(start.timestamp_millis()));
-    details["search"]["to"] = json!(iso(end.timestamp_millis()));
-    details["search"]["iocs"] = json!(iocs.len());
-    details["search"]["filters"] = json!(filters.len());
-    details["search"]["search_message"] = json!(search_message);
-    // A search that is not in the index would be missing from the list
-    let saved = history::save(&server.store, &id, &path)
-        .map_err(|error| broken(error.context("could not save the search")))
-        .and_then(|()| server.record(&caller, Action::CreateSearch, details));
-    if let Err(refused) = saved {
-        let _ = std::fs::remove_file(&path);
-        if let Err(error) = history::forget(&server.store, &HashSet::from([id.as_str()])) {
-            eprintln!("Could not forget {id}, which was not made: {error:#}");
-        }
-        return Err(refused);
-    }
-    let entry = searches.entry(id.clone()).or_insert(entry);
-    server.run(&caller, &id, entry, None);
-    Ok((StatusCode::CREATED, Json(entry.record(&id, &caller))))
+    server.make(&caller, scope)
 }
 
 #[derive(Deserialize)]
@@ -2909,7 +2947,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 49] = [
+    const AUDITED: [(&str, &str); 50] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -2937,6 +2975,7 @@ pub mod tests {
         ("GET /api/searches", ""),
         ("POST /api/searches", "create-search"),
         ("POST /api/searches/{id}/start", "start-search"),
+        ("POST /api/searches/{id}/again", "create-search"),
         ("POST /api/searches/{id}/stop", "stop-search"),
         // Only once there are results
         ("GET /api/searches/{id}", "open-results"),
@@ -3208,6 +3247,14 @@ pub mod tests {
         }
         assert_eq!(test.new_actions(&mut seen), ["bob open-investigation success"]);
         called.insert("GET /api/investigations/{id}/notes/{note}");
+
+        // Only the owner can search again with what a search found
+        assert_eq!(bob.post(&format!("{search}/again"), json!({})).await.0, 201);
+        let line = test.audited().pop().unwrap();
+        assert_eq!(line["lauger"]["search"]["earlier"], id);
+        assert_eq!(ann.post(&format!("{search}/again"), json!({})).await.0, 403);
+        assert_eq!(test.new_actions(&mut seen), ["bob create-search success", "ann create-search failure"]);
+        called.insert("POST /api/searches/{id}/again");
 
         // Refusals
         for path in ["events", "timeline", "events.csv", "file"] {

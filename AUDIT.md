@@ -31,7 +31,7 @@ never deletes it.
 |---|---|
 | `sign-in` | Someone signed in, or was refused |
 | `sign-out` | Someone signed out |
-| `create-search` | A search was made, with its data, range, and number of IOCs and filters |
+| `create-search` | A search was made, with its data, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out |
 | `stop-search` | A search was stopped by its owner |
 | `admin-stop-search` | An admin stopped a search, with the reason |

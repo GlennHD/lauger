@@ -629,6 +629,7 @@ mod tests {
             rules: Default::default(),
             filters: Vec::new(),
             search_message: false,
+            earlier: None,
             owner: None,
         };
         let groups = history::groups(&scope);

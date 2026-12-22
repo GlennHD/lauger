@@ -29,6 +29,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- plan logs-lauger.fake-default --last 365d
     cargo run --bin lauger -- plan "lauger-fakedata-*" --last 365d
     cargo run --bin lauger -- search logs-lauger.fake-default --iocs iocs.txt --last 365d
+    cargo run --bin lauger -- search --again results.ndjson
     cargo run --bin lauger -- import report.json --out iocs.txt
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
@@ -126,6 +127,11 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - What the team writes or sets is in one SQLite database, `lauger.db` (`src/store.rs`).
   To add tables, add a step to the end of `STEPS`. Never change a step that is in
   main. Don't keep anything there about coverage that the results files can't confirm.
+- `src/reuse.rs` decides what a repeated search (`--again`, "Search new data") can take from
+  the earlier one, which `earlier` in its first record names. An index counts as unchanged by
+  its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
+  records have `reused` or `partly_reused`. If a change to lauger makes it find other
+  events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now.
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and
   `Server::remember` when a search is made or ends. Never write there what a file doesn't

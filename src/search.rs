@@ -15,6 +15,7 @@ use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
+use crate::reuse::{self, Mark, Reuse};
 use crate::unseen;
 use crate::{Elastic, HttpError, is_too_heavy, store};
 use anyhow::{Context, Result, bail, ensure};
@@ -61,6 +62,8 @@ pub struct Options {
     /// The results file of a search to carry on with. Otherwise, the next three
     /// are needed.
     pub resume: Option<PathBuf>,
+    /// The results file of a search to do again, without what has not changed since
+    pub again: Option<PathBuf>,
     pub target: Option<String>,
     pub iocs: Option<PathBuf>,
     pub days: Option<i64>,
@@ -211,6 +214,12 @@ pub struct Results<W> {
     out: W,
     /// Original names of the indices gone through so far
     done: BTreeSet<String>,
+    /// Matching events in each index, by original name and the place of the IOC
+    matches: BTreeMap<String, BTreeMap<usize, u64>>,
+    /// Indices with results from an earlier search, and which one searched them
+    reused: BTreeMap<String, String>,
+    /// How this search compares with the one it follows
+    reuse: Option<Reuse>,
 }
 
 struct Search<'a, W> {
@@ -266,6 +275,10 @@ pub struct Ready {
     journal: Journal,
     pub plan: Plan,
     pub survey: Survey,
+    /// For each index, to see later whether it has changed
+    marks: BTreeMap<String, Mark>,
+    /// What comes from an earlier search
+    pub reuse: Option<Reuse>,
 }
 
 /// What a finished search has to say
@@ -280,15 +293,37 @@ pub struct Finished {
 /// The latest report of a search that is still running, shared with the web API
 pub type Progress = Arc<Mutex<Value>>;
 
-/// Look up where the data in scope is now.
-pub async fn prepare(elastic: &Elastic, scope: Scope, journal: Journal, limits: &Limits) -> Result<Ready> {
+/// Look up where the data in scope is now. `earlier` is the results file of the search
+/// that this one follows.
+pub async fn prepare(
+    elastic: &Elastic,
+    scope: Scope,
+    journal: Journal,
+    limits: &Limits,
+    earlier: Option<&Path>,
+) -> Result<Ready> {
     let plan = plan::fetch(elastic, &scope.target, scope.start, scope.end, limits).await?;
     // Neighbours by name are often from one source, with the same fields. That
     // keeps the replies small.
     let mut names: Vec<String> = plan.rows.iter().map(|row| row.name.clone()).collect();
     names.sort_by(|a, b| original_name(a).cmp(original_name(b)));
     let survey = fields::survey(elastic, &scope, names, limits.parallel, source_name).await;
-    Ok(Ready { scope, journal, plan, survey })
+    let access = reuse::access(elastic).await;
+    let mark = |row: &Row| {
+        let mark = Mark::new(row.version.as_ref()?, survey.fingerprints.get(&row.name)?, access.as_ref()?);
+        Some((original_name(&row.name).to_string(), mark))
+    };
+    let marks: BTreeMap<String, Mark> = plan.rows.iter().filter_map(mark).collect();
+    let reuse = match (&scope.earlier, earlier) {
+        (Some(name), Some(path)) => {
+            let (path, name, scope) = (path.to_path_buf(), name.clone(), scope.clone());
+            // Files can be large, so read them where waiting is allowed
+            let earlier = tokio::task::spawn_blocking(move || reuse::Earlier::read(&path, &name, &scope)).await?;
+            Some(Reuse::new(earlier, &plan, &marks, &journal))
+        }
+        _ => None,
+    };
+    Ok(Ready { scope, journal, plan, survey, marks, reuse })
 }
 
 impl Ready {
@@ -296,10 +331,16 @@ impl Ready {
     /// has results before the slow part starts.
     pub fn left(&self) -> Vec<Row> {
         let done = &self.journal.done;
-        let mut rows: Vec<Row> =
-            self.plan.rows.iter().filter(|row| !done.contains_key(original_name(&row.name))).cloned().collect();
+        let reused = |name: &str| self.reuse.as_ref().is_some_and(|reuse| reuse.indices.contains(name));
+        let left = |row: &&Row| !done.contains_key(original_name(&row.name)) && !reused(original_name(&row.name));
+        let mut rows: Vec<Row> = self.plan.rows.iter().filter(left).cloned().collect();
         rows.sort_by_key(Row::cost);
         rows
+    }
+
+    /// How this search compares with the earlier one, for the web API. Null if there is none.
+    pub fn reuse_record(&self) -> Value {
+        self.reuse.as_ref().map_or(Value::Null, |reuse| reuse.record(&self.journal.reused))
     }
 }
 
@@ -323,11 +364,18 @@ pub async fn search(
 ) -> Result<Finished> {
     let Tiers { exclude, last } = tiers;
     let rows = ready.left();
-    let Ready { scope, mut journal, plan, survey } = ready;
+    let Ready { scope, mut journal, plan, survey, marks, mut reuse } = ready;
     let mut file = open_results(path, &scope, &journal)?;
-    let gone = save_plan(&mut file, &scope, &journal, &plan)?;
+    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks)?;
     for row in &plan.rows {
         journal.work.plan(original_name(&row.name), Size::of(row));
+    }
+    if let Some(copy) = reuse.take() {
+        (file, journal, reuse) = tokio::task::spawn_blocking(move || {
+            copy.copy(&mut file, &mut journal)?;
+            anyhow::Ok((file, journal, Some(copy)))
+        })
+        .await??;
     }
     let (excluded, rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, exclude));
     let (last, first): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is_on_any(row, last));
@@ -340,6 +388,9 @@ pub async fn search(
     check_undated.extend(
         plan.empty.iter().filter(|index| !exclude.iter().any(|tier| index.is_on(tier))).map(|index| index.name.clone()),
     );
+    if let Some(reuse) = &reuse {
+        check_undated.retain(|name| reuse.check_undated(name, &journal));
+    }
 
     // Matches from indices that are gone by now still count
     let mut sources = journal_sources(&journal);
@@ -357,6 +408,7 @@ pub async fn search(
     let tiers = &search.tiers;
     search.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
     search.results.get_mut().expect("a search panicked").no_data_before = no_data_before(&plan.rows, scope.start);
+    search.results.get_mut().expect("a search panicked").reuse = reuse;
     search.exclude(&excluded);
     let groups = groups_of(&scope.iocs);
     let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
@@ -385,7 +437,13 @@ fn is_on_any(row: &Row, tiers: &[String]) -> bool {
 
 /// Write down which indices are in scope. Returns those that an earlier run
 /// still had to search, but that are not there any more.
-fn save_plan(file: &mut File, scope: &Scope, journal: &Journal, plan: &Plan) -> Result<BTreeMap<String, Slice>> {
+fn save_plan(
+    file: &mut File,
+    scope: &Scope,
+    journal: &Journal,
+    plan: &Plan,
+    marks: &BTreeMap<String, Mark>,
+) -> Result<BTreeMap<String, Slice>> {
     let scope_slice = Slice { from: scope.start.timestamp_millis(), to: scope.end.timestamp_millis() + 1 };
     let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
     now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
@@ -398,6 +456,9 @@ fn save_plan(file: &mut File, scope: &Scope, journal: &Journal, plan: &Plan) -> 
                 record["tier"] = json!(tier);
                 record["events"] = json!(events);
                 record["bytes"] = json!(bytes);
+            }
+            if let Some(mark) = marks.get(*index) {
+                record["mark"] = json!(mark);
             }
             record
         })
@@ -474,11 +535,13 @@ pub fn source_name(index: &str) -> String {
 }
 
 pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
-    let (scope, journal) = match &options.resume {
-        Some(path) => read_results(path)?,
-        None => new_search(options)?,
+    let (scope, journal) = match (&options.resume, &options.again) {
+        (Some(path), _) => read_results(path)?,
+        (_, Some(path)) => search_again(path)?,
+        _ => new_search(options)?,
     };
-    let ready = prepare(elastic, scope, journal, &options.limits).await?;
+    let earlier = scope.earlier.clone().map(PathBuf::from);
+    let ready = prepare(elastic, scope, journal, &options.limits, earlier.as_deref()).await?;
     let (scope, plan) = (&ready.scope, &ready.plan);
     println!(
         "Search for {} IOCs in {}, {} to {}\n",
@@ -498,6 +561,9 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
         println!("\nRaw message text will not be searched for {kinds}: they can't be looked up in text.");
     }
     let left = ready.left();
+    if let (Some(reuse), Some(name)) = (&ready.reuse, &scope.earlier) {
+        reuse.print(name, &ready.journal);
+    }
     if options.resume.is_some() {
         let total = plan.rows.len();
         println!("\nResuming: {} of {total} indices are already done.", total - left.len());
@@ -568,11 +634,14 @@ fn report<W>(
         Some(undated) => problem(iocs, results, undated),
         None => Some("the search is not finished".into()),
     };
-    let found: Vec<Value> = iocs
+    let mut found: Vec<Value> = iocs
         .iter()
         .zip(&results.found)
         .map(|(ioc, found)| result_record(ioc, found, results, &without, finished.is_some()))
         .collect();
+    if let (Some(_), Some(new)) = (finished, new_events(results)) {
+        found.iter_mut().zip(new).for_each(|(record, new)| record["new_events"] = json!(new));
+    }
 
     let mut excluded: BTreeSet<&str> = BTreeSet::new();
     let mut partial: BTreeSet<&str> = BTreeSet::new();
@@ -624,6 +693,7 @@ fn report<W>(
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
         "fields": survey,
+        "earlier": results.reuse.as_ref().map(|reuse| reuse.record(&results.reused)),
         "work": results.work.record(&searched, &nothing_to_search),
         // Who may see the results depends on these
         "sources": sources,
@@ -656,6 +726,11 @@ fn result_record<W>(
         record["last_match"] = json!(iso(found.last));
     }
     record
+}
+
+/// Matching events of each IOC that the earlier search didn't have, if there was one
+fn new_events<W>(results: &Results<W>) -> Option<Vec<u64>> {
+    results.reuse.as_ref()?.new_events(&results.matches, results.found.len())
 }
 
 /// How many indices have none of the fields for each group of IOCs
@@ -693,8 +768,19 @@ fn new_search(options: &Options) -> Result<(Scope, Journal)> {
         rules: options.rules.clone(),
         filters: Vec::new(),
         search_message: options.search_message,
+        earlier: None,
         owner: None,
     };
+    let journal = Journal::new(&scope);
+    Ok((scope, journal))
+}
+
+/// The same search as in an earlier results file, up to now
+fn search_again(path: &Path) -> Result<(Scope, Journal)> {
+    let (earlier, _) = read_results(path)?;
+    let path = path.canonicalize()?;
+    let name = path.to_str().context("the path of the results file has characters that can't be saved")?;
+    let scope = earlier.follow(name, Utc::now());
     let journal = Journal::new(&scope);
     Ok((scope, journal))
 }
@@ -770,7 +856,7 @@ type Earlier = HashMap<(String, usize), Searched>;
 impl<W> Results<W> {
     /// Start from what an earlier run found.
     fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
-        let Journal { done: finished, searched: earlier, found, work, .. } = journal;
+        let Journal { done: finished, searched: earlier, found, work, matches, reused, .. } = journal;
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
@@ -795,6 +881,9 @@ impl<W> Results<W> {
             no_data_before: None,
             out,
             done,
+            matches,
+            reused,
+            reuse: None,
         };
         (results, earlier)
     }
@@ -1518,6 +1607,8 @@ impl<'a, W: Write> Search<'a, W> {
                 "first_match": iso(new.first), "last_match": iso(new.last)
             }));
             found.add(&Found { count: new.count, first: new.first, last: new.last, saved, fields });
+            let index = results.matches.entry(original_name(&piece.index).into()).or_default();
+            *index.entry(new.ioc).or_default() += new.count;
         }
         if !finished {
             results.late_events.push_str(&events);
@@ -1985,6 +2076,15 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     if !finished {
         return;
     }
+    if let Some(new) = new_events(results) {
+        println!("\nNot in the earlier search");
+        for (ioc, new) in iocs.iter().zip(&new).filter(|(_, new)| **new > 0) {
+            println!("  {}: {new} matching events", ioc.value);
+        }
+        if new.iter().all(|new| *new == 0) {
+            println!("  No matching events{}.", if results.gaps.is_empty() { "" } else { " so far" });
+        }
+    }
     let covered = results.gaps.is_empty() && iocs.iter().all(|ioc| covered(ioc, results));
     println!("\nCoverage: {}", if covered { "complete" } else { "partial" });
     for (label, count) in unmapped_counts(results) {
@@ -2057,6 +2157,7 @@ mod tests {
             shards: 1,
             bytes: 1,
             docs: None,
+            version: None,
         }
     }
 
@@ -2116,6 +2217,7 @@ mod tests {
             rules: Rules::default(),
             filters: Vec::new(),
             search_message: false,
+            earlier: None,
             owner: None,
         }
     }
@@ -2127,6 +2229,7 @@ mod tests {
     fn options() -> Options {
         Options {
             resume: None,
+            again: None,
             target: None,
             iocs: None,
             days: None,

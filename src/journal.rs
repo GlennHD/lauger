@@ -40,6 +40,9 @@ pub struct Scope {
     /// Only events that pass all of these are searched
     pub filters: Vec<Filter>,
     pub search_message: bool,
+    /// The search that this one follows, whose results it can use (see reuse.rs): its id
+    /// on a server, or the path of its results file
+    pub earlier: Option<String>,
     /// Who runs the search, on a server with sign-in
     pub owner: Option<String>,
 }
@@ -92,6 +95,10 @@ pub struct Journal {
     pub found: Vec<Found>,
     /// Every index in scope so far, by original name, and the time it covers
     pub planned: BTreeMap<String, Slice>,
+    /// Matching events in each index, by original name and the place of the IOC
+    pub matches: BTreeMap<String, BTreeMap<usize, u64>>,
+    /// Indices with results from an earlier search, and which one searched them
+    pub reused: BTreeMap<String, String>,
     /// For the metrics
     pub work: Work,
     /// Bytes of the file to keep
@@ -99,11 +106,16 @@ pub struct Journal {
 }
 
 impl Scope {
+    /// The same search again, up to a later time. It can use results of this one.
+    pub fn follow(&self, name: &str, end: DateTime<Utc>) -> Self {
+        Self { end: end.max(self.end), earlier: Some(name.into()), ..self.clone() }
+    }
+
     pub fn record(&self) -> Value {
         json!({
             "type": "search", "version": VERSION, "target": self.target,
             "start": iso(self.start.timestamp_millis()), "end": iso(self.end.timestamp_millis()),
-            "search_message": self.search_message, "owner": self.owner, "filters": self.filters, "fields": self.rules,
+            "search_message": self.search_message, "owner": self.owner, "earlier": self.earlier, "filters": self.filters, "fields": self.rules,
             "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
         })
     }
@@ -137,6 +149,7 @@ impl Scope {
                 None => Rules::default(),
             },
             search_message: record["search_message"].as_bool().context("a setting is missing")?,
+            earlier: record["earlier"].as_str().map(String::from),
             owner: record["owner"].as_str().map(String::from),
         })
     }
@@ -193,8 +206,15 @@ impl Journal {
     }
 
     /// Returns true if everything up to this record can be trusted.
-    fn add(&mut self, record: &Value) -> Result<bool> {
+    pub fn add(&mut self, record: &Value) -> Result<bool> {
         let index = || Ok::<_, anyhow::Error>(record["index"].as_str().context("no index")?.to_string());
+        if let Some(search) = record["reused"].as_str() {
+            self.reused.insert(index()?, search.into());
+            self.work.reuse(&index()?);
+        }
+        if record["partly_reused"].is_string() {
+            self.work.reuse(&index()?);
+        }
         match record["type"].as_str() {
             Some("searched") => {
                 let batch = record["batch"].as_u64().context("no batch")? as usize;
@@ -205,7 +225,9 @@ impl Journal {
                 searched.parts.push(Part { slice, shard: number("shard"), shards: number("shards") });
                 for new in record["matches"].as_array().context("no matches")? {
                     let number = |field: &str| new[field].as_u64().context("a number is missing");
-                    let found = self.found.get_mut(number("ioc")? as usize).context("unknown IOC")?;
+                    let ioc = number("ioc")? as usize;
+                    let found = self.found.get_mut(ioc).context("unknown IOC")?;
+                    *self.matches.entry(index()?).or_default().entry(ioc).or_default() += number("events")?;
                     found.add(&Found {
                         count: number("events")?,
                         first: millis(&new["first_match"])?,
@@ -317,6 +339,7 @@ mod tests {
                 values: vec!["web-1".into()],
             }],
             search_message: false,
+            earlier: Some("20261122T031500123Z".into()),
             owner: Some("native1/bob".into()),
         }
     }

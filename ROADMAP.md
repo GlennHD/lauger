@@ -12,13 +12,12 @@ everything works without internet access or paid services.
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
 | 6 | [Admins and fair limits](#6-admins-and-fair-limits) | S | | now |
-| 8 | [Search only new data](#8-search-only-new-data) | M | | now |
 | 10 | [Expiry](#10-expiry) | M | | now |
 | 11 | [Notifications](#11-notifications) | M | | now |
 | 12 | [API for automation](#12-api-for-automation) | S | | now |
 | 13 | [Later](#13-later) | | | |
 
-**Building at the same time.** 8 and 11 can go together, and so can 6 and 12 with some care in `src/auth.rs`.
+**Building at the same time.** 6 and 12 need some care in `src/auth.rs`.
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
 page has. The shared files should only gain a line or two.
@@ -39,27 +38,6 @@ Admins, their page, fair turns and limits are done (`src/admin.rs`). Left to do:
   analyst's access, linked to the old one. Until then, **Change and search again** starts
   from the beginning.
 
-### 8. Search only new data
-
-**Problem.** Checking the same IOCs again next month searches all the old data again.
-
-**What the analyst sees.** **Search new data** on a finished search. The new one
-starts where the last ended, and the page shows both ranges together.
-
-**Design.** A new search, linked to the old one, with its IOCs, fields and filters.
-
-- Events can arrive late, with an `@timestamp` in the range already searched. So start
-  3 days before the old end by default, adjustable, and say that events later than that
-  are missed.
-- Gaps in the old search are offered too, and stay gaps until they are searched.
-- Overlapping events count once, by index and id. Where saved events are capped, show
-  the two counts apart instead of adding them.
-- Indices that data streams gained since are included.
-
-**Files.** `src/api.rs`, `src/journal.rs` (a link in the first record), `web/app.js`.
-
-**Test.** On the simulated cluster, add events between the searches, some late. The
-combined claim must never cover more than what was read.
 
 ### 10. Expiry
 
@@ -123,7 +101,10 @@ websites are still refused.
 - **More IOC types:** URLs, email addresses, file names. Wait for searching each index
   by its own fields, which it now does.
 - **Shared IOC lists** with versions, so that a search says which one it used.
-- **Scheduled searches.** These need stored credentials. See the decisions below.
+- **Scheduled searches.** These need credentials that work while nobody is signed in. See
+  [the options](#options-for-scheduled-searches).
+- **Results of an earlier search for other IOCs.** Searching again needs the same IOCs. With
+  one more in the list, only that one would have to be searched in old data.
 - **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
   answer. Elasticsearch can leave one out without an error.
 - **Known-harmless values:** warn before searching for `8.8.8.8` or a private range, from
@@ -141,10 +122,28 @@ Each has a default, so nothing waits for an answer.
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
-| Whether lauger may hold a key for scheduled searches | Team lead, Elastic admins | No: the page shows what is due, and an analyst starts it |
+| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search new data** |
 | Where messages may be sent | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |
-| How late events can arrive | Elastic admins | 3 days |
+
+### Options for scheduled searches
+
+A search that starts by itself needs access to the data while nobody is signed in. Now
+lauger only has credentials in memory, so someone who steals its disk or a backup gets
+results, but no way into Elasticsearch. Every option but the first gives that up.
+
+| Option | What it gives | What it costs |
+|---|---|---|
+| **1. Remind, don't run** | An analyst chooses "every week". The page shows what is due, and one click runs it with **Search new data**. | No stored credentials. Someone has to click, so nothing runs in a holiday. |
+| **2. One key for lauger** | The Elastic admins make a read-only API key for scheduled searches. It comes from the server's environment or a secret store, not from lauger's database. | Whoever takes over the server can read all that the key can, until it is revoked. Elasticsearch's audit log shows the key, not the person. lauger must check that whoever made the schedule may read the data, or the key becomes a way around access rules. |
+| **3. A key for each analyst** | lauger makes an API key as the analyst, with read access to only the data in that schedule and an end date. | Many keys to protect, encrypted on disk with a secret that is kept elsewhere. A key keeps the access that the analyst had when it was made, also after they change jobs or leave, until it ends or is revoked. Analysts need `manage_own_api_key`. |
+| **4. Store passwords or refresh tokens** | Nothing that 3 does not do better. | A stolen password works everywhere. Don't. |
+
+**Advice:** build 1 first. It is small, and since only new data is read, a click a week costs
+little. If searches must run unattended, choose 2 with a key limited to the data streams
+that scheduled searches need, and let only [admins](README.md#admins-and-limits) make
+schedules. That is one key to watch and to replace. Choose 3 only if analysts have very
+different access.
 
 ## What this is based on
 

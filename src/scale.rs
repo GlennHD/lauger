@@ -23,6 +23,8 @@ struct Case {
     scope: Scope,
     path: PathBuf,
     limits: Limits,
+    /// The results file of the search that this one follows
+    earlier: Option<PathBuf>,
 }
 
 impl Drop for Case {
@@ -62,14 +64,24 @@ impl Case {
             rules: Default::default(),
             filters: Vec::new(),
             search_message: false,
+            earlier: None,
             owner: None,
         };
-        Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 } }
+        Self { scope, path, limits: Limits { parallel: 8, frozen: 4, timeout: 60 }, earlier: None }
     }
 
     /// Search, or carry on if there is a results file.
     async fn search(&self, elastic: &Elastic, exclude: &[&str]) -> anyhow::Result<Value> {
         self.search_ready(elastic, self.plan(elastic).await?, exclude).await
+    }
+
+    /// The same search again, up to a later time
+    fn follow(&self, name: &str, end: i64) -> Self {
+        let end = DateTime::from_timestamp_millis(end).unwrap();
+        let scope = self.scope.follow("20260101T000000000Z", end);
+        let mut case = Self::new(name, Vec::new(), 1);
+        (case.scope, case.earlier) = (scope, Some(self.path.clone()));
+        case
     }
 
     async fn plan(&self, elastic: &Elastic) -> anyhow::Result<Ready> {
@@ -78,7 +90,7 @@ impl Case {
         } else {
             (self.scope.clone(), Journal::new(&self.scope))
         };
-        search::prepare(elastic, scope, journal, &self.limits).await
+        search::prepare(elastic, scope, journal, &self.limits, self.earlier.as_deref()).await
     }
 
     async fn search_ready(&self, elastic: &Elastic, ready: Ready, exclude: &[&str]) -> anyhow::Result<Value> {
@@ -440,6 +452,191 @@ async fn chaos(seed: u64) {
     let deleted = count > sim.lock().unwrap().indices.len();
     println!("seed {seed}: then {}", report["coverage"]);
     assert!(deleted || report["coverage"] == "complete", "seed {seed}: {}", report["not_searched"]);
+
+    // The same search again and again, while the data goes on changing
+    let mut earlier = case;
+    for round in 1..=3 {
+        {
+            let mut world = sim.lock().unwrap();
+            for index in world.indices.clone() {
+                let hit = Hit {
+                    time: index.first + random.below(DAY as usize) as i64,
+                    ioc: ip(random.below(6)),
+                    shard: random.below(index.shards),
+                    field: None,
+                };
+                if random.below(10) == 0
+                    && index.tier != "frozen"
+                    && !index.fields_for(&earlier.scope.iocs[0]).is_empty()
+                {
+                    world.arrive(&index.original, hit);
+                }
+                if random.below(6) == 0 {
+                    let index = world.indices.iter_mut().find(|one| one.original == index.original).unwrap();
+                    index.tier = match index.tier {
+                        "hot" => "warm",
+                        "warm" => "cold",
+                        _ => "frozen",
+                    };
+                }
+                if random.below(40) == 0 {
+                    let trouble =
+                        [Trouble::Red, Trouble::Slow(3 * HOUR), Trouble::BadShard(0, 9)][random.below(3)].clone();
+                    world.indices.iter_mut().find(|one| one.original == index.original).unwrap().trouble.push(trouble);
+                }
+                if random.below(60) == 0 {
+                    world.delete(&index.original);
+                }
+            }
+            let first = END + (round - 1) * DAY;
+            let name = format!(".ds-logs-source000.events-prod-2026.02.01-{:06}", 40 + round);
+            world.indices.push(Index::new(&name, "hot", first, first + DAY - 1));
+            world.names.clear();
+            world.busy_every = random.below(2) * 15;
+        }
+        let next = earlier.follow(&format!("chaos{seed}-{round}"), END + round * DAY - 1);
+        let ready = next.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+        let all = sim.lock().unwrap().indices.clone();
+        let mut report = next.search_ready(&elastic, ready, exclude).await.unwrap();
+        next.check(&sim.lock().unwrap(), &report, &all);
+        sim.lock().unwrap().indices.iter_mut().for_each(|index| index.trouble.clear());
+        if random.below(2) == 0 {
+            // It crashed somewhere, perhaps while copying
+            let length = std::fs::metadata(&next.path).unwrap().len();
+            let first = std::fs::read_to_string(&next.path).unwrap().find('\n').unwrap() + 1;
+            let keep = first + random.below(length as usize - first);
+            std::fs::File::options().write(true).open(&next.path).unwrap().set_len(keep as u64).unwrap();
+            report = next.search(&elastic, &[]).await.unwrap();
+            next.check(&sim.lock().unwrap(), &report, &all);
+            assert_eq!(report["coverage"], "complete", "seed {seed}: {}", report["not_searched"]);
+        }
+        println!("seed {seed}: round {round} {}, {} indices reused", report["coverage"], report["earlier"]["indices"]);
+        earlier = next;
+    }
+}
+
+/// A day later, only what is new or has changed is searched, and events that arrived
+/// late are found wherever they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn searching_again_covers_what_is_new_and_nothing_twice() {
+    let mut indices = sim::big_cluster(4, 40, END);
+    let hit = |index: &Index, ioc| Hit { time: index.first + HOUR, ioc: ip(ioc), shard: 0, field: None };
+    let old = hit(&indices[35], 1);
+    indices[35].hits.push(old);
+    indices[29].copied = true;
+    indices[52].copied = true;
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let first = Case::new("first", hundred(), 40);
+    let report = first.search(&elastic, &[]).await.unwrap();
+    assert_eq!((&report["coverage"], &report["earlier"]), (&json!("complete"), &Value::Null));
+
+    let all = {
+        let mut world = sim.lock().unwrap();
+        world.frozen_searches = 0;
+        let now = world.indices.clone();
+        // An event for a day that was searched, one of them just before that index was frozen
+        world.arrive(&now[3].original, hit(&now[3], 2));
+        world.arrive(&now[69].original, hit(&now[69], 2));
+        // One that was written before, but could not be found yet
+        world.appear(&now[4].original, hit(&now[4], 3));
+        // One that was changed in place, so there are as many as before
+        world.indices[2].writes.push(0);
+        // Made again under the same name, with as many events
+        world.indices[5] = Index::new(&now[5].original, now[5].tier, now[5].first, now[5].last);
+        let again = hit(&now[5], 4);
+        world.indices[5].hits.push(again);
+        world.covered.remove(&now[5].original);
+        // Moved by ILM, two of them after a copy was made, but nothing has changed in these
+        for (index, tier) in [(6, "cold"), (28, "frozen"), (29, "frozen"), (69, "frozen")] {
+            world.indices[index].tier = tier;
+        }
+        let new = Index::new(".ds-logs-source000.events-prod-2026.01.02-000041", "hot", END, END + DAY - 1);
+        world.indices.push(new);
+        world.names.clear();
+        world.indices.clone()
+    };
+    let second = first.follow("second", END + DAY - 1);
+    let ready = second.plan(&elastic).await.unwrap();
+    let left: Vec<String> = ready.left().iter().map(|row| row.name.clone()).collect();
+    assert_eq!(left.len(), 6, "{left:?}");
+    let report = second.search_ready(&elastic, ready, &[]).await.unwrap();
+    let world = sim.lock().unwrap();
+    second.check(&world, &report, &all);
+    assert_eq!(report["coverage"], "complete");
+    let earlier = &report["earlier"];
+    let numbers = ["indices", "new", "changed", "unfinished", "gone"].map(|name| earlier[name].as_u64().unwrap());
+    assert_eq!(numbers, [155, 1, 5, 0, 0]);
+    // Finding an event takes a few requests
+    assert!(world.frozen_searches <= 4, "only the index that changed before it was frozen");
+    let found = |ioc| (result(&report, &ip(ioc))["events"].clone(), result(&report, &ip(ioc))["new_events"].clone());
+    assert_eq!(
+        [found(1), found(2), found(3), found(4), found(5)].map(|(all, new)| (all.as_u64(), new.as_u64())),
+        [(Some(1), Some(0)), (Some(2), Some(2)), (Some(1), Some(1)), (Some(1), Some(1)), (Some(0), Some(0))]
+    );
+    // Work counts for the search that did it
+    let indices =
+        |work: &Value| work.as_array().unwrap().iter().map(|tier| tier["indices"].as_u64().unwrap()).sum::<u64>();
+    assert_eq!((indices(&report["work"]["tiers"]), indices(&report["work"]["reused"])), (6, 155));
+}
+
+/// Of an index that could not be finished, only what is missing is searched
+#[tokio::test(flavor = "multi_thread")]
+async fn searching_again_fills_the_gaps() {
+    let mut indices = sim::big_cluster(1, 40, END);
+    let frozen = indices.iter().position(|index| index.tier == "frozen").unwrap();
+    let (name, start) = (indices[frozen].original.clone(), indices[frozen].first);
+    indices[frozen].hits.push(Hit { time: start + 20 * HOUR, ioc: ip(1), shard: 0, field: None });
+    indices[frozen].trouble.push(Trouble::Stuck(start, start + 1));
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let first = Case::new("gaps1", hundred(), 40);
+    assert_eq!(first.search(&elastic, &[]).await.unwrap()["coverage"], "partial");
+
+    let all = {
+        let mut world = sim.lock().unwrap();
+        world.frozen_searches = 0;
+        let index = world.indices.iter_mut().find(|index| index.original == name).unwrap();
+        index.trouble.clear();
+        index.hits.push(Hit { time: start, ioc: ip(2), shard: 0, field: None });
+        world.indices.clone()
+    };
+    let second = first.follow("gaps2", END);
+    let report = second.search(&elastic, &[]).await.unwrap();
+    let world = sim.lock().unwrap();
+    second.check(&world, &report, &all);
+    assert_eq!(report["coverage"], "complete");
+    assert_eq!((&report["earlier"]["indices"], &report["earlier"]["unfinished"]), (&json!(39), &json!(1)));
+    let events = |ioc| result(&report, &ip(ioc))["events"].clone();
+    assert_eq!((events(1), events(2)), (json!(1), json!(1)));
+    let file = std::fs::read_to_string(&second.path).unwrap();
+    let records = file.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let records: Vec<Value> = records.filter(|r| r["type"] == "searched" && r["index"] == *name).collect();
+    let (old, new): (Vec<_>, Vec<_>) = records.iter().partition(|record| record["partly_reused"].is_string());
+    assert!(!old.is_empty() && !new.is_empty());
+    let time = |record: &Value, end: &str| {
+        DateTime::parse_from_rfc3339(record[end].as_str().unwrap()).unwrap().timestamp_millis()
+    };
+    assert!(new.iter().all(|record| time(record, "to") < start + HOUR), "{new:?}");
+    assert!(world.frozen_searches <= 4, "one slice, and what it takes to get its event");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_other_access_nothing_is_reused() {
+    let (sim, elastic) = sim::start(World { indices: sim::big_cluster(2, 40, END), ..Default::default() }).await;
+    let first = Case::new("roles1", hundred(), 40);
+    // Without frozen data, which is then missing from the first search
+    first.search(&elastic, &["frozen"]).await.unwrap();
+    let numbers = async |case: &Case| {
+        let ready = case.plan(&elastic).await.unwrap();
+        (ready.left().len(), ready.reuse_record())
+    };
+    let (left, record) = numbers(&first.follow("roles2", END)).await;
+    assert_eq!((left, &record["unfinished"], &record["indices"]), (20, &json!(20), &json!(60)));
+    let mut other = first.follow("roles3", END);
+    other.scope.iocs.pop();
+    let (left, record) = numbers(&other).await;
+    assert_eq!((left, &record["problem"]), (80, &json!("it did not search for the same")));
+    sim.lock().unwrap().roles.push("hunters");
+    assert_eq!(numbers(&first.follow("roles4", END)).await.0, 80);
 }
 
 /// Several searches of an investigation, each with its own IOCs, dates and troubles.
