@@ -46,7 +46,7 @@ becomes `failed`. After signing in again, `start` searches what is missing.
 | `planning` | Looking up indices, tiers and sizes. | | yes |
 | `ready` | Planned. Waiting for `start`. | yes | |
 | `searching` | Searching. Results so far are shown. | | yes |
-| `stopped` | Stopped part way, by `stop` or a server restart. | yes | |
+| `stopped` | Stopped by `stop` or a server restart, maybe before it searched anything. | yes | |
 | `partial` | Finished, but something in scope was not searched. | yes | |
 | `complete` | Finished, and everything in scope was searched. | | |
 | `failed` | Could not go on. `message` says why. | yes | |
@@ -57,6 +57,18 @@ There are no queue positions. All running searches share one limit on requests
 (`--parallel`, 8 unless changed). The search with the fewest requests running goes
 next. Requests for frozen data only get some of the slots (`--parallel-frozen`,
 half unless changed), so those for faster data don't wait behind them.
+
+## Audit log
+
+Requests that show results or change something are written to the [audit
+log](AUDIT.md). If that is not possible, they reply 500 and nothing is sent or started.
+No request reads the log.
+
+## Health checks
+
+These need no sign-in. `GET /health` replies `ok` while the program runs. `GET /ready`
+replies `ok` if searches can be saved, and 503 if the results folder can't be written,
+such as when the disk is full. Neither says whether Elasticsearch works.
 
 ## GET /api/targets
 
@@ -73,15 +85,16 @@ Elastic itself and are left out, but can still be typed as a target.
 
 ## Templates
 
-A template is a named selection of data, kept in `templates.json` in the results
+A template is a named selection of data, kept in the database in the results
 folder. Everyone sees all of them, but only the owner can change or delete one. It
 holds names only: searches still run with the analyst's own access.
 
 - `GET /api/templates` replies `{"templates": [{"id": 1, "name": "Web", "target":
-  "logs-web-*,logs-dns", "owner": "bob", "yours": true}]}`. `owner` is null if it
-  was made without sign-in.
+  "logs-web-*,logs-dns", "fields": {...}, "owner": "bob", "yours": true}]}`. `owner`
+  is null if it was made without sign-in.
 - `POST /api/templates` takes `{"name": "Web", "target": "logs-web-*,logs-dns"}` and
-  replies with the new template. 409 means that the name is taken.
+  replies with the new template. `fields` is optional, as described below. 409 means
+  that the name is taken.
 - `POST /api/templates/{id}` takes the same, and changes a template.
 - `POST /api/templates/{id}/delete` takes `{}`.
 
@@ -123,12 +136,60 @@ come from saved searches, and Elasticsearch is not asked anything.
 - `unit` is `day`, `week` or `month`, depending on the period.
 
 `POST /api/metrics` takes `{"minutes_per_query": 5}`, from 1 to 60. Any analyst can
-change it, for everyone. It is kept in `metrics.json` in the results folder.
+change it, for everyone. It is kept in the database in the results folder.
 
-## GET /api/fields?target=logs-*
+## Fields
 
-The fields that can be searched in a target, with their types, for suggestions:
-`{"fields": {"host.name": "keyword", "source.ip": "ip"}}`.
+lauger finds the fields for each type of IOC in the mapping of each index. Templates
+and searches can add to them, and leave some out, with `fields`:
+
+```json
+{ "ip": { "add": ["station", "*_peer"], "leave_out": ["nat.*"] }, "domain": {}, "hash": {} }
+```
+
+These are names, or patterns where `*` stands for anything. All parts are optional.
+`leave_out` wins over `add`.
+
+`POST /api/fields` takes `{"target": "logs-*", "fields": {...}}`, where `fields` is
+optional. It looks up mappings only, and replies with:
+
+```json
+{
+  "fields": { "client_address": "keyword", "dst_ip": "keyword", "host.name": "keyword" },
+  "used": { "ip": [{ "field": "dst_ip", "type": "keyword" }], "domain": [], "hash": [] },
+  "suggested": { "ip": [{ "field": "client_address", "type": "keyword" }] }
+}
+```
+
+- `fields`: every field that can be searched. The type is `mixed` if indices differ.
+- `used`: the ones a search looks in, in any index that has them.
+- `suggested`: not searched, but their names or types suggest that they hold IOCs.
+
+## POST /api/import
+
+Read IOCs from a CSV, MISP or STIX 2 file, without searching. `text` is the content
+of the file, up to 10 MB. `columns` is optional, for CSV: what each column is
+(`ioc`, `type`, `comment` or `ignore`), if the guess was wrong.
+
+```json
+{ "text": "ioc,note\n203.0.113.7,C2\nnonsense,x\n", "columns": ["ioc", "comment"] }
+```
+
+The reply:
+
+```json
+{
+  "format": "CSV",
+  "iocs": [{ "ioc": "203.0.113.7", "ioc_type": "ip", "comment": "note: C2", "mark": "", "selected": true }],
+  "problems": [{ "at": "line 3", "text": "nonsense", "reason": "..." }],
+  "notes": ["The first line was read as headings: ioc, note."],
+  "columns": [{ "name": "ioc", "used_as": "ioc", "example": "203.0.113.7" }]
+}
+```
+
+`mark` says why to think twice, such as `revoked`. `selected` is false if it should
+only be searched if the analyst asks. `columns` is empty except for plain CSV.
+Everything in the file that could be an IOC is in `iocs` or in `problems`.
 
 ## POST /api/iocs
 
@@ -141,7 +202,8 @@ ignored. A type and a comment can follow, separated by commas or tabs.
 { "iocs": "198.51.100.7\nbad[.]example,domain,from a report\nnot an ioc" }
 ```
 
-As rows, only `ioc` is needed. `fields` replaces the standard fields to search.
+As rows, only `ioc` is needed. `fields` limits this IOC to these fields. `*` in the
+list stands for the ones that lauger finds, so `["*", "station"]` adds one.
 
 ```json
 { "iocs": [{ "ioc": "bad[.]example", "type": "domain", "fields": ["url.domain"], "comment": "C2" }] }
@@ -152,12 +214,11 @@ The reply to the first example:
 ```json
 {
   "iocs": [
-    { "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["source.ip", "..."], "standard_fields": true, "comment": "" },
-    { "ioc": "*.bad.example", "ioc_type": "domain+subdomains", "fields": ["..."], "standard_fields": true, "comment": "from a report" }
+    { "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["*"], "automatic_fields": true, "comment": "" },
+    { "ioc": "*.bad.example", "ioc_type": "domain+subdomains", "fields": ["*"], "automatic_fields": true, "comment": "from a report" }
   ],
   "lines": [{ "line": 1, "ioc": "198.51.100.7", "...": "..." }],
-  "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }],
-  "standard_fields": { "ip": ["source.ip", "..."] }
+  "rejected": [{ "line": 3, "text": "not an ioc", "reason": "..." }]
 }
 ```
 
@@ -189,6 +250,8 @@ Create a search and plan it, as the analyst who is signed in. Nothing is searche
 - `filters`: optional. Only events that pass all of them are searched, such as
   `[{"field": "host.name", "operator": "is", "values": ["web-1", "web-2"]}]`.
   Operators are `is`, `is_not` (any of the values), `exists` and `not_exists`.
+- `fields`: optional. What to add to the fields that lauger finds, and what to leave
+  out, as described under [Fields](#fields).
 - `search_message`: optional. Also search raw message text, which is very heavy.
 
 Replies 201 with the search, as below, in state `planning`. A list with any
@@ -198,7 +261,11 @@ rejected line is refused with 400, and `rejected` is added to the error.
 
 All searches, newest first: `{"searches": [...]}`. Each is like the one below, without
 `iocs`, `plan` and `report`, and with `matches`, the number of IOCs that match so
-far. Searches that were never started are forgotten when the server restarts.
+far. `matches` is null if nothing was searched yet, and then `coverage` is null too.
+With `coverage` `partial`, `matches` is a minimum. `created` is when the search was
+made, or null if its results file has another name.
+
+`?ioc=bad.example` lists only searches with that text in one of their IOCs or comments.
 
 ## GET /api/searches/{id}
 
@@ -207,16 +274,19 @@ Poll this while the search is `planning` or `searching`.
 ```json
 {
   "id": "20261222T031500123Z",
+  "created": "2026-12-22T03:15:00+00:00",
   "state": "searching",
+  "coverage": "partial",
   "message": null,
   "target": "lauger-fakedata-*",
   "from": "2026-06-25T03:15:00.123+00:00",
   "to": "2026-12-22T03:15:00.123+00:00",
   "search_message": false,
   "filters": [],
+  "fields": { "ip": { "add": [], "leave_out": [] }, "...": {} },
   "ioc_count": 2,
   "matches": 1,
-  "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["source.ip"], "standard_fields": false, "comment": "" }],
+  "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["*"], "automatic_fields": true, "comment": "" }],
   "plan": {
     "tiers": [{ "tier": "frozen", "indices": 90, "shards": 90, "events": 18000, "bytes": 5242880 }],
     "total": { "indices": 180, "shards": 180, "events": 36000, "bytes": 10485760 },
@@ -224,7 +294,20 @@ Poll this while the search is `planning` or `searching`.
     "failed_indices": 0,
     "first_event": "2026-06-26T00:00:00+00:00",
     "no_data_before": null,
-    "needs_choice": ["frozen"]
+    "needs_choice": ["frozen"],
+    "fields": {
+      "indices": 180, "unread": 0,
+      "types": [
+        {
+          "ioc_type": "ip", "asked": ["*"],
+          "fields": [{ "field": "dst_ip", "type": "keyword", "nested": null, "indices": 150 }],
+          "not_searchable": [{ "detail": "src_ip has type long", "indices": 10 }],
+          "indices_without": 20, "without": ["logs-mail-default"], "without_count": 1
+        }
+      ],
+      "missing": ["mistyped_ip"],
+      "suggested": { "ip": [{ "field": "client_address", "type": "keyword" }] }
+    }
   },
   "report": {
     "coverage": "partial",
@@ -233,7 +316,8 @@ Poll this while the search is `planning` or `searching`.
     "results": [
       {
         "ioc": "198.51.100.7", "ioc_type": "ip",
-        "fields": ["source.ip"], "standard_fields": false, "comment": "",
+        "fields": ["*"], "automatic_fields": true, "comment": "",
+        "matched_fields": { "dst_ip": 4 }, "indices_without_fields": 20,
         "result": "match", "coverage": "partial",
         "events": 4, "events_minimum": true, "events_saved": 4,
         "first_match": "2026-07-01T10:00:00+00:00",
@@ -250,6 +334,7 @@ Poll this while the search is `planning` or `searching`.
     ],
     "not_searched_count": 1,
     "unmapped": [{ "fields": "domain", "indices": 180 }],
+    "fields": { "...": "as in the plan" },
     "work": {
       "tiers": [{ "tier": "hot", "indices": 40, "events": 8000, "bytes": 2097152 }],
       "timeouts": 3, "queries_avoided": 2
@@ -272,7 +357,17 @@ Poll this while the search is `planning` or `searching`.
   search says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.
 - `plan.needs_choice`: tiers that `start` needs a choice for.
-- `report` is null until the first search.
+- `plan.fields`: the fields found for each type of IOC, and in how many indices.
+  `without` names the data streams and indices that have none, up to 20 of
+  `without_count`. `missing` has names and patterns that were asked for and that no
+  index has. `unread` indices are looked up again when they are searched.
+- `matched_fields`: the fields that matched, and in how many of the saved events.
+- `indices_without_fields`: indices that a "no match" says nothing about, because they
+  have no field for this type of IOC.
+- `report` is null until the first search, and `coverage` repeats the one in it.
+- `report.progress`: indices done, and how many there are to search. After a server
+  restart, `total` includes excluded ones. It is null for older files that did not
+  record it.
 - `result` is `match`, `no match` or `partial`. While a search is unfinished, an IOC
   without matches is always `partial`, never `no match`.
 - `events_minimum`: show the count with a plus sign, such as `4+`.

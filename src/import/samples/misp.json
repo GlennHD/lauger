@@ -1,0 +1,29 @@
+{
+  "Event": {
+    "uuid": "5f2a1b00-0000-4000-8000-000000000001",
+    "info": "Phishing wave",
+    "date": "2026-03-01",
+    "Attribute": [
+      { "type": "ip-dst", "category": "Network activity", "value": "203.0.113.7", "to_ids": true, "deleted": false, "comment": "C2" },
+      { "type": "ip-src", "category": "Network activity", "value": "203.0.113.8", "to_ids": false, "deleted": false, "comment": "" },
+      { "type": "ip-dst", "category": "Network activity", "value": "203.0.113.9", "to_ids": true, "deleted": true },
+      { "type": "domain|ip", "value": "bad.example|198.51.100.1", "to_ids": true },
+      { "type": "ip-dst|port", "value": "198.51.100.2|443", "to_ids": true },
+      { "type": "url", "value": "https://url.example/login.php", "to_ids": true },
+      { "type": "email-src", "value": "someone@bad.example", "to_ids": true },
+      { "type": "ip-dst", "value": "not-an-ip", "to_ids": true },
+      7
+    ],
+    "Object": [
+      {
+        "name": "file",
+        "deleted": false,
+        "Attribute": [
+          { "type": "md5", "object_relation": "md5", "value": "44d88612fea8a8f36de82e1278abb02f", "to_ids": true },
+          { "type": "filename|sha1", "value": "a.exe|da39a3ee5e6b4b0d3255bfef95601890afd80709", "to_ids": true }
+        ]
+      }
+    ],
+    "ShadowAttribute": [ { "type": "ip-dst", "value": "203.0.113.66", "to_ids": true } ]
+  }
+}

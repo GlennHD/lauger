@@ -276,11 +276,12 @@ function drawTargets() {
   }
   $("picked").replaceChildren(...chips);
   const target = [...picked].join(",");
-  if (known.target !== target) {
-    known = { target: "", fields: null };
+  if (known.key !== fieldsKey(target)) {
+    known = NOTHING_KNOWN;
     clearTimeout(fieldsTimer);
     fieldsTimer = setTimeout(() => loadFields().then(iocsChanged).catch(() => {}), 500);
   }
+  drawFields();
   $("target-count").textContent = picked.size ? `${count(picked.size)} chosen` : "";
   setIcon($("select-all"), "list-checks", find ? `Select the ${count(shown.length)} shown` : `Select all ${count(shown.length)}`);
   $("select-all").disabled = shown.every(({ name }) => picked.has(name) || pattern(name));
@@ -334,12 +335,18 @@ function drawTemplates() {
   $("template").disabled = !templates.length;
   $("save-template").disabled = !picked.size;
   $("edit-template").hidden = template === null || !used.yours;
+  const changed = template !== null && JSON.stringify(used.fields) !== JSON.stringify(rules);
+  $("template-changed").hidden = !changed;
+  $("template-changed").textContent = `The fields are not as in the template. To keep them, ${used?.yours ? "edit the template" : "save a template of your own"}.`;
 }
 
 function useTemplate(id) {
+  const chosen = templates.find((one) => one.id === id);
+  if (!chosen) return;
   template = id;
+  rules = structuredClone(chosen.fields);
   picked.clear();
-  templates.find((one) => one.id === id)?.target.split(",").forEach((name) => picked.add(name));
+  chosen.target.split(",").forEach((name) => picked.add(name));
   $("find").value = "";
   drawTargets();
 }
@@ -375,11 +382,13 @@ function editTemplate(old) {
     el("form", { onsubmit: (event) => {
       event.preventDefault();
       run(save, () => api(old ? `templates/${old.id}` : "templates",
-        { name: name.value, target: list.value.split(/[\s,]+/).filter(Boolean).join(",") }));
+        { name: name.value, target: list.value.split(/[\s,]+/).filter(Boolean).join(","), fields: rules }));
     } },
     el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: name.id }, "Name")), name),
     el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: list.id }, "Data streams, indices and patterns")), list,
       el("p", { className: "hint" }, `One per line. A pattern such as logs-* also finds data that is added later.${user ? " Everyone who signs in can use this template, but only you can change it. It gives nobody access to more data." : ""}`)),
+    el("div", { className: "field" }, el("div", { className: "label" }, el("span", { className: "strong" }, "Fields")),
+      el("p", { className: "hint" }, rulesText(rules) || "The ones lauger finds. To define your own, change the fields in the search form first.")),
     problem,
     el("p", { className: "buttons" }, save, remove)));
   name.focus();
@@ -410,7 +419,6 @@ const typeNamed = (text) => TYPE_WORDS[plain(text)] ?? "";
 /// "*.bad.example" is a row for bad.example, which includes subdomains unless Exact is chosen
 const bare = (ioc) => ioc.replace(/^\*\./, "");
 
-let standardFields = {}; // type -> its fields, learned from the server
 const iocRows = () => [...$("iocs").rows];
 const cell = (row, name) => row.querySelector(`[name=${name}]`);
 
@@ -462,7 +470,6 @@ async function checkIocs() {
   // Blank rows are sent too, so that line numbers are row numbers
   const reply = await api("iocs", { iocs: records.map((row) => (isBlank(row) ? { ioc: "" } : row)) });
   if (number !== checkNumber) return null;
-  standardFields = reply.standard_fields;
   const found = new Map(reply.lines.map((line) => [line.line, line]));
   const reasons = new Map(reply.rejected.map((line) => [line.line, line.reason]));
   const first = new Map(); // IOC -> the row it is first on
@@ -510,8 +517,8 @@ function drawRow(row, line, reason, earlier) {
   fields.hidden = !line;
   if (!line) return;
   fields.textContent = fieldsText(line);
-  fields.dataset.tip = line.fields.join("\n");
-  fields.classList.toggle("changed", !line.standard_fields);
+  fields.dataset.tip = line.automatic_fields ? (foundFor(line.ioc_type).join("\n") || "The ones lauger finds in each index") : line.fields.join("\n");
+  fields.classList.toggle("changed", !line.automatic_fields);
   // Tidy up what was typed, but never under the analyst's hands
   if (!row.contains(document.activeElement)) {
     ioc.value = bare(line.ioc);
@@ -521,20 +528,22 @@ function drawRow(row, line, reason, earlier) {
 const bareType = ({ ioc_type }) => ioc_type.replace(/^domain\+.*/, "domain");
 /// The server looks for these in raw message text, if asked to
 const inText = ({ ioc_type }) => !["cidr", "domain+subdomains"].includes(ioc_type);
-function fieldsText({ fields, standard_fields, ioc_type }) {
-  if (standard_fields) return `${fields.length} standard`;
-  const standard = standardFields[ioc_type] ?? [];
-  const left = standard.filter((name) => !fields.includes(name));
-  const added = fields.filter((name) => !standard.includes(name));
-  if (standard.length - left.length < 4) return `Only ${fields.join(", ")}`;
-  return ["Standard", left.length && `without ${left.join(", ")}`, added.length && `plus ${added.join(", ")}`].filter(Boolean).join(", ");
+/// "*" stands for the fields that lauger finds in each index
+function fieldsText({ fields }) {
+  const own = fields.filter((name) => name !== "*");
+  if (!own.length) return "Automatic";
+  if (own.length < fields.length) return `Automatic, plus ${own.join(", ")}`;
+  return own.length > 4 ? `Only ${own.length} chosen` : `Only ${own.join(", ")}`;
 }
 /// A registered domain field holds the parent of the name that was seen
 const findsMore = ({ ioc_type, fields }) =>
   ioc_type === "domain+exact" && fields.some((name) => name.endsWith("registered_domain"));
 /// Nothing can be found in fields the data does not have, so warn before the search.
-const isUnmapped = (line) =>
-  known.fields && !($("message").checked && inText(line)) && !line.fields.some((name) => known.fields[name]);
+function isUnmapped(line) {
+  if (!known.fields || ($("message").checked && inText(line))) return false;
+  const has = (name) => (name.includes("*") ? Object.keys(known.fields).some((one) => wildcard(name).test(one)) : known.fields[name]);
+  return !(line.fields.includes("*") && foundFor(line.ioc_type).length) && !line.fields.some((name) => name !== "*" && has(name));
+}
 
 function removeRows(rows) {
   rows.forEach((row) => row.remove());
@@ -661,30 +670,180 @@ $("clear-iocs").addEventListener("click", () => {
 
 // ---- Fields ----
 
-let known = { target: "", fields: null }; // the fields in the chosen data, name -> type
+const CLASSES = { ip: "IPs", domain: "Domains", hash: "Hashes" };
+const classOf = (type) => (["ip", "cidr"].includes(type) ? "ip" : type.startsWith("domain") ? "domain" : "hash");
+const noRules = () => ({ ip: { add: [], leave_out: [] }, domain: { add: [], leave_out: [] }, hash: { add: [], leave_out: [] } });
 
-/// Look up the fields of the chosen data, for suggestions. Searches work without them.
-async function loadFields(target = [...picked].join(",")) {
-  if (!target || known.target === target) return;
-  known = { target, fields: null };
+/// What this analyst or template says about the fields of each class, besides
+/// what lauger finds by itself. Names, and patterns such as *_ip.
+let rules = noRules();
+
+/// About the chosen data: all its fields (name -> type), and for each class the
+/// ones to search and others that may be worth adding
+const NOTHING_KNOWN = { key: "", fields: null, used: {}, suggested: {} };
+let known = NOTHING_KNOWN;
+const fieldsKey = (target) => (target ? `${target} ${JSON.stringify(rules)}` : "");
+
+/// Look up the fields of the chosen data. Searches work without it.
+async function loadFields() {
+  const target = [...picked].join(",");
+  const key = fieldsKey(target);
+  if (!target || known.key === key) return;
+  known = { ...NOTHING_KNOWN, key };
   try {
-    const { fields } = await api(`fields?target=${encodeURIComponent(target)}`);
-    if (known.target !== target) return;
-    known.fields = fields;
-    $("known-fields").replaceChildren(...Object.entries(fields).map(([name, type]) => el("option", { value: name }, type)));
+    const reply = await api("fields", { target, fields: rules });
+    if (known.key !== key) return;
+    known = { key, ...reply };
+    $("known-fields").replaceChildren(...Object.entries(known.fields).map(([name, type]) => el("option", { value: name }, type)));
+    drawFields();
   } catch (error) {
-    if (known.target === target) known.target = ""; // try again next time
+    if (known.key === key) known = NOTHING_KNOWN; // try again next time
+    drawFields("The fields of this data could not be looked up. They are looked up again before searching.");
     throw error;
   }
 }
 
+/// The fields in the chosen data that a type of IOC is searched in
+function foundFor(type) {
+  const names = (known.used[classOf(type)] ?? []).map(({ field }) => field);
+  if (classOf(type) !== "hash") return names;
+  // A field named after one kind of hash is not searched for the others
+  const kinds = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"];
+  return names.filter((name) => {
+    const text = name.toLowerCase().replace(/[_-]/g, "");
+    return text.includes(type) || !kinds.some((kind) => text.includes(kind));
+  });
+}
+
+/// How the fields differ from what lauger finds by itself, or "" if they don't
+function rulesText(rules) {
+  return Object.entries(CLASSES).flatMap(([name, title]) => {
+    const { add, leave_out } = rules[name];
+    const text = [add.length && `plus ${add.join(", ")}`, leave_out.length && `without ${leave_out.join(", ")}`].filter(Boolean).join(", ");
+    return text ? [`${title}: ${text}.`] : [];
+  }).join(" ");
+}
+
+/// The summary in the search form
+function drawFields(problem) {
+  const lines = Object.entries(CLASSES).map(([name, title]) => {
+    const used = known.used[name] ?? [];
+    const names = used.slice(0, 4).map(({ field }) => field).join(", ");
+    return el("p", { data: { tip: used.length > 4 ? used.map(({ field }) => field).join("\n") : "" } }, el("span", { className: "key" }, title), " ",
+      used.length ? el("span", { className: "mono" }, names, used.length > 4 && ` and ${used.length - 4} more`)
+        : el("span", { className: "r-partial" }, "no fields for these in the chosen data"));
+  });
+  const suggested = Object.values(known.suggested).flat().length;
+  const own = rulesText(rules);
+  $("fields").replaceChildren(...(known.fields ? lines
+    : [el("p", { className: "hint" }, problem ?? (picked.size ? "Looking up the fields." : "Choose data first. lauger then finds its IP, domain and hash fields."))]),
+  own && el("p", { className: "hint" }, `Changed here. ${own}`),
+  suggested ? el("p", { className: "hint" }, `${plural(suggested, "other field")} may hold IOCs too.`) : "");
+}
+
+/// Let the analyst define which fields hold IPs, domains and hashes. This is
+/// for the whole search, and templates keep it.
+function openRules() {
+  const draft = structuredClone(rules);
+  const body = el("div");
+  const done = el("button", { type: "button", className: "primary" }, icon("check"), "Use these fields");
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const without = (list, name) => list.splice(0, Infinity, ...list.filter((one) => one !== name));
+  const has = (list, name) => list.some((one) => wildcard(one).test(name));
+  const inputs = {};
+
+  const section = (name) => {
+    const rule = draft[name];
+    const type = (field) => known.fields?.[field] ?? "";
+    // What was found with the rules so far, then what this dialog changes
+    const rows = new Map();
+    for (const { field } of known.used[name] ?? []) rows.set(field, { hint: type(field) });
+    for (const pattern of rule.add) {
+      const fits = Object.keys(known.fields ?? {}).filter((field) => wildcard(pattern).test(field));
+      if (pattern.includes("*") || !rows.has(pattern)) rows.set(pattern, { hint: !known.fields ? "" : fits.length ? (pattern.includes("*") ? `fits ${plural(fits.length, "field")}` : type(pattern)) : "not in the chosen data" });
+    }
+    for (const pattern of rule.leave_out) if (!rows.has(pattern)) rows.set(pattern, { hint: "left out" });
+    const others = (known.suggested[name] ?? []).filter(({ field }) => !rows.has(field));
+    const toggle = (field, automatic) => (event) => {
+      if (event.target.checked) {
+        without(rule.leave_out, field);
+        if (!automatic && !rule.add.includes(field)) rule.add.push(field);
+      } else {
+        without(rule.add, field);
+        if (!field.includes("*") || automatic) rule.leave_out.push(field);
+      }
+      draw();
+    };
+    const box = (field, checked, automatic, hint) => el("label", { className: "check" },
+      el("input", { type: "checkbox", checked, onchange: toggle(field, automatic) }), el("span", { className: "mono" }, field), el("span", { className: "hint" }, hint));
+    const automatic = (field) => (known.used[name] ?? []).some((one) => one.field === field);
+    const input = inputs[name] ??= el("input", {
+      type: "text", placeholder: `Add a field or a pattern, such as *_${{ ip: "ip", domain: "domain", hash: "sha256" }[name]}`,
+      ariaLabel: `Add fields for ${title(name)}`, autocomplete: "off", spellcheck: false,
+    });
+    input.setAttribute("list", "known-fields");
+    const add = () => {
+      for (const text of input.value.split(/[\s,]+/).filter(Boolean)) {
+        const [list, other, field] = text.startsWith("-") ? [rule.leave_out, rule.add, text.slice(1)] : [rule.add, rule.leave_out, text];
+        without(other, field);
+        if (field && !list.includes(field)) list.push(field);
+      }
+      input.value = "";
+      draw();
+    };
+    input.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); add(); input.focus(); } };
+    input.add = add;
+    return el("section", { className: "field" },
+      el("h3", {}, CLASSES[name]),
+      el("div", { className: "choices" },
+        rows.size ? [...rows].map(([field, { hint }]) => box(field, !has(rule.leave_out, field) && !rule.leave_out.includes(field), automatic(field), hint))
+          : el("p", { className: "hint" }, "None found in the chosen data."),
+        others.length ? [el("p", { className: "hint" }, "Not searched, but may hold some too:"), ...others.map(({ field, type }) => box(field, false, false, type))] : []),
+      el("p", { className: "row" }, input, iconButton("plus", "Add", add)));
+  };
+  const title = (name) => CLASSES[name].replace(/^[DH]/, (letter) => letter.toLowerCase());
+  const draw = () => {
+    const tops = [...body.querySelectorAll(".choices")].map((list) => list.scrollTop);
+    body.replaceChildren(...Object.keys(CLASSES).map(section));
+    body.querySelectorAll(".choices").forEach((list, i) => { list.scrollTop = tops[i] ?? 0; });
+  };
+  done.addEventListener("click", async () => {
+    Object.values(inputs).forEach((input) => { if (input.value.trim()) input.add(); });
+    const before = rules;
+    rules = structuredClone(draft);
+    done.disabled = true;
+    problem.hidden = true;
+    try {
+      // The server checks the names, and finds what the patterns match
+      await loadFields();
+      $("dialog").close();
+      drawTargets();
+      iocsChanged();
+    } catch (error) {
+      rules = before;
+      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.hidden = false;
+      loadFields().catch(() => {});
+    }
+    done.disabled = false;
+  });
+  openDialog("Fields to search",
+    el("p", { className: "sub" }, "lauger finds these from the mapping of each index, and searches each index by the ones it has. Untick a field to leave it out. To leave out a pattern, type it with a minus: -nat.*"),
+    body, problem,
+    el("p", { className: "buttons" }, done, iconButton("rotate-ccw", "Back to what lauger finds", () => { Object.assign(draft, noRules()); draw(); })));
+  draw();
+  loadFields().then(draw).catch(() => {});
+}
+
 /// Let the analyst choose which fields to search for one IOC, or for all of its type.
 function openFields(row) {
-  const { ioc, ioc_type, fields } = row.found;
+  const { ioc, ioc_type } = row.found;
   const type = TYPES[bareType(row.found)];
-  const standard = standardFields[ioc_type];
-  const chosen = new Set(fields);
-  const names = [...new Set([...standard, ...fields])];
+  let standard = foundFor(ioc_type);
+  const wide = row.found.fields.includes("*");
+  const own = row.found.fields.filter((name) => name !== "*");
+  const chosen = new Set(wide ? [...standard, ...own] : own);
+  const names = [...new Set([...standard, ...own])];
   const list = el("div", { className: "choices" });
   const add = el("input", { type: "text", placeholder: "Add a field", ariaLabel: "Add a field", autocomplete: "off", spellcheck: false });
   add.setAttribute("list", "known-fields");
@@ -711,21 +870,34 @@ function openFields(row) {
   add.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); addField(); } });
   done.addEventListener("click", () => {
     addField();
-    const same = chosen.size === standard.length && standard.every((name) => chosen.has(name));
+    // With all of them and more, indices added later keep being searched by their own fields
+    const all_found = standard.every((name) => chosen.has(name));
+    const extra = [...chosen].filter((name) => !standard.includes(name));
+    const same = all_found && !extra.length;
     const rows = all.checked ? iocRows().filter((other) => other.found && bareType(other.found) === bareType(row.found)) : [row];
-    for (const other of rows) other.chosen.fields = same ? null : [...chosen];
+    for (const other of rows) other.chosen.fields = same ? null : all_found && standard.length ? ["*", ...extra] : [...chosen];
     $("dialog").close();
     iocsChanged();
   });
   draw();
   openDialog(`Fields to search for ${bare(ioc)}`,
-    el("p", { className: "sub" }, "Fewer fields can miss events. The results will show what was searched."),
+    el("p", { className: "sub" }, "Only for this IOC. To change what counts as an IP, domain or hash field for the whole search, use Fields in the search form. Fewer fields can miss events."),
     list,
     el("p", { className: "row" }, add, iconButton("plus", "Add this field", addField)),
     el("label", { className: "check" }, all, el("span", {}, `Use for every ${type} in the table`)),
     el("p", { className: "buttons" }, done,
-      iconButton("rotate-ccw", "Back to the standard fields", () => { chosen.clear(); standard.forEach((name) => chosen.add(name)); draw(); })));
-  loadFields().then(draw).catch(() => {});
+      iconButton("rotate-ccw", "Back to what lauger finds", () => { chosen.clear(); standard.forEach((name) => chosen.add(name)); draw(); })));
+  loadFields().then(() => {
+    // The dialog can open before the fields are known
+    const now = foundFor(ioc_type);
+    if (now.join() === standard.join()) return draw();
+    standard = now;
+    for (const name of now) {
+      if (!names.includes(name)) names.push(name);
+      if (wide) chosen.add(name);
+    }
+    draw();
+  }).catch(() => {});
 }
 
 function openDialog(title, ...content) {
@@ -824,14 +996,17 @@ function readRange() {
 
 /// Fill in the form from the open search, to change it and search again.
 function searchAgain(moreFilters = []) {
-  $("iocs").replaceChildren(...search.iocs.map(({ ioc, ioc_type, fields, standard_fields, comment }) => iocRow({
-    ioc: bare(ioc), comment, fields: standard_fields ? null : fields,
+  // Older searches list all the fields that lauger used then. Now it finds them.
+  const automatic = ({ fields, automatic_fields }) => automatic_fields || (search.report && !search.report.fields && fields.length > 4);
+  $("iocs").replaceChildren(...search.iocs.map(({ ioc, ioc_type, comment, ...row }) => iocRow({
+    ioc: bare(ioc), comment, fields: automatic(row) ? null : row.fields,
     match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
   })));
   iocsChanged();
   $("pasted").textContent = "";
   picked.clear();
   search.target.split(",").forEach((name) => picked.add(name));
+  rules = structuredClone(search.fields);
   $("range").value = "dates";
   const minute = 60_000;
   $("from").value = new Date(search.from).toISOString().slice(0, 16);
@@ -861,43 +1036,71 @@ async function createSearch() {
   if (!picked.size) throw new Error("Choose at least one data stream or index.");
   const search = await api("searches", {
     target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
-    search_message: $("message").checked, ...readRange(),
+    fields: rules, search_message: $("message").checked, ...readRange(),
   });
   location.hash = `#/search/${search.id}`;
 }
 
 // ---- List of searches ----
 
-const findSearch = el("input", { type: "search", placeholder: "Find a search", ariaLabel: "Find a search" });
+const findSearch = el("input", { type: "search", placeholder: "Find by IOC, data or analyst", ariaLabel: "Find a search by IOC, data, analyst or state" });
 const onlyMine = el("input", { type: "checkbox" });
+
+/// The number of IOCs that matched. Never a plain 0 unless everything was searched.
+function matchedCell({ matches, coverage }) {
+  if (coverage === null) return num("");
+  if (matches === null) return num("hidden");
+  const more = coverage !== "complete";
+  return el("td", {
+    className: matches ? "num r-match" : more ? "num r-partial" : "num",
+    data: more ? { tip: "Not everything was searched, so there may be more" } : {},
+  }, count(matches) + (more ? "+" : ""));
+}
 
 async function drawSearches() {
   const { searches } = await api("searches");
   // On a server with sign-in, searches have owners
   const shared = searches.some((search) => search.owner);
   const list = el("div");
+  let holdsIoc = new Set(); // searches where the text is in an IOC, which only the server knows
+  let findTimer;
   const draw = () => {
     const text = findSearch.value.trim().toLowerCase();
     const shown = searches.filter((search) => (!shared || !onlyMine.checked || search.yours)
-      && [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text)));
+      && (holdsIoc.has(search.id) || [search.target, search.owner ?? "", search.state, ...search.filters.map(filterText)].some((value) => value.toLowerCase().includes(text))));
     const rows = shown.map((search) => [
+      time(search.created),
       el("td", {}, el("a", { href: `#/search/${search.id}`, className: "mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target))),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
       el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
       search.filters.map(filterText).join("; "),
       num(count(search.ioc_count)),
-      search.matches === null ? num("hidden") : el("td", { className: search.matches ? "num r-match" : "num" }, count(search.matches)),
+      matchedCell(search),
       el("td", { className: STATES[search.state] ?? "" }, search.state),
     ]);
     list.replaceChildren(rows.length
-      ? table(["Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
+      ? table(["Made (UTC)", "Searched", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), num("Matched", "th"), "State"], rows)
       : el("p", { className: "sub" }, "No searches fit this view."));
   };
-  findSearch.oninput = onlyMine.onchange = draw;
+  const findIoc = async () => {
+    const text = findSearch.value.trim();
+    const found = text ? (await api(`searches?ioc=${encodeURIComponent(text)}`)).searches : [];
+    if (text !== findSearch.value.trim()) return; // typed on since
+    holdsIoc = new Set(found.map(({ id }) => id));
+    draw();
+  };
+  onlyMine.onchange = draw;
+  findSearch.oninput = () => {
+    holdsIoc = new Set();
+    draw();
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => findIoc().catch(showError), 250);
+  };
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(searches.length
     ? [el("div", { className: "tools-row" }, findSearch, ...(shared ? [el("label", { className: "check" }, onlyMine, "Only mine")] : [])), list]
     : [el("p", {}, "No searches yet."), el("a", { href: "#/", className: "button primary" }, icon("search"), "New search")]));
   draw();
+  if (findSearch.value.trim()) await findIoc();
 }
 
 // ---- One search ----
@@ -906,6 +1109,7 @@ let search = null;
 let drawn = "";
 let choices = {}; // tier -> true to search it
 let gapsOpen = false;
+let fieldsOpen = false;
 
 const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
 
@@ -1075,13 +1279,47 @@ function drawChoices() {
       el("h2", {}, "What this search covers"),
       picture,
       table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
-        [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]));
+        [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]),
+      ...fieldsFound(plan.fields, true));
     parts.choose.append(
       el("div", { className: "notice buttons" }, planTiers().map(box), start),
       warning);
   } else {
     parts.choose.append(el("p", { className: "buttons" }, start));
   }
+}
+
+/// Which fields were found for each type of IOC, and in how much of the data
+function fieldsFound(found, before = false) {
+  if (!found?.types.length) return [];
+  const rows = found.types.map(({ ioc_type, asked, fields, not_searchable, indices_without, without, without_count }) => {
+    const shown = fields.slice(0, 6).flatMap(({ field, indices }, i) =>
+      [i > 0 && ", ", el("span", { className: "mono" }, field), indices < found.indices && el("span", { className: "hint" }, ` in ${count(indices)}`)]);
+    const all = fields.map(({ field, type, indices }) => `${field} (${type}): ${plural(indices, "index", "indices")}`).join("\n");
+    const bad = not_searchable.slice(0, 3).map(({ detail, indices }) => el("span", { className: "why wide-why r-bad" }, `Can't be searched in ${plural(indices, "index", "indices")}: ${detail}`));
+    const names = without.slice(0, 3).join(", ");
+    const none = indices_without > 0 && el("span", { className: "why wide-why" }, `${names}${without_count > 3 ? ` and ${count(without_count - 3)} more` : ""}`);
+    return [
+      el("td", {}, TYPES[ioc_type], asked.join() !== "*" && el("span", { className: "why" }, fieldsText({ fields: asked }))),
+      el("td", { data: { tip: all } }, fields.length ? shown : el("span", { className: "r-partial" }, "None"), fields.length > 6 && ` and ${fields.length - 6} more`, bad),
+      el("td", { data: { tip: without.join("\n") } }, indices_without ? `${count(indices_without)} of ${plural(found.indices, "index", "indices")}` : "None", none),
+    ];
+  });
+  const suggested = Object.values(found.suggested).flat().map(({ field }) => field);
+  const nothing = found.types.some(({ fields }) => !fields.length);
+  const notes = [
+    found.missing.length && el("p", { className: "r-partial" }, `In no index: ${found.missing.join(", ")}. Check the spelling. The search goes on without ${found.missing.length === 1 ? "it" : "them"}.`),
+    found.unread > 0 && el("p", { className: "r-partial" }, `The fields of ${plural(found.unread, "index", "indices")} could not be read yet. They are read again when searching.`),
+    before && suggested.length > 0 && el("p", { className: "sub", data: { tip: suggested.join("\n") } }, `Not searched, but may hold IOCs too: ${suggested.slice(0, 6).join(", ")}${suggested.length > 6 ? ` and ${suggested.length - 6} more` : ""}.`),
+  ].filter(Boolean);
+  const change = before && el("button", { type: "button", onclick: () => { searchAgain(); openRules(); } }, icon("pencil"), "Change fields");
+  return [
+    el("h2", {}, "Fields it looks in"),
+    table(["IOC type", "Fields", "Data without any"], rows),
+    ...(notes.length || nothing || change ? [el("div", { className: "field-notes" }, notes,
+      found.types.some((type) => type.indices_without) && el("p", { className: "sub" }, "\"No match\" says nothing about data without any of these fields."),
+      change && el("p", { className: "buttons" }, change))] : []),
+  ];
 }
 
 // Why an IOC was not searched for everywhere. Red is for what went wrong, amber
@@ -1140,6 +1378,11 @@ function drawReport() {
       add(el("progress", { max: total || 1, value: done }),
         el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the search carries on.`));
     }
+    if (["stopped", "failed"].includes(state)) {
+      const { done, total } = report.progress;
+      add(el("p", { className: "sub" }, total === null ? `${plural(done, "index", "indices")} done before it stopped.`
+        : `${count(done)} of ${plural(total, "index", "indices")} done before it stopped.`));
+    }
     if (report.results) add(...results(report));
     else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this search's data, so its results are hidden. You can still run it as yourself with Change and search again.")));
     add(...coverage(report));
@@ -1158,21 +1401,33 @@ const COLUMNS = [
   ["result", "Result", (row) => ORDER[row.result]],
   ["ioc", "IOC", (row) => bare(row.ioc)],
   ["type", "Type", (row) => TYPES[row.ioc_type]],
-  ["fields", "Fields searched", (row) => fieldsText(row)],
+  ["fields", "Found in", (row) => Object.keys(row.matched_fields).join(", ")],
   ["comment", "Comment", (row) => row.comment],
   ["events", "Events", (row) => row.events],
   ["first", "First match (UTC)", (row) => row.first_match ?? ""],
   ["last", "Last match (UTC)", (row) => row.last_match ?? ""],
 ];
 
+/// The fields that matched. If none did, say so where the analyst narrowed the search.
+function foundIn(row, report) {
+  const matched = Object.entries(row.matched_fields).sort(([, a], [, b]) => b - a);
+  const total = report.progress.total;
+  const without = row.indices_without_fields;
+  return el("td", { data: { tip: matched.map(([field, events]) => `${field}: ${plural(events, "saved event")}`).join("\n") || (row.automatic_fields ? "" : row.fields.join("\n")) } },
+    matched.length > 0 && el("span", { className: "mono" }, matched.map(([field]) => field).join(", ")),
+    !row.automatic_fields && el("span", { className: "why" }, `${report.fields ? fieldsText(row) : `Looked in ${plural(row.fields.length, "field")}`}`),
+    without > 0 && el("span", { className: "why" }, `${count(without)} of ${plural(total, "index has", "indices have")} no ${CLASS_WORDS[classOf(row.ioc_type)]} fields`));
+}
+const CLASS_WORDS = { ip: "IP", domain: "domain", hash: "hash" };
+
 function results(report) {
   // Searches from before these existed don't have them
-  const all = report.results.map((row) => ({ comment: "", fields: [], standard_fields: true, ...row }));
+  const all = report.results.map((row) => ({ comment: "", fields: [], automatic_fields: true, matched_fields: {}, indices_without_fields: 0, ...row }));
   const tally = Object.keys(ORDER).map((name) => [name, all.filter((row) => row.result === name).length]).filter(([, n]) => n);
   if (!tally.some(([name]) => name === view.result)) view.result = null;
   const text = find.value.trim().toLowerCase();
   const rows = all.filter((row) => (!view.result || row.result === view.result)
-    && [row.ioc, row.comment, TYPES[row.ioc_type], ...row.fields].some((value) => value.toLowerCase().includes(text)));
+    && [row.ioc, row.comment, TYPES[row.ioc_type], ...row.fields, ...Object.keys(row.matched_fields)].some((value) => value.toLowerCase().includes(text)));
   const key = COLUMNS.find(([name]) => name === view.sort)[2];
   rows.sort((a, b) => {
     const [x, y] = [key(a), key(b)];
@@ -1195,7 +1450,7 @@ function results(report) {
     result: resultCell(row),
     ioc: mono(row.ioc),
     type: TYPES[row.ioc_type],
-    fields: el("td", { data: { tip: row.fields.join("\n") }, className: row.standard_fields ? "" : "narrowed" }, row.fields.length ? fieldsText(row) : "Standard"),
+    fields: foundIn(row, report),
     comment: el("td", { className: "comment" }, row.comment),
     events: num(row.events ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
     first: time(row.first_match),
@@ -1207,7 +1462,7 @@ function results(report) {
     el("div", { className: "tools-row" },
       el("div", { className: "segments" }, pick(null, `All ${all.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))),
       find, saved && iconButton("list", "Show all matching events", () => openEvents(null), { data: { ioc: "all events" } })),
-    rows.length ? table([...headings, ""], rows.map((row) => {
+    rows.length ? table([...headings, el("th", {}, el("span", { className: "unseen" }, "Events"))], rows.map((row) => {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
         el("td", {}, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }))];
@@ -1233,6 +1488,11 @@ function coverage(report) {
   for (const [indices, group] of missing) {
     const fields = new Intl.ListFormat("en", { type: "disjunction" }).format(group.map((g) => g.fields));
     out.push(el("p", { className: "sub" }, `${plural(indices, "index has", "indices have")} no ${fields} fields${search.filters.length ? ", or lack a field that the filters need" : ""}.`));
+  }
+  if (report.fields && search.state !== "ready") {
+    const details = el("details", { open: fieldsOpen, ontoggle: () => { fieldsOpen = details.open; } },
+      el("summary", {}, "Fields searched"), fieldsFound(report.fields).slice(1));
+    out.push(details);
   }
   if (search.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${search.owner} can read in Elasticsearch.`));
   if (!search.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
@@ -1405,8 +1665,7 @@ async function refresh() {
   let wait = 5000;
   try {
     const latest = await api(`searches/${id}`);
-    // Needed to say how an IOC's fields differ from the standard ones
-    if (!Object.keys(standardFields).length) standardFields = (await api("iocs", { iocs: [] })).standard_fields;
+
     if (mine !== visit) return; // the analyst moved on
     if (lost) { lost = false; showError(null); }
     drawSearch(latest);
@@ -1440,7 +1699,7 @@ function route() {
   } else if (page === "search") {
     search = null;
     drawn = "";
-    gapsOpen = false;
+    gapsOpen = fieldsOpen = false;
     view.result = null;
     find.value = "";
     Object.values(parts).forEach((part) => part.replaceChildren());
@@ -1464,6 +1723,7 @@ $("select-all").addEventListener("click", () => {
 $("select-none").addEventListener("click", () => { picked.clear(); allChips = false; drawTargets(); });
 $("template").addEventListener("change", (event) => { if (event.target.value) useTemplate(Number(event.target.value)); });
 $("save-template").addEventListener("click", () => editTemplate(null));
+$("change-fields").addEventListener("click", openRules);
 $("edit-template").addEventListener("click", () => editTemplate(templates.find(({ id }) => id === template)));
 $("find").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); if ($("find").value.trim()) addTyped(); }

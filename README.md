@@ -74,6 +74,25 @@ lauger works out each type. A type and a comment can follow the IOC, after comma
 refused. For a URL, lauger searches for the host only. If any line is not
 understood, the whole list is refused, so no IOC is silently dropped.
 
+### Import from MISP, STIX or CSV
+
+```
+lauger import report.json --out iocs.txt
+```
+
+This reads a MISP export (JSON or CSV), a STIX 2 bundle or a CSV file, and writes an
+IOC list to check and then search. On the web page, select **Import file** or drop
+the file on the table. Files are read, never fetched.
+
+- Indicators that are revoked, expired, deleted or not marked for detection
+  (`to_ids`) are shown but not selected. So are observables that are not indicators,
+  and URLs, because only their host can be searched. In the list they are commented out.
+- Whatever can't be searched is listed with the reason, such as email addresses, and
+  STIX patterns that join conditions with AND.
+- For CSV, lauger guesses what each column is. Change that on the page, or with
+  `--columns ioc,type,comment,ignore`.
+- A file can be up to 10 MB and hold 10,000 IOCs.
+
 ## Use it from the command line
 
 See what a search would cover, without searching for any IOCs:
@@ -99,6 +118,9 @@ lauger search "logs-*" --iocs iocs.txt --last 180d
   cluster. At most half of the requests use frozen data at the same time, unless
   `--parallel-frozen` says otherwise.
 - `--search-message` also searches raw message text. This is very heavy.
+- `--fields ip=station,*_peer` adds fields to search for IPs, and `--leave-out
+  ip=nat.*` leaves some out. They also take `domain=` and `hash=`. See
+  [Which fields are searched](#which-fields-are-searched).
 
 Results are saved in `lauger-search-<time>.ndjson`, or in the file given with
 `--out`. If a search is cut off, or something was missed, carry on from that file.
@@ -110,6 +132,27 @@ lauger search --resume lauger-search-20260102T030405Z.ndjson
 
 The exit code is 0 only if everything in scope was searched. It does not say
 whether anything matched.
+
+### Which fields are searched
+
+Field names differ between sources, so lauger reads the mapping of each index and
+searches it by the fields it has:
+
+- **IPs**: every field of type `ip`, and names such as `dst_ip` that are stored as text.
+- **Domains and hashes**: by name. lauger knows the
+  [ECS](https://www.elastic.co/docs/reference/ecs) names and common ones from other
+  sources, such as `url_domain` and `file_sha256`.
+- **What you add**, as names or as patterns such as `*_ip`.
+
+To see the fields in your data, and others that may hold IOCs:
+
+```
+lauger fields "logs-*"
+```
+
+This only reads mappings. Three kinds of field are left out unless you add them:
+`host.ip` and `observer.ip`, because a machine's own address is in all of its events,
+and `threat.*`, because it holds known IOCs and not what happened.
 
 ## Use it from the browser
 
@@ -130,9 +173,12 @@ Point at an icon, or move to it with the Tab key, to see what it does.
 is filtered. **Save as template** keeps the selection under a name for later searches.
 Patterns in a template are matched again for each search, so they include new data.
 
+**Fields** shows where lauger will look for IPs, domains and hashes in the chosen data.
+Change it to add fields or patterns, or to leave some out. A template keeps this too.
+
 Searches run on the server, so you can close the tab and come back. If the server
 stops, unfinished searches can be carried on after it restarts. Results are saved in
-the `searches` folder.
+the `searches` folder, or the one given with `--dir`. See [Stored data](#stored-data).
 
 In the results you can sort, filter, see matches over time, and open events to
 filter for or filter out their values. **Show query** gives you the search as one
@@ -173,6 +219,9 @@ name that analysts type in the browser, and any chain certificates.
   without that can run the same search as themselves. Only the owner can start or
   stop a search. An API key that was given fewer privileges than its user counts as an
   analyst of its own.
+- **An audit log says who did what:** signed in, searched, opened or exported results.
+  [AUDIT.md](AUDIT.md) says what is in it, who can read it, and how to send it to
+  another system.
 - **Running searches carry on** after the tab closes or the analyst signs out.
   Credentials are only kept in the server's memory. After a restart, analysts sign
   in again and carry on with their searches themselves.
@@ -192,7 +241,8 @@ lauger serve --sign-in --listen 0.0.0.0 --port 8080 --public-url https://lauger.
 you can, because lauger believes what these addresses say about the analyst's address.
 Everything else is refused. The load balancer must keep the `Host` header and set
 `X-Forwarded-For` and `X-Forwarded-Proto`. AWS does this if the "preserve host
-header" setting is on. `GET /health` is for its health checks.
+header" setting is on. `GET /health` is for its health checks, and `GET /ready` also notices
+a full disk.
 
 Passwords cross the network between the load balancer and lauger. To encrypt that
 part too, add `--tls-cert` and `--tls-key`, and have the load balancer use HTTPS.
@@ -243,6 +293,47 @@ To try sign-in on one computer, use `lauger serve --sign-in`. Use a separate
 `--dir` for each cluster, because user names can mean different people there. A new
 certificate is picked up when the server restarts.
 
+## Stored data
+
+The results folder holds one file for each search, and `lauger.db` with what the team
+saves, such as templates and settings.
+
+- **One server for each folder.** A second one refuses to start.
+- **Use a local or block disk,** such as AWS EBS. The database is not safe on a network
+  file system such as EFS or NFS.
+- **Only the account that runs lauger can read the files,** on Linux and macOS. On
+  Windows they get the access rights of the folder. They are not encrypted.
+- **Upgrades keep everything.** A new version of lauger updates the database when it
+  starts, all or nothing, and keeps a copy such as `lauger.db.version-2`. An older
+  version refuses to open a newer database. To go back, stop lauger, delete `lauger.db`,
+  `lauger.db-wal` and `lauger.db-shm`, and rename the copy to `lauger.db`. What was saved
+  after the upgrade is lost, but not searches.
+- **From versions before the database,** `templates.json` and `metrics.json` are taken
+  over once and then no longer used.
+
+### Back up and restore
+
+```
+lauger backup /backups/lauger-2026-12-22
+```
+
+This copies everything to a new folder, and the server can keep running. A search that
+is running is saved as it is at that moment, and can be carried on after a restore. Run
+it every night, for example with cron, on the computer that runs lauger and as the same
+user. Use `--dir` if the server has one. Then copy the result to another disk. The exit
+code is 0 only if the backup is complete. lauger never deletes old backups.
+
+To go back to one, stop the server, move the old results folder away, and run:
+
+```
+lauger restore /backups/lauger-2026-12-22
+```
+
+This first checks that nothing in the backup is missing or damaged. It never overwrites
+anything, so the results folder (or `--dir`) must be new or empty. Backups hold the same
+log data as the results folder, so protect them like it. Certificates, `.env` and
+service settings are not in them.
+
 ## What the results mean
 
 | Result | Meaning |
@@ -268,15 +359,17 @@ that the API key or signed-in analyst can see. Check these before relying on it:
   complete. It does not look for gaps in the middle of the range.
 - **Data the key can't read.** Elasticsearch leaves out indices that a pattern
   matches but the key has no access to, and lauger can't see that they exist.
-- **Other fields.** lauger searches standard
-  [ECS](https://www.elastic.co/docs/reference/ecs) fields, such as `source.ip`,
-  `dns.question.name` and `file.hash.sha256`. The full list is in
-  [src/ioc.rs](src/ioc.rs). An IOC that is only in a custom field or in raw text
-  is not found. `--search-message` adds the `message` field. It does not apply to
-  IP ranges or domains with subdomains, which can't be looked up in text. Domains
-  with the type `domain+exact` are looked up there.
+- **Other fields.** lauger shows which fields it searches, and suggests others that
+  may hold IOCs, but it can't recognize every name. An IOC that is only in another
+  field or in raw text is not found. `--search-message` adds the `message` field. It
+  does not apply to IP ranges or domains with subdomains, which can't be looked up in
+  text. Domains with the type `domain+exact` are looked up there.
+- **IPs stored as text.** They only match if the field holds nothing but the address,
+  so `198.51.100.7:443` is not found. IPv6 addresses are found in their usual
+  spellings. IPv6 ranges need a field of type `ip`, and make a result partial where
+  there is none.
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
-  counts them but still says "no match". If no index has one, the result is
+  counts and names them but still says "no match". If no index has one, the result is
   "partial". The same goes for a filter's field: events without it can't pass
   `is` or `exists`.
 - **Subdomains of exact domains.** With the type `domain+exact`, only that exact

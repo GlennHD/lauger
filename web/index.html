@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/metrics.js" defer></script>
 <script src="/app.js" defer></script>
+<script src="/import.js" defer></script>
 </head>
 <body>
 <header class="top">
@@ -44,16 +45,18 @@
 <main id="new" hidden>
   <h1>New search</h1>
   <form id="form">
-    <section class="field wide">
+    <section class="field wide" id="ioc-section">
       <div class="label"><span id="ioc-label">IOCs</span><span id="ioc-count" aria-live="polite"></span></div>
       <div class="scroll sheet">
         <table aria-labelledby="ioc-label">
-          <thead><tr><th class="num">Row</th><th>IOC</th><th>Type</th><th>Match</th><th>Fields</th><th>Comment</th><th></th></tr></thead>
+          <thead><tr><th class="num">Row</th><th>IOC</th><th>Type</th><th>Match</th><th>Fields</th><th>Comment</th><th><span class="unseen">Remove</span></th></tr></thead>
           <tbody id="iocs"></tbody>
         </table>
       </div>
-      <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256.</p>
+      <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. You can also drop a CSV, MISP or STIX file here.</p>
       <p class="buttons sheet-buttons">
+        <button id="import-iocs" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#file-up"/></svg> Import file</button>
+        <input id="import-file" type="file" accept=".csv,.tsv,.json,.stix,.stix2,.txt" hidden>
         <button id="match-all" type="button" class="icon-only" hidden></button>
         <button id="remove-problems" type="button" class="icon-only" aria-label="Remove rows with problems" data-tip="Remove rows with problems" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#eraser"/></svg></button>
         <button id="clear-iocs" type="button" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#trash-2"/></svg> Clear table</button>
@@ -75,6 +78,7 @@
           <span class="hint">System indices are left out. To add one, type its name.</span>
         </div>
         <div id="targets" class="targets"></div>
+        <p id="template-changed" class="hint warn" hidden></p>
     </section>
     <div>
       <section class="field">
@@ -91,7 +95,11 @@
         </div>
       </section>
       <section class="field">
-        <div class="label"><span>Filters</span><span>Optional. Search only some of the events.</span></div>
+        <div class="label"><span class="strong">Fields</span><button id="change-fields" type="button" class="icon-only" aria-label="Change which fields hold IPs, domains and hashes" data-tip="Change which fields hold IPs, domains and hashes"><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button></div>
+        <div id="fields" class="found"></div>
+      </section>
+      <section class="field">
+        <div class="label"><span class="strong">Filters</span><span>Optional. Search only some of the events.</span></div>
         <div id="filters"></div>
       </section>
       <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>

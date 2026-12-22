@@ -7,13 +7,10 @@
 
 use crate::ioc::Ioc;
 use crate::plan::Row;
-use anyhow::{Context, Result};
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
 
 /// What one search has done, over all of its runs. Work that is done again after
 /// resuming counts once, because everything here goes by index and time.
@@ -126,12 +123,12 @@ pub struct Past<'a, 'r> {
 
 /// Names of results files hold the time the search was made, such as
 /// "20261222T031500123Z".
-pub fn created(id: &str) -> Option<NaiveDate> {
+pub fn created(id: &str) -> Option<NaiveDateTime> {
     let is_time = |text: &&[u8]| {
         text.iter().enumerate().all(|(i, byte)| if i == 8 { *byte == b'T' } else { byte.is_ascii_digit() })
     };
     let time = id.as_bytes().windows(15).find(is_time)?;
-    NaiveDateTime::parse_from_str(std::str::from_utf8(time).ok()?, "%Y%m%dT%H%M%S").ok().map(|time| time.date())
+    NaiveDateTime::parse_from_str(std::str::from_utf8(time).ok()?, "%Y%m%dT%H%M%S").ok()
 }
 
 /// One bar in the charts
@@ -318,6 +315,9 @@ impl<'a> Totals<'a> {
     }
 }
 
+/// The setting's name in the database
+pub const SETTING: &str = "metrics";
+
 /// How long one query by hand takes. The team can change it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Setting {
@@ -329,37 +329,6 @@ pub struct Setting {
 impl Default for Setting {
     fn default() -> Self {
         Self { minutes_per_query: 2, set_by: None }
-    }
-}
-
-pub struct SettingFile {
-    path: PathBuf,
-    setting: Mutex<Setting>,
-}
-
-impl SettingFile {
-    pub fn open(path: PathBuf) -> Result<Self> {
-        let setting = if path.exists() {
-            let text = std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
-            serde_json::from_slice(&text).with_context(|| format!("{} is damaged", path.display()))?
-        } else {
-            Setting::default()
-        };
-        Ok(Self { path, setting: Mutex::new(setting) })
-    }
-
-    pub fn get(&self) -> Setting {
-        self.setting.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub fn set(&self, new: Setting) -> Result<()> {
-        let mut setting = self.setting.lock().unwrap_or_else(PoisonError::into_inner);
-        // Renaming replaces the file in one step, so it is never half written
-        let draft = self.path.with_extension("tmp");
-        std::fs::write(&draft, serde_json::to_vec_pretty(&new)?)?;
-        std::fs::rename(&draft, &self.path)?;
-        *setting = new;
-        Ok(())
     }
 }
 
@@ -418,8 +387,8 @@ mod tests {
 
     #[test]
     fn dates_come_from_file_names() {
-        assert_eq!(created("20261222T031500123Z"), Some(date("2026-12-22")));
-        assert_eq!(created("lauger-search-20261222T031500Z"), Some(date("2026-12-22")));
+        assert_eq!(created("20261222T031500123Z"), date("2026-12-22").and_hms_opt(3, 15, 0));
+        assert_eq!(created("lauger-search-20261222T031500Z"), date("2026-12-22").and_hms_opt(3, 15, 0));
         for other in ["", "results", "20261399T031500Z", "2026-12-22T03:15"] {
             assert_eq!(created(other), None, "{other}");
         }
