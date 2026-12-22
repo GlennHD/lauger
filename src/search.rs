@@ -294,13 +294,13 @@ pub struct Finished {
 pub type Progress = Arc<Mutex<Value>>;
 
 /// Look up where the data in scope is now. `earlier` is the results file of the search
-/// that this one follows.
+/// that this one follows, or why that can't be used.
 pub async fn prepare(
     elastic: &Elastic,
     scope: Scope,
     journal: Journal,
     limits: &Limits,
-    earlier: Option<&Path>,
+    earlier: Option<Result<PathBuf>>,
 ) -> Result<Ready> {
     let plan = plan::fetch(elastic, &scope.target, scope.start, scope.end, limits).await?;
     // Neighbours by name are often from one source, with the same fields. That
@@ -316,9 +316,9 @@ pub async fn prepare(
     let marks: BTreeMap<String, Mark> = plan.rows.iter().filter_map(mark).collect();
     let reuse = match (&scope.earlier, earlier) {
         (Some(name), Some(path)) => {
-            let (path, name, scope) = (path.to_path_buf(), name.clone(), scope.clone());
+            let (name, scope) = (name.clone(), scope.clone());
             // Files can be large, so read them where waiting is allowed
-            let earlier = tokio::task::spawn_blocking(move || reuse::Earlier::read(&path, &name, &scope)).await?;
+            let earlier = tokio::task::spawn_blocking(move || reuse::Earlier::read(&path?, &name, &scope)).await?;
             Some(Reuse::new(earlier, &plan, &marks, &journal))
         }
         _ => None,
@@ -541,7 +541,7 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
         _ => new_search(options)?,
     };
     let earlier = scope.earlier.clone().map(PathBuf::from);
-    let ready = prepare(elastic, scope, journal, &options.limits, earlier.as_deref()).await?;
+    let ready = prepare(elastic, scope, journal, &options.limits, earlier.map(Ok)).await?;
     let (scope, plan) = (&ready.scope, &ready.plan);
     println!(
         "Search for {} IOCs in {}, {} to {}\n",

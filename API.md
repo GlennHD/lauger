@@ -519,9 +519,10 @@ to `ready`, and `message` says so.
 
 ## POST /api/searches/{id}/again
 
-Search for the same again, from the same start up to now. No body. Only the owner can do
-this, once the search is `stopped`, `partial`, `complete` or `failed`. Otherwise the reply
-is 403 or 409.
+Search for the same again, from the same start up to now. No body. The search
+must be `stopped`, `partial`, `complete` or `failed`, or the reply is 409. For someone
+else's search, the analyst needs read access to all its data, or the reply is 403. The new
+search is theirs, and runs with their access.
 
 It makes and plans a new search, and replies 201 like `POST /api/searches`. Call `start`
 on that one. Results for indices that have not changed are copied from the earlier search,
@@ -534,7 +535,7 @@ The new search has the id of the old one in `earlier`, and its plan and report t
   "earlier": {
     "indices": 155,
     "from": [{ "search": "20261122T031500123Z", "created": "2026-11-22T03:15:00+00:00", "indices": 155 }],
-    "problem": null, "earlier_to": "2026-11-22T03:15:00.123+00:00",
+    "problem": null, "owner": null, "earlier_to": "2026-11-22T03:15:00.123+00:00",
     "new": 1, "changed": 5, "unfinished": 0, "gone": 0
   }
 }
@@ -542,8 +543,9 @@ The new search has the id of the old one in `earlier`, and its plan and report t
 
 - `indices`: how many are not searched again, and `from` the searches that really read
   them. That can be one before the earlier one.
-- `problem`: why nothing can be used again, such as another user name. Then the counts
+- `problem`: why nothing can be used again, such as access that the analyst lost since. Then the counts
   after it are null.
+- `owner`: who made the earlier search, if that is not the owner of this one.
 - The rest is searched: `new` indices, `changed` ones (or not certain to be the same), and
   those that the earlier search left `unfinished`. Of these, parts that it did
   search are used if nothing changed.

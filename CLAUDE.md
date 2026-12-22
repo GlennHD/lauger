@@ -127,7 +127,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `src/reuse.rs` decides what a repeated search (`--again`, "Search new data") can take from
   the earlier one, which `earlier` in its first record names. An index counts as unchanged by
   its write numbers (`seq_no`), never by its dates. If in doubt, search it again. Copied
-  records have `reused` or `partly_reused`. If a change to lauger makes it find other
+  records have `reused` or `partly_reused`. The earlier search can be a colleague's, so
+  `Server::earlier` checks the access each time. If a change to lauger makes it find other
   events or fields, raise `SEARCHES_LIKE`, or old results hide what it would find now.
 - `src/history.rs` indexes the results files in the database: who searched for each IOC, and
   what that covered. `catch_up` reads new and changed files when the server starts, and

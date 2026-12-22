@@ -604,7 +604,7 @@ impl Server {
     /// choices, only plan it. With them it waits for its turn first, so call
     /// `begin_waiting` afterwards. The caller has checked that it isn't running.
     /// The task keeps the analyst's access until it ends, even if they sign out.
-    pub fn run(self: &Arc<Self>, analyst: &Analyst, id: &str, entry: &mut Entry, choices: Option<Choices>) {
+    pub fn run(self: &Arc<Self>, analyst: &Caller, id: &str, entry: &mut Entry, choices: Option<Choices>) {
         let (stop, stopped) = oneshot::channel();
         entry.stop = Some(stop);
         entry.state = State::Planning;
@@ -617,7 +617,7 @@ impl Server {
         });
         let ready = entry.ready.take();
 
-        let (server, id, elastic) = (self.clone(), id.to_string(), analyst.elastic.share());
+        let (server, id, elastic, caller) = (self.clone(), id.to_string(), analyst.elastic.share(), analyst.clone());
         restart::note(self, &id, Some(&choices));
         let watch = elastic.queue.watch();
         watch.set_low(entry.low_priority.is_some());
@@ -634,7 +634,7 @@ impl Server {
                     turn.await.context("the search lost its turn")?;
                 }
                 let ready = ready.filter(|(planned, _)| planned.elapsed() < PLAN_LIFETIME);
-                server.work(&elastic, &id, ready.map(|(_, ready)| ready), choices).await
+                server.work(&caller, &elastic, &id, ready.map(|(_, ready)| ready), choices).await
             };
             let work = AssertUnwindSafe(work).catch_unwind();
             // Whichever finishes first wins, and the other is dropped. A dropped
@@ -678,23 +678,39 @@ impl Server {
         });
     }
 
+    /// The results file of the search that another follows, if this analyst may still see
+    /// what it found. Asked each time, because its results are copied when the search runs.
+    async fn earlier(&self, id: &str, analyst: &Analyst) -> Result<PathBuf> {
+        let there = self.learn(id, analyst).await.is_ok();
+        let searches = self.searches();
+        let entry = searches.get(id).filter(|_| there).context("it could not be read")?;
+        ensure!(entry.can_read(analyst), "you no longer have read access to all of its data");
+        Ok(self.path(id))
+    }
+
     async fn work(
         &self,
+        analyst: &Analyst,
         elastic: &Elastic,
         id: &str,
         ready: Option<Ready>,
         choices: Option<Choices>,
     ) -> Result<(State, Option<String>)> {
         let path = self.path(id);
-        let ready = match ready {
+        // A file from the command line can name one by its path, which means nothing here
+        let named = self.searches().get(id).and_then(|entry| entry.scope.earlier.clone()).filter(|name| is_id(name));
+        let earlier = match named {
+            Some(name) => Some(self.earlier(&name, analyst).await),
+            None => None,
+        };
+        // If the plan counts on results that can't be used any more, plan again
+        let ready = match ready.filter(|_| !matches!(earlier, Some(Err(_)))) {
             Some(ready) => ready,
             None => {
                 let path = path.clone();
                 // Files can be large, so read them where waiting is allowed
                 let (scope, journal) = tokio::task::spawn_blocking(move || search::read_results(&path)).await??;
-                // A file from the command line can name one by its path, which means nothing here
-                let earlier = scope.earlier.as_deref().filter(|id| is_id(id)).map(|id| self.path(id));
-                search::prepare(elastic, scope, journal, &self.limits, earlier.as_deref()).await?
+                search::prepare(elastic, scope, journal, &self.limits, earlier).await?
             }
         };
 
@@ -1390,23 +1406,30 @@ impl Server {
     }
 }
 
-/// Search for the same again, up to now, without the data that has not changed since
+/// Search for the same again, up to now, without the data that has not changed since. Whoever
+/// can read the results of someone else's search can carry on with it like this. The new
+/// search is theirs, and runs with their access.
 async fn again(
     Shared(server): Shared<Arc<Server>>,
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply<(StatusCode, Json<Value>)> {
-    server.open_search(&id).await?;
-    let scope = {
+    let find = || {
         let mut searches = server.searches();
-        // Its results go into the new search, and someone else could read other data
-        let entry = server.find_own(&mut searches, &id, &caller, Action::CreateSearch)?;
+        let entry = server.find(&mut searches, &id)?;
         if !matches!(entry.state, State::Stopped | State::Partial | State::Complete | State::Failed) {
             return Err(failure(StatusCode::CONFLICT, format!("the search is {}", entry.state.name())));
         }
         // It runs with the access of whoever asks, so it can't stay under an old name
-        Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Utc::now()) }
+        let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Utc::now()) };
+        Ok((scope, caller.trusts(&entry.scope.owner)))
     };
+    server.open_search(&id).await?;
+    let (scope, trusted) = find()?;
+    if !trusted {
+        // Its results go into the new search
+        server.check_access(&id, &caller, Action::TakeOver).await?;
+    }
     server.make(&caller, scope)
 }
 
@@ -2474,6 +2497,50 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_search_can_be_taken_over_with_access_to_its_data() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let test = Test::with_sign_in("taken", elastic_with(Arc::default(), busy.clone()).await).await;
+        let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
+        let search = bob.begin().await;
+        while bob.get(&search).await["matches"] != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ann.post(&format!("{search}/again"), json!({})).await.0, 409, "still running");
+        bob.post(&format!("{search}/stop"), json!({})).await;
+        bob.wait(&search, "stopped").await;
+        busy.store(false, Ordering::Relaxed);
+        // eve can't read all of the data
+        assert_eq!(eve.post(&format!("{search}/again"), json!({})).await.0, 403);
+
+        let (status, taken) = ann.post(&format!("{search}/again"), json!({})).await;
+        assert_eq!((status, &taken["owner"], &taken["yours"]), (201, &json!("ann"), &json!(true)));
+        let id = search.strip_prefix("searches/").unwrap();
+        let mine = format!("searches/{}", taken["id"].as_str().unwrap());
+        assert_eq!(taken["earlier"], id);
+        let plan = ann.wait(&mine, "ready").await["plan"].clone();
+        assert_eq!((&plan["earlier"]["owner"], &plan["earlier"]["problem"]), (&json!("bob"), &Value::Null), "{plan}");
+        ann.post(&format!("{mine}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = ann.wait(&mine, "complete").await;
+        assert_eq!(done["report"]["earlier"]["owner"], "bob");
+        // The first one stays as it was
+        let first = bob.get(&search).await;
+        assert_eq!((&first["state"], &first["yours"]), (&json!("stopped"), &json!(true)));
+
+        // Someone who lost their access since they took it over gets nothing from it
+        let text = std::fs::read_to_string(test.dir.join(format!("{id}.ndjson"))).unwrap();
+        let mut scope: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        (scope["owner"], scope["earlier"]) = (json!("native1/eve"), json!(id));
+        std::fs::write(test.dir.join("20260101T000000000Z.ndjson"), format!("{scope}\n")).unwrap();
+        let hers = "searches/20260101T000000000Z";
+        assert_eq!(eve.get(hers).await["yours"], true);
+        eve.post(&format!("{hers}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        let done = eve.wait(hers, "complete").await;
+        let problem = done["report"]["earlier"]["problem"].as_str().unwrap();
+        assert!(problem.contains("no longer have read access"), "{problem}");
+        assert_eq!(done["report"]["earlier"]["indices"], 0);
+    }
+
+    #[tokio::test]
     async fn a_linked_name_gives_no_access_to_results() {
         let access = with_admins(elastic_with_users(Arc::default()).await);
         let test = Test::with_sign_in("names", elastic_with_users(Arc::default()).await).await;
@@ -3248,12 +3315,19 @@ pub mod tests {
         assert_eq!(test.new_actions(&mut seen), ["bob open-investigation success"]);
         called.insert("GET /api/investigations/{id}/notes/{note}");
 
-        // Only the owner can search again with what a search found
+        // Searching again uses what the search found, so others need access to it
         assert_eq!(bob.post(&format!("{search}/again"), json!({})).await.0, 201);
         let line = test.audited().pop().unwrap();
         assert_eq!(line["lauger"]["search"]["earlier"], id);
-        assert_eq!(ann.post(&format!("{search}/again"), json!({})).await.0, 403);
-        assert_eq!(test.new_actions(&mut seen), ["bob create-search success", "ann create-search failure"]);
+        assert_eq!(eve.post(&format!("{search}/again"), json!({})).await.0, 403);
+        assert_eq!(ann.post(&format!("{search}/again"), json!({})).await.0, 201);
+        let expected = [
+            "bob create-search success",
+            "eve take-over-search failure",
+            "ann take-over-search success",
+            "ann create-search success",
+        ];
+        assert_eq!(test.new_actions(&mut seen), expected);
         called.insert("POST /api/searches/{id}/again");
 
         // Refusals

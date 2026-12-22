@@ -90,7 +90,7 @@ impl Case {
         } else {
             (self.scope.clone(), Journal::new(&self.scope))
         };
-        search::prepare(elastic, scope, journal, &self.limits, self.earlier.as_deref()).await
+        search::prepare(elastic, scope, journal, &self.limits, self.earlier.clone().map(Ok)).await
     }
 
     async fn search_ready(&self, elastic: &Elastic, ready: Ready, exclude: &[&str]) -> anyhow::Result<Value> {
@@ -637,6 +637,23 @@ async fn with_other_access_nothing_is_reused() {
     assert_eq!((left, &record["problem"]), (80, &json!("it did not search for the same")));
     sim.lock().unwrap().roles.push("hunters");
     assert_eq!(numbers(&first.follow("roles4", END)).await.0, 80);
+
+    // Whoever takes it over has other roles, and the server checks what they can read
+    let mut taken = first.follow("roles5", END);
+    taken.scope.owner = Some("native1/ann".into());
+    let (left, record) = numbers(&taken).await;
+    assert_eq!((left, &record["unfinished"], &record["indices"]), (20, &json!(20), &json!(60)));
+    // They see an event that the first analyst could not, so that index is searched again
+    let all = {
+        let mut world = sim.lock().unwrap();
+        let index = world.indices.iter_mut().find(|index| index.tier == "hot").unwrap();
+        index.events += 1;
+        world.indices.clone()
+    };
+    assert_eq!(numbers(&taken).await.0, 21);
+    let report = taken.search(&elastic, &[]).await.unwrap();
+    taken.check(&sim.lock().unwrap(), &report, &all);
+    assert_eq!(report["coverage"], "complete");
 }
 
 /// Several searches of an investigation, each with its own IOCs, dates and troubles.

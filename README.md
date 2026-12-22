@@ -183,6 +183,12 @@ So an event that arrives late is found, however old its `@timestamp` is. An inde
 one is searched again in full, as is any index that lauger is not sure about. Of an index
 that the earlier search did not finish, only the missing part is searched.
 
+**Carry on yourself** does the same with a colleague's search, for example one that stopped
+while they are away. It makes a search of your own, which runs with your access and names
+both of you. You need read access to all the data that theirs covers, without roles that
+hide documents or fields. Its results are then used for every index that has not changed
+and in which you see as many events as they did. Their search stays as it was.
+
 Good to know:
 
 - Two changes go unnoticed: a runtime field that got another script but kept its name and
@@ -311,8 +317,8 @@ admin can:
 
 - **Link an old user name to a new one.** lauger names owners by realm, so someone who
   moves to single sign-on is a new user. After the link, their old searches and templates
-  are theirs again. They can stop those searches but not start them: **Change and search
-  again** makes a new one with their present access. Make sure that both names are the
+  are theirs again. They can stop those searches but not start them: **Carry on
+  yourself** makes a new one with their present access. Make sure that both names are the
   same person. A wrong link shows nobody any results, because results under a linked
   name need read access from everyone, and it can be removed.
 
