@@ -45,11 +45,10 @@ impl Group {
         self.fields == self.kind.fields()
     }
 
-    /// The name used in results files, such as `ip` or `ip:source.ip,client.ip`
+    /// The name used in results files, such as `ip:source.ip,client.ip`. It has
+    /// the fields, so that resuming a hunt searches the same ones even if the
+    /// standard fields have changed since.
     pub fn name(&self) -> String {
-        if self.is_standard() {
-            return self.kind.name().into();
-        }
         format!("{}:{}", self.kind.name(), self.fields.join(","))
     }
 
@@ -59,7 +58,11 @@ impl Group {
                 kind: Kind::from_name(kind)?,
                 fields: fields.split(',').map(String::from).collect(),
             }),
-            None => Kind::from_name(name).map(Self::standard),
+            // Older files have only the type
+            None => Kind::from_name(name).map(|kind| {
+                let fields = if kind == Kind::Domain { WITH_REGISTERED } else { kind.fields() };
+                Self { kind, fields: fields.iter().map(|field| field.to_string()).collect() }
+            }),
         }
     }
 
@@ -68,6 +71,19 @@ impl Group {
         if self.is_standard() { self.kind.label().into() } else { self.fields.join("/") }
     }
 }
+
+const WITH_REGISTERED: &[&str] = &[
+    "dns.question.name",
+    "dns.question.registered_domain",
+    "url.domain",
+    "url.registered_domain",
+    "source.domain",
+    "destination.domain",
+    "client.domain",
+    "server.domain",
+    "tls.client.server_name",
+    "related.hosts",
+];
 
 pub const KINDS: [Kind; 7] =
     [Kind::Ip, Kind::Cidr, Kind::Domain, Kind::Subdomains, Kind::Md5, Kind::Sha1, Kind::Sha256];
@@ -113,11 +129,11 @@ impl Kind {
                 "dns.resolved_ip",
                 "related.ip",
             ],
-            Kind::Domain | Kind::Subdomains => &[
+            // Registered domain fields hold the parent of the name that was
+            // seen, so they would make an exact match find subdomains too
+            Kind::Domain => &[
                 "dns.question.name",
-                "dns.question.registered_domain",
                 "url.domain",
-                "url.registered_domain",
                 "source.domain",
                 "destination.domain",
                 "client.domain",
@@ -125,6 +141,7 @@ impl Kind {
                 "tls.client.server_name",
                 "related.hosts",
             ],
+            Kind::Subdomains => WITH_REGISTERED,
             Kind::Md5 => &[
                 "file.hash.md5",
                 "process.hash.md5",
@@ -473,6 +490,17 @@ mod tests {
     }
 
     #[test]
+    fn exact_domains_leave_out_registered_domain_fields() {
+        let registered = |group: &Group| group.fields.iter().any(|field| field.ends_with("registered_domain"));
+        assert!(!registered(&one("bad.example").group));
+        assert!(registered(&one("*.bad.example").group));
+        // Hunts from before this carry on with the fields they started with
+        assert!(registered(&Group::from_name("domain").unwrap()));
+        let group = one("bad.example").group;
+        assert_eq!(Group::from_name(&group.name()), Some(group));
+    }
+
+    #[test]
     fn subdomains_are_searched_only_when_asked_for() {
         assert_eq!(kind("*.bad.example"), Kind::Subdomains);
         assert!(!one("bad.example").query(&["url.domain"]).to_string().contains("wildcard"));
@@ -513,7 +541,7 @@ mod tests {
         let group = read(&["custom.ip", "source.ip", "custom.ip"]).unwrap().group;
         assert_eq!(group.name(), "ip:source.ip,custom.ip");
         assert_eq!(Group::from_name(&group.name()), Some(group));
-        assert_eq!(read(Kind::Ip.fields()).unwrap().group.name(), "ip");
+        assert!(read(Kind::Ip.fields()).unwrap().group.is_standard());
         for bad in ["", "a b", "a,b", "a*", "message"] {
             assert!(read(&[bad]).is_err(), "{bad:?} should be rejected");
         }

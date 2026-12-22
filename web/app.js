@@ -218,7 +218,7 @@ function iocRow({ ioc = "", type = "", match = "", fields = null, comment = "" }
     el("td", {}, el("select", { name: "type", ariaLabel: "Type" },
       el("option", { value: "" }, "Auto"), TYPE_CHOICES.map((name) => el("option", { value: name }, TYPES[name])))),
     el("td", {}, el("select", { name: "match", ariaLabel: "Match", hidden: true },
-      el("option", { value: "exact", title: "Also finds subdomains in data that has registered domain fields" }, "Exact"), el("option", { value: "subdomains" }, "With subdomains")),
+      el("option", { value: "exact" }, "Exact"), el("option", { value: "subdomains" }, "With subdomains")),
       el("span", { className: "fixed" })),
     el("td", {}, el("button", { type: "button", name: "fields", hidden: true })),
     el("td", {}, text("comment", comment, "Comment")),
@@ -287,8 +287,9 @@ function drawRow(row, line, reason, earlier) {
   ioc.title = line?.ioc.length > 40 ? line.ioc : "";
   row.querySelector(".note").textContent =
     reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
+      : line && findsMore(line) ? `Not exact: ${findsMore(line)} also finds subdomains.`
       : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched." : "");
-  row.classList.toggle("unmapped", Boolean(line && isUnmapped(line)));
+  row.classList.toggle("unmapped", Boolean(line && (findsMore(line) || isUnmapped(line))));
   cell(row, "type").options[0].textContent = line ? `${TYPES[bareType(line)]} (auto)` : "Auto";
   const domain = Boolean(line?.ioc_type.startsWith("domain"));
   const match = cell(row, "match");
@@ -317,6 +318,9 @@ function fieldsText({ fields, standard_fields, ioc_type }) {
   if (standard.length - left.length < 4) return `Only ${fields.join(", ")}`;
   return ["Standard", left.length && `without ${left.join(", ")}`, added.length && `plus ${added.join(", ")}`].filter(Boolean).join(", ");
 }
+/// A registered domain field holds the parent of the name that was seen
+const findsMore = ({ ioc_type, fields }) =>
+  (ioc_type === "domain" ? fields.filter((name) => name.endsWith("registered_domain")).join(" and ") : "");
 /// Nothing can be found in fields the data does not have, so warn before the hunt.
 const isUnmapped = ({ fields }) => known.fields && !$("message").checked && !fields.some((name) => known.fields[name]);
 

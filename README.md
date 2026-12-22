@@ -193,9 +193,8 @@ that the API key or signed-in hunter can see. Check these before relying on it:
 - **Unmapped fields.** If some indices have no field for a type of IOC, lauger
   counts them but still says "no match". If no index has one, the result is
   "partial".
-- **Subdomains.** `example.com` is matched exactly, and finds a subdomain only
-  where a registered domain field was filled in. Use `*.example.com` to search for
-  all of them.
+- **Subdomains.** `example.com` finds only that exact name. Use `*.example.com` to
+  search for its subdomains too.
 - **Events without an `@timestamp`.** They can't match a time range. lauger warns
   if any of them match an IOC, but leaves them out of the results.
 - **New events.** A hunt covers what was indexed when it started.

@@ -50,6 +50,8 @@ out without searching, which is not a gap.
 | Term | Meaning |
 |---|---|
 | filter | A condition that events must pass to be searched, as in Kibana. "No match" says nothing about events that a filter leaves out. |
+| exact * | The whole value is the same, apart from upper and lower case. For a domain, subdomains don't count. |
+| with subdomains * | The domain itself and every name below it. |
 | standard fields * | The ECS fields searched for a type of IOC, unless the hunter changes them. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |
