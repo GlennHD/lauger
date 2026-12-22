@@ -9,8 +9,8 @@ It is a small Python program without other packages, and runs as a service, such
 
 ## What it creates
 
-Five data streams, each with one index template, `lauger-live-<source>`. It creates no ILM policy, no
-roles and no users, and it doesn't touch other data. It needs Elasticsearch 8.14 or later.
+Five data streams, each with one index template, `lauger-live-<source>`. It uses the
+lab's ILM policy `lauger-ds-ilm`, and creates no policy, roles or users. It doesn't touch other data.
 
 | Data stream | Share of events | How it stores IPs, domains and hashes |
 |---|---|---|
@@ -24,9 +24,11 @@ roles and no users, and it doesn't touch other data. It needs Elasticsearch 8.14
 tags `lauger` and `made-up`. In Kibana, `tags : "lauger"` finds all of these events, and `not tags : "lauger"` hides them.
 The older test data (`logs-lauger.fake-default`, `lauger-fakedata-*` and `lauger-planted-iocs`) has lauger in its name, but not the tags.
 
-**Elasticsearch deletes the events itself**, with the retention in the templates (a data stream lifecycle of
-30 days). It starts a new index about once a week and deletes whole indices, so events stay for up to 37 days.
-All of them stay on hot nodes.
+**ILM moves and deletes the events**, as it does with `logs-lauger.fake-default`. The policy `lauger-ds-ilm` starts a new index
+after 30 days. From then on, the old one is warm after 1 hour, cold after 2, frozen after 3 and deleted after 90 days, so
+events stay for up to 120 days. For another policy, change `POLICY` in `live.py` before step 1. Without a frozen node in
+the lab, ILM would wait before that phase and never delete anything. To see data move without waiting 30 days, run
+`POST logs-lauger.live.dns-default/_rollover`, and the same for the others.
 
 ## What it costs
 
@@ -36,7 +38,7 @@ At 60 events a minute, which is the default:
 |---|---|
 | Events | 86,400 a day |
 | Sent by the VM | about 9 MB a day, 270 MB a month. Google's free tier has 1 GB a month, which lauger shares |
-| Disk in Elasticsearch | 10 to 20 MB a day for each copy. With one replica, up to 1.5 GB in all once old events expire |
+| Disk in Elasticsearch | 10 to 20 MB a day for each copy. With one replica, up to 1.2 GB on hot nodes, and up to 1.8 GB in snapshots for frozen data |
 | Memory on the VM | about 20 MB. systemd stops it at 64 MB |
 
 It stops for the day after sending 10 MB, also if it was restarted, so it can't use more than
@@ -47,7 +49,7 @@ It stops for the day after sending 10 MB, also if it was restarted, so it can't 
 1. **Prepare Elasticsearch.** Run `python3 live.py console`, paste what it prints in Kibana under **Dev Tools**, select
    all of it and run it. It makes the templates and the data streams. This needs the cluster privilege
    `manage_index_templates`, and `create_index` and `view_index_metadata` on `logs-lauger.live.*`. The last reply lists the five data streams.
-   Each must have a template that starts with `lauger-live-`. If one has another, stop: that template has a higher priority.
+   Each must have the policy `lauger-ds-ilm`, and a template that starts with `lauger-live-`. If one has another, stop: that template has a higher priority.
 2. **Make its API key**, also in Dev Tools. This needs `manage_own_api_key`, and a key never has more access than
    whoever makes it:
 

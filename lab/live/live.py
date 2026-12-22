@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.parse
 
-RETENTION = "30d"
+POLICY = "lauger-ds-ilm"  # the ILM policy of the lab's other test data
 SECONDS = 60  # between two requests
 MAX_RATE = 6000  # events a minute
 # Bytes added to each request for what HTTP, TLS and TCP send around the events (measured)
@@ -348,14 +348,14 @@ def console():
             "index_patterns": [stream(source)], "data_stream": {}, "priority": 600,
             "_meta": {"description": "Made-up events for testing lauger"},
             "template": {
-                "lifecycle": {"data_retention": RETENTION},
+                "settings": {"index.lifecycle.name": POLICY},
                 "mappings": {"dynamic": "strict", "properties": {"@timestamp": {"type": "date"}, "tags": WORD, **properties}},
             },
         }
         print(f"PUT _index_template/lauger-live-{source}\n{json.dumps(template)}\n")
         print(f"PUT _data_stream/{stream(source)}\n")
     # Another template with a higher priority would show up here
-    print("GET _data_stream/logs-lauger.live.*?filter_path=data_streams.name,data_streams.template")
+    print("GET _data_stream/logs-lauger.live.*?filter_path=data_streams.name,data_streams.template,data_streams.ilm_policy")
 
 
 def iocs():
