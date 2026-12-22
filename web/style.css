@@ -69,13 +69,16 @@ summary { cursor: pointer; }
 .hot { --tier: var(--hot); } .warm { --tier: var(--warm); } .cold { --tier: var(--cold); } .frozen { --tier: var(--frozen); } .other { --tier: var(--dim); }
 .tier::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 8px; border-radius: 2px; background: var(--tier); }
 
+.scroll + .sub { margin-top: 12px; }
 .scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: 7px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+th, td { padding: 7px 12px; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--line); }
 tr:last-child td { border-bottom: 0; }
 th { color: var(--dim); font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+td button { padding: 1px 10px; }
 .num { text-align: right; white-space: nowrap; }
 .time { white-space: nowrap; }
+td.mono { min-width: 24ch; }
 .mono { font: 13.5px/1.6 var(--mono); overflow-wrap: anywhere; }
 .r-match { color: var(--match); font-weight: 600; white-space: nowrap; }
 .r-partial { color: var(--partial); font-weight: 600; white-space: nowrap; }
@@ -84,7 +87,7 @@ th { color: var(--dim); font-weight: 600; font-size: 13.5px; white-space: nowrap
 
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; align-items: flex-start; }
 .head h1 { margin-bottom: 4px; }
-.buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; }
 .buttons a { padding: 7px 4px; }
 .sub { color: var(--dim); margin: 0; overflow-wrap: anywhere; }
 progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 18px 0 2px; }

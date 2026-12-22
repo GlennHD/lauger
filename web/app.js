@@ -40,6 +40,12 @@ function size(bytes) {
   return `${i === 0 ? bytes : bytes.toFixed(1)} ${units[i]}`;
 }
 
+/// A hunt can cover hundreds of data streams, so name only the first few.
+function targetName(target) {
+  const names = target.split(",");
+  return names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
+}
+
 async function api(path, body) {
   const options = body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -178,7 +184,7 @@ async function createHunt() {
 async function drawHunts() {
   const { hunts } = await api("hunts");
   const rows = hunts.map((hunt) => [
-    el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono" }, hunt.target)),
+    el("td", {}, el("a", { href: `#/hunt/${hunt.id}`, className: "mono", title: hunt.target }, targetName(hunt.target))),
     el("td", { className: "time" }, `${day(hunt.from)} to ${day(hunt.to)}`),
     num(count(hunt.ioc_count)),
     el("td", { className: hunt.matches ? "num r-match" : "num" }, count(hunt.matches)),
@@ -196,7 +202,7 @@ let drawn = "";
 let choices = {}; // tier -> true to search it
 let gapsOpen = false;
 
-const parts = { head: el("div"), choose: el("div"), report: el("div"), events: el("div") };
+const parts = { head: el("div"), notes: el("div"), choose: el("div"), report: el("div"), events: el("div") };
 
 function drawHunt(latest) {
   // Leave the page alone when nothing changed, so it can be read and clicked
@@ -226,7 +232,7 @@ function drawHead() {
   parts.head.replaceChildren(
     el("div", { className: "head" },
       el("div", {},
-        el("h1", {}, hunt.target),
+        el("h1", { title: hunt.target }, targetName(hunt.target)),
         el("p", { className: "sub" },
           `${plural(hunt.ioc_count, "IOC")}, ${utc(hunt.from)} to ${utc(hunt.to)} UTC. `,
           el("strong", {}, `${hunt.state[0].toUpperCase()}${hunt.state.slice(1)}`))),
@@ -290,7 +296,7 @@ function drawChoices() {
     const sum = (tiers) => size(tiers.reduce((total, { bytes }) => total + bytes, 0));
     picture.replaceChildren(core(plan.tiers, ({ tier }) => [[isOut(tier) ? "out" : "", 1]]));
     warning.textContent = out.length
-      ? `${sum(out)} on ${out.map(({ tier }) => tier).join(", ")} will be excluded, so an IOC without matches will be partial, not no match.`
+      ? `${sum(out)} on ${out.map(({ tier }) => tier).join(", ")} will be excluded. IOCs without matches will show as partial.`
       : "Everything in scope will be searched.";
     start.disabled = plan.total.indices === 0 || out.length === plan.tiers.length;
   };
@@ -305,11 +311,12 @@ function drawChoices() {
     draw();
     const { total } = plan;
     const row = (name, t) => [name, num(count(t.indices)), num(count(t.events)), num(size(t.bytes))];
-    parts.choose.append(
-      el("h2", {}, state === "ready" ? "What this hunt covers" : "Carry on"),
+    if (state === "ready") parts.choose.append(
+      el("h2", {}, "What this hunt covers"),
       picture,
       table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
-        [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]),
+        [...plan.tiers.map((t) => row(tierName(t.tier), t)), row("Total", total)]));
+    parts.choose.append(
       el("div", { className: "notice buttons" }, planTiers().map(box), start),
       warning);
   } else {
@@ -337,6 +344,7 @@ function drawReport() {
     add(el("div", { className: "notice warn" },
       el("p", {}, `No data before ${utc(plan.no_data_before)} UTC. This hunt says nothing about earlier times.`)));
   }
+  parts.notes.replaceChildren(...out.splice(0));
   if (report) {
     if (state === "searching") {
       const { done, total } = report.progress;
@@ -493,7 +501,7 @@ function route() {
   }
 }
 
-$("hunt").append(parts.head, parts.report, parts.events, parts.choose);
+$("hunt").append(parts.head, parts.notes, parts.choose, parts.report, parts.events);
 $("form").addEventListener("submit", (event) => {
   event.preventDefault();
   act($("check"), createHunt);
