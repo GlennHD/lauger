@@ -9,8 +9,8 @@ It is a small Python program without other packages, and runs as a service, such
 
 ## What it creates
 
-Five data streams, each with one index template, `lauger-live-<source>`. It uses the
-lab's ILM policy `lauger-ds-ilm`, and creates no policy, roles or users. It doesn't touch other data.
+Five data streams, each with one index template, `lauger-live-<source>`, and one ILM policy for all of them,
+`lauger-live-ilm`. It creates no roles or users, and doesn't touch other data.
 
 | Data stream | Share of events | How it stores IPs, domains and hashes |
 |---|---|---|
@@ -24,11 +24,13 @@ lab's ILM policy `lauger-ds-ilm`, and creates no policy, roles or users. It does
 tags `lauger` and `made-up`. In Kibana, `tags : "lauger"` finds all of these events, and `not tags : "lauger"` hides them.
 The older test data (`logs-lauger.fake-default`, `lauger-fakedata-*` and `lauger-planted-iocs`) has lauger in its name, but not the tags.
 
-**ILM moves and deletes the events**, as it does with `logs-lauger.fake-default`. The policy `lauger-ds-ilm` starts a new index
-after 30 days. From then on, the old one is warm after 1 hour, cold after 2, frozen after 3 and deleted after 90 days, so
-events stay for up to 120 days. For another policy, change `POLICY` in `live.py` before step 1. Without a frozen node in
-the lab, ILM would wait before that phase and never delete anything. To see data move without waiting 30 days, run
-`POST logs-lauger.live.dns-default/_rollover`, and the same for the others.
+**There is always data in hot, warm, cold and frozen.** `lauger-live-ilm` starts a new index every hour. An index spends about
+an hour in hot, in warm and in cold, then goes to frozen, and is deleted after 7 days. ILM looks every 10 minutes, so
+each move can be about 10 minutes late. The first data reaches frozen after about 2 hours and 20 minutes.
+
+This makes 120 indices a day, so up to about 840 frozen ones. Elasticsearch allows 3,000 frozen shards for each frozen node,
+so don't keep them much longer. The lab needs a node for each tier, two for warm (for the replica), and the snapshot
+repository `found-snapshots`, which Elastic Cloud has. Without a frozen node, ILM waits before that phase and never deletes anything.
 
 ## What it costs
 
@@ -38,7 +40,7 @@ At 60 events a minute, which is the default:
 |---|---|
 | Events | 86,400 a day |
 | Sent by the VM | about 9 MB a day, 270 MB a month. Google's free tier has 1 GB a month, which lauger shares |
-| Disk in Elasticsearch | 10 to 20 MB a day for each copy. With one replica, up to 1.2 GB on hot nodes, and up to 1.8 GB in snapshots for frozen data |
+| Disk in Elasticsearch | 10 to 20 MB a day for each copy. That is up to 150 MB, nearly all of it in snapshots for frozen data |
 | Memory on the VM | about 20 MB. systemd stops it at 64 MB |
 
 It stops for the day after sending 10 MB, also if it was restarted, so it can't use more than
@@ -48,8 +50,8 @@ It stops for the day after sending 10 MB, also if it was restarted, so it can't 
 
 1. **Prepare Elasticsearch.** Run `python3 live.py console`, paste what it prints in Kibana under **Dev Tools**, select
    all of it and run it. It makes the templates and the data streams. This needs the cluster privilege
-   `manage_index_templates`, and `create_index` and `view_index_metadata` on `logs-lauger.live.*`. The last reply lists the five data streams.
-   Each must have the policy `lauger-ds-ilm`, and a template that starts with `lauger-live-`. If one has another, stop: that template has a higher priority.
+   `manage_index_templates` and `manage_ilm`, and `create_index` and `view_index_metadata` on `logs-lauger.live.*`. The last reply lists the five data streams.
+   Each must have the policy `lauger-live-ilm`, and a template that starts with `lauger-live-`. If one has another, stop: that template has a higher priority.
 2. **Make its API key**, also in Dev Tools. This needs `manage_own_api_key`, and a key never has more access than
    whoever makes it:
 
@@ -112,6 +114,8 @@ To remove everything, run `sudo ./setup.sh --remove` on the VM first, and then t
 DELETE _data_stream/logs-lauger.live.*
 
 DELETE _index_template/lauger-live-*
+
+DELETE _ilm/policy/lauger-live-ilm
 
 DELETE _security/api_key
 { "name": "lauger-live", "owner": true }

@@ -28,7 +28,18 @@ import sys
 import time
 import urllib.parse
 
-POLICY = "lauger-ds-ilm"  # the ILM policy of the lab's other test data
+POLICY = "lauger-live-ilm"
+SNAPSHOT = {"searchable_snapshot": {"snapshot_repository": "found-snapshots"}}
+# About an hour each in hot, warm and cold. ILM looks every 10 minutes, so 55m means after an hour,
+# and 65m and 135m keep an index in warm and cold until the next one is there. Ages count from the
+# rollover. Five streams make 120 indices a day, and one frozen node takes 3,000 by default.
+PHASES = {
+    "hot": {"actions": {"rollover": {"max_age": "55m"}}},
+    "warm": {"min_age": "0ms", "actions": {"readonly": {}}},
+    "cold": {"min_age": "65m", "actions": SNAPSHOT},
+    "frozen": {"min_age": "135m", "actions": SNAPSHOT},
+    "delete": {"min_age": "7d", "actions": {"delete": {}}},
+}
 SECONDS = 60  # between two requests
 MAX_RATE = 6000  # events a minute
 # Bytes added to each request for what HTTP, TLS and TCP send around the events (measured)
@@ -343,6 +354,7 @@ def run():
 
 
 def console():
+    print(f"PUT _ilm/policy/{POLICY}\n{json.dumps({'policy': {'phases': PHASES}})}\n")
     for source, (_, _, properties) in SOURCES.items():
         template = {
             "index_patterns": [stream(source)], "data_stream": {}, "priority": 600,
