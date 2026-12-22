@@ -13,7 +13,8 @@ Plan, search and resume. The web page and its API, sign-in and single sign-on. D
 fields in each index, checks on real hot to frozen data. The audit log, the database and
 backups. Import from CSV, MISP and STIX. Who searched for an IOC before, searching only
 new data, carrying on a colleague's search, investigations, notifications in the page and in
-a channel. An API for scripts. Admins, fair limits and metrics. Automated checks, a container
+a channel. An API for scripts. One click to search, one way to search again and a warning for
+very common values. Admins, fair limits and metrics. Automated checks, a container
 image and a guide for AWS.
 
 ## Order
@@ -23,11 +24,7 @@ Most useful first. A team can start using lauger before any of these are built.
 | # | Piece | Size | Needs | Can start |
 |---|---|---|---|---|
 | 10 | [Expiry](#10-expiry) | M | | now |
-| 14 | [A simpler search page](#14-a-simpler-search-page) | S | | now |
 | 13 | [Later](#13-later) | | | |
-
-**Building at the same time.** These can go together: 10 is in the results files, and 14
-in the page.
 
 `src/api.rs` and `web/app.js` are where conflicts happen, so each piece gets its own
 `src/<piece>.rs` with its own routes, and its own `web/<piece>.js`, as the metrics
@@ -64,27 +61,6 @@ keep one longer with a reason.
 **Test.** After expiry, coverage is unchanged,
 and the page says that events were deleted, never that there were none.
 
-### 14. A simpler search page
-
-**Problem.** The page grew quickly, and using it for a day as an analyst, a team lead and an
-admin showed parts that overlap.
-
-**What the analyst sees.**
-
-- One **Search again** button instead of three that sound alike: **Search new data**,
-  **Change and search again** and **Search what is missing**. It offers what makes sense for
-  that search, and says what each choice reads again.
-- A warning, before searching, for IOCs that would match nearly everything, such as `8.8.8.8`,
-  a private range or the team's own domain. Admins keep the list. The analyst can search
-  anyway.
-- In the audit log, one line for opening an investigation instead of two, and the
-  same user names as on other pages, with the realm only where two are alike.
-
-**Files.** `web/app.js`, `web/audit.js`, `src/audit.rs`. New `src/harmless.rs` with a step in
-`src/store.rs`.
-
-**Test.** Every state of a search offers only choices that work. An IOC on the
-list is still searched and reported like any other.
 
 ### 13. Later
 
@@ -116,7 +92,7 @@ Each has a default, so nothing waits for an answer.
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
-| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search new data** |
+| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search up to now** |
 | Whether searches are announced in a channel, and where (`--webhook-site`) | Team lead | Only in the page |
 | Whether other clusters must be searched | Team lead | No |
 
@@ -128,7 +104,7 @@ results, but no way into Elasticsearch. Every option but the first gives that up
 
 | Option | What it gives | What it costs |
 |---|---|---|
-| **1. Remind, don't run** | An analyst chooses "every week". The page shows what is due, and one click runs it with **Search new data**. | No stored credentials. Someone has to click, so nothing runs in a holiday. |
+| **1. Remind, don't run** | An analyst chooses "every week". The page shows what is due, and one click runs it with **Search up to now**. | No stored credentials. Someone has to click, so nothing runs in a holiday. |
 | **2. One key for lauger** | The Elastic admins make a read-only API key for scheduled searches. It comes from the server's environment or a secret store, not from lauger's database. | Whoever takes over the server can read all that the key can, until it is revoked. Elasticsearch's audit log shows the key, not the person. lauger must check that whoever made the schedule may read the data, or the key becomes a way around access rules. |
 | **3. A key for each analyst** | lauger makes an API key as the analyst, with read access to only the data in that schedule and an end date. | Many keys to protect, encrypted on disk with a secret that is kept elsewhere. A key keeps the access that the analyst had when it was made, also after they change jobs or leave, until it ends or is revoked. Analysts need `manage_own_api_key`. |
 | **4. Store passwords or refresh tokens** | Nothing that 3 does not do better. | A stolen password works everywhere. Don't. |
