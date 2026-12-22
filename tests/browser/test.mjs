@@ -106,6 +106,25 @@ async function investigate(page, id) {
   await page.locator(".note-card", { hasText: "My version" }).waitFor();
   await accessible(page, "investigation");
 
+  // As if only newer events were not searched for one of them
+  await page.route(/investigations\/\d+\/report$/, async (route) => {
+    const reply = await route.fetch();
+    const report = await reply.json();
+    const row = report.results.find(({ result }) => result === "partial");
+    Object.assign(row, { result: "no match until", until: "2026-07-01T10:00:59.999+00:00", reasons: ["other times"] });
+    report.partial -= 1;
+    report.no_matches_until = 1;
+    await route.fulfill({ response: reply, json: report });
+  });
+  await page.evaluate(() => refreshInvestigation());
+  await results.getByText("no match until 2026-07-01 10:00 UTC").waitFor();
+  await page.getByRole("button", { name: "1 no match until" }).waitFor();
+  await accessible(page, "no match until");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.locator("dialog").getByText("1 IOC had no match only until the time in the table").waitFor();
+  await page.keyboard.press("Escape");
+  await page.unroute(/investigations\/\d+\/report$/);
+
   await page.goto(`${site}/#/search/${id}`);
   await page.getByRole("link", { name: "Beacons from the test range" }).waitFor();
   await page.goto(`${site}/#/investigations`);

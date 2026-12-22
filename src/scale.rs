@@ -668,17 +668,17 @@ async fn with_other_access_nothing_is_reused() {
 async fn searches_together_claim_no_more_than_they_covered() {
     let seeds = std::env::var("LAUGER_SEEDS").unwrap_or("0..12".into());
     let (first, last) = seeds.split_once("..").unwrap();
-    let all: Vec<[usize; 3]> = stream::iter(first.parse().unwrap()..last.parse().unwrap())
+    let all: Vec<[usize; 4]> = stream::iter(first.parse().unwrap()..last.parse().unwrap())
         .map(|seed| async move { tokio::spawn(several(seed)).await.unwrap() })
         .buffer_unordered(4)
         .collect()
         .await;
     let total = |n: usize| all.iter().map(|counts| counts[n]).sum::<usize>();
-    println!("{} no match, {} match, {} partial", total(0), total(1), total(2));
-    assert!((0..3).all(|n| total(n) > 50), "this tests too little");
+    println!("{} no match, {} match, {} partial, {} no match until", total(0), total(1), total(2), total(3));
+    assert!((0..4).all(|n| total(n) > 50), "this tests too little");
 }
 
-async fn several(seed: u64) -> [usize; 3] {
+async fn several(seed: u64) -> [usize; 4] {
     const DAYS: i64 = 40;
     let mut random = Random(seed + 1_000);
     let mut indices = sim::big_cluster(3, DAYS, END);
@@ -735,7 +735,7 @@ async fn several(seed: u64) -> [usize; 3] {
     }
 
     let mut world = sim.lock().unwrap();
-    let mut counts = [0; 3];
+    let mut counts = [0; 4];
     // Any selection of them, and in any order
     for picked in 1..1 << inputs.len() {
         world.only = picked;
@@ -746,7 +746,10 @@ async fn several(seed: u64) -> [usize; 3] {
         let combined = combined::combine(&some, &analyst());
         for row in &combined.rows {
             let ioc = iocs.iter().find(|ioc| ioc.value == row.ioc && ioc.group.kind == row.kind).unwrap();
-            counts[["no match", "match", "partial"].iter().position(|name| *name == row.result).unwrap()] += 1;
+            counts[["no match", "match", "partial", "no match until"]
+                .iter()
+                .position(|name| *name == row.result)
+                .unwrap()] += 1;
             let mut planted = 0;
             for index in &all {
                 for piece in combined.scope.get(&index.original).into_iter().flatten() {
@@ -755,6 +758,18 @@ async fn several(seed: u64) -> [usize; 3] {
                     if row.complete {
                         let covered = world.was_covered(index, ioc, piece.from, piece.to - 1);
                         assert!(covered, "seed {seed}, {picked:b}: {} is complete without {}", row.ioc, index.original);
+                    }
+                    if let Some(until) = row.until.filter(|until| piece.from < *until) {
+                        let to = piece.to.min(until);
+                        let covered = world.was_covered(index, ioc, piece.from, to - 1);
+                        assert!(
+                            covered,
+                            "seed {seed}, {picked:b}: {} until {until} without {}",
+                            row.ioc, index.original
+                        );
+                        let was_there =
+                            index.hits.iter().any(|hit| hit.ioc == row.ioc && (piece.from..to).contains(&hit.time));
+                        assert!(!was_there, "seed {seed}, {picked:b}: {} was there before {until}", row.ioc);
                     }
                 }
             }

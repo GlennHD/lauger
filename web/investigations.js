@@ -178,8 +178,10 @@ function closeInvestigation() {
   let version = old.version;
   const conclusion = el("textarea", { rows: 6, required: true, value: old.conclusion });
   const open = invReport?.partial ?? 0;
+  const until = invReport?.no_matches_until ?? 0;
   formDialog("Close investigation", "Close it", "archive", [
     open > 0 && el("div", { className: "notice warn" }, el("p", {}, `${plural(open, "IOC")} can't be ruled out yet, because not everything was searched.`)),
+    until > 0 && el("p", {}, `${plural(until, "IOC")} had no match only until the time in the table. Say so in the conclusion.`),
     labelled("Conclusion", conclusion, "For whoever finds this in a few years"),
     el("p", { className: "hint" }, "It stays in the list under Closed, with everything in it. Anyone can open it again."),
   ].filter(Boolean), async () => {
@@ -409,6 +411,7 @@ function drawInvReport() {
     return;
   }
   const partial = report.results.filter(({ result }) => result === "partial");
+  const until = report.results.filter((row) => row.until);
   const notes = [
     report.hidden_searches > 0 && el("p", {}, el("strong", {}, `${plural(report.hidden_searches, "search is", "searches are")} hidden. `),
       "Your Elasticsearch access does not cover the data. What was found or covered there is left out here and in the files you download, so a colleague may see more."),
@@ -416,6 +419,7 @@ function drawInvReport() {
       : partial.length && partial.every(({ reasons }) => reasons.every((reason) => reason === "hidden")) ? el("p", {}, `From what you can see, ${plural(partial.length, "IOC")} can't be ruled out.`)
       : el("p", {}, `Not everything was searched for every IOC, so ${[
         partial.length && `${plural(partial.length, "IOC")} can't be ruled out`,
+        until.length && `${plural(until.length, "IOC")} had no match only until the time shown`,
         report.matches && "there may be more events than shown"].filter(Boolean).join(" and ") || "this is not the whole picture"}.`),
     report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}. This says nothing about others.`),
     report.left_out.length > 0 && el("p", {}, `Fields that were not searched: ${report.left_out.join(", ")}.`),
@@ -435,7 +439,9 @@ function drawInvReport() {
     .sort((a, b) => ORDER[a.result] - ORDER[b.result]);
   const matches = report.matches > 0;
   const open = inv.status === "open";
-  const again = open && partial.length > 0 && el("button", { type: "button", onclick: () => searchFor(partial) }, icon("repeat"), `Search again for the ${count(partial.length)} partial`);
+  const unfinished = [...partial, ...until];
+  const again = open && unfinished.length > 0 && el("button", { type: "button", onclick: () => searchFor(unfinished), data: { tip: "Those that were not searched for everywhere" } },
+    icon("repeat"), `Search again for ${plural(unfinished.length, "IOC")}`);
   out.push(el("div", { className: "tools-row" }, el("div", { className: "segments" }, pick(null, `All ${report.results.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))), findIoc, again));
   out.push(rows.length ? table(
     ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), actionsHead()],
@@ -452,8 +458,8 @@ function invRow(row, matches, open) {
   const marked = row.mark?.mark;
   const chosen = !row.fields.includes("*") && `${fieldsText(row)}${row.fields.length > 4 ? " fields" : ""}`;
   return [
-    el("td", { className: { match: "r-match", "no match": "r-none" }[row.result] ?? "r-partial" }, row.result,
-      why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : upper(why)),
+    el("td", { className: { match: "r-match", "no match": "r-none" }[row.result] ?? "r-partial" }, row.until ? [`${row.result} `, el("br"), `${utc(row.until).slice(0, 16)} UTC`] : row.result,
+      why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : row.until ? `After that, ${why}` : upper(why)),
       chosen && el("span", { className: "why", data: { tip: row.fields.join("\n") } }, chosen)),
     el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, bare(row.ioc)), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
     ...(matches ? [

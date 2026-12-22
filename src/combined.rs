@@ -2,7 +2,9 @@
 //!
 //! The combined scope is all the data that any of the searches had in scope. "No
 //! match" for an IOC means that all of it was searched for that IOC, by one search or
-//! by several that fit together. Everything else is partial, and says why.
+//! by several that fit together. If they covered all of it up to some time and only newer
+//! events are missing, it is "no match until" that time. Everything else is partial, and
+//! says why.
 //!
 //! This is worked out from the results files alone, through `history::indices`. When
 //! in doubt it claims less: two searches only add up to complete if their files prove
@@ -230,6 +232,8 @@ struct Outcome {
     partial: u64,
     missed: u64,
     gaps: Vec<Gap>,
+    /// Everything before this was searched, though not everything after it
+    until: Option<i64>,
     /// Some data was not checked for events without a time
     unchecked: bool,
 }
@@ -241,6 +245,8 @@ pub struct Row {
     pub ioc: String,
     pub result: &'static str,
     pub complete: bool,
+    /// Without a match: everything before this was searched
+    pub until: Option<i64>,
     pub events: u64,
     pub events_minimum: bool,
     first_match: Option<String>,
@@ -301,8 +307,29 @@ struct Look {
     kind: Kind,
 }
 
-/// What these searches make of one index
-fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidence>]) -> (Status, bool, &'static str) {
+/// What some searches make of one index
+struct Judged {
+    status: Status,
+    /// Whether one of them checked it for events without a time
+    checked: bool,
+    /// Why it is not all covered
+    reason: &'static str,
+    /// Whether it has the fields, and one of them searched it, at least in part
+    searched: bool,
+    /// Everything in it before this is covered. The end of time if all of it is, and
+    /// None if that can't be said.
+    until: Option<i64>,
+}
+
+/// Until when these slices cover a piece without a break
+fn covered_until(piece: &Piece, seen: &[(i64, i64)], settled: &[(i64, i64)]) -> Option<i64> {
+    let (_, end) = *settled.iter().rfind(|slice| slice.0 <= piece.from)?;
+    let first_event_missed = piece.exact && piece.from < end && !holds(seen, piece.from, piece.from + 1);
+    // If it should have been covered to the end but was not, somebody had less access
+    (!first_event_missed && end < piece.to).then_some(end)
+}
+
+fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidence>]) -> Judged {
     let mut seen = Vec::new(); // where a search saw events, and searched them
     let mut settled = Vec::new(); // where no more events were expected
     let mut ranges = Vec::new();
@@ -336,30 +363,40 @@ fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidenc
     let anything = !seen.is_empty() || !ranges.is_empty();
     settled.extend(&seen);
     let (seen, settled) = (join(seen), join(settled));
-    let covered = pieces.iter().all(|piece| {
+    let until = |piece: &Piece| {
         if piece.exact {
             // There is an event at both ends. A search that didn't see it had less access,
             // or came too early.
-            holds(&settled, piece.from, piece.to)
+            let covered = holds(&settled, piece.from, piece.to)
                 && holds(&seen, piece.from, piece.from + 1)
-                && holds(&seen, piece.to - 1, piece.to)
+                && holds(&seen, piece.to - 1, piece.to);
+            if covered { Some(i64::MAX) } else { covered_until(piece, &seen, &settled) }
         } else {
             // Whoever could look it up later knows better what was in it
             let later = ranges.iter().filter(|(created, _)| piece.created.is_some_and(|piece| piece <= *created));
-            holds(&join(settled.iter().copied().chain(later.map(|(_, range)| *range)).collect()), piece.from, piece.to)
+            let settled = join(settled.iter().copied().chain(later.map(|(_, range)| *range)).collect());
+            let covered = holds(&settled, piece.from, piece.to);
+            if covered { Some(i64::MAX) } else { covered_until(piece, &seen, &settled) }
         }
-    });
+    };
+    let judged = |status, reason, until| Judged { status, checked, reason, searched: any_searched, until };
+    let missed = if partly { Status::Partial } else { Status::Missed };
     if not_searchable {
-        return (if anything || partly { Status::Partial } else { Status::Missed }, checked, "not searchable");
+        return judged(if anything { Status::Partial } else { missed }, "not searchable", None);
     }
-    if covered && anything {
-        return (if any_searched { Status::Searched } else { Status::Unmapped }, checked, "");
+    if anything {
+        // None is less than any time
+        let until = pieces.iter().map(until).min().flatten();
+        if until == Some(i64::MAX) {
+            return judged(if any_searched { Status::Searched } else { Status::Unmapped }, "", until);
+        }
+        return judged(Status::Partial, narrower.unwrap_or("other times"), until);
     }
-    match (anything, narrower) {
-        (true, why) => (Status::Partial, checked, why.unwrap_or("other times")),
-        (false, Some(why)) => (Status::Missed, checked, why),
-        (false, None) if asked => (if partly { Status::Partial } else { Status::Missed }, checked, "not searched"),
-        (false, None) => (Status::Missed, checked, "not asked"),
+    match narrower {
+        Some(why) => judged(Status::Missed, why, None),
+        None if asked => judged(missed, "not searched", None),
+        // None of them knew of it, so it can be new
+        None => judged(Status::Missed, "not asked", pieces.iter().map(|piece| piece.from).min()),
     }
 }
 
@@ -372,8 +409,15 @@ fn data_name(index: &str) -> String {
 fn outcome(scope: &BTreeMap<String, Vec<Piece>>, looks: &[Look], inputs: &[Option<&Evidence>]) -> Outcome {
     let mut all = Outcome::default();
     let mut gaps: BTreeMap<(String, &'static str), (u64, i64, i64)> = BTreeMap::new();
+    let mut until = Some(i64::MAX);
+    let mut first_searched = i64::MAX;
     for (name, pieces) in scope {
-        let (status, checked, reason) = judge(name, pieces, looks, inputs);
+        let judged = judge(name, pieces, looks, inputs);
+        let Judged { status, checked, reason, .. } = judged;
+        until = until.min(judged.until.filter(|_| checked || !judged.searched));
+        if judged.searched {
+            first_searched = pieces.iter().map(|piece| piece.from).fold(first_searched, i64::min);
+        }
         all.total += 1;
         match status {
             Status::Searched => all.searched += 1,
@@ -392,6 +436,18 @@ fn outcome(scope: &BTreeMap<String, Vec<Piece>>, looks: &[Look], inputs: &[Optio
     }
     let gap = |((data, reason), (indices, from, to))| Gap { data, reason, indices, from, to };
     all.gaps = gaps.into_iter().map(gap).collect();
+    all.until = until.and_then(|until| {
+        // Only if one of the searches came this far. Otherwise it left something out, and
+        // "until" would hide that behind an early time.
+        let evidence = || looks.iter().filter(|look| look.narrower.is_none()).filter_map(|look| inputs[look.input]);
+        let end = |evidence: &Evidence| evidence.range().1;
+        let settled = |evidence: &Evidence| evidence.created.map_or(i64::MAX, |made| made - LATE).min(end(evidence));
+        let until = until.min(evidence().map(end).max()?);
+        (until >= evidence().map(settled).min()? && until > first_searched && !all.gaps.is_empty()).then_some(until)
+    });
+    if let Some(until) = all.until {
+        all.gaps.iter_mut().for_each(|gap| gap.from = gap.from.max(until));
+    }
     all
 }
 
@@ -446,6 +502,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
             ioc: value.into(),
             result: "partial",
             complete: false,
+            until: None,
             events: 0,
             events_minimum: false,
             first_match: None,
@@ -526,10 +583,16 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
             reasons.insert(if outcome.total == 0 { "no data" } else { "unmapped" }.into());
         }
         row.complete = reasons.is_empty();
+        let only_newer_is_missing = matched == 0
+            && inputs.iter().all(|input| input.part == Part::Counted)
+            && !own_reasons.contains("no @timestamp");
+        row.until = outcome.until.filter(|_| only_newer_is_missing);
         row.result = if matched > 0 {
             "match"
         } else if row.complete {
             "no match"
+        } else if row.until.is_some() {
+            "no match until"
         } else {
             "partial"
         };
@@ -575,7 +638,8 @@ impl Combined {
         let pieces = || self.scope.values().flatten();
         json!({
             "coverage": if self.is_complete() { "complete" } else { "partial" },
-            "matches": count("match"), "no_matches": count("no match"), "partial": count("partial"),
+            "matches": count("match"), "no_matches": count("no match"),
+            "no_matches_until": count("no match until"), "partial": count("partial"),
             "hidden_searches": self.parts.iter().filter(|(_, part)| *part == Part::Hidden).count(),
             "indices": self.scope.len(),
             "from": pieces().map(|piece| piece.from).min().map(iso), "to": pieces().map(|piece| piece.to - 1).max().map(iso),
@@ -591,7 +655,8 @@ impl Combined {
         let searches = row.searches.iter().map(|(n, result)| json!({ "id": self.parts[*n].0, "result": result }));
         json!({
             "ioc": row.ioc, "ioc_type": row.kind.name(), "comment": row.comments.join("; "),
-            "result": row.result, "coverage": if row.complete { "complete" } else { "partial" }, "reasons": row.reasons,
+            "result": row.result, "until": row.until.map(|until| iso(until - 1)),
+            "coverage": if row.complete { "complete" } else { "partial" }, "reasons": row.reasons,
             "events": row.events, "events_minimum": row.events_minimum,
             "first_match": row.first_match, "last_match": row.last_match, "matched_fields": row.matched_fields,
             "fields": row.fields, "automatic_fields": row.fields.len() == 1 && row.fields.contains(AUTOMATIC),
@@ -692,6 +757,10 @@ mod tests {
         ("partial", reasons.iter().map(|reason| reason.to_string()).collect())
     }
 
+    fn until(reasons: &[&str]) -> (&'static str, Vec<String>) {
+        ("no match until", partial(reasons).1)
+    }
+
     const NOTHING: (&str, Vec<String>) = ("no match", Vec::new());
     const A: &str = "198.51.100.1";
     const B: &str = "198.51.100.2";
@@ -718,8 +787,8 @@ mod tests {
         let whole = || search(B, (0, 20), &[("web", (1, 19), Searched)], ALL);
         // There were no events between day 8 and 11
         assert_eq!(say(vec![part((0, 10), (1, 8)), part((10, 20), (11, 19)), whole()], A), NOTHING);
-        assert_eq!(say(vec![part((0, 9), (1, 8)), part((10, 20), (11, 19)), whole()], A), partial(&["other times"]));
-        assert_eq!(say(vec![part((0, 10), (1, 8)), whole()], A), partial(&["other times"]));
+        assert_eq!(say(vec![part((0, 9), (1, 8)), part((10, 20), (11, 19)), whole()], A), until(&["other times"]));
+        assert_eq!(say(vec![part((0, 10), (1, 8)), whole()], A), until(&["other times"]));
         // Events were there on day 1 and 19, so whoever saw only some of them had less
         // access, or came too early
         assert_eq!(say(vec![part((0, 20), (2, 19)), whole()], A), partial(&["other times"]));
@@ -735,16 +804,72 @@ mod tests {
             Evidence { created: Some(days.1 * DAY), ..evidence }
         };
         let whole = || new(B, (0, 20), (1, 19));
-        assert_eq!(
-            say(vec![new(A, (0, 10), (1, 9)), new(A, (10, 20), (10, 19)), whole()], A),
-            partial(&["other times"])
-        );
+        assert_eq!(say(vec![new(A, (0, 10), (1, 9)), new(A, (10, 20), (10, 19)), whole()], A), until(&["other times"]));
+        // It is known until when, if nothing is missing before that
+        let combined = together(vec![new(A, (0, 10), (1, 9)), whole()]);
+        assert_eq!((combined.rows[0].result, combined.rows[0].until), ("no match until", Some(9 * DAY)));
+        let record = combined.record();
+        assert_eq!(record["no_matches_until"], json!(1));
+        assert_eq!(record["gaps"][0][0]["from"], json!(iso(9 * DAY)), "what was covered is no gap");
         // Overlapping them solves it
         assert_eq!(say(vec![new(A, (0, 10), (1, 9)), new(A, (7, 20), (7, 19)), whole()], A), NOTHING);
         // Without the time it was made, only what it saw counts
         let mut unknown = new(A, (7, 20), (12, 19));
         unknown.created = None;
-        assert_eq!(say(vec![new(A, (0, 10), (1, 9)), unknown, whole()], A), partial(&["other times"]));
+        assert_eq!(say(vec![new(A, (0, 10), (1, 9)), unknown, whole()], A), until(&["other times"]));
+    }
+
+    #[tokio::test]
+    async fn until_only_leaves_out_what_is_newer() {
+        // Each search ended when it was made
+        let new = |iocs: &str, days: (i64, i64), indices: &[_]| Evidence {
+            created: Some(days.1 * DAY),
+            ..search(iocs, days, indices, ALL)
+        };
+        let limit = |searches| {
+            let row = &together(searches).rows[0];
+            assert_eq!(row.until.is_some(), row.result == "no match until");
+            row.until.map(|until| until / DAY)
+        };
+        let first = |indices: &[_]| new(A, (0, 10), indices);
+        let later = |indices: &[_]| new(B, (0, 11), indices);
+        let web = ("web", (1, 10), Searched);
+        assert_eq!(limit(vec![first(&[web]), later(&[("web", (1, 11), Searched)])]), Some(10));
+        // Whatever stopped before is no limit, and a new index is only newer
+        let old = ("old", (1, 3), Searched);
+        assert_eq!(limit(vec![first(&[web, old]), later(&[web, old, ("new", (10, 11), Searched)])]), Some(10));
+        // Seldom events: those of the last days can come late
+        let seldom = |to| ("seldom", (1, to), Searched);
+        assert_eq!(limit(vec![first(&[web, seldom(2)]), later(&[web, seldom(11)])]), Some(7));
+        // Older data that the first search did not know
+        assert_eq!(limit(vec![first(&[web]), later(&[web, seldom(3)])]), None);
+        assert_eq!(limit(vec![first(&[("web", (2, 10), Searched)]), later(&[("web", (1, 11), Searched)])]), None);
+        // It failed, or nothing had the fields
+        assert_eq!(
+            limit(vec![first(&[web, ("dns", (9, 10), Missed)]), later(&[web, ("dns", (9, 11), Searched)])]),
+            None
+        );
+        assert_eq!(limit(vec![first(&[("web", (1, 10), Unmapped)]), later(&[("web", (1, 11), Unmapped)])]), None);
+        // It never says more than its own range, whatever later searches looked at
+        let day = new(B, (12, 14), &[("web", (13, 14), Searched)]);
+        assert_eq!(limit(vec![first(&[web]), day]), Some(10));
+        // A match stays a match, and somebody has to look at the rest
+        let found = Evidence { created: Some(10 * DAY), ..search(A, (0, 10), &[web], &[A]) };
+        assert_eq!(limit(vec![found, later(&[("web", (1, 11), Searched)])]), None);
+        // Events without a time were not checked
+        let mut unchecked = first(&[web]);
+        unchecked.results[0]["reasons"] = json!(["not checked"]);
+        assert_eq!(limit(vec![unchecked, later(&[("web", (1, 11), Searched)])]), None);
+        // Nobody knows what a hidden or running search would add
+        for part in [Part::Hidden, Part::Running, Part::Lost] {
+            let evidence = |evidence| Some(Arc::new(evidence));
+            let inputs = [
+                Input { id: "1".into(), part: Part::Counted, evidence: evidence(first(&[web])) },
+                Input { id: "2".into(), part: Part::Counted, evidence: evidence(later(&[("web", (1, 11), Searched)])) },
+                Input { id: "3".into(), part, evidence: None },
+            ];
+            assert_eq!(combine(&inputs, &analyst()).rows[0].result, "partial");
+        }
     }
 
     #[tokio::test]
@@ -757,7 +882,7 @@ mod tests {
         let good = || Evidence { created: Some(11 * DAY), ..search(A, (0, 10), &[("web", (1, 9), Searched)], ALL) };
         // `to` of a search is included, so its range is a little longer
         assert_eq!(say(vec![failed(10), good()], A), NOTHING);
-        assert_eq!(say(vec![failed(12), good()], A), partial(&["other times"]));
+        assert_eq!(say(vec![failed(12), good()], A), until(&["other times"]));
         assert_eq!(say(vec![failed(10), good()], B), partial(&["excluded", "not searched"]));
     }
 
@@ -792,7 +917,7 @@ mod tests {
             evidence.scope.rules.ip.add.push("station".into());
             evidence
         };
-        assert_eq!(say(vec![more(), web(A)], A), partial(&["fields"]));
+        assert_eq!(say(vec![more(), web(A)], A), until(&["fields"]));
         assert_eq!(say(vec![more(), web(&format!("{A}\n{B}"))], B).0, "no match");
         let message = with(|evidence| evidence.scope.search_message = true);
         assert_eq!(say(vec![message, web(A)], A), NOTHING);

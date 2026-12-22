@@ -129,18 +129,22 @@ fn table(out: &mut String, headings: &[&str], rows: impl Iterator<Item = Vec<Str
 
 /// The first thing to read: how far "no match" can be trusted
 fn verdict(report: &Value) -> String {
-    let [matches, none, partial, hidden] =
-        ["matches", "no_matches", "partial", "hidden_searches"].map(|name| number(&report[name]));
+    let [matches, none, until, partial, hidden] =
+        ["matches", "no_matches", "no_matches_until", "partial", "hidden_searches"].map(|name| number(&report[name]));
+    let until = if until > 0 { format!(" {until} had no match until a certain time,") } else { String::new() };
     let mut out = format!(
-        "<p><strong>{} matched, {none} had no match, and {partial} can't be ruled out.</strong></p>",
+        "<p><strong>{} matched, {none} had no match,{until} and {partial} can't be ruled out.</strong></p>",
         count(matches, "IOC", "IOCs")
     );
     let complete = report["coverage"] == "complete";
     out.push_str(if complete {
         "<p>Coverage is complete: all the data below was searched for every IOC.</p>"
     } else {
-        "<p>Coverage is partial: not all of the data was searched for every IOC. Where it says \"partial\", an IOC may still be there.</p>"
+        "<p>Coverage is partial: not all of the data was searched for every IOC.</p>"
     });
+    if partial > 0 {
+        out.push_str("<p>Where it says \"partial\", an IOC may still be there.</p>");
+    }
     if hidden > 0 {
         let _ = write!(
             out,
@@ -230,6 +234,25 @@ fn results(out: &mut String, report: &Value) {
                     ioc_type(&row["ioc_type"]).into(),
                     text(&row["comment"]),
                     searched(row),
+                    esc(&reasons(row)),
+                ]
+            }),
+        );
+    }
+    if number(&report["no_matches_until"]) > 0 {
+        out.push_str(
+            "<h2>No match until a certain time</h2><p>Everything up to that time was searched for these IOCs. \
+             They may be in later events, because not all of those were searched.</p>",
+        );
+        table(
+            out,
+            &["IOC", "Type", "Comment", "No match until", "Why not later"],
+            of("no match until").map(|row| {
+                vec![
+                    ioc(row),
+                    ioc_type(&row["ioc_type"]).into(),
+                    text(&row["comment"]),
+                    time(&row["until"]),
                     esc(&reasons(row)),
                 ]
             }),
@@ -383,6 +406,7 @@ pub fn html(investigation: &Value, report: &Value) -> String {
     out.push_str(
         "<h2>How to read this</h2><ul>\
          <li>\"No match\" means that all of the data was searched for the IOC, by one search or by several together, and that none of its events matched. It says nothing about other data, or about whether the IOC is harmless.</li>\
+         <li>\"No match until\" a time means the same for all of the data up to then, and nothing about later events.</li>\
          <li>\"Partial\" means that nothing has matched so far, but not everything was searched.</li>\
          <li>Each search covers events that were in Elasticsearch when it ran, as far as its analyst could read them. Events that arrived later are not covered.</li>\
          <li>Indices without a field for an IOC's type don't count as searched.</li></ul></body></html>",
@@ -399,14 +423,19 @@ pub fn csv(report: &Value) -> String {
     for row in list(&report["results"]) {
         let join = |name: &str| json!(list(&row[name]).filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
         let matched = row["result"] == "match";
+        // The time belongs to the answer, so it stays when somebody copies only this cell
+        let result = match row["result"].as_str() {
+            Some(result @ "no match until") => json!(format!("{result} {} UTC", time(&row["until"]))),
+            _ => row["result"].clone(),
+        };
         let cells = [
             row["ioc"].clone(),
             row["ioc_type"].clone(),
             row["comment"].clone(),
-            row["result"].clone(),
+            result,
             row["coverage"].clone(),
             json!(reasons(row)),
-            if row["result"] == "partial" { Value::Null } else { row["events"].clone() },
+            if row["coverage"] == "partial" && !matched { Value::Null } else { row["events"].clone() },
             if matched { row["events_minimum"].clone() } else { Value::Null },
             row["first_match"].clone(),
             row["last_match"].clone(),
@@ -424,4 +453,26 @@ pub fn csv(report: &Value) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_match_until_always_says_the_time() {
+        let row = json!({
+            "ioc": "198.51.100.7", "ioc_type": "ip", "comment": "", "result": "no match until", "coverage": "partial",
+            "until": "2026-07-01T10:00:59.999+00:00", "reasons": ["other times"], "events": 0
+        });
+        let report = json!({
+            "coverage": "partial", "matches": 0, "no_matches": 0, "no_matches_until": 1, "partial": 0, "results": [row]
+        });
+        let csv = csv(&report);
+        assert!(csv.contains("\"no match until 2026-07-01 10:00 UTC\",\"partial\""), "{csv}");
+        let html = html(&json!({}), &report);
+        assert!(html.contains("1 had no match until a certain time, and 0 can't be ruled out"), "{html}");
+        assert!(html.contains("<td>2026-07-01 10:00</td><td>some times were not searched for it</td>"), "{html}");
+        assert!(!html.contains("<h2>No match</h2>") && !html.contains("<h2>Partial"));
+    }
 }

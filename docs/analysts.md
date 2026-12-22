@@ -101,11 +101,13 @@ choose **Search again**, then **Up to now**. That makes a search of your own.
 
 - **Start one** under **Investigations**, or from a search with **Add to an investigation**.
 - **Results of all searches** says "no match" only if the searches together covered the same data, times and fields for
-  that IOC. **Search again** there fills in the form with the IOCs that are still partial. Events are expected to arrive
+  that IOC. **Search again** there fills in the form with the IOCs that were not searched for everywhere. Events are expected to arrive
   within 3 days, so one that comes later can be missed between two searches.
 - **Use the same fixed dates** (**Between two times**) for searches that belong together, with an end that has already passed.
-  "Last 180 days" starts at midnight UTC, so searches of the same day start together, but each ends when it was made. If
-  events arrived in between, the IOCs that are only in the earlier search show as partial.
+  "Last 180 days" starts at midnight UTC, so searches of the same day start together, but each ends when it was made.
+- **"No match until" a time** means that everything up to then was searched for that IOC, and newer events were not. You see
+  it when a colleague searches for other IOCs later. The time can be up to 3 days before the search was made, because events
+  can arrive late. When you pass the result on, always include the time.
 - **Say what a match is,** suspicious or expected, with a reason.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.

@@ -174,7 +174,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   write, and which searches are in it. `src/combined.rs` works out what these covered
   together, from their results files, each time. An IOC is only "no match" if they
   covered every index and time that any of them had for it, with the same filters and
-  fields. Any search that is hidden, running or lost makes it partial. `src/scale.rs`
+  fields. If only events after some time are missing, it is "no match until" that time, which
+  must always be shown with it. Any search that is hidden, running or lost makes it partial. `src/scale.rs`
   compares this with what the simulated cluster knows. `src/report.rs` writes the report.
 - Edits in an investigation send the `version` they started from. If that is old, the
   reply is 409 with the `current` one, and nothing is saved.

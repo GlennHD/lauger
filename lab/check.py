@@ -264,7 +264,7 @@ def check_again():
 
     # An event for a time that was searched long ago
     late = next(name for name, nodes in now if nodes == {"hot"} and name.startswith(".ds-logs-web"))
-    old = lab.call("GET", f"{late}/_search?size=1&sort=@timestamp")["hits"]["hits"][0]["_source"]
+    old = lab.call("GET", f"{late}/_search?q=@timestamp:*&size=1&sort=@timestamp")["hits"]["hits"][0]["_source"]
     event = {**old, "source": {"ip": "203.0.113.250"}}
     id = lab.call("POST", "logs-web.lab-default/_doc?refresh=true", event)["_id"]
     try:

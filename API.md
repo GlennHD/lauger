@@ -845,12 +845,12 @@ hand on, and `report.csv` as a table of IOCs.
 
 ```json
 {
-  "coverage": "partial", "matches": 1, "no_matches": 0, "partial": 1, "hidden_searches": 1,
+  "coverage": "partial", "matches": 1, "no_matches": 0, "no_matches_until": 0, "partial": 1, "hidden_searches": 1,
   "indices": 180, "from": "...", "to": "...", "no_data_before": null, "filters": [], "left_out": [],
   "searches": [{ "id": "20261222T031500123Z", "part": "counted" }],
   "results": [{
     "ioc": "198.51.100.7", "ioc_type": "ip", "comment": "", "fields": ["*"], "automatic_fields": true,
-    "result": "match", "coverage": "partial", "reasons": ["hidden"], "events": 4, "events_minimum": true,
+    "result": "match", "until": null, "coverage": "partial", "reasons": ["hidden"], "events": 4, "events_minimum": true,
     "first_match": "...", "last_match": "...", "matched_fields": ["dst_ip"],
     "indices": { "total": 180, "searched": 160, "partial": 0, "unmapped": 20, "not_searched": 0 },
     "searches": [{ "id": "20261222T031500123Z", "result": "match" }], "gaps": 0, "mark": null
@@ -861,7 +861,9 @@ hand on, and `report.csv` as a table of IOCs.
 ```
 
 - `result` is `no match` only if the searches together covered everything that any of
-  them had in scope, for this IOC. Anything else without a match is `partial`, with
+  them had in scope, for this IOC. It is `no match until` if they covered all of it up to
+  the time in `until`, and only newer events are missing. Then `coverage` is `partial`, and
+  the CSV file has the time in `result`. Anything else without a match is `partial`. Both have
   `reasons`: `not asked`, `other times`, `filters`, `fields`, `not searched`, `timed out`,
   `failed`, `excluded`, `not searchable`, `limited by a role`, `not checked` (events without a time), `no
   @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.

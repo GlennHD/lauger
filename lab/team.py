@@ -221,7 +221,7 @@ def late_event(alice, taken):
     """An event for a time that was searched before"""
     now = sorted(lab.tiers_now().items())
     index = next(name for name, nodes in now if nodes == {"hot"} and name.startswith(".ds-logs-web"))
-    old = lab.call("GET", f"{index}/_search?size=1&sort=@timestamp")["hits"]["hits"][0]["_source"]
+    old = lab.call("GET", f"{index}/_search?q=@timestamp:*&size=1&sort=@timestamp")["hits"]["hits"][0]["_source"]
     id = lab.call("POST", f"{WEB}/_doc?refresh=true", {**old, "source": {"ip": "203.0.113.250"}})["_id"]
     try:
         truth = {**expected(), "203.0.113.250": 1}

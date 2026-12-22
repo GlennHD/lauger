@@ -53,10 +53,6 @@ saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
   by its own fields, which it now does.
 - **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The guide for analysts lists these as
   not found.
-- **"Last 180 days" in an investigation.** Searches of the same day start together, at midnight
-  UTC, but each ends when it was made. If events arrived between two of them, an IOC that is only in
-  the earlier one is partial. The report could say until when each IOC had no match. Until then, use
-  fixed dates with an end that has passed.
 - **Shared IOC lists** with versions, so that a search says which one it used.
 - **Scheduled searches.** These need credentials that work while nobody is signed in. See
   [the options](#options-for-scheduled-searches).

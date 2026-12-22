@@ -1618,7 +1618,7 @@ function drawReport() {
   if (focus) [...parts.report.querySelectorAll("button")].find((b) => b.dataset.ioc === focus)?.focus();
 }
 
-const ORDER = { match: 0, partial: 1, "no match": 2 };
+const ORDER = { match: 0, partial: 1, "no match until": 2, "no match": 3 };
 const view = { sort: "result", down: false, result: null };
 const find = el("input", { type: "search", placeholder: "Find in results", ariaLabel: "Find in results" });
 find.addEventListener("input", () => drawReport());
