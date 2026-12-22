@@ -68,13 +68,16 @@ function searchedPanel({ searches, searched, left_out }) {
   const order = ({ tier }) => TIERS.indexOf(tier.split("+")[0]);
   const tiers = [...searched.tiers].sort((a, b) => order(a) - order(b));
   const missing = left_out.too_old + left_out.filtered;
+  // Not recorded is not the same as none
+  const unknown = missing >= searches;
   // Without any sizes, compare events
   const shares = tiers.map((tier) => ({ ...tier, bytes: bytes ? tier.bytes : tier.events }));
   return el("section", {},
     el("h2", {}, "Searched"),
     el("div", { className: "stats" },
-      stat(short(events), "Events covered", `in ${plural(indices, "index", "indices")}`, count(events)),
-      stat(bytes ? size(bytes) : "–", "Data covered", bytes ? "in the time ranges searched" : "size not known"),
+      unknown ? stat("–", "Events covered", "not recorded for these searches")
+        : stat(short(events), "Events covered", `in ${plural(indices, "index", "indices")}`, count(events)),
+      stat(bytes ? size(bytes) : "–", "Data covered", bytes ? "in the time ranges searched" : unknown ? "not recorded for these searches" : "size not known"),
       stat(short(iocs), "IOCs checked", `${count(different_iocs)} different`, count(iocs)),
       stat(short(searches), "Searches run", missing ? `${count(missing)} not in events and data` : null, count(searches))),
     tiers.length > 0 && el("div", { className: "tiers" }, core(shares, () => [["", 1]]),
@@ -100,12 +103,13 @@ const CHARTS = [
   ["queries_avoided", "Queries nobody had to run", (n) => plural(n, "query", "queries")],
 ];
 
-function trends({ steps, unit }) {
+function trends({ steps, unit, searches, left_out }) {
   if (!steps.length) return null;
   const name = ({ from }) => unit === "month" ? from.slice(0, 7) : unit === "week" ? `Week of ${from}` : from;
   const chart = ([key, title, words]) => {
     const most = Math.max(...steps.map((step) => step[key]));
-    const rest = most ? `Most in a ${unit}: ${short(most)}` : "None in this period";
+    const unknown = key === "events" && left_out.too_old + left_out.filtered >= searches;
+    const rest = unknown ? "Not recorded for these searches" : most ? `Most in a ${unit}: ${short(most)}` : "None in this period";
     const readout = el("p", { className: "sub" }, rest);
     const bars = el("div", { className: "bars", ariaHidden: "true", onpointerleave: () => { readout.textContent = rest; } },
       steps.map((step) => {
