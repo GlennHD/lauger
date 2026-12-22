@@ -7,6 +7,7 @@ mod scale;
 #[cfg(test)]
 mod sim;
 mod filter;
+mod import;
 mod search;
 mod ioc;
 mod journal;
@@ -84,6 +85,8 @@ enum Command {
         #[arg(long)]
         no: bool,
     },
+    /// Turn a CSV, MISP or STIX file into an IOC list, to check and then search
+    Import(import::Args),
     /// Run the web page and API, on this computer only unless told otherwise (see API.md)
     Serve {
         /// Address to listen on. Others than this computer need sign-in and HTTPS.
@@ -463,6 +466,7 @@ async fn main() -> Result<()> {
                 .await
                 .context("SEARCH INCOMPLETE: only \"match\" results can be relied on")
         }
+        Command::Import(args) => import::run(&args),
         Command::Serve { listen, port, sign_in, tls_cert, tls_key, public_url, proxy, sso, dir, limits, confirm } => {
             let limits = limits.limits(8);
             let web = auth::Web {
