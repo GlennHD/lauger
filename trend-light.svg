@@ -7,5 +7,5 @@
 @media (prefers-reduced-motion: reduce) { .line, .last { animation: none; } }
 </style>
 <g font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12"><path d="M50 150.0H740" stroke="#d3dade"/><text x="42" y="154.0" text-anchor="end" fill="#586670">85%</text><path d="M50 87.5H740" stroke="#d3dade"/><text x="42" y="91.5" text-anchor="end" fill="#586670">90%</text><path d="M50 25.0H740" stroke="#d3dade"/><text x="42" y="29.0" text-anchor="end" fill="#586670">95%</text><text x="50" y="174" fill="#586670">2026-12-23</text><text x="740" y="174" text-anchor="end" fill="#586670">2026-12-23</text>
-<polyline class="line" pathLength="1" points="50.0,40.5 395.0,40.6 740.0,40.6" fill="none" stroke="#0b6470" stroke-width="2.5" stroke-linejoin="round"/><circle class="last" cx="740.0" cy="40.6" r="4" fill="#0b6470"/></g>
+<polyline class="line" pathLength="1" points="50.0,40.5 280.0,40.6 510.0,40.6 740.0,40.2" fill="none" stroke="#0b6470" stroke-width="2.5" stroke-linejoin="round"/><circle class="last" cx="740.0" cy="40.2" r="4" fill="#0b6470"/></g>
 </svg>
