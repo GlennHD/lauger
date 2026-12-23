@@ -116,11 +116,12 @@ jobs:
         run: cargo install cargo-llvm-cov --version "$COVERAGE_TOOL" --locked
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Both tests also count which lines they run
+      # Both tests also count which lines they run. The cache can hold programs of older versions
+      # of lauger, which would count as code that no test runs, so `clean` removes those.
       - name: cargo test --locked
         run: |
           eval "$(cargo llvm-cov show-env --sh)"
-          cargo llvm-cov clean --profraw-only
+          cargo llvm-cov clean --workspace
           cargo test --locked
       - name: Which lines ran
         continue-on-error: true
@@ -164,7 +165,7 @@ jobs:
       - name: Build lauger and the simulated cluster
         run: |
           eval "$(cargo llvm-cov show-env --sh)"
-          cargo llvm-cov clean --profraw-only
+          cargo llvm-cov clean --workspace
           cargo build --all-targets --locked
       - name: Browser test
         working-directory: tests/browser
