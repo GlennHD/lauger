@@ -1,13 +1,13 @@
-# Test coverage: 94.1%
+# Test coverage: 94.2%
 
-`cargo test` and the browser test run 14,474 of 15,377 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,662 of 15,566 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `2e4739a`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `e1fbfd3`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -21,24 +21,24 @@ Measured for `2e4739a`. GitHub Actions writes this branch after each change to t
 | `src/fields.rs` | 91.3% | 700 of 767 |
 | `src/deletion.rs` | 91.3% | 157 of 172 |
 | `src/filter.rs` | 91.7% | 55 of 60 |
+| `src/reuse.rs` | 92.4% | 231 of 250 |
 | `src/request.rs` | 92.4% | 73 of 79 |
-| `src/reuse.rs` | 92.8% | 232 of 250 |
 | `src/restart.rs` | 92.9% | 92 of 99 |
 | `src/monitor.rs` | 93.7% | 163 of 174 |
 | `src/unseen.rs` | 94.0% | 109 of 116 |
 | `src/auth.rs` | 94.3% | 726 of 770 |
 | `src/backup.rs` | 94.8% | 164 of 173 |
-| `src/audit.rs` | 95.1% | 233 of 245 |
+| `src/audit.rs` | 95.1% | 234 of 246 |
 | `src/webhook.rs` | 95.8% | 138 of 144 |
 | `src/related.rs` | 96.5% | 55 of 57 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.6% | 1,428 of 1,479 |
+| `src/api.rs` | 96.6% | 1,429 of 1,480 |
 | `src/steps.rs` | 96.7% | 117 of 121 |
 | `src/people.rs` | 96.8% | 183 of 189 |
-| `src/investigations.rs` | 97.0% | 715 of 737 |
 | `src/common_values.rs` | 97.1% | 102 of 105 |
 | `src/remote.rs` | 97.2% | 139 of 143 |
 | `src/store.rs` | 97.2% | 210 of 216 |
+| `src/investigations.rs` | 97.4% | 745 of 765 |
 | `src/notify.rs` | 97.7% | 168 of 172 |
 | `src/reminders.rs` | 97.7% | 84 of 86 |
 | `src/history.rs` | 97.8% | 837 of 856 |
@@ -47,6 +47,7 @@ Measured for `2e4739a`. GitHub Actions writes this branch after each change to t
 | `src/updates.rs` | 98.4% | 121 of 123 |
 | `src/admin.rs` | 98.7% | 298 of 302 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
+| `src/checklists.rs` | 98.7% | 157 of 159 |
 | `src/combined.rs` | 98.8% | 425 of 430 |
 | `src/profiles.rs` | 98.9% | 279 of 282 |
 | `src/metrics.rs` | 99.0% | 199 of 201 |
