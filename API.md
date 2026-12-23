@@ -1032,6 +1032,18 @@ How many saved events there are in each step of time, with optional `ioc` and
 "unplaced": 0}`. `unplaced` events have no usable time. `events_removed` expired
 and are not in the counts.
 
+## GET /api/searches/{id}/affected
+
+The computers, users and addresses in its saved events, those with the most IOCs first, at most 1,000:
+`{"affected": [{"kind": "computer", "field": "host.name", "name": "pc-017",
+"address": "10.20.4.17", "iocs": ["192.0.2.77"],
+"events": 4, "first": "...", "last": "..."}], "total": 9, "nameless": 0, "complete": true}`. `kind` is
+`computer`, `user` or `address`, which is the other side of the IOC. A computer that was
+only seen with one address has it in `address`, without a line of its own. `nameless` events have none of them. If
+`complete` is false, some matching events were not searched for, not saved, or have expired.
+`GET /api/investigations/{id}/affected` does the same for all searches in an investigation that you may see,
+without matches that someone called expected. Their number is in `expected`. Not part of `/api/v1/`.
+
 ## GET /api/searches/{id}/query
 
 The whole search as one Elasticsearch request, to check it or run it in Kibana:

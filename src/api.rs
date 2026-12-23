@@ -8,6 +8,7 @@
 //! read the data (`Server::check_access`).
 
 use crate::admin::{self, Notice};
+use crate::affected;
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
 use crate::columns;
@@ -346,6 +347,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .with_state(server.clone())
         .merge(admin::router(server.clone()))
         .merge(investigations::router(server.clone()))
+        .merge(affected::router(server.clone()))
         .merge(templates::router(server.clone()))
         .merge(expiry::router(server.clone()))
         .merge(deletion::router(server.clone()))
@@ -1806,8 +1808,9 @@ struct Page {
     limit: Option<usize>,
 }
 
-/// Which saved events to show
-struct Wanted {
+/// Which saved events to show. All of them, if nothing is set
+#[derive(Default)]
+pub struct Wanted {
     ioc: Option<String>,
     filters: Vec<Filter>,
 }
@@ -1830,7 +1833,7 @@ impl Wanted {
 }
 
 /// The results file, or None if the search has not searched anything yet
-async fn find_file(server: &Server, id: &str, caller: &Caller, action: Action) -> Reply<Option<PathBuf>> {
+pub async fn find_file(server: &Server, id: &str, caller: &Caller, action: Action) -> Reply<Option<PathBuf>> {
     server.check_access(id, caller, action).await?;
     let path = server.path(id);
     Ok(path.exists().then_some(path))
@@ -1875,7 +1878,12 @@ async fn events(
 
 /// Give each saved event from a position in the file onwards to `take`, until
 /// it returns false. Returns the position of the event it refused, if any.
-fn read_events(path: &Path, from: u64, wanted: &Wanted, mut take: impl FnMut(Value) -> bool) -> Result<Option<u64>> {
+pub fn read_events(
+    path: &Path,
+    from: u64,
+    wanted: &Wanted,
+    mut take: impl FnMut(Value) -> bool,
+) -> Result<Option<u64>> {
     let mut file = File::open(path)?;
     if from > 0 {
         // Without this, a list that goes on after events expired could end too early
@@ -1969,7 +1977,7 @@ fn step(length: i64) -> i64 {
 }
 
 /// Some sources log a date, others milliseconds since 1970
-fn event_time(value: &Value) -> Option<i64> {
+pub fn event_time(value: &Value) -> Option<i64> {
     let millis = value.as_i64().or_else(|| value.as_str()?.parse().ok());
     millis.or_else(|| Some(Time::parse(value.as_str()?).ok()?.millis()))
 }
@@ -3821,7 +3829,9 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 83] = [
+    const AUDITED: [(&str, &str); 85] = [
+        ("GET /api/searches/{id}/affected", "open-events"),
+        ("GET /api/investigations/{id}/affected", "open-report"),
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -4231,11 +4241,15 @@ pub mod tests {
         stuck.store(false, Ordering::Relaxed);
 
         // Looking at events in another way counts once. bob is new to them.
-        for path in ["timeline", "events", "events?limit=1"] {
+        for path in ["affected", "timeline", "events", "events?limit=1"] {
             assert_eq!(bob.status(&format!("{search}/{path}")).await, 200);
         }
         assert_eq!(test.new_actions(&mut seen), ["bob open-events success"]);
         called.insert("GET /api/searches/{id}/timeline");
+        called.insert("GET /api/searches/{id}/affected");
+        assert_eq!(bob.status("investigations/1/affected").await, 200);
+        assert_eq!(test.new_actions(&mut seen), ["bob open-report success"]);
+        called.insert("GET /api/investigations/{id}/affected");
         let history = "history?ioc=198.51.100.1&ioc_type=ip";
         for _ in 0..2 {
             assert_eq!(bob.status(history).await, 200);

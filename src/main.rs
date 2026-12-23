@@ -1,4 +1,5 @@
 mod admin;
+mod affected;
 mod api;
 mod audit;
 mod auth;

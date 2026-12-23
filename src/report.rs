@@ -272,6 +272,43 @@ fn results(out: &mut String, report: &Value) {
     }
 }
 
+/// Who the matching events are about. The page has all of them.
+fn affected(out: &mut String, affected: &Value) {
+    const MOST: usize = 100;
+    if list(&affected["affected"]).next().is_none() {
+        return;
+    }
+    out.push_str("<h2>Computers, users and addresses in the matches</h2>");
+    let mut notes = Vec::new();
+    if affected["complete"] != true {
+        notes.push("There may be more, because not every matching event was searched for or saved.".to_string());
+    }
+    if number(&affected["expected"]) > 0 {
+        let expected = count(number(&affected["expected"]), "IOC", "IOCs");
+        notes.push(format!("Without the matches of {expected} that someone called expected."));
+    }
+    if number(&affected["total"]) > MOST as u64 {
+        notes.push(format!("The first {MOST} of {}.", number(&affected["total"])));
+    }
+    if !notes.is_empty() {
+        let _ = write!(out, "<p>{}</p>", notes.join(" "));
+    }
+    table(
+        out,
+        &["Name", "Type", "IOCs", "Events", "First", "Last"],
+        list(&affected["affected"]).take(MOST).map(|row| {
+            let iocs: Vec<String> = list(&row["iocs"]).map(text).collect();
+            let more = if iocs.len() > 5 { format!(" and {} more", iocs.len() - 5) } else { String::new() };
+            let iocs = format!("{}{more}", iocs[..iocs.len().min(5)].join(", "));
+            let events = number(&row["events"]).to_string();
+            let address =
+                if row["address"].is_string() { format!(" ({})", text(&row["address"])) } else { String::new() };
+            let name = format!("{}{address}", text(&row["name"]));
+            vec![name, text(&row["kind"]), iocs, events, time(&row["first"]), time(&row["last"])]
+        }),
+    );
+}
+
 /// Which data was not searched, and for how many of the IOCs
 fn gaps(out: &mut String, report: &Value) {
     let mut all: Vec<(&Value, Vec<&Value>)> = list(&report["gaps"]).map(|gaps| (gaps, Vec::new())).collect();
@@ -360,6 +397,7 @@ pub fn html(investigation: &Value, report: &Value) -> String {
         );
     }
     results(&mut out, report);
+    affected(&mut out, &report["affected"]);
     gaps(&mut out, report);
 
     out.push_str("<h2>Searches</h2>");
