@@ -150,6 +150,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
   name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
   restart cut off.
+- In `checks.yml`, `rust` and `browser` run side by side, and `test` says whether both passed. Main skips them only if
+  exactly the same files (git's tree hash) passed in the pull request that was merged, from a branch of this repository.
+  Never trust a run from a fork for that: it can change the workflow. `build` starts right away, but `release` waits for `test`.
 - Main can require the checks `test` and `updates`, so they must report on every pull request: never rename those jobs or
   give their `pull_request` a `paths` filter. `dependencies` has one, so it can't be required.
 - After a push to main passes, `checks.yml` publishes a build, and the hosted VM installs it by

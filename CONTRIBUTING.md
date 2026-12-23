@@ -37,7 +37,8 @@ The recordings and drawings in the guides come from [one script](docs/record/REA
   <img src="docs/images/release-light.svg" alt="A change to main is tested, published as a numbered release, and installed by servers that update themselves" width="640">
 </picture>
 
-Changes to the code are tested on main and in pull requests. After that, main is published as a
+Changes to the code are tested in pull requests. Main tests them again, unless exactly the same files
+passed in a pull request from a branch of this repository. After that, main is published as a
 [release](https://github.com/GlennHD/lauger/releases), and servers that update themselves install it. The same
 run writes the [test coverage](https://github.com/GlennHD/lauger/tree/coverage). For changes
 to documentation alone, the tests are skipped.

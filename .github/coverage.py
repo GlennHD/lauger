@@ -1,6 +1,6 @@
 """Measures how much of the Rust code the tests run, and publishes it in this repository.
 
-    coverage.py measure <lcov file>    print a summary as JSON
+    coverage.py measure <lcov file>... print a summary as JSON
     coverage.py publish <folder>       update the coverage branch, checked out there
 
 Nothing goes to another service. The summary comes from standard input when publishing.
@@ -31,22 +31,22 @@ def tests_start(path):
     return len(lines) + 1
 
 
-def measure(lcov):
-    files, counted, end = {}, False, 0
-    for line in Path(lcov).read_text().splitlines():
-        kind, _, value = line.partition(":")
-        if kind == "SF":
-            name = os.path.relpath(value)
-            counted = not NOT_COUNTED.search(name)
-            if counted:
-                end = tests_start(name)
-                files[name] = [0, 0]
-        elif kind == "DA" and counted:
-            number, count = map(int, value.split(",")[:2])
-            if number < end:
-                files[name][0] += count > 0
-                files[name][1] += 1
-    files = {name: numbers for name, numbers in sorted(files.items()) if numbers[1]}
+def measure(reports):
+    """A line counts as covered if any of the reports has it."""
+    files = {}
+    for report in reports:
+        lines, end = None, 0
+        for line in Path(report).read_text().splitlines():
+            kind, _, value = line.partition(":")
+            if kind == "SF":
+                name = os.path.relpath(value)
+                lines = None if NOT_COUNTED.search(name) else files.setdefault(name, {})
+                end = 0 if lines is None else tests_start(name)
+            elif kind == "DA" and lines is not None:
+                number, count = map(int, value.split(",")[:2])
+                if number < end:
+                    lines[number] = lines.get(number, False) or count > 0
+    files = {name: [sum(lines.values()), len(lines)] for name, lines in sorted(files.items()) if lines}
     if not files:
         raise SystemExit("no coverage was measured")
     return {"covered": sum(n[0] for n in files.values()), "lines": sum(n[1] for n in files.values()), "files": files}
@@ -130,6 +130,6 @@ Measured for `{commit}`. GitHub Actions writes this branch after each change to 
 
 if __name__ == "__main__":
     if sys.argv[1] == "measure":
-        print(json.dumps(measure(sys.argv[2]), separators=(",", ":")))
+        print(json.dumps(measure(sys.argv[2:]), separators=(",", ":")))
     else:
         publish(Path(sys.argv[2]), json.load(sys.stdin))
