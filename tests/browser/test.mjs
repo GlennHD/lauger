@@ -293,8 +293,16 @@ async function deleteSearches(page, kept) {
   await page.getByRole("button", { name: "Cancel" }).click();
   check((await status(id)) === 200, "a search was deleted without a yes");
   await askToDelete();
+  // Even if the list takes a while to load, it never shows the deleted search
+  await page.route(/\/api\/searches\?/, async (route) => {
+    await new Promise((resolve) => { setTimeout(resolve, 500); });
+    await route.continue();
+  });
   await page.getByRole("button", { name: "Delete search" }).click();
+  await page.waitForFunction(() => location.hash === "#/searches");
+  check((await page.locator(`#searches a[href="#/search/${id}"]`).count()) === 0, "the old list shows a deleted search");
   await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
+  await page.unroute(/\/api\/searches\?/);
   check((await status(id)) === 404, "the deleted search is still there");
   check((await page.locator(`#searches a[href="#/search/${id}"]`).count()) === 0, "the list shows a deleted search");
   await page.goto(`${site}/#/search/${kept}`);

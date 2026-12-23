@@ -1220,6 +1220,9 @@ async function drawSearches() {
 const ACTIVE = ["planning", "waiting", "searching"];
 const canDelete = ({ yours, state }) => yours !== false && !ACTIVE.includes(state);
 
+/// The list stays on its page until it is loaded again, and would show a deleted search or an old name.
+const forgetList = () => $("searches").replaceChildren();
+
 /// Say what is lost, and delete it. `done` runs afterwards.
 function askToDelete(search, done) {
   const problem = el("div", { role: "alert" });
@@ -1295,7 +1298,7 @@ function drawHead() {
     query,
     search.report?.results && el("a", { href: `/api/searches/${search.id}/file`, download: "", className: "button" }, icon("file-down"), "Download results file"),
     admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button" }, icon("shield"), "Audit log"),
-    canDelete(search) && el("button", { type: "button", className: "danger", onclick: () => askToDelete(search, () => { location.hash = "#/searches"; }) }, icon("trash-2"), "Delete"),
+    canDelete(search) && el("button", { type: "button", className: "danger", onclick: () => askToDelete(search, () => { forgetList(); location.hash = "#/searches"; }) }, icon("trash-2"), "Delete"),
   ].filter(Boolean));
   parts.head.replaceChildren(
     el("div", { className: "head" },
@@ -1324,6 +1327,7 @@ function renameSearch({ id, name }) {
     const saved = await api(`searches/${id}/name`, { name: input.value });
     if (search?.id !== id) return;
     search.name = saved.name;
+    forgetList();
     drawHead();
     drawTitle();
   });
