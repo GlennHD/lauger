@@ -95,12 +95,12 @@ const dayFilter = (first, last, label, { quick = false } = {}) => ({
     const from = field(first, "From");
     const to = field(last, first ? "To" : "Until");
     const since = (days, text) => el("button", { type: "button", onclick: () => {
-      const start = day(Date.now() - (days - 1) * 86_400_000);
+      const start = utcDay(Date.now() - (days - 1) * 86_400_000);
       from.lastChild.value = start;
       to.lastChild.value = "";
       set({ [first]: start, [last]: "" });
     } }, text);
-    return [from, to, quick && el("div", { className: "buttons" }, since(1, "Today"), since(7, "7 days"), since(30, "30 days"))].filter(Boolean);
+    return [from, to, zoneName() !== "UTC" && el("p", { className: "sub" }, "Days are in UTC."), quick && el("div", { className: "buttons" }, since(1, "Today"), since(7, "7 days"), since(30, "30 days"))].filter(Boolean);
   },
   text(view) {
     const [from, to] = [view[first], view[last]];
@@ -154,7 +154,8 @@ function smartTable({ label, columns, view, usual = "", changed, select = null, 
   const wayOf = (name) => { const now = view.sort || usual; return now === name ? "up" : now === `-${name}` ? "down" : null; };
 
   function makeHead(column) {
-    const { name, label: text, sort, num: isNumber } = column;
+    const text = zoned(column.label);
+    const { name, sort, num: isNumber } = column;
     const cell = el("th", { className: isNumber ? "num" : "" });
     cell.scope = "col";
     const sorter = sort ? el("button", { type: "button", className: "sort", onclick: () => {
@@ -163,7 +164,7 @@ function smartTable({ label, columns, view, usual = "", changed, select = null, 
       const chosenSort = (next === "down" ? "-" : "") + name;
       set({ sort: chosenSort === usual ? "" : chosenSort });
     } }, text) : text;
-    const tip = column.filters && `Filter by ${text.replace(" (UTC)", "").toLowerCase()}`;
+    const tip = column.filters && `Filter by ${text.replace(/ \(.*\)$/, "").toLowerCase()}`;
     const funnel = column.filters && iconButton("funnel", tip, null, { className: "icon-only funnel" });
     if (funnel) {
       const pop = el("div", { className: "column-filter", role: "dialog", ariaLabel: tip });
@@ -204,7 +205,7 @@ function smartTable({ label, columns, view, usual = "", changed, select = null, 
       const way = wayOf(column.name);
       if (column.sort) {
         if (way) cell.setAttribute("aria-sort", way === "up" ? "ascending" : "descending"); else cell.removeAttribute("aria-sort");
-        sorter.replaceChildren(column.label, ...(way ? [icon(way === "up" ? "arrow-up" : "arrow-down")] : []));
+        sorter.replaceChildren(zoned(column.label), ...(way ? [icon(way === "up" ? "arrow-up" : "arrow-down")] : []));
       }
       funnel?.classList.toggle("on", column.filters.some(isSet));
     }

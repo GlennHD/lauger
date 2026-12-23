@@ -135,7 +135,7 @@ async function drawAudit() {
     next = page.next;
     short = shortNames([...page.owners, ...entries.flatMap(({ user, details }) => [user, details.search?.owner])].filter(Boolean),
       new Map(entries.filter((entry) => entry.user_name).map((entry) => [entry.user, entry.user_name])));
-    const since = page.back_to && `${utc(page.back_to)} UTC`;
+    const since = page.back_to && `${clock(page.back_to)} ${zoneName()}`;
     notes.replaceChildren(...(page.damaged ? [el("div", { className: "notice bad" }, el("p", {}, `${plural(page.damaged, "line")} of the log can't be read. Run lauger audit on the server to check it.`))] : []));
     list.draw(joinOpenings(entries));
     end.textContent = next ? `Looked back to ${since}. There is more before that.` : `This is as far back as the log on this server goes${since ? `: ${since}` : ""}.`;

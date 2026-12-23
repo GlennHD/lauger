@@ -110,20 +110,20 @@ function table(headings, rows) {
   };
   return el("div", { className: "scroll" },
     el("table", {},
-      el("thead", {}, el("tr", {}, headings.map(cell("th")))),
+      el("thead", {}, el("tr", {}, headings.map((heading) => cell("th")(zoned(heading))))),
       el("tbody", {}, rows.map((row) => el("tr", {}, row.map(cell("td")))))));
 }
 const num = (text, tag = "td") => el(tag, { className: "num" }, text);
 const mono = (text) => el("td", { className: "mono" }, text);
-const time = (text) => el("td", { className: "time" }, text ? utc(text) : "");
+const time = (text) => el("td", { className: "time" }, text ? clock(text) : "");
 
 /// To the minute, because a table with both ends of a range is wide. Hover shows the rest.
-const minute = (text) => el("td", { className: "time", data: { tip: text ? utc(text) : "" } }, text ? utc(text).slice(0, 16) : "");
+const minute = (text) => el("td", { className: "time", data: { tip: text ? bothClocks(text) : "" } }, text ? clock(text).slice(0, 16) : "");
 
 const count = (n) => n.toLocaleString("en-US");
 const plural = (n, one, many = one + "s") => `${count(n)} ${n === 1 ? one : many}`;
 const utc = (text) => new Date(text).toISOString().slice(0, 19).replace("T", " ");
-const day = (text) => new Date(text).toISOString().slice(0, 10);
+const utcDay = (text) => utc(text).slice(0, 10);
 
 function size(bytes) {
   const units = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -372,6 +372,7 @@ async function signIn() {
     ? { api_key: $("api-key").value }
     : { username: $("username").value, password: $("password").value });
   $("password").value = $("api-key").value = "";
+  await loadPreferences();
   showUser(session);
 }
 
@@ -404,7 +405,11 @@ async function signOut() {
 async function begin() {
   const session = await api("session");
   drawSso(session.sso);
-  if (session.sign_in && !session.user) showSignIn(); else showUser(session);
+  if (session.sign_in && !session.user) showSignIn();
+  else {
+    await loadPreferences();
+    showUser(session);
+  }
   const problem = SSO_PROBLEMS[new URLSearchParams(location.search).get("sso")];
   if (location.search) history.replaceState(null, "", `/${location.hash}`);
   if (problem && !session.user) showError(new Error(problem));
@@ -1132,16 +1137,17 @@ $("filters").append(searchFilterBar);
 function drawRange() {
   $("days").hidden = $("range").value !== "days";
   $("dates").hidden = $("range").value !== "dates";
+  $("dates-zone").textContent = zoneName();
   const days = Number($("range").value === "days" ? $("days").value : $("range").value);
   const start = new Date(Date.now() - days * 86_400_000);
-  $("range-hint").textContent = days >= 1 && !isNaN(start) ? `From ${day(start)} 00:00 UTC until now.` : "";
+  $("range-hint").textContent = days >= 1 && !isNaN(start) ? `From ${clock(`${utcDay(start)}T00:00Z`).slice(0, 16)} ${zoneName()} until now.` : "";
 }
 
 function readRange() {
   const choice = $("range").value;
   if (choice !== "dates") return { last: `${choice === "days" ? $("days").value : choice}d` };
   if (!$("from").value) throw new Error("Choose a start.");
-  const at = (id) => Date.parse(`${$(id).value}Z`);
+  const at = (id) => fromInput($(id).value);
   const range = { from: new Date(at("from")).toISOString() };
   if ($("to").value && at("to") < Date.now()) range.to = new Date(at("to")).toISOString();
   return range;
@@ -1165,8 +1171,8 @@ function searchAgain(moreFilters = []) {
   if (search.templates.length && !templates.length) loadTemplates().then(choose).catch(showError);
   $("range").value = "dates";
   const minute = 60_000;
-  $("from").value = new Date(search.from).toISOString().slice(0, 16);
-  $("to").value = new Date(Math.ceil(Date.parse(search.to) / minute) * minute).toISOString().slice(0, 16);
+  $("from").value = toInput(Date.parse(search.from));
+  $("to").value = toInput(Math.ceil(Date.parse(search.to) / minute) * minute);
   $("message").checked = search.search_message;
   const filters = [...search.filters];
   for (const filter of moreFilters) if (!filters.some(sameFilter(filter))) filters.push(filter);
@@ -1283,7 +1289,7 @@ function drawHead() {
             el("a", { href: `#/template/${id}`, data: { tip: `Version ${version}. The search keeps its own copy.` } }, name)]))))),
         el("p", { className: "sub mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
-          `${plural(search.ioc_count, "IOC")}, ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC`, ...(search.owner ? [", by ", person(search.owner)] : []), ". ",
+          `${plural(search.ioc_count, "IOC")}, ${clock(search.from).slice(0, 16)} to ${clock(search.to).slice(0, 16)} ${zoneName()}`, ...(search.owner ? [", by ", person(search.owner)] : []), ". ",
           el("strong", {}, stateMark(search)), " ", search.report?.tiers?.length > 0 && tierMarks({ tiers: tiersOf(search.report), left_out: search.report.left_out })),
         hereToo()),
       el("div", { className: "buttons" },
@@ -1620,7 +1626,7 @@ function comparedWith(earlier) {
   if (earlier.problem) {
     return [el("div", { className: "notice" }, el("p", {}, `Everything is searched again: ${earlier.problem}.`))];
   }
-  const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
+  const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${clock(created)} ${zoneName()}` : search);
   const carriedOn = earlier.owner && el("p", {}, el("strong", {}, "Carries on from "), el("a", { className: "in-text", href: `#/search/${search.earlier}` }, "a search"), " by ", person(earlier.owner), ".");
   const from = earlier.from.flatMap((search, i) => [i > 0 && ", ", link(search), earlier.from.length > 1 && ` (${count(search.indices)})`]);
   const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
@@ -1660,7 +1666,7 @@ function drawReport() {
     add(el("div", { className: "notice" }, el("p", {}, "Made under an old user name. Use Search again for the rest.")));
   }
   if (stopped_by) {
-    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "Stopped by ", person(stopped_by.by), `, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
+    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "Stopped by ", person(stopped_by.by), `, an admin, on ${clock(stopped_by.time)} ${zoneName()}. `), stopped_by.reason),
       can_start && el("p", {}, "Use Search again for the rest.")));
   }
   if (low_priority && state !== "complete") {
@@ -1687,7 +1693,7 @@ function drawReport() {
     add(el("div", { className: "notice warn" }, el("p", {}, "No data in this time range.")));
   } else if (noDataBefore) {
     add(el("div", { className: "notice warn" },
-      el("p", {}, `No data before ${utc(noDataBefore).slice(0, 16)} UTC.`)));
+      el("p", {}, `No data before ${clock(noDataBefore).slice(0, 16)} ${zoneName()}.`)));
   }
   add(...comparedWith(report?.earlier ?? plan?.earlier));
   parts.notes.replaceChildren(...out.splice(0));
@@ -1769,7 +1775,7 @@ function results(report) {
     view.down = view.sort === name && !view.down;
     view.sort = name;
     drawReport();
-  } }, label, view.sort === name && icon(view.down ? "arrow-down" : "arrow-up"))));
+  } }, zoned(label), view.sort === name && icon(view.down ? "arrow-down" : "arrow-up"))));
   const cells = (row) => ({
     result: resultCell(row),
     ioc: mono(bare(row.ioc)),
@@ -1899,7 +1905,7 @@ function openEvents(row, filters = []) {
   const eventRow = ({ ioc, index, event }) => {
     const found = flatten(event);
     const stamp = found.get("@timestamp")?.[0];
-    const when = Number.isNaN(Date.parse(stamp)) ? stamp ?? "" : utc(stamp);
+    const when = Number.isNaN(Date.parse(stamp)) ? stamp ?? "" : clock(stamp);
     const summary = SUMMARY.filter((path) => found.has(path)).flatMap((path) =>
       [el("span", { className: "key" }, path), ` ${found.get(path).join(", ")}  `]);
     const open = iconButton("chevron-right", "Event details", null, { className: "icon-only open", ariaExpanded: "false" });
@@ -1914,7 +1920,7 @@ function openEvents(row, filters = []) {
     return line;
   };
   const draw = () => {
-    headings.replaceChildren(...["", "Time (UTC)", !row && "IOC", ...(columns.length ? columns : ["Event"])].filter((text) => text !== false).map((text) =>
+    headings.replaceChildren(...["", zoned("Time (UTC)"), !row && "IOC", ...(columns.length ? columns : ["Event"])].filter((text) => text !== false).map((text) =>
       el("th", {}, text, columns.includes(text) && iconButton("x", "Remove column", () => toggleColumn(text), { label: `Remove column ${text}` }))));
     list.replaceChildren(...events.map(eventRow));
     if (!events.length) list.append(el("tr", {}, el("td", { colSpan: headings.cells.length }, "No saved events pass these filters.")));
@@ -1971,9 +1977,10 @@ function timeline({ from, step_ms, counts, events, unplaced }) {
   if (events === unplaced) return [];
   const start = Date.parse(from);
   const most = Math.max(...counts);
-  const label = (time) => new Date(time).toISOString().slice(0, step_ms >= 86_400_000 ? 10 : 16).replace("T", " ");
+  // Bars of a day are days in UTC, which start at another hour elsewhere
+  const label = (time) => clock(time).slice(0, step_ms >= 86_400_000 && zoneName() === "UTC" ? 10 : 16);
   const shown = el("p", { className: "sub", ariaLive: "polite" });
-  const describe = (i) => `${label(start + i * step_ms)} to ${label(start + (i + 1) * step_ms)} UTC: ${plural(counts[i], "event")}`;
+  const describe = (i) => `${label(start + i * step_ms)} to ${label(start + (i + 1) * step_ms)} ${zoneName()}: ${plural(counts[i], "event")}`;
   const rest = `${plural(events, "event")} over time. The tallest bar is ${count(most)}.${unplaced ? ` ${plural(unplaced, "event")} not shown, without a usable time.` : ""}`;
   shown.textContent = rest;
   const bars = el("div", { className: "bars", role: "img", ariaLabel: rest }, counts.map((n, i) => {
@@ -2101,6 +2108,7 @@ $("sign-in-form").addEventListener("submit", (event) => {
 });
 $("sign-in-form").addEventListener("change", drawWay);
 $("user-name").addEventListener("click", openProfile);
+$("open-preferences").addEventListener("click", () => openPreferences().catch(showError));
 $("sign-out").addEventListener("click", () => act($("sign-out"), signOut));
 drawRange();
 drawTargets();

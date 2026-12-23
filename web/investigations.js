@@ -256,8 +256,8 @@ function searchFor(rows) {
     known.flatMap(({ target }) => target.split(",")).forEach((name) => picked.add(name));
     const minute = 60_000;
     $("range").value = "dates";
-    $("from").value = new Date(Math.min(...known.map(({ from }) => Date.parse(from)))).toISOString().slice(0, 16);
-    $("to").value = new Date(Math.ceil(Math.max(...known.map(({ to }) => Date.parse(to))) / minute) * minute).toISOString().slice(0, 16);
+    $("from").value = toInput(Math.min(...known.map(({ from }) => Date.parse(from))));
+    $("to").value = toInput(Math.ceil(Math.max(...known.map(({ to }) => Date.parse(to))) / minute) * minute);
     // Anything narrower would leave them partial
     rules = noRules();
     searchFilters.splice(0, Infinity);
@@ -287,7 +287,7 @@ function pickSearches() {
     list.append(...page.searches.filter(({ id }) => !there.has(id)).map((one) => el("label", { className: "check" },
       el("input", { type: "checkbox", checked: chosen.has(one.id), onchange: (event) => { if (event.target.checked) chosen.add(one.id); else chosen.delete(one.id); } }),
       el("span", {}, searchLabel(one), el("span", { className: "why wide-why" },
-        joined([one.created && `made ${utc(one.created)}`, one.owner && el("span", {}, "by ", person(one.owner)), searchData(one), `${day(one.from)} to ${day(one.to)}`, stateText(one)], ", "))))));
+        joined([one.created && `made ${clock(one.created)}`, one.owner && el("span", {}, "by ", person(one.owner)), searchData(one), `${day(one.from)} to ${day(one.to)}`, stateText(one)], ", "))))));
     if (!list.children.length && !next) list.append(empty("No other searches."));
     further.hidden = !next;
   };
@@ -420,11 +420,11 @@ function drawInvReport() {
         report.matches && "there may be more events"].filter(Boolean).join(", and ") || "not everything was searched")}.`),
     report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}.`),
     report.left_out.length > 0 && el("p", {}, `Fields that were not searched: ${report.left_out.join(", ")}.`),
-    report.no_data_before && el("p", {}, `At least one search found no data before ${utc(report.no_data_before).slice(0, 16)} UTC.`),
+    report.no_data_before && el("p", {}, `At least one search found no data before ${clock(report.no_data_before).slice(0, 16)} ${zoneName()}.`),
     report.events_removed_at && el("p", {}, `Some saved events expired and were removed by ${day(report.events_removed_at)}. Results and counts have not changed.`),
   ];
   out.push(el("div", { className: `notice ${done ? "" : "warn"}` }, notes.filter(Boolean)),
-    report.from && el("p", { className: "sub" }, `${plural(report.indices, "index", "indices")}, ${utc(report.from).slice(0, 16)} to ${utc(report.to).slice(0, 16)} UTC.`));
+    report.from && el("p", { className: "sub" }, `${plural(report.indices, "index", "indices")}, ${clock(report.from).slice(0, 16)} to ${clock(report.to).slice(0, 16)} ${zoneName()}.`));
 
   const tally = Object.keys(ORDER).map((name) => [name, report.results.filter((row) => resultText(row) === name).length]).filter(([, n]) => n);
   if (!tally.some(([name]) => name === invFilter.result)) invFilter.result = null;
@@ -456,7 +456,7 @@ function invRow(row, matches, open) {
   const marked = row.mark?.mark;
   const chosen = !row.fields.includes("*") && `${fieldsText(row)}${row.fields.length > 4 ? " fields" : ""}`;
   return [
-    el("td", { className: { match: "r-match", "no match": "r-none" }[resultText(row)] ?? "r-partial" }, row.until ? [`${row.result} `, el("br"), `${utc(row.until).slice(0, 16)} UTC`] : resultText(row), row.left_out && [" ", tierMarks(row)],
+    el("td", { className: { match: "r-match", "no match": "r-none" }[resultText(row)] ?? "r-partial" }, row.until ? [`${row.result} `, el("br"), `${clock(row.until).slice(0, 16)} ${zoneName()}`] : resultText(row), row.left_out && [" ", tierMarks(row)],
       why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : row.until ? `After that, ${why}` : upper(why)),
       chosen && el("span", { className: "why", data: { tip: row.fields.join("\n") } }, chosen)),
     el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, bare(row.ioc)), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
@@ -465,8 +465,8 @@ function invRow(row, matches, open) {
         ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, marked), el("span", { className: "why wide-why" }, row.mark.reason, ...(row.mark.by ? [" (", person(row.mark.by), `, ${day(row.mark.time)})`] : []))]
         : el("span", { className: "sub" }, "not assessed")),
       num(row.result === "match" ? eventCount(row) : ""),
-      el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
-      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, joined([person(one.owner), utc(one.created).slice(0, 16)], ", "))))),
+      el("td", { className: "time" }, row.first_match && clock(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${clock(row.last_match)}`]),
+      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, joined([person(one.owner), clock(one.created).slice(0, 16)], ", "))))),
     ] : []),
     el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, total ? `${count(searched)} of ${count(total - unmapped)}` : ""),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
@@ -542,7 +542,7 @@ function drawNotes() {
     const earlier = note.edited && iconButton("history", "Earlier versions", () => act(earlier, () => openVersions(note.id)));
     return el("article", { className: "note-card" },
       el("div", { className: "head" },
-        el("p", { className: "sub" }, joined([person(note.author), utc(note.time), note.edited && el("span", {}, "edited ", ...(note.edited.by ? ["by ", person(note.edited.by), " "] : []), utc(note.edited.time))], ", ")),
+        el("p", { className: "sub" }, joined([person(note.author), clock(note.time), note.edited && el("span", {}, "edited ", ...(note.edited.by ? ["by ", person(note.edited.by), " "] : []), clock(note.edited.time))], ", ")),
         el("div", { className: "buttons" }, earlier, open && iconButton("pencil", "Change note", () => editNote(note)))),
       el("p", { className: "note-text" }, note.text));
   }));
@@ -565,7 +565,7 @@ function editNote(note) {
 async function openVersions(note) {
   const { versions } = await api(`investigations/${inv.id}/notes/${note}`);
   openDialog("Earlier versions", ...versions.reverse().map((one) => el("div", { className: "note-card" },
-    el("p", { className: "sub" }, joined([person(one.author), utc(one.time)], ", ")), el("p", { className: "note-text" }, one.text || "(removed)"))));
+    el("p", { className: "sub" }, joined([person(one.author), clock(one.time)], ", ")), el("p", { className: "note-text" }, one.text || "(removed)"))));
 }
 
 function drawChanges() {
@@ -582,5 +582,5 @@ function drawChanges() {
   ].filter(Boolean).join(", ");
   const was = invParts.changes.querySelector("details")?.open ?? false;
   invParts.changes.replaceChildren(el("details", { className: "counting", open: was }, el("summary", {}, "Changes"),
-    el("ul", {}, inv.changes.map(({ time: when, by, what }) => el("li", {}, `${utc(when)}: `, person(by) || "Someone", ` ${words(what)}`)))));
+    el("ul", {}, inv.changes.map(({ time: when, by, what }) => el("li", {}, `${clock(when)}: `, person(by) || "Someone", ` ${words(what)}`)))));
 }

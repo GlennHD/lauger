@@ -273,7 +273,7 @@ async function openMenu(page) {
   await kibana.waitFor();
   check((await kibana.getAttribute("rel")).includes("noopener"), "a link of the team can control lauger's tab");
   const shown = (await menu.innerText()).split("\n").map((line) => line.trim()).filter(Boolean).join();
-  check(shown === "Kibana,lauger on GitHub,About lauger", `the menu has ${shown}`);
+  check(shown === "Find,Ctrl+K,Preferences,Kibana,lauger on GitHub,About lauger", `the menu has ${shown}`);
   await accessible(page, "menu");
   await page.keyboard.press("Escape");
   await menu.waitFor({ state: "hidden" });
@@ -289,6 +289,74 @@ async function openMenu(page) {
   await page.unroute(/\/api\/team-links$/);
   await page.goto(`${site}/#/`);
   await page.reload();
+}
+
+/// Ctrl+K finds searches, pages and what is known about an IOC, with the keyboard alone
+async function quickFind(page) {
+  await page.goto(`${site}/#/searches`);
+  const first = page.locator("#searches tbody a").first();
+  const address = await first.getAttribute("href");
+  const name = "Found with the keyboard";
+  await page.evaluate(([id, text]) => api(`searches/${id}/name`, { name: text }), [address.split("/").at(-1), name]);
+  const box = page.getByRole("combobox", { name: "Quick find" });
+  const options = page.getByRole("listbox", { name: "Found" }).getByRole("option");
+  const press = async (text) => { await page.keyboard.press("Control+k"); await box.fill(text); };
+
+  await press(name);
+  await options.filter({ hasText: name }).first().waitFor();
+  await accessible(page, "quick find");
+  await page.keyboard.press("Enter");
+  await page.waitForURL(`${site}/${address}`);
+
+  await press("metri");
+  await options.filter({ hasText: "Metrics" }).waitFor();
+  await page.keyboard.press("Enter");
+  await page.waitForURL(`${site}/#/metrics`);
+
+  // An IOC that nobody searched for can only be searched for
+  await press("quick-find.example");
+  await options.filter({ hasText: "Search for quick-find.example" }).waitFor();
+  check(await options.count() === 1, `quick find lists ${await options.allInnerTexts()}`);
+  await page.keyboard.press("Enter");
+  await page.waitForURL(`${site}/#/new`);
+  check((await page.locator("#iocs [name=ioc]").evaluateAll((all) => all.map(({ value }) => value))).includes("quick-find.example"), "quick find didn't pass on the IOC");
+  await page.reload();
+
+  // What can't be looked up is said, not left out
+  await page.route(/\/api\/investigations\?/, (route) => route.fulfill({ status: 500, json: { error: "broken" } }));
+  await press("metri");
+  await page.getByText("Could not look in: investigations.").waitFor();
+  await page.unroute(/\/api\/investigations\?/);
+  await page.keyboard.press("Escape");
+  await page.locator("dialog").waitFor({ state: "hidden" });
+}
+
+/// Someone's own time zone and Kibana space, and that a typed time means what it says
+async function choosePreferences(page) {
+  await page.goto(`${site}/#/searches`);
+  const made = page.locator("#searches td.time").first();
+  await made.waitFor();
+  const before = await made.innerText();
+  const times = ["2026-03-08T07:59", "2026-03-08T08:00", "2026-11-01T06:30", "2026-11-01T08:30", "2026-07-01T00:00"];
+  const thereAndBack = () => page.evaluate((all) => all.map((text) => toInput(fromInput(text))).join(), times);
+  check(await thereAndBack() === times.join(), "a time in UTC changed");
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page.locator("#user-menu").getByRole("button", { name: "Preferences" }).click();
+  await page.locator("#time-zone").selectOption("Asia/Tokyo");
+  await accessible(page, "preferences");
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.getByRole("columnheader", { name: "Made (Tokyo)" }).waitFor();
+  await made.waitFor();
+  const hours = (Date.parse(`${await made.innerText()}Z`) - Date.parse(`${before}Z`)) / 3_600_000;
+  check(hours === 9, `Tokyo is ${hours} hours ahead`);
+  check(await thereAndBack() === times.join(), "a time in Tokyo changed");
+  const summer = await page.evaluate(() => { setZone("America/Chicago"); return [fromInput("2026-07-01T07:00"), fromInput("2026-12-01T07:00")].map((time) => new Date(time).toISOString().slice(11, 16)).join(); });
+  check(summer === "12:00,13:00", `7:00 in Chicago is ${summer}`);
+  const odd = await page.evaluate(() => { setZone("Mars/Olympus"); return zoneName(); });
+  check(odd === "UTC", `an unknown time zone is shown as ${odd}`);
+  await page.evaluate(() => api("preferences", { time_zone: null, kibana_space: null }));
+  await page.reload();
+  await page.getByRole("columnheader", { name: "Made (UTC)" }).waitFor();
 }
 
 /// The menu leads to a page that says which build runs, and admins choose when to install the next.
@@ -996,6 +1064,8 @@ async function run() {
     await filterAndDeleteSeveral(page);
     await useTemplates(page);
     await openMenu(page);
+    await choosePreferences(page);
+    await quickFind(page);
     await aboutAndUpdates(page);
     await metricsByPerson(page);
     await updateUnderneath(page);

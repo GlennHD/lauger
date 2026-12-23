@@ -12,7 +12,7 @@ const daysOfUse = (one, part) => one.used[part] ?? 0;
 /// `from` is the first day that counts, for the link to their searches
 const peopleColumns = (from) => [
   { name: "name", label: "Name", sort: "up", key: ({ name }) => name ?? "", filters: [textFilter("name", "Name")], cell: ({ name, id }) => el("td", { data: { tip: id } }, person(name, id)) },
-  { name: "last", label: "Last active (UTC)", sort: "down", key: ({ last_active: last }) => last ?? "", cell: ({ last_active: last, around }) => (around ? el("td", { data: { tip: utc(last) } }, "Around now") : minute(last)) },
+  { name: "last", label: "Last active (UTC)", sort: "down", key: ({ last_active: last }) => last ?? "", cell: ({ last_active: last, around }) => (around ? el("td", { data: { tip: clock(last) } }, "Around now") : minute(last)) },
   { name: "days", label: "Active days", num: true, sort: "down", key: ({ active_days: days }) => days, cell: ({ active_days: days }) => count(days) },
   { name: "uses", label: "Used for, in days", filters: [choiceFilter("uses", "Used for", PEOPLE_USES)], cell: usesCell },
   { name: "searches", label: "Searches", num: true, sort: "down", key: ({ searches }) => searches, cell: ({ id, searches }) => (searches
@@ -65,7 +65,7 @@ async function drawPeople() {
 
 function activeStats(people, since) {
   const persons = people.filter(({ script }) => !script);
-  const today = Date.parse(day(Date.now()));
+  const today = Date.parse(utcDay(Date.now()));
   // Days as in the period, so today is one of the 7
   const within = (days) => count(persons.filter(({ last_active: last }) => last && Date.parse(last) >= today - (days - 1) * 86_400_000).length);
   const all = count(persons.filter(({ last_active: last }) => last).length);

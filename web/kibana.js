@@ -44,7 +44,7 @@ function drawKibana() {
   adminParts.kibana.replaceChildren(
     el("h2", {}, "Open in Kibana"),
     el("p", { className: "sub" }, "Adds a button to each match that opens it in Discover. For a space, include /s/ and its name."),
-    ...(set ? [el("p", { className: "sub" }, "Set by ", person(set.by), ` on ${utc(set.time)} UTC.`)] : []),
+    ...(set ? [el("p", { className: "sub" }, "Set by ", person(set.by), ` on ${clock(set.time)} ${zoneName()}.`)] : []),
     el("form", { className: "audit-filters", onsubmit: (event) => {
       event.preventDefault();
       change(save, address.value);

@@ -81,9 +81,9 @@ async function drawSearches() {
   const list = smartTable({
     label: "Searches", view, usual: "-created", changed: change, nothing: "No searches fit this view.",
     columns: [...SEARCH_COLUMNS, { name: "tools", label: el("span", { className: "unseen" }, "Actions"), cell: (search) => el("td", { className: "tools" },
-      canDelete(search) && iconButton("trash-2", "Delete", () => askToDelete(search, start), { label: `Delete the search of ${utc(search.created)}` })) }],
+      canDelete(search) && iconButton("trash-2", "Delete", () => askToDelete(search, start), { label: `Delete the search of ${clock(search.created)}` })) }],
     select: {
-      label: (search) => `${searchLabel(search)}, of ${utc(search.created)}`,
+      label: (search) => `${searchLabel(search)}, of ${clock(search.created)}`,
       why: ({ yours, state }) => (yours === false ? "Only its owner can delete it" : ACTIVE.includes(state) ? "Stop it first" : ""),
       all: () => api(`searches/ids?${new URLSearchParams(view)}`),
       others: (n) => `${count(n)} more ${n === 1 ? "is" : "are"} running or someone else's`,

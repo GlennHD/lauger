@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/table.js" defer></script>
 <script src="/profiles.js" defer></script>
+<script src="/preferences.js" defer></script>
 <script src="/metrics.js" defer></script>
 <script src="/people.js" defer></script>
 <script src="/admin.js" defer></script>
@@ -20,6 +21,7 @@
 <script src="/history.js" defer></script>
 <script src="/home.js" defer></script>
 <script src="/investigations.js" defer></script>
+<script src="/find.js" defer></script>
 <script src="/expiry.js" defer></script>
 <script src="/restart.js" defer></script>
 <script src="/team-links.js" defer></script>
@@ -40,6 +42,8 @@
   <span id="user" class="user" hidden><button id="user-button" type="button" class="icon-only" popovertarget="user-menu"></button></span>
   <div id="user-menu" class="menu user-menu" popover>
     <button id="user-name" type="button" class="user-name"></button>
+    <button id="open-find" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> Find <span id="quick-keys" class="keys"></span></button>
+    <button id="open-preferences" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#settings-2"/></svg> Preferences</button>
     <a id="admin-link" href="#/admin" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a>
     <div id="team-links" class="team-links"></div>
     <a href="https://github.com/GlennHD/lauger" target="_blank" rel="noopener noreferrer" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#github"/></svg> lauger on GitHub</a>
@@ -119,10 +123,10 @@
         <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
         <option value="90">Last 90 days</option><option value="180">Last 180 days</option>
         <option value="365">Last 365 days</option>
-        <option value="days">Other number of days</option><option value="dates">Between two times (UTC)</option>
+        <option value="days">Other number of days</option><option value="dates">Between two times</option>
       </select>
       <input id="days" type="number" min="1" max="36500" value="60" aria-label="Days back">
-      <span id="dates"><input id="from" type="datetime-local" aria-label="From"> to <input id="to" type="datetime-local" aria-label="To, empty for now"></span>
+      <span id="dates"><input id="from" type="datetime-local" aria-label="From"> to <input id="to" type="datetime-local" aria-label="To, empty for now"> <span id="dates-zone" class="hint"></span></span>
       <span id="range-hint" class="hint"></span>
     </section>
     <section class="field wide" aria-labelledby="data-label">

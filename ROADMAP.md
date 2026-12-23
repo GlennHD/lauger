@@ -63,7 +63,7 @@ saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
 - **Whose key it is:** in lists, a search made by a script has the owner "API key" and the key's
   id. The audit log also has its user and name.
 - **Accessibility:** beyond the automated check, try each new page with only a
-  keyboard and with a screen reader, and offer local time next to UTC.
+  keyboard and with a screen reader.
 
 ## Decisions
 

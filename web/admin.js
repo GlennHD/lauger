@@ -182,7 +182,7 @@ function drawLimits() {
           el("div", {}, el("div", { className: "label" }, el("label", { htmlFor: "frozen-to" }, "until (UTC)")), hours[1])),
         el("p", { className: "hint", id: "hint-hours" }, "Searches do all other data first, wait, and go on by themselves."))),
     el("p", { className: "actions" }, save, !limits.paused && pause,
-      set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
+      set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${clock(set_at)} ${zoneName()}`))));
 }
 
 /// Messages to a channel of the team. The server never sends the address back.
@@ -209,7 +209,7 @@ function drawWebhook() {
   adminParts.webhook.replaceChildren(
     el("h2", {}, "Messages to a channel"),
     el("p", { className: "sub" }, set
-      ? el("span", {}, `When a search ends, a message goes to ${set.site}. Set by `, person(set.by), ` on ${utc(set.time)} UTC.`)
+      ? el("span", {}, `When a search ends, a message goes to ${set.site}. Set by `, person(set.by), ` on ${clock(set.time)} ${zoneName()}.`)
       : "Off. lauger can write in a channel of your team's chat when a search ends."),
     el("p", { className: "sub" }, "Messages say which search it was, who ran it and how it ended. They never say whether something matched."),
     adminParts.last,
@@ -229,7 +229,7 @@ function drawLastMessage() {
   const { last, set } = adminState.webhook;
   adminParts.last.hidden = !last || !set;
   adminParts.last.className = last?.problem ? "hint warn" : "sub";
-  adminParts.last.textContent = !last ? "" : last.problem ? `The last message, on ${utc(last.time)} UTC, was not delivered: ${last.problem}.` : `The last message was delivered on ${utc(last.time)} UTC.`;
+  adminParts.last.textContent = !last ? "" : last.problem ? `The last message, on ${clock(last.time)} ${zoneName()}, was not delivered: ${last.problem}.` : `The last message was delivered on ${clock(last.time)} ${zoneName()}.`;
 }
 
 /// User names that changed, for example with single sign-on
@@ -252,7 +252,7 @@ function drawNames() {
       await api("admin/names/remove", { old: link.old });
       await refreshAdmin();
     }));
-    return [link.old, link.new, link.reason, el("span", {}, person(link.by), ` on ${utc(link.time)} UTC`), el("td", { className: "tools" }, remove)];
+    return [link.old, link.new, link.reason, el("span", {}, person(link.by), ` on ${clock(link.time)} ${zoneName()}`), el("td", { className: "tools" }, remove)];
   });
   adminParts.names.replaceChildren(
     el("h2", {}, "Changed user names"),

@@ -704,7 +704,7 @@ async function showTemplate(id) {
     problem, el("p", { className: "buttons" }, remove));
   const people = [
     one.owner && el("span", {}, "Belongs to ", person(one.owner), "."),
-    one.changed && el("span", {}, "Changed ", ...(one.changed_by && one.changed_by !== one.owner ? ["by ", person(one.changed_by), " "] : []), `on ${utc(one.changed)} UTC.`),
+    one.changed && el("span", {}, "Changed ", ...(one.changed_by && one.changed_by !== one.owner ? ["by ", person(one.changed_by), " "] : []), `on ${clock(one.changed)} ${zoneName()}.`),
     `${usedText(one)}.`,
   ];
   const { versions } = one;
@@ -810,7 +810,7 @@ async function editTemplate(id) {
         const anyway = el("button", { type: "button", onclick: () => { version = current.version; submit(anyway); } }, icon("check"), "Save mine anyway");
         const theirs = el("button", { type: "button", onclick: () => { templateDraft = null; route(); } }, icon("rotate-ccw"), "Start again from theirs");
         problem.replaceChildren(el("div", { className: "notice bad" }, text,
-          el("p", {}, `${current.changed_by ?? "Someone"}, on ${utc(current.changed)} UTC: ${changeText(current, old)}`), el("p", { className: "buttons" }, theirs, anyway)));
+          el("p", {}, `${current.changed_by ?? "Someone"}, on ${clock(current.changed)} ${zoneName()}: ${changeText(current, old)}`), el("p", { className: "buttons" }, theirs, anyway)));
       } else problem.replaceChildren(el("div", { className: "notice bad" }, text));
       problem.scrollIntoView({ block: "nearest" });
     }

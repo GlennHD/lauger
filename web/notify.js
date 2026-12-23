@@ -97,7 +97,7 @@ function drawNews() {
     return el("li", { className: read ? "" : "new" },
       el("p", { className: "news-head" },
         el("a", { href: `#/search/${search.id}`, className: search.name ? "" : "untitled", onclick: () => $("news").hidePopover() }, searchName(search)),
-        el("span", { className: "hint", data: { tip: `${utc(time)} UTC` } }, ago(time))),
+        el("span", { className: "hint", data: { tip: `${clock(time)} ${zoneName()}` } }, ago(time))),
       el("p", { className: "how" }, ...(kind === "match" ? [el("span", { className: "r-match" }, `${plural(search.matches, "IOC")} matched so far`)]
         : [stateMark(then), search.tiers?.length > 0 && tierMarks(then), el("span", { className: foundColor(then) }, foundText(then) || (kind === "ready" ? "Needs a choice" : ""))])),
       el("p", { className: "hint" }, joined([person(search.owner), searchHint(search) || plural(search.ioc_count, "IOC")])));
