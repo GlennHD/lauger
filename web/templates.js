@@ -176,7 +176,7 @@ function searchWith(id) {
   used.add(id);
   changedSince = null;
   chosenFor = true;
-  location.hash = "#/";
+  location.hash = "#/new";
 }
 let chosenFor = false; // whether a template was chosen before the form opened
 
@@ -650,7 +650,7 @@ async function editTemplate(id) {
         el("div", { className: "head" }, el("h2", {}, "What it covers"), add),
         data.node, editor.node),
       el("div", { className: "wide" }, problem),
-      el("p", { className: "actions" }, save, el("a", { href: old ? `#/template/${id}` : draft?.forSearch ? "#/" : "#/templates", className: "button" }, "Cancel"),
+      el("p", { className: "actions" }, save, el("a", { href: old ? `#/template/${id}` : draft?.forSearch ? "#/new" : "#/templates", className: "button" }, "Cancel"),
         user && !old && el("span", { className: "hint" }, "Everyone can use it. Only you and admins can change it."))));
   drawTitle();
   if (matchMedia("(hover: hover)").matches) name.focus({ preventScroll: true });

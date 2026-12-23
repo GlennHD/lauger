@@ -308,6 +308,36 @@ th button.icon-only.funnel.on { color: var(--accent); }
 .staying { margin: 0 0 14px; padding-left: 18px; }
 .staying li { margin-bottom: 4px; }
 
+/* Home */
+.look-up { padding: 20px 22px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.look-up h1 { margin-bottom: 10px; }
+.look-up textarea { display: block; max-height: 240px; margin-bottom: 12px; background: var(--bg); font: 14px/1.6 var(--mono); field-sizing: content; min-height: 90px; }
+.look-up .rows { margin: 14px -22px -20px; border-top: 1px solid var(--line); }
+.look-up .rows .past { margin: 0; color: var(--dim); font-size: 13.5px; }
+.look-up .past a { text-decoration: underline; }
+.rows { margin: 0; padding: 0; list-style: none; }
+.rows li { padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.look-up .rows li { padding-inline: 22px; }
+.rows li:last-child { border-bottom: 0; }
+.rows p { margin: 0; overflow-wrap: anywhere; }
+.rows .line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; }
+.rows .line > :first-child { font-weight: 600; min-width: 0; }
+.rows .line > :last-child { white-space: normal; }
+.rows .hint { margin: 0; }
+.rows progress { height: 4px; margin: 6px 0 2px; }
+.home-view { margin-top: 24px; }
+.home { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 0 24px; align-items: start; }
+.home:has(> :only-child) { grid-template-columns: minmax(0, 1fr); }
+.home section > .rows { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.home .head:has(> h2), .steps .head { flex-wrap: nowrap; margin: 20px 0 10px; }
+.home .head > :first-child { flex: 1; }
+.home .head a { white-space: nowrap; }
+.steps ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.steps li { display: flex; gap: 10px; align-items: center; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.steps li > .icon { color: var(--accent); }
+.steps .done > .icon { color: var(--match); }
+@media (max-width: 760px) { .home { grid-template-columns: minmax(0, 1fr); } }
+
 /* Metrics */
 .saved { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 16px 56px; align-items: end; padding: 26px 28px; background: color-mix(in srgb, var(--accent) 9%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 8px; }
 .saved h2 { margin: 0 0 6px; }

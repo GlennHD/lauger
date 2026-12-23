@@ -142,7 +142,7 @@ function drawFollow() {
 // ---- The title of the tab ----
 
 const TITLES = {
-  "": "New search", searches: "Searches", ioc: "Searches of an IOC", templates: "Templates", template: "Template",
+  "": "Home", new: "New search", searches: "Searches", ioc: "Searches of an IOC", templates: "Templates", template: "Template",
   investigations: "Investigations", investigation: "Investigation", metrics: "Metrics", admin: "Admin",
 };
 

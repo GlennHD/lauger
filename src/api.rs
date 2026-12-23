@@ -34,7 +34,7 @@ use crate::templates;
 use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
-use crate::{deletion, monitor, names, restart};
+use crate::{deletion, home, monitor, names, restart};
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -341,6 +341,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(names::router(server.clone()))
         .merge(columns::router(server.clone()))
         .merge(notify::router(server.clone()))
+        .merge(home::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
@@ -3736,7 +3737,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 68] = [
+    const AUDITED: [(&str, &str); 69] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3821,6 +3822,8 @@ pub mod tests {
         ("GET /api/notifications", ""),
         ("POST /api/notifications/read", ""),
         ("POST /api/searches/{id}/follow", ""),
+        // The same lists of searches and investigations
+        ("GET /api/home", ""),
         // Which of the caller's own searches a restart cut off
         ("GET /api/interrupted", ""),
         // Carrying on with them. Taking them off the list starts nothing
@@ -3996,6 +3999,7 @@ pub mod tests {
             ("POST /api/searches/delete/check", json!({ "ids": [id] })),
             ("POST /api/history", json!({ "iocs": [{ "ioc": "198.51.100.1", "ioc_type": "ip" }] })),
             ("GET /api/notifications", Value::Null),
+            ("GET /api/home", Value::Null),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
             ("POST /api/searches/{id}/follow", json!({ "follow": true })),
             ("GET /api/searches/{id}/events", Value::Null),
