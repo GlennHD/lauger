@@ -50,6 +50,7 @@ const STEPS: &[(&str, Change)] = &[
     ("common values", common_values::make_table),
     ("expiry", expiry::make_tables),
     ("domains with a dot", history::read_again),
+    ("template versions", templates::add_versions),
 ];
 
 pub struct Store {
@@ -214,6 +215,19 @@ pub fn check(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read the database in a server's folder, from another program. The server can be running.
+pub fn open_folder(dir: &Path) -> Result<Connection> {
+    let path = dir.join(DATABASE);
+    ensure!(path.exists(), "there is no {DATABASE} in {}: choose the server's folder with --dir", dir.display());
+    (|| {
+        let db = open_to_read(&path)?;
+        let done = check_steps(&db, STEPS)?;
+        ensure!(done == STEPS.len(), "it is from an older version of lauger: start the server once to update it");
+        Ok(db)
+    })()
+    .with_context(|| format!("could not read {}", path.display()))
+}
+
 /// Copy a database, which can be in use. The copy is as of one moment.
 pub fn copy(from: &Path, to: &Path) -> Result<()> {
     copy_from(&open_to_read(from)?, to)
@@ -368,7 +382,6 @@ mod tests {
     use super::*;
     use crate::fields::Rules;
     use crate::metrics::Setting;
-    use serde_json::json;
 
     fn error<T>(result: Result<T>) -> String {
         format!("{:#}", result.err().expect("this should have failed"))
@@ -423,13 +436,11 @@ mod tests {
         std::fs::write(dir.0.join("metrics.json"), r#"{"minutes_per_query":9,"set_by":"bob"}"#).unwrap();
         for _ in 0..2 {
             let store = Store::open(&dir.0).unwrap();
-            let now = serde_json::to_value(templates::all(&store).unwrap()).unwrap();
-            assert_eq!(
-                (&now[0]["id"], &now[0]["owner"], &now[1]["name"]),
-                (&json!(3), &json!("native1/bob"), &json!("DNS"))
-            );
-            assert_eq!(now[1]["fields"]["ip"]["add"], json!(["client"]));
-            assert_eq!(now[0]["fields"], json!(Rules::default()));
+            let now = templates::all(&store).unwrap();
+            assert_eq!((now[0].id, now[0].version, now[0].owner.as_deref()), (3, 1, Some("native1/bob")));
+            assert_eq!((now[1].content.name.as_str(), now[1].changed), ("DNS", None));
+            assert_eq!(now[1].content.fields.ip.add, ["client"]);
+            assert_eq!(now[0].content.fields, Rules::default());
             let setting: Setting = store.setting(metrics::SETTING).unwrap();
             assert_eq!((setting.minutes_per_query, setting.set_by.as_deref()), (9, Some("bob")));
         }
@@ -474,10 +485,15 @@ mod tests {
     #[test]
     fn a_failed_upgrade_changes_nothing() {
         let dir = TestDir::new("failed");
+        let content = templates::Content {
+            name: "Web".into(),
+            description: String::new(),
+            target: "logs".into(),
+            fields: Default::default(),
+        };
+        let editor = templates::Editor { owner: &None, is_admin: false, links: &Default::default() };
         let save = |store: &Store| {
-            let new = |db: &Transaction| {
-                templates::save(db, None, "Web", "logs".into(), Default::default(), &None, &Default::default())
-            };
+            let new = |db: &Transaction| templates::save(db, None, None, content.clone(), &editor);
             store.write(new).unwrap()
         };
         save(&Store::open(&dir.0).unwrap());

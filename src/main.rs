@@ -77,8 +77,10 @@ enum Command {
     /// Show which indices a search would cover, and which tier each one is on
     Plan {
         /// Data stream or index pattern (quote patterns: "logs-*")
-        #[arg(value_parser = parse_target)]
-        target: String,
+        #[arg(value_parser = parse_target, required_unless_present = "template")]
+        target: Option<String>,
+        #[command(flatten)]
+        templates: TemplateArgs,
         /// How far back to look, in days, such as 365d. Starts at midnight UTC
         #[arg(long, value_name = "DAYS", value_parser = parse_days)]
         last: i64,
@@ -88,8 +90,10 @@ enum Command {
     /// Search for IOCs, and report anything that was not searched
     Search {
         /// Data stream or index pattern (quote patterns: "logs-*")
-        #[arg(value_parser = parse_target, required_unless_present_any = ["resume", "again"])]
+        #[arg(value_parser = parse_target, required_unless_present_any = ["resume", "again", "template"])]
         target: Option<String>,
+        #[command(flatten)]
+        templates: TemplateArgs,
         /// File of IPs, IP ranges, domains and file hashes, one per line
         #[arg(long, value_name = "FILE", required_unless_present_any = ["resume", "again"])]
         iocs: Option<PathBuf>,
@@ -98,11 +102,11 @@ enum Command {
         last: Option<i64>,
         /// Carry on with a stopped or partial search, using its results file
         #[arg(long, value_name = "FILE",
-              conflicts_with_all = ["again", "target", "iocs", "last", "out", "search_message", "fields", "leave_out"])]
+              conflicts_with_all = ["again", "target", "template", "iocs", "last", "out", "search_message", "fields", "leave_out"])]
         resume: Option<PathBuf>,
         /// Do an earlier search again, up to now. Data that has not changed since is not searched again
         #[arg(long, value_name = "FILE",
-              conflicts_with_all = ["target", "iocs", "last", "search_message", "fields", "leave_out"])]
+              conflicts_with_all = ["target", "template", "iocs", "last", "search_message", "fields", "leave_out"])]
         again: Option<PathBuf>,
         /// Where to save matching events [default: lauger-search-<time>.ndjson]
         #[arg(long, value_name = "FILE")]
@@ -130,8 +134,10 @@ enum Command {
     /// Show which fields hold IPs, domains and hashes, and others that may
     Fields {
         /// Data stream or index pattern, such as logs-firewall.default
-        #[arg(value_parser = parse_target)]
-        target: String,
+        #[arg(value_parser = parse_target, required_unless_present = "template")]
+        target: Option<String>,
+        #[command(flatten)]
+        templates: TemplateArgs,
         #[command(flatten)]
         rules: RuleArgs,
     },
@@ -208,6 +214,24 @@ enum Command {
         #[arg(long, value_name = "FOLDER", default_value = "searches")]
         dir: PathBuf,
     },
+}
+
+/// Templates that were made on the web page
+#[derive(clap::Args, Debug, PartialEq)]
+struct TemplateArgs {
+    /// Use the data and fields of a template from the web page. Can be repeated
+    #[arg(long, value_name = "NAME")]
+    template: Vec<String>,
+    /// The server's folder, which has the templates
+    #[arg(long, value_name = "FOLDER", default_value = "searches")]
+    dir: PathBuf,
+}
+
+impl TemplateArgs {
+    /// The data and fields to search, with what the other options add
+    fn combine(&self, target: Option<&str>, rules: &Rules) -> Result<(String, Rules)> {
+        templates::from_folder(&self.dir, &self.template, target, rules)
+    }
 }
 
 /// Which fields to search, besides the ones lauger finds
@@ -598,19 +622,40 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Audit { dir } => audit::run(&dir),
-        Command::Plan { target, last, limits } => {
+        Command::Plan { target, templates, last, limits } => {
+            let (target, _) = templates.combine(target.as_deref(), &Rules::default())?;
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
             plan::run(&elastic, &target, last, &limits)
                 .await
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
-        Command::Fields { target, rules } => {
-            let rules = rules.rules()?;
+        Command::Fields { target, templates, rules } => {
+            let (target, rules) = templates.combine(target.as_deref(), &rules.rules()?)?;
             let elastic = Elastic::from_env(&plan::Limits { parallel: 1, frozen: 1, timeout: 60 })?;
             fields::print_target(&elastic, &target, &rules).await
         }
-        Command::Search { resume, again, target, iocs, last, out, limits, confirm, search_message, rules, yes, no } => {
+        Command::Search {
+            resume,
+            again,
+            target,
+            templates,
+            iocs,
+            last,
+            out,
+            limits,
+            confirm,
+            search_message,
+            rules,
+            yes,
+            no,
+        } => {
+            let mut rules = rules.rules()?;
+            let mut target = target;
+            if !templates.template.is_empty() {
+                let (all, fields) = templates.combine(target.as_deref(), &rules)?;
+                (target, rules) = (Some(all), fields);
+            }
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
             let options = search::Options {
@@ -623,7 +668,7 @@ async fn main() -> Result<()> {
                 limits,
                 confirm,
                 search_message,
-                rules: rules.rules()?,
+                rules,
                 yes,
                 no,
             };
@@ -738,7 +783,8 @@ mod tests {
         for target in ["logs-lauger.fake-default", "lauger-fakedata-*", "a-*,-a-old"] {
             let command = parse(&["lauger", "plan", target, "--last", "365d"]).unwrap();
             let limits = LimitArgs { parallel: None, parallel_frozen: None, timeout: 60 };
-            assert_eq!(command, Command::Plan { target: target.into(), last: 365, limits });
+            let templates = TemplateArgs { template: Vec::new(), dir: "searches".into() };
+            assert_eq!(command, Command::Plan { target: Some(target.into()), templates, last: 365, limits });
         }
     }
 
@@ -753,6 +799,8 @@ mod tests {
         let search = ["lauger", "search", "logs-*", "--iocs", "i.txt", "--last", "7d"];
         assert!(parse(&search).is_ok());
         assert!(parse(&search[..5]).is_err());
+        assert!(parse(&["lauger", "search", "--template", "DNS", "--iocs", "i.txt", "--last", "7d"]).is_ok());
+        assert!(parse(&["lauger", "search", "--resume", "r.ndjson", "--template", "DNS"]).is_err());
         assert!(parse(&["lauger", "search", "--resume", "r.ndjson"]).is_ok());
         assert!(parse(&["lauger", "search", "--resume", "r.ndjson", "--last", "7d"]).is_err());
         assert!(parse(&["lauger", "search", "--again", "r.ndjson", "--out", "new.ndjson"]).is_ok());

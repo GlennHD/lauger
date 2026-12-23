@@ -382,31 +382,41 @@ pub struct Lookup {
 
 impl Lookup {
     pub fn new(scope: &Scope) -> Self {
-        let groups: BTreeSet<Group> = scope.iocs.iter().map(|ioc| ioc.group.clone()).collect();
+        let groups = scope.iocs.iter().map(|ioc| ioc.group.clone());
         let v6 = scope.iocs.iter().filter(|ioc| ioc.group.kind == Kind::Cidr && ioc.value.contains(':'));
+        let mut lookup = Self::for_groups(groups, &scope.rules);
+        lookup.v6_ranges = v6.map(|ioc| ioc.group.clone()).collect();
+        let filtered = scope.filters.iter().map(|filter| filter.field.clone());
+        let more: BTreeSet<String> = filtered.chain(scope.search_message.then(|| "message".into())).collect();
+        lookup.names.retain(|name| !more.contains(name));
+        lookup.names.extend(more);
+        lookup.filters = scope.filters.clone();
+        lookup.search_message = scope.search_message;
+        lookup
+    }
+
+    /// Without filters or raw message text
+    pub fn for_groups(groups: impl IntoIterator<Item = Group>, rules: &Rules) -> Self {
+        let groups: BTreeSet<Group> = groups.into_iter().collect();
         let mut names = BTreeSet::new();
         for group in &groups {
             let class = Class::of(group.kind);
             names.extend(strings(&group.fields).filter(|field| *field != AUTOMATIC));
             if group.fields.iter().any(|field| field == AUTOMATIC) {
                 names.extend(group.kind.fields().iter().chain(class.common()));
-                names.extend(strings(&scope.rules.of(class).add));
+                names.extend(strings(&rules.of(class).add));
             }
         }
-        let mut names: BTreeSet<String> = names
+        let names: BTreeSet<String> = names
             .into_iter()
             .flat_map(|name| [name.to_string()].into_iter().chain(SUBFIELDS.map(|end| format!("{name}{end}"))))
             .collect();
-        names.extend(scope.filters.iter().map(|filter| filter.field.clone()));
-        if scope.search_message {
-            names.insert("message".into());
-        }
         Self {
-            v6_ranges: v6.map(|ioc| ioc.group.clone()).collect(),
+            v6_ranges: BTreeSet::new(),
             groups: groups.into_iter().collect(),
-            rules: scope.rules.clone(),
-            filters: scope.filters.clone(),
-            search_message: scope.search_message,
+            rules: rules.clone(),
+            filters: Vec::new(),
+            search_message: false,
             names: names.into_iter().collect(),
             at_once: AtomicUsize::new(usize::MAX),
         }

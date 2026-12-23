@@ -29,7 +29,7 @@ use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
-use crate::templates::{self, Refusal, Template};
+use crate::templates;
 use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
@@ -45,7 +45,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use futures::{FutureExt, stream};
-use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -126,6 +125,8 @@ pub struct Entry {
     /// The admin who stopped it last. Its owner can start it again.
     pub stopped_by: Option<Notice>,
     pub low_priority: Option<Notice>,
+    /// What it was made from
+    templates: Vec<templates::Used>,
 }
 
 pub struct Server {
@@ -294,6 +295,7 @@ fn stable() -> Router<Arc<Server>> {
     Router::new()
         .route("/targets", get(targets))
         .route("/fields", post(fields))
+        .route("/templates", get(templates::show_all))
         .route("/iocs", post(check_iocs).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
         .route("/history", get(ioc_history).post(many_histories).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
         .route("/searches", get(list).post(create).layer(DefaultBodyLimit::max(MAX_IOC_BODY)))
@@ -323,13 +325,11 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
     Router::new()
         .nest("/api", stable())
         .nest("/api/v1", stable())
-        .route("/api/templates", get(list_templates).post(add_template))
-        .route("/api/templates/{id}", post(change_template))
-        .route("/api/templates/{id}/delete", post(delete_template))
         .route("/api/metrics", get(show_metrics).post(change_metrics))
         .with_state(server.clone())
         .merge(admin::router(server.clone()))
         .merge(investigations::router(server.clone()))
+        .merge(templates::router(server.clone()))
         .merge(expiry::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(restart::router(server))
@@ -439,6 +439,7 @@ impl Server {
         }
         let mut entry = blocking(move || load(&path).context("could not read this search")).await?;
         (entry.stopped_by, entry.low_priority) = self.notices(id).map_err(broken)?;
+        entry.templates = templates::used_by(&self.store, id)?;
         let mut searches = self.searches();
         searches.retain(|_, entry| entry.is_live() || entry.used.elapsed() < KEPT);
         searches.entry(id.into()).or_insert(entry);
@@ -660,6 +661,7 @@ impl Server {
                 let (stopped_by, low_priority) = this.notices(&line.id)?;
                 line.record["stopped_by"] = json!(stopped_by.filter(|_| line.record["state"] == State::Stopped.name()));
                 line.record["low_priority"] = json!(low_priority);
+                line.record["templates"] = json!(templates::used_by(&this.store, &line.id)?);
             }
             Ok(list)
         })
@@ -943,6 +945,7 @@ impl Entry {
             watch: None,
             stopped_by: None,
             low_priority: None,
+            templates: Vec::new(),
         }
     }
 
@@ -1060,7 +1063,7 @@ impl Entry {
             "message": self.message.as_ref().filter(|_| can_read),
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
             "low_priority": self.low_priority, "rests_until": self.rests_until(),
-            "target": self.scope.target,
+            "target": self.scope.target, "templates": self.templates,
             "from": iso(self.scope.start.millis()), "to": iso(self.scope.end.millis()),
             "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
@@ -1116,112 +1119,6 @@ async fn targets(Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Valu
         }
         Err(error) => Err(failure(StatusCode::BAD_GATEWAY, format!("{error:#}"))),
     }
-}
-
-// Templates
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewTemplate {
-    name: String,
-    target: String,
-    /// Which fields hold IPs, domains and hashes, besides lauger's own
-    #[serde(default)]
-    fields: Rules,
-}
-
-impl From<Refusal> for Failure {
-    fn from(refusal: Refusal) -> Self {
-        match refusal {
-            Refusal::BadName => bad("a template needs a name of up to 80 characters"),
-            Refusal::NameTaken => failure(StatusCode::CONFLICT, "there is already a template with this name"),
-            Refusal::NotFound => failure(StatusCode::NOT_FOUND, "no such template"),
-            Refusal::NotYours => failure(StatusCode::FORBIDDEN, "only its owner can change this template"),
-            Refusal::NotSaved(error) => {
-                failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the template: {error}"))
-            }
-        }
-    }
-}
-
-impl Server {
-    /// Write the audit log about a change to a template, if it was made or refused.
-    fn change_templates(
-        &self,
-        caller: &Caller,
-        action: Action,
-        id: Option<i64>,
-        change: impl FnOnce(&Transaction) -> Result<Template, Refusal>,
-    ) -> Reply<Template> {
-        self.store.write(|db| {
-            let done = change(db);
-            if matches!(done, Err(Refusal::NotYours)) {
-                self.audit.try_write(&caller.who, action, Outcome::Failure, json!({ "template": { "id": id } }));
-            }
-            let template = done?;
-            let Template { id, name, target, .. } = &template;
-            // Nothing is saved if this fails
-            self.record(caller, action, json!({ "template": { "id": id, "name": name, "target": target } }))?;
-            Ok(template)
-        })
-    }
-}
-
-fn template_record(template: &Template, analyst: &Analyst) -> Value {
-    json!({
-        "id": template.id, "name": template.name, "target": template.target, "fields": template.fields,
-        "owner": template.owner.as_deref().and_then(owner_name), "yours": analyst.owns(&template.owner)
-    })
-}
-
-async fn list_templates(
-    Shared(server): Shared<Arc<Server>>,
-    Extension(analyst): Extension<Arc<Analyst>>,
-) -> Reply<Json<Value>> {
-    let mut all = templates::all(&server.store).map_err(broken)?;
-    all.sort_by_key(|template| template.name.to_lowercase());
-    let all: Vec<Value> = all.iter().map(|template| template_record(template, &analyst)).collect();
-    Ok(Json(json!({ "templates": all })))
-}
-
-async fn add_template(
-    Shared(server): Shared<Arc<Server>>,
-    Extension(caller): Extension<Caller>,
-    body: Result<Json<NewTemplate>, JsonRejection>,
-) -> Reply<(StatusCode, Json<Value>)> {
-    let Json(new) = body?;
-    let target = parse_target(&new.target).map_err(bad)?;
-    new.fields.check().map_err(bad)?;
-    let template = server.change_templates(&caller, Action::CreateTemplate, None, |db| {
-        templates::save(db, None, &new.name, target, new.fields, &caller.owner, &server.links)
-    })?;
-    Ok((StatusCode::CREATED, Json(template_record(&template, &caller))))
-}
-
-async fn change_template(
-    Shared(server): Shared<Arc<Server>>,
-    Extension(caller): Extension<Caller>,
-    UrlPath(id): UrlPath<i64>,
-    body: Result<Json<NewTemplate>, JsonRejection>,
-) -> Reply<Json<Value>> {
-    let Json(new) = body?;
-    let target = parse_target(&new.target).map_err(bad)?;
-    new.fields.check().map_err(bad)?;
-    let template = server.change_templates(&caller, Action::ChangeTemplate, Some(id), |db| {
-        templates::save(db, Some(id), &new.name, target, new.fields, &caller.owner, &server.links)
-    })?;
-    Ok(Json(template_record(&template, &caller)))
-}
-
-async fn delete_template(
-    Shared(server): Shared<Arc<Server>>,
-    Extension(caller): Extension<Caller>,
-    UrlPath(id): UrlPath<i64>,
-) -> Reply<Json<Value>> {
-    server.change_templates(&caller, Action::DeleteTemplate, Some(id), |db| {
-        templates::delete(db, id, &caller.owner, &server.links)
-    })?;
-    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -1468,7 +1365,12 @@ async fn ioc_history(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct NewSearch {
+    /// Can be empty with templates
+    #[serde(default)]
     target: String,
+    /// More data and fields, from these
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    templates: Vec<templates::Wanted>,
     iocs: List,
     last: Option<String>,
     from: Option<String>,
@@ -1513,6 +1415,10 @@ async fn create(
 ) -> Reply<(StatusCode, Json<Value>)> {
     let Json(new) = body?;
     let repeat = Repeat::new(&headers, &caller.owner, &new)?;
+    if let Some(id) = server.made_before(&repeat)? {
+        // Whatever became of its templates since
+        return Ok((StatusCode::OK, server.show(&id, &caller).await?));
+    }
     server.check_new_work()?;
     let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
     let checked = new.iocs.check();
@@ -1525,21 +1431,20 @@ async fn create(
     if iocs.is_empty() {
         return Err(bad("the IOC list is empty"));
     }
-    let target = parse_target(&new.target).map_err(bad)?;
+    let (target, rules, templates) = templates::for_search(&server.store, &new.templates, &new.target, &new.fields)?;
     new.filters.iter().try_for_each(Filter::check).map_err(bad)?;
-    new.fields.check().map_err(bad)?;
     let scope = Scope {
         target,
         start,
         end,
         iocs,
-        rules: new.fields,
+        rules,
         filters: new.filters,
         search_message: new.search_message,
         earlier: None,
         owner: caller.owner.clone(),
     };
-    server.make(&caller, scope, repeat, new.start).await
+    server.make(&caller, scope, templates, repeat, new.start).await
 }
 
 impl Server {
@@ -1549,13 +1454,20 @@ impl Server {
         self: &Arc<Self>,
         caller: &Caller,
         scope: Scope,
+        templates: Vec<templates::Used>,
         repeat: Option<Repeat>,
         at_once: bool,
     ) -> Reply<(StatusCode, Json<Value>)> {
-        match self.make_once(caller, scope, repeat, at_once)? {
+        match self.make_once(caller, scope, templates, repeat, at_once)? {
             (_, Some(record)) => Ok((StatusCode::CREATED, Json(record))),
             (id, None) => Ok((StatusCode::OK, self.show(&id, caller).await?)),
         }
+    }
+
+    /// The search that an earlier try of the same request made
+    fn made_before(&self, repeat: &Option<Repeat>) -> Reply<Option<String>> {
+        let Some(repeat) = repeat else { return Ok(None) };
+        Ok(repeat.earlier(&self.store)?.filter(|id| self.path(id).exists()))
     }
 
     /// Returns the new search, or only its id if it is not new.
@@ -1563,14 +1475,13 @@ impl Server {
         self: &Arc<Self>,
         caller: &Caller,
         scope: Scope,
+        templates: Vec<templates::Used>,
         repeat: Option<Repeat>,
         at_once: bool,
     ) -> Reply<(String, Option<Value>)> {
         // Held until the end, so that two tries at once can't make two
         let mut searches = self.searches();
-        if let Some(repeat) = &repeat
-            && let Some(id) = repeat.earlier(&self.store)?.filter(|id| self.path(id).exists())
-        {
+        if let Some(id) = self.made_before(&repeat)? {
             return Ok((id, None));
         }
         // A plan of a large cluster takes megabytes, and an old one is never used
@@ -1593,7 +1504,7 @@ impl Server {
         search::create_results(&path, &scope).map_err(|error| {
             failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}"))
         })?;
-        let entry = Entry::new(scope);
+        let entry = Entry { templates, ..Entry::new(scope) };
         let mut details = entry.audit_details(&id);
         let Scope { target, start, end, iocs, filters, search_message, earlier, .. } = &entry.scope;
         // The results file has the IOCs and filters
@@ -1606,9 +1517,14 @@ impl Server {
         if let Some(earlier) = earlier {
             details["search"]["earlier"] = json!(earlier);
         }
+        if !entry.templates.is_empty() {
+            details["search"]["templates"] = entry.templates.iter().map(|used| json!(used.id)).collect();
+        }
+        let save_used = |db: &rusqlite::Transaction| templates::save_used(db, &id, &caller.owner, &entry.templates);
         // A search that is not in the index would be missing from the list
         let saved = history::save(&self.store, &id, &path)
             .map_err(|error| broken(error.context("could not save the search")))
+            .and_then(|()| Ok(self.store.write(save_used)?))
             .and_then(|()| self.record(caller, Action::CreateSearch, details))
             .and_then(|()| {
                 let mut details = entry.audit_details(&id);
@@ -1619,6 +1535,9 @@ impl Server {
             let _ = std::fs::remove_file(&path);
             if let Err(error) = history::forget(&self.store, &HashSet::from([id.as_str()])) {
                 eprintln!("Could not forget {id}, which was not made: {error:#}");
+            }
+            if let Err(error) = self.store.write(|db| templates::forget_used(db, &id)) {
+                eprintln!("Could not forget the templates of {id}, which was not made: {error}");
             }
             return Err(refused);
         }
@@ -1673,15 +1592,15 @@ async fn again(
         }
         // It runs with the access of whoever asks, so it can't stay under an old name
         let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Time::now()) };
-        Ok((scope, caller.trusts(&entry.scope.owner)))
+        Ok((scope, entry.templates.clone(), caller.trusts(&entry.scope.owner)))
     };
     server.open_search(&id).await?;
-    let (scope, trusted) = find()?;
+    let (scope, templates, trusted) = find()?;
     if !trusted {
         // Its results go into the new search
         server.check_access(&id, &caller, Action::TakeOver).await?;
     }
-    server.make(&caller, scope, repeat, false).await
+    server.make(&caller, scope, templates, repeat, false).await
 }
 
 #[derive(Deserialize)]
@@ -3252,42 +3171,6 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn templates_are_shared_but_only_their_owner_changes_them() {
-        let test = Test::with_sign_in("templates", elastic_with_users(Arc::default()).await).await;
-        assert_eq!(test.status("templates").await, 401);
-        assert_eq!(test.post("templates", json!({})).await.0, 401);
-        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
-        let new = |name: &str, target: &str| json!({ "name": name, "target": target });
-
-        let (status, made) = bob.post("templates", new(" Web ", "logs-web-*,logs-dns")).await;
-        assert_eq!((status, &made["name"], &made["yours"]), (201, &json!("Web"), &json!(true)));
-        let seen = &eve.get("templates").await["templates"][0];
-        assert_eq!(
-            (&seen["owner"], &seen["yours"], &seen["target"]),
-            (&json!("bob"), &json!(false), &json!("logs-web-*,logs-dns"))
-        );
-
-        for (name, target, status) in
-            [("", "logs", 400), ("web", "logs", 409), ("bad", "a/_doc", 400), ("bad", "", 400)]
-        {
-            assert_eq!(bob.post("templates", new(name, target)).await.0, status, "{name:?} {target:?}");
-        }
-        assert_eq!(eve.post("templates/1", new("Mine", "logs")).await.0, 403);
-        assert_eq!(eve.post("templates/1/delete", json!({})).await.0, 403);
-        assert_eq!(bob.post("templates/9", new("Other", "logs")).await.0, 404);
-        assert_eq!(bob.post("templates/1", new("web", "logs-*")).await.1["target"], "logs-*");
-
-        // They are still there after a restart
-        let access = Access::sign_in(elastic_with_users(Arc::default()).await, false, None, None).unwrap();
-        let again = test.restarted(access).await.browser("eve").await;
-        assert_eq!(again.get("templates").await["templates"][0]["target"], "logs-*");
-        assert_eq!(bob.post("templates/1/delete", json!({})).await.0, 200);
-        assert_eq!(eve.get("templates").await, json!({ "templates": [] }));
-        // Its number is not used again
-        assert_eq!(bob.post("templates", new("New", "logs")).await.1["id"], 2);
-    }
-
-    #[tokio::test]
     async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
         let nobody = json!({ "sign_in": true, "user": null, "admin": false, "sso": [], "version": null });
@@ -3804,7 +3687,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 60] = [
+    const AUDITED: [(&str, &str); 62] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3819,7 +3702,10 @@ pub mod tests {
         ("POST /api/iocs", ""),
         ("POST /api/import", ""),
         ("GET /api/templates", ""),
+        ("GET /api/templates/{id}", ""),
         ("POST /api/templates", "create-template"),
+        // Names of data and fields, like `fields`
+        ("POST /api/templates/check", ""),
         ("POST /api/templates/{id}", "change-template"),
         ("POST /api/templates/{id}/delete", "delete-template"),
         // Only totals
@@ -3888,6 +3774,7 @@ pub mod tests {
         "GET /api/v1/session",
         "GET /api/v1/targets",
         "POST /api/v1/fields",
+        "GET /api/v1/templates",
         "POST /api/v1/iocs",
         "POST /api/v1/import",
         "GET /api/v1/history",
@@ -4041,6 +3928,8 @@ pub mod tests {
             ("POST /api/metrics", json!({ "minutes_per_query": 3 })),
             ("POST /api/templates", template.clone()),
             ("GET /api/templates", Value::Null),
+            ("GET /api/templates/{id}", Value::Null),
+            ("POST /api/templates/check", json!({ "target": "day" })),
             ("POST /api/templates/{id}", template),
             ("POST /api/templates/{id}/delete", json!({})),
             ("GET /api/searches", Value::Null),
