@@ -1,12 +1,12 @@
-# Tries automatic updates on a computer with systemd, when they change. See tests/updates/.
+# Tries automatic updates on a computer with systemd, when they change, and in
+# every pull request, because main requires it. See tests/updates/.
 name: Updates
 
 on:
   push:
     branches: [main]
-    paths: &paths [deploy/lauger-update*, deploy/lauger.service, tests/updates/**, .github/workflows/updates.yml]
+    paths: [deploy/lauger-update*, deploy/lauger.service, tests/updates/**, .github/workflows/updates.yml]
   pull_request:
-    paths: *paths
 
 concurrency:
   group: updates-${{ github.ref }}
