@@ -142,7 +142,10 @@ part below it, it only knows events that lauger saved, and says when there may b
 
 **Computers and users** lists who is in the matching events: names, users, and the address on the other side of the IOC. Those
 with the most IOCs come first. It only knows events that lauger saved, and says when there may be more. The copy button
-takes the names along. In an investigation, it covers all searches together, without matches that you called expected.
+takes the names along, and the magnifier begins a new search for the addresses. In an investigation, it covers all searches together, without matches that you called expected.
+
+**To follow a lead,** open an event and use the magnifier next to an address, domain, hash, email address or file name. The form for a
+new search opens with that value, and the same data and time range. If the search is in an open investigation, the new one goes there too.
 
 **Summary for a ticket**, under **More**, has the results as text, with what was not searched. IOCs are written as
 `bad[.]example`, so that nobody opens them by accident.

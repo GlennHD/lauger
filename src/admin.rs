@@ -21,6 +21,7 @@ use crate::people;
 use crate::profiles;
 use crate::queue::{Load, Slots};
 use crate::remote;
+use crate::signed_in;
 use crate::store::Store;
 use crate::team_links;
 use crate::templates;
@@ -219,6 +220,8 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/updates", post(updates::change))
         .route("/api/admin/updates/now", post(updates::ask))
         .route("/api/admin/updates/check", post(updates::look))
+        .route("/api/admin/sign-ins", get(signed_in::show))
+        .route("/api/admin/sign-ins/end", post(signed_in::end))
         .route("/api/admin/people/remove-picture", post(profiles::remove_picture))
         .route("/api/admin/metrics/people", post(people::change))
         .route("/api/admin/searches/{id}/stop", post(stop))
@@ -275,6 +278,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("check") => Action::CheckForUpdates,
         Some("now") => Action::AskForUpdate,
         _ if request.uri().path().starts_with("/api/admin/people") => Action::ChangePicture,
+        Some("end") => Action::EndSessions,
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
         Some("webhook") => Action::ChangeWebhook,

@@ -15,6 +15,7 @@ use crate::queue::{Member, Queue};
 use crate::remote;
 use crate::search::{original_name, source_name};
 use crate::sso::{self, Auth, Kind, Realm};
+use crate::time::Time;
 use crate::{Elastic, HttpError};
 use anyhow::{Context, Result, ensure};
 use axum::extract::rejection::JsonRejection;
@@ -1150,6 +1151,60 @@ async fn finish_sso(
     }
 }
 
+/// Someone who is signed in, maybe on several computers
+#[derive(Debug, Serialize)]
+pub struct SignedIn {
+    pub id: String,
+    pub name: Option<String>,
+    sessions: usize,
+    /// When the first of these sessions began
+    since: String,
+    /// When they last did something. What the page asks by itself doesn't count.
+    used: String,
+}
+
+impl Access {
+    /// Everyone with a session, by their id
+    pub fn signed_in(&self) -> Vec<SignedIn> {
+        let Access::SignIn(server) = self else { return Vec::new() };
+        let mut people: BTreeMap<String, (Option<String>, usize, Duration, Duration)> = BTreeMap::new();
+        for session in lock(&server.sessions).values().filter(|session| !session.is_over()) {
+            let Some(owner) = &session.analyst.owner else { continue };
+            let (began, used) = (session.began.elapsed(), session.used.elapsed());
+            let person = people.entry(owner.clone()).or_insert((session.analyst.name.clone(), 0, began, used));
+            *person = (person.0.take(), person.1 + 1, person.2.max(began), person.3.min(used));
+        }
+        let show = |(id, (name, sessions, began, used))| SignedIn {
+            id,
+            name,
+            sessions,
+            since: Time::ago(began).iso(),
+            used: Time::ago(used).iso(),
+        };
+        people.into_iter().map(show).collect()
+    }
+
+    /// End every session of someone. Returns how many there were.
+    pub fn end_sessions(&self, id: &str) -> usize {
+        let Access::SignIn(server) = self else { return 0 };
+        let is_theirs = |session: &Session| session.analyst.owner.as_deref() == Some(id);
+        let ended: Vec<Session> =
+            lock(&server.sessions).extract_if(|_, session| is_theirs(session)).map(|(_, session)| session).collect();
+        let sessions = ended.len();
+        ended.into_iter().for_each(end_token);
+        sessions
+    }
+}
+
+/// End the sign-in in Elasticsearch too, for single sign-on
+fn end_token(session: Session) {
+    let auth = session.analyst.elastic.auth.clone();
+    drop(session); // it holds the token too
+    if let Auth::Token(token) = auth {
+        tokio::spawn(token.end());
+    }
+}
+
 /// POST /api/sign-out. Running searches carry on.
 pub async fn sign_out(
     Shared(access): Shared<Arc<Access>>,
@@ -1162,15 +1217,12 @@ pub async fn sign_out(
         return error(StatusCode::CONFLICT, "this server runs without sign-in");
     };
     let session = cookie(&headers, server.cookie_name()).and_then(|token| lock(&server.sessions).remove(token));
-    if let Some(Session { analyst, .. }) = session {
+    if let Some(session) = session {
+        let analyst = &session.analyst;
         let who = analyst.who(server.client(peer, &headers));
         audit.try_write(&who, Action::SignOut, Outcome::Success, json!({}));
         analyst.owner.iter().for_each(|owner| around.leave(owner));
-        let auth = analyst.elastic.auth.clone();
-        drop(analyst); // it holds the token too
-        if let Auth::Token(token) = auth {
-            tokio::spawn(token.end());
-        }
+        end_token(session);
     }
     ([(header::SET_COOKIE, server.cookie("", 0))], Json(json!({ "sign_in": true, "user": null }))).into_response()
 }

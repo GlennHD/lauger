@@ -39,7 +39,7 @@ const askToStop = ({ id, owner }, after) =>
 
 /// The parts of the page: the address, the name and what is on each
 const ADMIN_TABS = [["", "Status", ["load", "clusters"]], ["limits", "Limits", ["limits"]], ["team", "Team", ["message", "links", "kibana", "common"]],
-  ["people", "People", ["names", "pictures"]], ["server", "Server", ["updates", "updateSettings", "webhook", "expiry"]]];
+  ["people", "People", ["signedIn", "names", "pictures"]], ["server", "Server", ["updates", "updateSettings", "webhook", "expiry"]]];
 
 async function openAdmin() {
   adminState = null;
@@ -56,6 +56,7 @@ async function openAdmin() {
     tabs, ...shown.map((part) => adminParts[part]));
   // The others are drawn too, but not on the page
   if (shown.includes("clusters")) drawClusters(adminParts.clusters);
+  if (shown.includes("signedIn")) drawSignedIn(adminParts.signedIn).catch(showError);
   if (shown.includes("pictures")) drawPictures(adminParts.pictures).catch(showError);
   if (shown.includes("expiry")) drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();

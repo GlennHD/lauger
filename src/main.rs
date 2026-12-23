@@ -49,6 +49,7 @@ mod reuse;
 #[cfg(test)]
 mod scale;
 mod search;
+mod signed_in;
 #[cfg(test)]
 mod sim;
 mod sso;

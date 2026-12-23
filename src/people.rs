@@ -66,6 +66,7 @@ fn part_of(action: &str) -> Option<&'static str> {
         "create-template" | "change-template" | "delete-template" => "templates",
         "admin-stop-search"
         | "change-priority"
+        | "end-sessions"
         | "change-limits"
         | "change-webhook"
         | "change-kibana"

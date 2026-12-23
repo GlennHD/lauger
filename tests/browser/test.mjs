@@ -153,6 +153,7 @@ async function whoWasAffected(page) {
   await accessible(page, "summary for a ticket");
   await page.keyboard.press("Escape");
   await page.unroute(/\/affected$/);
+  await followLead(page);
   await page.reload();
   await heading.waitFor();
 }
@@ -574,6 +575,21 @@ async function aboutAndUpdates(page) {
   await page.unrouteAll({ behavior: "wait" });
   await page.goto(`${site}/#/`);
   await page.reload();
+}
+
+/// A value of an event is searched for with one click, in the same data and time range
+async function followLead(page) {
+  const types = await page.evaluate(() => [
+    ["source.ip", "192.0.2.7"], ["host.ip", "2001:db8::7"], ["host.mac", "aa:bb:cc:dd:ee:ff"], ["tls.server.hash.sha256", "a".repeat(64)], ["trace.id", "a".repeat(32)],
+    ["dns.question.name", "bad.example"], ["user.domain", "CORP"], ["process.parent.name", "drop.exe"], ["file.name", "notes"], ["user.email", "ann@bad.example"], ["message", "see bad.example"],
+  ].map(([field, value]) => iocTypeOf(field, value)).join());
+  check(types === "ip,ip,,sha256,,domain,,filename,,email,", `values of an event are ${types}`);
+  const before = await page.evaluate(() => [search.target, search.from, location.hash]);
+  await page.evaluate(() => searchForValues([{ ioc: "192.0.2.7", type: "ip" }]));
+  await page.getByRole("heading", { name: "New search" }).waitFor();
+  const form = await page.evaluate(() => [iocRecords().filter((row) => !isBlank(row)).map(({ ioc, type }) => `${ioc} ${type}`).join(), [...picked].join(), readRange().from.slice(0, 16), searchFilters.length, addTo]);
+  check(form[0] === "192.0.2.7 ip" && form[1] === before[0] && form[2] === new Date(before[1]).toISOString().slice(0, 16) && !form[3] && !form[4], `the new search has ${form}`);
+  await page.goto(`${site}/${before[2]}`);
 }
 
 /// A match opens in Kibana in a tab of its own, and a refusal is shown on the page. The server has
@@ -1165,8 +1181,12 @@ async function meetPeople(browser, cluster) {
   await admin.getByRole("button", { name: "Remove", exact: true }).click();
   await admin.locator("#team-message").waitFor({ state: "hidden" });
 
-  // An admin can take a picture away
+  // An admin can sign someone out, and take a picture away
   await admin.goto(`${other}/#/admin/people`);
+  const signedIn = admin.getByRole("row", { name: /native1\/ann\.lee/ }).first();
+  await signedIn.getByRole("button", { name: "Sign out ann.lee" }).click();
+  await accessible(admin, "sign someone out");
+  await admin.keyboard.press("Escape");
   await admin.getByRole("button", { name: "Remove the picture of ann.lee" }).click();
   await admin.getByRole("heading", { name: "Profile pictures" }).waitFor({ state: "detached" });
   await accessible(admin, "admin page of a team");

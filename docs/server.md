@@ -150,7 +150,8 @@ Restart the server after you replace the certificate.
 ## Sign-in
 
 Analysts sign in with an Elasticsearch user name and password, an API key, or single sign-on. Sessions end after 12
-hours, or 1 hour without use. Failed sign-ins are limited to 4 per user name and 20 per address in 15 minutes.
+hours, or 1 hour without use. Admins see who is signed in under **People**, and can sign someone out. To keep an account
+out, disable it in Elasticsearch first. Failed sign-ins are limited to 4 per user name and 20 per address in 15 minutes.
 
 Everyone who can sign in sees every search with its IOCs, comments and filters, but matches and events only if
 they can read all of its data. An API key with fewer privileges than its user counts as an analyst of its own.

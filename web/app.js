@@ -1908,7 +1908,7 @@ function openEvents(row, filters = []) {
       el("td", { className: "tools" },
         iconButton("circle-plus", "Filter for this value", () => addFilter(field, "is", value), { label: `Filter for ${field} ${value}` }),
         iconButton("circle-minus", "Filter out this value", () => addFilter(field, "is_not", value), { label: `Filter out ${field} ${value}` }),
-        iconButton("columns-3", "Show or hide as a column", () => toggleColumn(field), { label: `Show or hide ${field} as a column` })),
+        iconButton("columns-3", "Show or hide as a column", () => toggleColumn(field), { label: `Show or hide ${field} as a column` }), searchForButton(field, value)),
       mono(field), mono(value))))));
   const eventRow = ({ ioc, index, event }) => {
     const found = flatten(event);
@@ -2124,6 +2124,7 @@ drawTargets();
 drawWay();
 // The other files hold most of the pages, and on a slow connection they arrive after this one
 document.addEventListener("DOMContentLoaded", () => {
-  window.addEventListener("hashchange", () => { if ($("sign-in").hidden && !loadNewPage()) route(); });
+  // Until it is known who this is, nothing says which pages they have. Then showUser goes there.
+  window.addEventListener("hashchange", () => { if ($("sign-in").hidden && !$("nav").hidden && !loadNewPage()) route(); });
   begin().catch(showError);
 });

@@ -230,6 +230,9 @@ matches or events that they have no access to.
   `elasticsearch` answered the last one, the `disk` (`free`, `size` in bytes, `low` if no search may start), and what is `saved`.
 - `GET /api/admin/clusters` replies with `asked` and the other `clusters` that Elasticsearch knows, each with its `name`, whether it
   is `connected` now, its `version` and an `error`, which are null if there is none.
+- `GET /api/admin/sign-ins` lists the `people` who are signed in: `id`, `name`, how many `sessions`, `since` when, and when they
+  last `used` lauger. API keys are not in it. `POST /api/admin/sign-ins/end` takes `{"id": "native1/bob", "reason": "Lost laptop"}`
+  and ends all of their sessions. Running searches carry on.
 - `POST /api/admin/people/remove-picture` takes `{"id": "native1/bob"}`.
 - `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
 - `POST /api/admin/kibana` takes `{"address": "https://kibana.corp.example/s/soc"}`, or null for no
