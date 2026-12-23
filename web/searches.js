@@ -5,7 +5,7 @@
 
 const STATES = [["planning,waiting,searching", "Running"], ["ready", "Ready"], ["complete", "Complete"], ["left_out", "Complete, without some tiers"],
   ["partial", "Partial"], ["stopped", "Stopped"], ["failed", "Failed"]];
-const RESULTS = [["match", "Match"], ["no-match", "No match"], ["incomplete", "No match, not all searched"], ["none", "Nothing searched"], ["hidden", "Hidden from you"]];
+const RESULTS = [["match", "Match"], ["no-match", "No match"], ["incomplete", "No match, not all searched"], ["none", "Nothing searched"], ["hidden", "Results hidden"]];
 
 /// The number of IOCs that matched. Never a plain 0 unless everything was searched.
 function matchedCell({ matches, coverage, left_out }) {
@@ -29,15 +29,15 @@ const analystOptions = async () => {
   const { analysts } = await api("searches/analysts");
   const short = shortNames(analysts.map(({ id }) => id));
   const others = analysts.filter(({ you }) => !you).map(({ id }) => [id, short(id)]).sort(([, a], [, b]) => a.localeCompare(b, "en", { numeric: true }));
-  return [...(user ? [["me", "You"]] : []), ...others];
+  return [...(user ? [["me", user]] : []), ...others];
 };
 
 const SEARCH_COLUMNS = [
   { name: "name", label: "Name", sort: "up", filters: [textFilter("name", "Name"), textFilter("data", "Data")], cell: searchCell },
   { name: "created", label: "Made (UTC)", sort: "down", filters: [dayFilter("made_from", "made_to", "Made", { quick: true })], cell: ({ created }) => minute(created) },
   // On a server with sign-in, searches have owners
-  { name: "analyst", label: "Analyst", sort: "up", when: (rows) => Boolean(user) || rows.some(({ owner }) => owner), filters: [listFilter("analyst", "Analyst", analystOptions)],
-    cell: ({ yours, owner }) => (yours && owner ? "You" : owner ?? "") },
+  { name: "analyst", label: "Analyst", sort: "up", when: (rows) => Boolean(user) || rows.some(({ owner }) => owner), filters: [listFilter("analyst", "Analyst", analystOptions, personOption)],
+    cell: ({ owner }) => person(owner) },
   { name: "from", label: "Range (UTC)", sort: "up", filters: [dayFilter("data_from", "data_to", "Covers data")], cell: ({ from, to }) => el("td", { className: "time" }, `${day(from)} to ${day(to)}`) },
   { name: "filters", label: "Filters", when: (rows) => rows.some(({ filters }) => filters.length), cell: ({ filters }) => filters.map(filterText).join("; ") },
   { name: "iocs", label: "IOCs", num: true, sort: "down", cell: ({ ioc_count }) => count(ioc_count) },

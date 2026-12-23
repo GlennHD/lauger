@@ -10,6 +10,7 @@ use crate::fields::fits;
 use crate::keys::{self, Keys};
 use crate::links::Links;
 use crate::monitor;
+use crate::profiles::{self, Around};
 use crate::queue::{Member, Queue};
 use crate::search::{original_name, source_name};
 use crate::sso::{self, Auth, Kind, Realm};
@@ -39,7 +40,7 @@ const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const SESSION_IDLE: Duration = Duration::from_secs(60 * 60);
 /// The page sends this header with what it asks by itself, on every page. Such a request
 /// does not keep a session open, or one that nobody uses would never end.
-const BY_ITSELF: &str = "x-lauger-by-itself";
+pub const BY_ITSELF: &str = "x-lauger-by-itself";
 /// How often to ask Elasticsearch whether a session's access still works
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// Failed sign-ins allowed in this window. The limit per user name is low, so
@@ -924,6 +925,7 @@ pub async fn session(
 ) -> Result<Json<Value>, Response> {
     let analyst = access.caller(&headers, peer, &audit).await?;
     let user = analyst.as_ref().and_then(|analyst| analyst.name.as_deref());
+    let id = analyst.as_ref().and_then(|analyst| analyst.owner.as_deref());
     let realms = match &*access {
         Access::SignIn(server) => server.sso.as_ref().map_or(&[][..], |sso| &sso.realms),
         Access::Local(_) => &[],
@@ -933,7 +935,7 @@ pub async fn session(
     // Not for whoever is not signed in
     let version = analyst.is_some().then_some(crate::VERSION);
     Ok(Json(json!({
-        "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "admin": admin, "sso": realms, "version": version
+        "sign_in": matches!(*access, Access::SignIn(_)), "user": user, "id": id, "admin": admin, "sso": realms, "version": version
     })))
 }
 
@@ -997,11 +999,11 @@ pub async fn sign_in(
         lock(&server.failures).remove(key);
     }
 
-    let (user, admin) = (identity.name.clone(), identity.admin);
+    let (user, id, admin) = (identity.name.clone(), identity.owner.clone(), identity.admin);
     match server.open_session(&headers, client, identity, auth, &audit, credentials.method()) {
         Ok(cookie) => (
             [(header::SET_COOKIE, cookie)],
-            Json(json!({ "sign_in": true, "user": user, "admin": admin, "version": crate::VERSION })),
+            Json(json!({ "sign_in": true, "user": user, "id": id, "admin": admin, "version": crate::VERSION })),
         )
             .into_response(),
         Err(problem) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{problem:#}")),
@@ -1143,6 +1145,7 @@ async fn finish_sso(
 pub async fn sign_out(
     Shared(access): Shared<Arc<Access>>,
     Extension(audit): Extension<Arc<Audit>>,
+    Extension(around): Extension<Arc<Around>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
@@ -1153,6 +1156,7 @@ pub async fn sign_out(
     if let Some(Session { analyst, .. }) = session {
         let who = analyst.who(server.client(peer, &headers));
         audit.try_write(&who, Action::SignOut, Outcome::Success, json!({}));
+        analyst.owner.iter().for_each(|owner| around.leave(owner));
         let auth = analyst.elastic.auth.clone();
         drop(analyst); // it holds the token too
         if let Auth::Token(token) = auth {
@@ -1172,6 +1176,10 @@ pub async fn require(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // An <img> can't say that the page asked for it by itself
+    if request.uri().path().starts_with(profiles::PICTURES) {
+        request.headers_mut().insert(BY_ITSELF, HeaderValue::from_static("1"));
+    }
     let caller = match access.caller(request.headers(), peer, &audit).await {
         Ok(Some(caller)) => caller,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "sign in first"),

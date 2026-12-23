@@ -27,6 +27,7 @@ use crate::notify;
 use crate::page;
 use crate::people;
 use crate::plan::{self, Limits, Plan};
+use crate::profiles::{self, Around};
 use crate::queue::{Load, Member, Watch};
 use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
@@ -159,6 +160,8 @@ pub struct Server {
     team_limits: Mutex<admin::Limits>,
     /// User names that changed
     pub links: Arc<Links>,
+    /// Who did something lately
+    pub around: Arc<Around>,
     /// Held while checking that the folder can be written
     checking: tokio::sync::Mutex<()>,
     /// Bytes that must stay free for a new search
@@ -323,7 +326,7 @@ fn stable() -> Router<Arc<Server>> {
 
 fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
     let checks = monitor::checks(server.clone());
-    let audit = server.audit.clone();
+    let (audit, around) = (server.audit.clone(), server.around.clone());
     let sign_in = Router::new()
         .route("/api/session", get(auth::session))
         .route("/api/v1/session", get(auth::session))
@@ -350,14 +353,18 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(people::router(server.clone()))
         .merge(team_links::router(server.clone()))
         .merge(kibana::router(server.clone()))
-        .merge(restart::router(server))
+        .merge(profiles::router(server.clone()))
+        .merge(restart::router(server.clone()))
         .merge(crate::import::router())
+        // Runs after `require`, which says who it is
+        .route_layer(middleware::from_fn_with_state(server, profiles::notice))
         // Everything above needs an analyst. What follows does not.
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
         .merge(sign_in)
         .merge(page::router())
         .layer(middleware::map_response(page::name_page))
         .layer(Extension(audit))
+        .layer(Extension(around))
         .layer(middleware::from_fn_with_state(access, auth::guard))
         // For load balancers, which ask without the right host name
         .merge(checks)
@@ -386,7 +393,8 @@ impl Server {
         history::catch_up(&store, &dir, &files).context("could not read the saved searches")?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::default();
-        let (unread, reading, queue, team_limits, links, checking, evidence, activity) = Default::default();
+        let (unread, reading, queue, team_limits, links) = Default::default();
+        let (around, checking, evidence, activity) = Default::default();
         Ok(Self {
             limits,
             confirm,
@@ -399,6 +407,7 @@ impl Server {
             queue,
             team_limits,
             links,
+            around,
             checking,
             evidence,
             activity,
@@ -2155,7 +2164,7 @@ pub mod tests {
     pub struct Test {
         pub url: String,
         pub dir: PathBuf,
-        client: reqwest::Client,
+        pub client: reqwest::Client,
     }
 
     impl Drop for Test {
@@ -3283,7 +3292,7 @@ pub mod tests {
     #[tokio::test]
     async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
-        let nobody = json!({ "sign_in": true, "user": null, "admin": false, "sso": [], "version": null });
+        let nobody = json!({ "sign_in": true, "user": null, "id": null, "admin": false, "sso": [], "version": null });
         assert_eq!(test.get("session").await, nobody);
         // Also a reply that refuses says which page is the newest, so that an open tab
         // notices an update before anyone signs in on it
@@ -3802,7 +3811,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 76] = [
+    const AUDITED: [(&str, &str); 81] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3871,6 +3880,12 @@ pub mod tests {
         ("GET /api/investigations/{id}/report", "open-report"),
         ("GET /api/investigations/{id}/report.html", "export-report"),
         ("GET /api/investigations/{id}/report.csv", "export-report"),
+        // Who uses lauger, and what they have open. Only a new picture changes something
+        ("GET /api/people", ""),
+        ("POST /api/people/around", ""),
+        ("GET /api/people/pictures/{name}", ""),
+        ("POST /api/people/picture", "change-picture"),
+        ("POST /api/admin/people/remove-picture", "change-picture"),
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
         ("GET /api/admin/audit", "open-audit-log"),
@@ -3926,6 +3941,10 @@ pub mod tests {
         "GET /api/v1/searches/{id}/query",
         "GET /api/v1/searches/{id}/timeline",
     ];
+
+    /// One pixel, as a PNG file
+    const PICTURE: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
     /// The requests in the program's source, except for the page's own files
     fn requests() -> BTreeSet<String> {
@@ -4075,6 +4094,9 @@ pub mod tests {
             ("GET /api/notifications", Value::Null),
             ("GET /api/home", Value::Null),
             ("GET /api/team-links", Value::Null),
+            ("GET /api/people", Value::Null),
+            ("POST /api/people/around", json!({ "active": true, "at": null })),
+            ("POST /api/people/picture", json!({ "picture": PICTURE })),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
             ("POST /api/searches/{id}/follow", json!({ "follow": true })),
             ("GET /api/searches/{id}/events", Value::Null),
@@ -4116,6 +4138,12 @@ pub mod tests {
             called.insert(request);
         }
 
+        let people = ann.get("people").await;
+        let picture = people["people"].as_array().unwrap().iter().find_map(|one| one["picture"].as_str()).unwrap();
+        assert_eq!(ann.status(&format!("people/pictures/{picture}")).await, 200);
+        assert_eq!(test.new_actions(&mut seen), [""; 0]);
+        called.insert("GET /api/people/pictures/{name}");
+
         // What only admins do. eve is one, and ann is refused.
         stuck.store(true, Ordering::Relaxed);
         let choice = json!({ "tiers": { "frozen": "search" } });
@@ -4135,6 +4163,7 @@ pub mod tests {
             ("POST /api/admin/common-values/remove", json!({ "value": "*.corp.example" })),
             ("POST /api/admin/team-links", json!({ "name": "Kibana", "address": "https://kibana.example.com" })),
             ("POST /api/admin/team-links/remove", json!({ "name": "Kibana" })),
+            ("POST /api/admin/people/remove-picture", json!({ "id": "native1/ann" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),
         ] {

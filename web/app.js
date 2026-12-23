@@ -289,9 +289,10 @@ function showSignIn() {
   if ($("user-menu").matches(":popover-open")) $("user-menu").hidePopover();
   $("team-links").replaceChildren();
   stopNews();
+  stopLooking();
 }
 
-function showUser({ user: name, admin: isAdmin, version }) {
+function showUser({ user: name, id, admin: isAdmin, version }) {
   // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
   if (loadNewPage()) return;
@@ -299,9 +300,10 @@ function showUser({ user: name, admin: isAdmin, version }) {
   admin = isAdmin === true;
   $("admin-link").hidden = !admin;
   // Without sign-in, the menu only has links
-  $("user-name").textContent = name ?? "";
-  $("user-name").hidden = $("sign-out").hidden = !name;
+  $("user-name").replaceChildren(person(name, id));
+  $("user-name").hidden = $("sign-out").hidden = $("change-picture").hidden = !name;
   $("user-button").dataset.tip = name ?? "Menu";
+  $("user-button").replaceChildren(name ? face(name, id) : icon("circle-user-round"));
   $("user-button").ariaLabel = name ? `Menu of ${name}` : "Menu";
   $("user").hidden = false;
   // An old page must not say that it is the new version
@@ -312,6 +314,7 @@ function showUser({ user: name, admin: isAdmin, version }) {
   route();
   loadTeamLinks().catch(showError);
   checkNews();
+  if (name) lookAround();
 }
 
 const drawWay = () => {
@@ -1219,8 +1222,9 @@ function drawHead() {
           el("a", { href: `#/template/${id}`, data: { tip: `Version ${version}. The search keeps its own copy.` } }, name)])),
         el("p", { className: "sub mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
-          `${plural(search.ioc_count, "IOC")}, ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC${search.owner ? `, by ${search.yours ? "you" : search.owner}` : ""}. `,
-          el("strong", { className: stateClass(search) }, upper(stateText(search))))),
+          `${plural(search.ioc_count, "IOC")}, ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC`, ...(search.owner ? [", by ", person(search.owner)] : []), ". ",
+          el("strong", { className: stateClass(search) }, upper(stateText(search)))),
+        hereToo()),
       el("div", { className: "buttons" },
         ACTIVE.includes(search.state) && (search.yours !== false ? stop
           : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")),
@@ -1531,13 +1535,13 @@ function comparedWith(earlier) {
     return [el("div", { className: "notice" }, el("p", {}, `Everything is searched again: ${earlier.problem}.`))];
   }
   const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
-  const carriedOn = earlier.owner && el("p", {}, el("strong", {}, "Carries on from "), el("a", { className: "in-text", href: `#/search/${search.earlier}` }, `a search by ${earlier.owner}`), ".");
+  const carriedOn = earlier.owner && el("p", {}, el("strong", {}, "Carries on from "), el("a", { className: "in-text", href: `#/search/${search.earlier}` }, "a search"), " by ", person(earlier.owner), ".");
   const from = earlier.from.flatMap((search, i) => [i > 0 && ", ", link(search), earlier.from.length > 1 && ` (${count(search.indices)})`]);
   const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
   const rest = parts.reduce((sum, [n]) => sum + n, 0);
   const details = el("details", { open: earlierOpen, ontoggle: () => { earlierOpen = details.open; } },
     el("summary", {}, "How this is checked"),
-    el("p", {}, `An index is skipped only if nothing was written to it since, and its fields${earlier.owner ? "" : ", your user name and your roles"} are the same. Events that arrive late are found.`),
+    el("p", {}, `An index is skipped only if nothing was written to it since, and its fields${earlier.owner ? "" : ", the user name and the roles"} are the same. Events that arrive late are found.`),
     el("p", {}, "Two changes can go unnoticed: a new script in a runtime field, and a role that shows other events, but as many. Search again, With changes, reads everything."));
   return [el("div", { className: "notice" },
     carriedOn,
@@ -1567,14 +1571,14 @@ function drawReport() {
   if (report?.outdated) {
     add(el("div", { className: "notice warn" }, el("p", {}, `An older lauger ran this search, and missed some ways to log these IOCs. ${search.can_read ? "Use Search again to be sure." : ""}`)));
   } else if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
-    add(el("div", { className: "notice" }, el("p", {}, "Made under your old user name. Use Search again for the rest.")));
+    add(el("div", { className: "notice" }, el("p", {}, "Made under an old user name. Use Search again for the rest.")));
   }
   if (stopped_by) {
-    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
+    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "Stopped by ", person(stopped_by.by), `, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
       can_start && el("p", {}, "Use Search again for the rest.")));
   }
   if (low_priority && state !== "complete") {
-    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
+    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, "Low priority, set by ", person(low_priority.by), ", an admin. "), low_priority.reason),
       el("p", {}, "Other searches go first.")));
   }
   if (search.rests_until != null) {
@@ -1724,7 +1728,7 @@ function coverage(report) {
       el("summary", {}, "Fields searched"), fieldsFound(report.fields).slice(1));
     out.push(details);
   }
-  if (search.owner) out.push(el("p", { className: "sub" }, `Only data that ${search.owner} can read.`));
+  if (search.owner) out.push(el("p", { className: "sub" }, "Only data that ", person(search.owner), " can read."));
   if (!search.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
   else {
     const domains = search.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;
@@ -1929,6 +1933,7 @@ function route() {
     const part = { new: "searches", search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
     if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === addressParts().join("/") ? "page" : "true"; else link.removeAttribute("aria-current");
   });
+  if (user && aroundNumber) lookAround();
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {
     drawSearches().catch(showError);
@@ -1999,6 +2004,7 @@ $("sign-in-form").addEventListener("submit", (event) => {
   act($("sign-in-button"), signIn);
 });
 $("sign-in-form").addEventListener("change", drawWay);
+$("change-picture").addEventListener("click", changePicture);
 $("sign-out").addEventListener("click", () => act($("sign-out"), signOut));
 drawRange();
 drawTargets();

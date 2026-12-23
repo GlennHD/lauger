@@ -96,7 +96,7 @@ function drawNews() {
         el("a", { href: `#/search/${search.id}`, className: search.name ? "" : "untitled", onclick: () => $("news").hidePopover() }, searchName(search)),
         el("span", { className: "hint", data: { tip: `${utc(time)} UTC` } }, ago(time))),
       el("p", { className: newsColor(one) }, newsText(one)),
-      el("p", { className: "hint" }, [search.owner, searchHint(search) || plural(search.ioc_count, "IOC")].filter(Boolean).join(" · ")));
+      el("p", { className: "hint" }, joined([person(search.owner), searchHint(search) || plural(search.ioc_count, "IOC")])));
   });
   $("news").replaceChildren(el("h2", {}, "Notifications"), items.length ? el("ul", {}, items) : el("p", { className: "sub" }, "Nothing yet."));
 }

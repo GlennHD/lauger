@@ -218,6 +218,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
   has every state in it.
+- People (`src/profiles.rs`, `web/profiles.js`): wherever the page names someone, use `person(name, id)`, which adds their
+  picture, and never "you". A picture is an untrusted file, so only what `redraw` made of it is saved. Being around counts
+  what someone did, not an open tab, and what they have open stays in memory.
 - A tab can stay open during an update. Each reply has the id of the newest page (`src/page.rs`), and
   `loadNewPage` in `web/app.js` loads it unless `isWriting`. So a new place to write in must count there.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below

@@ -62,8 +62,8 @@ const choiceFilter = (key, label, options) => {
 
 const MANY_OPTIONS = 10;
 
-/// One of a list that `load` gives, as [value, text]. It can be long.
-const listFilter = (key, label, load) => {
+/// One of a list that `load` gives, as [value, text]. It can be long. `draw` shows a text in another way.
+const listFilter = (key, label, load, draw = (value, text) => text) => {
   let options = [];
   const known = async () => { options = await load(); };
   return {
@@ -74,7 +74,7 @@ const listFilter = (key, label, load) => {
       if (view[key] && !options.some(([value]) => value === view[key])) options = [...options, [view[key], view[key]]];
       const group = `list-${key}`;
       const lines = [["", "Any"], ...options].map(([value, text]) => el("label", { className: "check" },
-        el("input", { type: "radio", name: group, checked: (view[key] ?? "") === value, onchange: () => set({ [key]: value }) }), text));
+        el("input", { type: "radio", name: group, checked: (view[key] ?? "") === value, onchange: () => set({ [key]: value }) }), value ? draw(value, text) : text));
       if (!options.length) return [el("p", { className: "sub" }, "Nothing to choose from.")];
       const find = options.length > MANY_OPTIONS && el("input", { type: "search", placeholder: "Find", ariaLabel: `Find in ${label}`, autocomplete: "off", spellcheck: false,
         oninput: () => lines.forEach((line) => { line.hidden = !line.textContent.toLowerCase().includes(find.value.trim().toLowerCase()); }) });

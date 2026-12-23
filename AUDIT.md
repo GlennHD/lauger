@@ -61,6 +61,7 @@ never deletes it.
 | `change-setting` | A setting for the whole team was changed |
 | `change-common-values` | An admin changed the list of very common values, with the value |
 | `change-team-links` | An admin changed the links in the menu, with the name and address |
+| `change-picture` | Someone saved or removed their profile picture, or an admin removed it, with whose it is |
 | `change-kibana` | An admin set or removed the address of Kibana, with the address |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
@@ -128,6 +129,8 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
 - **Sessions that ran out.** Only signing out is written.
 - **Which notifications someone got or read, and which searches they follow.** They say no more
   than the list of searches.
+- **Who is around, and what they have open.** That is only in memory. The time when each person was last active is in the
+  database.
 - **The lists of searches and investigations, metrics of the team, templates and queries.** They show no events, though
   the list says how many IOCs matched, to those with access.
 - **Searches from the command line.**

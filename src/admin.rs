@@ -16,6 +16,7 @@ use crate::kibana;
 use crate::links::{self, Link};
 use crate::names::is_unfit;
 use crate::people;
+use crate::profiles;
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::team_links;
@@ -209,6 +210,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/kibana", post(kibana::change))
         .route("/api/admin/team-links", post(team_links::add))
         .route("/api/admin/team-links/remove", post(team_links::remove))
+        .route("/api/admin/people/remove-picture", post(profiles::remove_picture))
         .route("/api/admin/metrics/people", post(people::change))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
@@ -253,6 +255,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
     let action = match request.uri().path().rsplit('/').next() {
         _ if request.uri().path().starts_with("/api/admin/common-values") => Action::ChangeCommonValues,
         _ if request.uri().path().starts_with("/api/admin/team-links") => Action::ChangeTeamLinks,
+        _ if request.uri().path().starts_with("/api/admin/people") => Action::ChangePicture,
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
         Some("webhook") => Action::ChangeWebhook,

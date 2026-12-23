@@ -23,7 +23,7 @@ function keptNodes(path, what, kept, after) {
     await after();
   }) }, "Don't keep them longer");
   return [
-    kept && el("p", {}, `Kept until ${day(kept.until)}${kept.by ? ` by ${kept.by}` : ""}: ${kept.reason}`),
+    kept && el("p", {}, `Kept until ${day(kept.until)}`, ...(kept.by ? [" by ", person(kept.by)] : []), `: ${kept.reason}`),
     el("p", { className: "buttons" }, el("button", { type: "button", onclick: () => askToKeep(path, what, kept, after) }, icon("archive"), kept ? "Change until when" : "Keep them longer"), kept && end),
   ].filter(Boolean);
 }
@@ -119,7 +119,7 @@ function expiryPreview(preview, state, days, again) {
     el("p", {}, "Removed events can't be brought back. ", Date.parse(preview.first_removal) - Date.now() > 3_600_000 && `Until ${day(preview.first_removal)} nothing is removed, so that analysts can keep what they need.`),
     oldest.length > 0 && el("details", {}, el("summary", {}, searches > oldest.length ? `The oldest ${oldest.length}` : "Which searches"),
       table(["Name", "Made (UTC)", "Analyst", num("Events", "th"), num("Size", "th")], oldest.map((one) => [
-        searchCell(one), time(one.created), one.owner ?? "",
+        searchCell(one), time(one.created), person(one.owner),
         num(one.events === null ? "hidden" : count(one.events)), num(one.bytes === null ? "" : size(one.bytes))]))),
     problem, el("p", { className: "buttons" }, state.days === days ? el("span", { className: "hint" }, "This is the limit now.") : set))];
 }

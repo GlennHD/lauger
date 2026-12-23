@@ -7,6 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="stylesheet" href="/style.css">
 <script src="/table.js" defer></script>
+<script src="/profiles.js" defer></script>
 <script src="/metrics.js" defer></script>
 <script src="/people.js" defer></script>
 <script src="/admin.js" defer></script>
@@ -29,11 +30,14 @@
 <header class="top">
   <a class="brand" href="#/"><img src="/icon.svg" alt="" width="24" height="24">lauger</a>
   <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#house"/></svg> Home</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a></nav>
+  <span id="around" class="around-now" hidden><button id="around-button" type="button" popovertarget="around-list" aria-label="Around now" data-tip="Around now"></button></span>
+  <section id="around-list" class="news" popover aria-label="Around now"></section>
   <span id="bell" class="bell" hidden><button id="bell-button" type="button" class="icon-only" popovertarget="news" aria-label="Notifications" data-tip="Notifications"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bell"/></svg><span id="bell-count" class="bell-count" aria-hidden="true" hidden></span></button><span id="bell-status" class="unseen" role="status"></span></span>
   <section id="news" class="news" popover aria-label="Notifications"></section>
-  <span id="user" class="user" hidden><button id="user-button" type="button" class="icon-only" popovertarget="user-menu"><svg class="icon" aria-hidden="true"><use href="/icons.svg#circle-user-round"/></svg></button></span>
+  <span id="user" class="user" hidden><button id="user-button" type="button" class="icon-only" popovertarget="user-menu"></button></span>
   <div id="user-menu" class="menu user-menu" popover>
     <p id="user-name" class="user-name"></p>
+    <button id="change-picture" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#camera"/></svg> Profile picture</button>
     <a id="admin-link" href="#/admin" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a>
     <div id="team-links" class="team-links"></div>
     <a href="https://github.com/GlennHD/lauger" target="_blank" rel="noopener noreferrer" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#github"/></svg> lauger on GitHub</a>

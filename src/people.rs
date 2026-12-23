@@ -409,6 +409,7 @@ mod tests {
             "use-api-key",
             "open-history",
             "change-setting",
+            "change-picture",
             "keep-events",
             "remove-events",
             "open-people-metrics",

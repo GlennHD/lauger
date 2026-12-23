@@ -267,7 +267,8 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
     Ok(record)
 }
 
-fn known_people(db: &Connection, caller: &Caller) -> rusqlite::Result<BTreeSet<String>> {
+/// Everyone who made a search or worked on an investigation
+pub fn known_people(db: &Connection, caller: &Caller) -> rusqlite::Result<BTreeSet<String>> {
     let mut find = db.prepare_cached(
         "SELECT owner FROM past_search WHERE owner IS NOT NULL UNION SELECT person FROM investigation_person
          UNION SELECT person FROM investigation_change WHERE person IS NOT NULL",

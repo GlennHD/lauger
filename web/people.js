@@ -11,7 +11,7 @@ const daysOfUse = (one, part) => one.used[part] ?? 0;
 
 /// `from` is the first day that counts, for the link to their searches
 const peopleColumns = (from) => [
-  { name: "name", label: "Name", sort: "up", key: ({ name }) => name ?? "", filters: [textFilter("name", "Name")], cell: ({ name, id }) => el("td", { data: { tip: id } }, name) },
+  { name: "name", label: "Name", sort: "up", key: ({ name }) => name ?? "", filters: [textFilter("name", "Name")], cell: ({ name, id }) => el("td", { data: { tip: id } }, person(name, id)) },
   { name: "last", label: "Last active (UTC)", sort: "down", key: ({ last_active: last }) => last ?? "", cell: ({ last_active: last }) => minute(last) },
   { name: "days", label: "Active days", num: true, sort: "down", key: ({ active_days: days }) => days, cell: ({ active_days: days }) => count(days) },
   { name: "uses", label: "Used for, in days", filters: [choiceFilter("uses", "Used for", PEOPLE_USES)], cell: usesCell },
@@ -49,7 +49,7 @@ async function drawPeople() {
     everyone && activeStats(people, since),
     everyone && el("section", {}, el("h2", {}, "Active people over time"), el("div", { className: "chart" }, barChart(reply, "people", (n) => plural(n, "person", "people")))),
     el("section", {},
-      el("div", { className: "head" }, el("h2", {}, everyone ? "Everyone" : user), admin && accessChoice(access)),
+      el("div", { className: "head" }, el("h2", {}, everyone ? "Everyone" : person(user, me)), admin && accessChoice(access)),
       list.node),
     el("details", { className: "counting" }, el("summary", {}, "How this is counted"), el("ul", {}, [
       since && `Activity comes from the audit log, which starts on ${since}. Days are in UTC.`,

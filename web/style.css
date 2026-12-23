@@ -309,6 +309,34 @@ th button.icon-only.funnel.on { color: var(--accent); }
 .staying { margin: 0 0 14px; padding-left: 18px; }
 .staying li { margin-bottom: 4px; }
 
+/* People. Never red, amber or green, which are for results. */
+.person { white-space: nowrap; }
+.person > span:last-child { white-space: normal; overflow-wrap: break-word; }
+.face { position: relative; display: inline-block; width: 20px; height: 20px; margin-right: 6px; border-radius: 99px; background: var(--tone); color: #fff; font-size: 9px; font-weight: 650; line-height: 20px; text-align: center; vertical-align: middle; top: -1px; }
+.face::before { content: attr(data-initials); }
+.face img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; }
+.face .icon { width: 60%; height: 60%; vertical-align: middle; }
+/* Around now */
+.face.around::after { content: ""; position: absolute; right: -2px; bottom: -2px; width: 7px; height: 7px; border-radius: 99px; background: light-dark(#1593a4, #56bccb); box-shadow: 0 0 0 1.5px var(--panel); }
+.user .face { top: 0; width: 28px; height: 28px; margin: 0; font-size: 12px; line-height: 28px; }
+.face.large { width: 96px; height: 96px; margin: 0; font-size: 36px; line-height: 96px; flex: none; }
+.own-picture { display: flex; gap: 20px; align-items: center; margin-bottom: 18px; font-weight: 600; }
+.own-picture .sub { font-weight: 400; }
+.here:empty { display: none; }
+.around-now { margin-left: auto; }
+.around-now:not([hidden]) ~ .bell { margin-left: 0; }
+.around-now button { gap: 0; padding: 0 2px; border-color: transparent; background: none; }
+.around-now .face { width: 26px; height: 26px; margin: 0 0 0 -5px; font-size: 11px; line-height: 26px; box-shadow: 0 0 0 2px var(--panel); }
+.around-now .face:first-child { margin-left: 0; }
+.around-now .face::after { display: none; }
+.more-faces { margin-left: 5px; color: var(--dim); font-size: 13px; }
+.tone-0 { --tone: #0b6470; }
+.tone-1 { --tone: #2c5f94; }
+.tone-2 { --tone: #4c54a6; }
+.tone-3 { --tone: #704b9e; }
+.tone-4 { --tone: #8d4289; }
+.tone-5 { --tone: #546270; }
+
 /* Home */
 .look-up { padding: 20px 22px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .look-up h1 { margin-bottom: 10px; }
@@ -401,6 +429,7 @@ fieldset.choices { min-width: 0; margin: 0; max-height: 180px; }
 button.choice { display: flex; justify-content: space-between; width: 100%; margin-bottom: 6px; text-align: left; }
 .inv-ioc { min-width: 150px; }
 .inv-by span { white-space: nowrap; }
+.inv-by .why { width: auto; }
 
 /* Templates */
 .template-choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
