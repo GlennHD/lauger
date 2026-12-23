@@ -317,7 +317,7 @@ async function openInvestigation() {
   invFilter.result = null;
   findIoc.value = "";
   invAffected.forget();
-  invParts = Object.fromEntries(["head", "steps", "newStep", "report", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
+  invParts = Object.fromEntries(["head", "related", "steps", "newStep", "report", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
   invParts.newStep.append(newStepForm());
   invParts.newStep.hidden = true;
   const text = el("textarea", { rows: 3, id: "new-note" });
@@ -330,6 +330,7 @@ async function openInvestigation() {
   invParts.write.append(el("div", { className: "label" }, el("label", { htmlFor: text.id }, "New note")), text, el("p", { className: "buttons note-add" }, add));
   invParts.write.hidden = true;
   $("investigation").replaceChildren(...Object.values(invParts));
+  relatedTo = null;
   await refreshInvestigation();
 }
 
@@ -362,12 +363,29 @@ async function refreshInvestigation() {
 function drawInvestigation() {
   if (tipFor) setTimeout(() => { if (tipFor && !tipFor.isConnected) hideTip(); });
   drawInvHead();
+  drawRelated();
   drawSteps();
   drawInvReport();
   drawInvSearches();
   drawNotes();
   drawChanges();
   invParts.write.hidden = inv.status !== "open";
+}
+
+let relatedTo = null; // the searches that it was asked for
+
+/// Others with the same IOCs, so that nobody works on the same incident twice. Asked for again
+/// when the searches change, and only extra, so the page goes on without it.
+function drawRelated() {
+  const key = [inv.id, ...inv.searches.map(({ id }) => id)].join();
+  if (key === relatedTo) return;
+  relatedTo = key;
+  api(`investigations/${inv.id}/related`).then(({ related }) => {
+    if (key !== relatedTo) return;
+    invParts.related.replaceChildren(...(related.length ? [el("p", { className: "sub" }, "Same IOCs in ", ...related.flatMap(({ id, title, status, shared, iocs }, i) => [
+      i > 0 && ", ", el("a", { href: `#/investigation/${id}`, data: { tip: `${iocs.map(bare).join("\n")}${shared > iocs.length ? `\nand ${count(shared - iocs.length)} more` : ""}` } }, title),
+      ` (${count(shared)}${status === "closed" ? ", closed" : ""})`]), ".")] : []));
+  }, () => {});
 }
 
 function drawInvHead() {

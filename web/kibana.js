@@ -3,12 +3,12 @@
 "use strict";
 
 /// The tab opens before the address is known, because browsers block tabs that open later.
-async function openInKibana({ ioc, ioc_type }) {
+async function openInKibana(path) {
   const tab = window.open();
   if (!tab) throw new Error("the browser blocked the new tab. Allow pop-ups for lauger");
   tab.opener = null; // or Kibana could control lauger's tab
   try {
-    const { address } = await api(`searches/${search.id}/kibana?${new URLSearchParams({ ioc, ioc_type })}`);
+    const { address } = await api(`searches/${search.id}/${path}`);
     if (!isWebAddress(address)) throw new Error("the address of Kibana is not a web address");
     tab.location.replace(address);
   } catch (error) {
@@ -18,8 +18,16 @@ async function openInKibana({ ioc, ioc_type }) {
 }
 
 function kibanaButton(row) {
-  const button = iconButton("external-link", "Open in Kibana", () => act(button, () => openInKibana(row)),
+  const button = iconButton("external-link", "Open in Kibana", () => act(button, () => openInKibana(`kibana?${new URLSearchParams({ ioc: row.ioc, ioc_type: row.ioc_type })}`)),
     { data: { ioc: `kibana ${row.ioc}` }, label: `Open ${row.ioc} in Kibana` });
+  return button;
+}
+
+/// Everything of a computer, user or address from an hour before a time to an hour after, in all
+/// the data of the search
+function aroundButton(field, value, time, what) {
+  const button = iconButton("external-link", `Open in Kibana: ${value}, an hour before and after ${what}`, () => act(button, () => openInKibana(`kibana/around?${new URLSearchParams({ field, value, time })}`)),
+    { label: `Open ${value} in Kibana, around ${what}` });
   return button;
 }
 

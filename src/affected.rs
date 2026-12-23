@@ -34,6 +34,11 @@ const KINDS: [(&str, &[&str]); 3] = [
     ("address", &["source.ip", "client.ip", "destination.ip", "server.ip"]),
 ];
 
+/// Whether names of computers, users or addresses come from this field
+pub fn is_name(field: &str) -> bool {
+    KINDS.iter().any(|(_, fields)| fields.contains(&field))
+}
+
 #[derive(Default)]
 struct Seen {
     iocs: BTreeSet<String>,

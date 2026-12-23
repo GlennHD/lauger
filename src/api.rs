@@ -33,6 +33,7 @@ use crate::preferences;
 use crate::profiles::{self, Around};
 use crate::queue::{Load, Member, Watch};
 use crate::quiet::Quiet;
+use crate::related;
 use crate::reminders;
 use crate::remote;
 use crate::repeats::Repeat;
@@ -368,6 +369,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(preferences::router(server.clone()))
         .merge(reminders::router(server.clone()))
         .merge(steps::router(server.clone()))
+        .merge(related::router(server.clone()))
         .merge(lists::router(server.clone()))
         .merge(restart::router(server.clone()))
         .merge(crate::import::router())
@@ -2443,6 +2445,11 @@ pub mod tests {
         let address = ann.get(&link("198.51.100.1")).await["address"].as_str().unwrap().to_string();
         assert!(address.starts_with("https://kibana.example/s/soc/app/r?l=DISCOVER_APP_LOCATOR&v="), "{address}");
         assert_eq!(ann.status(&link("192.0.2.200")).await, 404, "not in this search");
+        let around = |field: &str, time: &str| format!("{search}/kibana/around?field={field}&value=pc-1&time={time}");
+        assert_eq!(ann.status(&around("host.name", "2026-07-01T00:00:00Z")).await, 200);
+        assert_eq!(ann.status(&around("message", "2026-07-01T00:00:00Z")).await, 400);
+        assert_eq!(ann.status(&around("host.name", "yesterday")).await, 400);
+        assert_eq!(eve.status(&around("host.name", "2026-07-01T00:00:00Z")).await, 403);
         // She sees neither the frozen data nor what was found in it
         assert_eq!(eve.status(&link("198.51.100.1")).await, 403);
 
@@ -3862,7 +3869,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 98] = [
+    const AUDITED: [(&str, &str); 100] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3923,6 +3930,8 @@ pub mod tests {
         // What was asked for, which everyone sees anyway
         ("GET /api/searches/{id}/query", ""),
         ("GET /api/searches/{id}/kibana", "open-in-kibana"),
+        ("GET /api/searches/{id}/kibana/around", "open-in-kibana"),
+        ("GET /api/investigations/{id}/related", ""),
         ("GET /api/searches/{id}/events.csv", "export-events"),
         ("GET /api/searches/{id}/file", "export-file"),
         // What the team wrote, and which searches there are
@@ -4195,6 +4204,7 @@ pub mod tests {
             ("POST /api/investigations/{id}/notes/{note}", json!({ "version": 1, "text": "say it" })),
             ("POST /api/investigations/{id}/steps", json!({ "text": "say 198.51.100.1" })),
             ("POST /api/investigations/{id}/steps/{step}", json!({ "version": 1, "text": "say it", "done": true })),
+            ("GET /api/investigations/{id}/related", Value::Null),
             ("GET /api/investigations/{id}/report", Value::Null),
             ("POST /api/investigations/{id}/marks", mark),
             ("GET /api/investigations/{id}/report.html", Value::Null),
@@ -4278,6 +4288,10 @@ pub mod tests {
         assert_eq!((ann.status(&request).await, eve.status(&request).await), (200, 403));
         assert_eq!(test.new_actions(&mut seen), ["ann open-in-kibana success", "eve open-in-kibana failure"]);
         called.insert("GET /api/searches/{id}/kibana");
+        let request = format!("{search}/kibana/around?field=host.name&value=pc-1&time=2026-07-01T00:00:00Z");
+        assert_eq!((ann.status(&request).await, eve.status(&request).await), (200, 403));
+        assert_eq!(test.new_actions(&mut seen), ["ann open-in-kibana success", "eve open-in-kibana failure"]);
+        called.insert("GET /api/searches/{id}/kibana/around");
         for who in [&ann, &eve, &eve] {
             assert_eq!(who.status("metrics/people?days=30").await, 200);
         }

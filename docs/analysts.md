@@ -150,6 +150,8 @@ takes the names along. In an investigation, it covers all searches together, wit
 after the last. You only see it if an admin has set the address of Kibana. The data, the fields and the filters are
 those of the search. Kibana reads all of it in one request, so a match over many months can be slow there. If Kibana
 says that shards failed, it does not show everything: trust the count in lauger.
+Next to a computer, user or address, it shows everything that it did in the data of the search, from an hour before its first
+match to an hour after. An event has the same button for its computer.
 
 ### Search again
 
@@ -236,6 +238,8 @@ To delete several, tick them, or tick the box in the heading and choose **Select
   can arrive late. When you pass the result on, always include the time.
 - **Order of matches** shows what came first, from the first to the last match of each IOC.
 - **Say what a match is,** suspicious or expected, with a reason.
+- **Same IOCs in** names other investigations with IOCs of this one, so that nobody works on the same incident twice.
+  Point at one to see which. Very common values don't count.
 - **Next steps** say what is still to do and who does it. Yours are on your home page too.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.

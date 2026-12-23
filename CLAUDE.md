@@ -224,6 +224,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   compares this with what the simulated cluster knows. `src/report.rs` writes the report.
 - `src/affected.rs` (`web/affected.js`) lists the computers, users and addresses in saved events. Not every event is saved, so
   `complete` must be false whenever one could be missing. The summary for a ticket is there too, and says what the page says.
+- `src/related.rs` finds other investigations with the same IOCs. Never let it say, or sort by, whether they matched.
 - Edits in an investigation send the `version` they started from. If that is old, the
   reply is 409 with the `current` one, and nothing is saved.
 - Only one server can use a results folder. Make files with `store::create_new` and

@@ -219,6 +219,16 @@ async function investigate(page, id) {
   await accessible(page, "note changed by two people");
   await page.getByRole("button", { name: "Save mine anyway" }).click();
   await page.locator(".note-card", { hasText: "My version" }).waitFor();
+
+  // Another one with the same IOCs
+  const { id: other } = await (await fetch(`${site}/api/investigations`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ title: "Same <b>campaign</b>", searches: [id] }) })).json();
+  await page.reload();
+  const same = page.getByRole("link", { name: "Same <b>campaign</b>" });
+  await same.waitFor();
+  check((await same.getAttribute("href")) === `#/investigation/${other}`, "the related investigation has another link");
+  // 8.8.8.8 is in the search too, but it is very common
+  await page.getByText("Same IOCs in Same <b>campaign</b> (2).").waitFor();
   await accessible(page, "investigation");
 
   // Steps: someone else's change is shown, and what is done folds away
@@ -533,6 +543,8 @@ async function openInKibana(page, id) {
     await route.fulfill({ response, json: { ...(await response.json()), kibana: true } });
   });
   let reply = { json: { address: `${site}/icon.svg?kibana` } };
+  await page.route(/\/affected$/, (route) => route.fulfill({ json: { total: 1, nameless: 0, complete: true,
+    affected: [{ kind: "computer", field: "host.name", name: "pc-1", iocs: ["198.51.100.3"], events: 4, first: "2026-07-01T10:00:00Z", last: "2026-07-02T10:00:00Z" }] } }));
   let asked;
   await page.route(/\/kibana\?/, (route) => { asked = new URL(route.request().url()).searchParams; return route.fulfill(reply); });
   await page.reload();
@@ -553,8 +565,15 @@ async function openInKibana(page, id) {
     if (!closed.isClosed()) await closed.waitForEvent("close");
     await page.locator("#error", { hasText: shown }).waitFor();
   }
-  await page.unroute(search);
   await page.unroute(/\/kibana\?/);
+  // What a computer did, from its line and from an event
+  await page.route(/\/kibana\/around\?/, (route) => { asked = new URL(route.request().url()).searchParams; return route.fulfill({ status: 404, json: { error: "no admin has set it" } }); });
+  await page.locator("#search").getByRole("button", { name: "Open pc-1 in Kibana, around its first match" }).click();
+  await page.locator("#error", { hasText: "No admin has set it" }).waitFor();
+  check(["host.name", "pc-1", "2026-07-01T10:00:00Z"].join() === [...asked.values()].join(), `asked for ${asked}`);
+  await page.unroute(/\/affected$/);
+  await page.unroute(/\/kibana\/around\?/);
+  await page.unroute(search);
   await page.reload();
 }
 
