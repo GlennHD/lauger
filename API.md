@@ -226,6 +226,9 @@ matches or events that they have no access to.
   lists them as `team_links`, with `by` and `time`.
 - `POST /api/admin/people/remove-picture` takes `{"id": "native1/bob"}`.
 - `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
+- `POST /api/admin/kibana` takes `{"address": "https://kibana.corp.example/s/soc"}`, or null for no
+  links to Kibana. Of a longer address, only what comes before `/app/` is kept. `GET /api/admin` has
+  it as `kibana`, with `by` and `time`, or null.
 - `GET /api/team-links` is for everyone: `{"links": [{"name": "Kibana", "address": "..."}]}`.
 
 - `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
@@ -1005,6 +1008,12 @@ and are not in the counts.
 
 The whole search as one Elasticsearch request, to check it or run it in Kibana:
 `{"request": "GET logs-*/_search", "body": {...}}`.
+
+## GET /api/searches/{id}/kibana
+
+`?ioc=198.51.100.7&ioc_type=ip` replies `{"address": "https://..."}`, which opens the matches of
+this IOC in Kibana's Discover. Needs access to the results. It is 404 without a match, or if no admin
+has set where Kibana is: then `kibana` in the search is false. Not part of `/api/v1/`.
 
 ## GET /api/searches/{id}/file
 
