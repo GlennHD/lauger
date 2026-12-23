@@ -1709,7 +1709,7 @@ function drawReport() {
     if (state === "searching") {
       const { done, total } = report.progress;
       add(el("progress", { max: total || 1, value: done }),
-        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page.`));
+        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. ${search.rests_until == null ? timeLeft(report.progress.ends) : ""}You can close this page.`));
     }
     if (["stopped", "failed"].includes(state)) {
       const { done, total } = report.progress;
@@ -1726,6 +1726,14 @@ function drawReport() {
   parts.report.replaceChildren(...out);
   if (finding) find.focus();
   if (focus) [...parts.report.querySelectorAll("button")].find((b) => b.dataset.ioc === focus)?.focus();
+}
+
+/// "About 12 min left. ", or nothing if it can't be known or took longer than that
+function timeLeft(ends) {
+  const minutes = ends ? (Date.parse(ends.time) - Date.now()) / 60_000 : -1;
+  if (minutes < 0) return "";
+  const time = minutes < 1 ? "Less than a minute" : `About ${minutes < 90 ? `${Math.ceil(minutes)} min` : minutes < 2880 ? `${Math.round(minutes / 60)} hours` : `${Math.round(minutes / 1440)} days`}`;
+  return `${time} left${ends.without.length ? `, not counting ${listed(ends.without)} data` : ""}. `;
 }
 
 const ORDER = { match: 0, partial: 1, "not searched": 2, "no match until": 3, "no match": 4 };

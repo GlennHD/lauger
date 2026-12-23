@@ -66,6 +66,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   `remote::split`, and never test them for `.ds-` or `partial-` directly. Nobody but the owner can read matches from
   there, because privileges here say nothing about it.
   `remote::states` asks which clusters can be reached, only for the admin page: a search never relies on it.
+- `src/pace.rs` guesses when a running search ends, by tier. It is only a hint, and changes no result.
 - `src/quiet.rs` finds data without events for more than a day, from the first and last event of each index. It is
   only a hint, and changes no result.
 

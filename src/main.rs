@@ -32,6 +32,7 @@ mod metrics;
 mod monitor;
 mod names;
 mod notify;
+mod pace;
 mod page;
 mod people;
 mod plan;

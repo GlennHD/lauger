@@ -370,6 +370,10 @@ async function updateUnderneath(page) {
   await ioc.fill("203.0.113.77");
   page.on("request", note);
   await page.route(/\/api\//, pretend);
+  // How long a running search still needs, in round numbers
+  const times = await page.evaluate(() => [[0.5, []], [11.5, []], [130, ["cold", "frozen"]], [5000, ["frozen"]], [-1, []]]
+    .map(([minutes, without]) => timeLeft({ time: new Date(Date.now() + minutes * 60_000).toISOString(), without })).concat(timeLeft(undefined)));
+  check(times.join("|") === "Less than a minute left. |About 12 min left. |About 2 hours left, not counting cold and frozen data. |About 3 days left, not counting frozen data. ||", `the time left is ${times.join("|")}`);
   await page.evaluate(() => checkNews());
   await updated.waitFor();
   await accessible(page, "after an update");
