@@ -622,3 +622,12 @@ main > .title h1 { margin: 0; }
 .order li > .hint { margin: 0; text-align: right; }
 .order .axis { margin: 4px 118px 0 232px; }
 @media (max-width: 760px) { .order li { grid-template-columns: minmax(0, 110px) minmax(0, 1fr) 80px; gap: 8px; } .order .axis { margin: 4px 94px 0 118px; } }
+
+/* The message from the admins */
+.message:not([hidden]) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.message p { margin: 0; overflow-wrap: anywhere; }
+.message .icon-only { flex: none; border-color: transparent; background: none; }
+.audit-filters .grow { flex: 1 1 320px; }
+.admin-tabs { margin: 0 0 18px; }
+.stats.health { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 760px) { .stats.health { grid-template-columns: minmax(0, 1fr); } }

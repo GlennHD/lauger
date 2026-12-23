@@ -10,6 +10,7 @@ use crate::api::{Reply, Server, State, bad, blocking, broken};
 use crate::auth::{Analyst, Caller};
 use crate::history::Listing;
 use crate::journal::iso;
+use crate::message;
 use crate::search::Progress;
 use crate::store::Store;
 use crate::time::Time;
@@ -189,7 +190,8 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension
         .collect();
     shown.sort_by_key(|(time, _)| -time);
     let shown: Vec<Value> = shown.into_iter().map(|(_, record)| record).collect();
-    Ok(Json(json!({ "notifications": shown, "following": following })))
+    let message = message::current(&server)?;
+    Ok(Json(json!({ "notifications": shown, "following": following, "message": message })))
 }
 
 #[derive(Deserialize)]
@@ -302,7 +304,7 @@ mod tests {
         wait_for(&bob, &["match!"]).await;
         wait_for(&ann, &["match!"]).await;
         let id = search.trim_start_matches("searches/");
-        assert_eq!(eve.get("notifications").await, json!({ "notifications": [], "following": [id] }));
+        assert_eq!(eve.get("notifications").await, json!({ "notifications": [], "following": [id], "message": null }));
 
         // What one has read is still new to the other
         let first = bob.get("notifications").await["notifications"][0]["id"].clone();

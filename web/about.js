@@ -9,7 +9,7 @@ function drawAbout() {
     el("div", { className: "about-head" }, el("img", { src: "/icon.svg", alt: "", width: 56, height: 56 }),
       el("div", {}, el("h1", {}, "lauger"), el("p", { id: "about-version", className: "strong" }, buildName(running)))),
     el("p", {}, "Searches Elasticsearch for IOCs over long time ranges, and says exactly what was and wasn't searched."),
-    admin && el("p", {}, el("a", { href: "#/admin", className: "button" }, icon("shield"), "Updates are under Admin")),
+    admin && el("p", {}, el("a", { href: "#/admin/server", className: "button" }, icon("shield"), "Updates are under Admin")),
     el("ul", { className: "about-links" },
       link(`${ABOUT}/blob/main/docs/analysts.md`, "Guide for analysts"),
       link(ABOUT, "Source code"),

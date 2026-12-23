@@ -65,6 +65,7 @@ never deletes it.
 | `check-for-updates` | An admin chose **Check for updates**, with the version that ran then |
 | `ask-for-update` | An admin chose to update, with the version that ran then. If there is a newer one, `start-server` follows with its version |
 | `change-picture` | Someone saved or removed their profile picture, or an admin removed it, with whose it is |
+| `change-message` | An admin changed or removed the message for everyone, with its text |
 | `change-kibana` | An admin set or removed the address of Kibana, with the address |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |

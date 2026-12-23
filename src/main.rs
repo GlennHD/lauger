@@ -24,6 +24,7 @@ mod journal;
 mod keys;
 mod kibana;
 mod links;
+mod message;
 mod metrics;
 mod monitor;
 mod names;

@@ -5,16 +5,21 @@
 
 use crate::HttpError;
 use crate::api::{Server, State};
+use crate::time::Time;
 use anyhow::Result;
 use axum::extract::State as Shared;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Router, response::Response};
+use serde_json::{Map, Value, json};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+/// The first time is when the server starts to listen, see `checks`
+static STARTED: LazyLock<Time> = LazyLock::new(Time::now);
 
 /// Counted for the whole program, since it started
 static COUNTS: Counts = Counts::new();
@@ -145,6 +150,26 @@ pub fn disk(server: &Server) -> std::io::Result<(u64, u64)> {
     Ok((fs4::available_space(server.dir())?, fs4::total_space(server.dir())?))
 }
 
+/// For the page for admins. What failed is counted since the program started.
+pub fn health(server: &Server) -> Result<Value> {
+    let count = |value: &AtomicU64| value.load(Relaxed);
+    let failed: Map<String, Value> =
+        ERRORS.iter().zip(&COUNTS.errors).map(|(kind, value)| (kind.to_string(), json!(count(value)))).collect();
+    let month_ago = Time::now().minus_days(30).millis();
+    let (searches, bytes, recent): (i64, i64, i64) = server.store.read(|db| {
+        let find = "SELECT count(*), coalesce(sum(size), 0), coalesce(sum(size) FILTER (WHERE created >= ?1), 0)
+                    FROM past_search";
+        db.query_row(find, [month_ago], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    })?;
+    let disk = disk(server).ok();
+    Ok(json!({
+        "since": STARTED.iso(), "requests": COUNTS.requests.iter().map(count).sum::<u64>(), "failed": failed,
+        "elasticsearch": !COUNTS.unreachable.load(Relaxed),
+        "disk": disk.map(|(free, size)| json!({ "free": free, "size": size, "low": server.disk_is_low() })),
+        "saved": { "searches": searches, "bytes": bytes, "bytes_last_30_days": recent }
+    }))
+}
+
 /// When someone last used the page or the API. An update waits for a quiet moment.
 static USED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -159,6 +184,7 @@ pub fn router(server: Arc<Server>) -> Router {
 
 /// `/health` says that the program runs, and `/ready` that searches can be saved.
 pub fn checks(server: Arc<Server>) -> Router {
+    LazyLock::force(&STARTED);
     Router::new().route("/health", get(|| async { "ok" })).route("/ready", get(ready)).with_state(server)
 }
 

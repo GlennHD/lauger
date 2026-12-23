@@ -416,10 +416,12 @@ async function aboutAndUpdates(page) {
 
   // The server in this test has no updater and no admins, so its answers are made up
   const updates = { version: "build-57", updater: null, automatic: true, hours: null, set_by: null, set_at: null };
+  const health = { since: "2026-01-01T00:00:00Z", requests: 5000, failed: { busy: 2, timeout: 0 }, elasticsearch: false,
+    disk: { free: 30e9, size: 100e9, low: true }, saved: { searches: 40, bytes: 60e9, bytes_last_30_days: 90e9 } };
   const sent = [];
   await page.route(/\/api\/admin$/, (route) => route.fulfill({ json: {
     requests: { running: 0, frozen: 0, waiting: 0 }, most: { requests: 8, frozen_requests: 4 }, limits: {}, set_by: null, set_at: null,
-    searches: [], names: [], owners: [], common_values: [], webhook: { sites: [], set: null, last: null }, team_links: [], updates,
+    searches: [], names: [], owners: [], common_values: [], webhook: { sites: [], set: null, last: null }, team_links: [], updates, message: null, health,
   } }));
   await page.route(/\/api\/admin\/updates/, (route) => {
     sent.push([new URL(route.request().url()).pathname, route.request().postDataJSON()]);
@@ -428,8 +430,12 @@ async function aboutAndUpdates(page) {
     else Object.assign(updates, route.request().postDataJSON(), { set_by: "eve", set_at: new Date().toISOString() });
     return route.fulfill({ json: updates });
   });
-  await page.evaluate(() => { showUser({ user: "eve", admin: true, version: "build-57" }); location.hash = "#/admin"; });
+  await page.evaluate(() => { showUser({ user: "eve", admin: true, version: "build-57" }); location.hash = "#/admin/server"; });
   await page.getByText("This server doesn't update itself.").waitFor();
+  await page.locator("#admin").getByRole("link", { name: "Status" }).click();
+  for (const text of ["The disk is nearly full.", "Elasticsearch did not answer the last request.", "full in about 10 days", "2 refused as too busy, of 5,000"]) await page.getByText(text).waitFor();
+  await accessible(page, "admin status");
+  await page.locator("#admin").getByRole("link", { name: "Server" }).click();
   check((await page.getByRole("button", { name: /update/i }).count()) === 0, "an update is offered without an updater");
   const checked = new Date().toISOString();
   updates.updater = { news: "build-58 waits, because 1 search is running", checked, newer: "build-58", paused: false, too_old: true, asked: false };
@@ -983,8 +989,22 @@ async function meetPeople(browser, cluster) {
   await ann.locator(".column-filter label", { hasText: "ann.lee" }).click();
   await ann.locator(".view-filters", { hasText: "Analyst: ann.lee" }).waitFor();
 
+  // What an admin writes is on every page, until someone closes it
+  await admin.goto(`${other}/#/admin/team`);
+  await admin.getByLabel("Message", { exact: true }).fill("Frozen data is slow <b>today</b>");
+  await admin.getByRole("button", { name: "Show", exact: true }).click();
+  await admin.locator("#team-message").getByText("Frozen data is slow <b>today</b>").waitFor();
+  await accessible(admin, "admin page of a team");
+  await ann.evaluate(() => checkNews());
+  await ann.locator("#team-message").getByText("Frozen data is slow").waitFor();
+  await ann.getByRole("button", { name: "Close this message" }).click();
+  await ann.evaluate(() => checkNews());
+  check(await ann.locator("#team-message").isHidden(), "a message that was closed is back");
+  await admin.getByRole("button", { name: "Remove", exact: true }).click();
+  await admin.locator("#team-message").waitFor({ state: "hidden" });
+
   // An admin can take a picture away
-  await admin.goto(`${other}/#/admin`);
+  await admin.goto(`${other}/#/admin/people`);
   await admin.getByRole("button", { name: "Remove the picture of ann.lee" }).click();
   await admin.getByRole("heading", { name: "Profile pictures" }).waitFor({ state: "detached" });
   await accessible(admin, "admin page of a team");

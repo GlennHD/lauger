@@ -3858,7 +3858,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 89] = [
+    const AUDITED: [(&str, &str); 90] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3948,6 +3948,7 @@ pub mod tests {
         ("POST /api/admin/limits", "change-limits"),
         ("POST /api/admin/webhook", "change-webhook"),
         ("POST /api/admin/kibana", "change-kibana"),
+        ("POST /api/admin/message", "change-message"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/common-values", "change-common-values"),
@@ -4218,6 +4219,7 @@ pub mod tests {
             ("POST /api/admin/expiry", json!({ "days": 90, "seen": 0 })),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
             ("POST /api/admin/webhook", json!({ "address": null })),
+            ("POST /api/admin/message", json!({ "text": "Slow today" })),
             ("POST /api/admin/kibana", json!({ "address": "https://kibana.example.com/s/soc" })),
             ("POST /api/admin/metrics/people", json!({ "access": "admins" })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),

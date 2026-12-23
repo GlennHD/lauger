@@ -14,6 +14,8 @@ use crate::history;
 use crate::journal::iso;
 use crate::kibana;
 use crate::links::{self, Link};
+use crate::message;
+use crate::monitor;
 use crate::names::is_unfit;
 use crate::people;
 use crate::profiles;
@@ -208,6 +210,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/common-values", post(common_values::add))
         .route("/api/admin/common-values/remove", post(common_values::remove))
+        .route("/api/admin/message", post(message::change))
         .route("/api/admin/kibana", post(kibana::change))
         .route("/api/admin/team-links", post(team_links::add))
         .route("/api/admin/team-links/remove", post(team_links::remove))
@@ -266,6 +269,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
         Some("webhook") => Action::ChangeWebhook,
+        Some("message") => Action::ChangeMessage,
         Some("kibana") => Action::ChangeKibana,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
@@ -294,6 +298,8 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
     let kibana = kibana::setting(&server)?;
     let owners = known_owners(&server)?;
     let webhook = server.webhook.record(&server.store).map_err(broken)?;
+    let message = message::current(&server)?;
+    let health = monitor::health(&server).map_err(broken)?;
     let (load, frozen) = server.load();
     let searches = server.searches();
     let active = searches.iter().filter(|(_, entry)| entry.state.is_active());
@@ -311,7 +317,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
         "searches": active, "names": names, "owners": owners, "common_values": common, "webhook": webhook,
-        "team_links": team_links, "kibana": kibana, "updates": updates
+        "team_links": team_links, "kibana": kibana, "updates": updates, "message": message, "health": health
     })))
 }
 

@@ -224,6 +224,10 @@ matches or events that they have no access to.
   and puts a link in everyone's menu, or changes the address of the one with this name. It
   must start with https:// or http:// and have no user name or password. `GET /api/admin`
   lists them as `team_links`, with `by` and `time`.
+- `POST /api/admin/message` takes `{"text": "Frozen data is slow until noon"}`, of up to 300 characters, and shows it to everyone
+  until it is null. `GET /api/admin` and `GET /api/notifications` have it as `message`.
+- `GET /api/admin` has the state of the server as `health`: the `requests` and which `failed` `since` it started, whether
+  `elasticsearch` answered the last one, the `disk` (`free`, `size` in bytes, `low` if no search may start), and what is `saved`.
 - `POST /api/admin/people/remove-picture` takes `{"id": "native1/bob"}`.
 - `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
 - `POST /api/admin/kibana` takes `{"address": "https://kibana.corp.example/s/soc"}`, or null for no
@@ -285,7 +289,8 @@ you follow, newest first, at most 50 and from the last 30 days:
   "notifications": [
     { "id": 1798016400123, "time": "2026-12-23T09:00:00.123+00:00", "kind": "partial", "read": false, "search": {...} }
   ],
-  "following": ["20261222T031500123Z"]
+  "following": ["20261222T031500123Z"],
+  "message": { "text": "Frozen data is slow until noon", "by": "eve", "time": "..." }
 }
 ```
 
