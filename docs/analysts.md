@@ -6,13 +6,13 @@ see the [README](../README.md) for yourself, or [Run lauger for a team](server.m
 If your team runs lauger, open its address and sign in with your own Elasticsearch
 access. You see only results from data that you can read.
 
-**The home page** shows running and recent searches, what was found lately and open investigations, yours or your
-team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
+**The home page** shows running and recent searches, what was found lately, open investigations, yours or your
+team's, and your next steps in them. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
 **The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. Select
-your name to add or remove a picture, which your team sees next to it. Without one, you have your initials. **About lauger** says which build runs.
+your name to edit your profile: a picture, your role, how to reach you and your local time. Your team sees all of it. **About lauger** says which build runs.
 
-**Find,** in the same menu or with Ctrl+K (⌘K on a Mac), looks for a search, IOC, investigation, template or page.
+**Find,** in the same menu or with Ctrl+K (⌘K on a Mac), looks for a search, IOC, investigation, person, template or page.
 
 **Preferences,** in the same menu, sets the time zone that the page shows, and the space that **Open in Kibana** goes to.
 The name of the zone is next to the times, and hovering shows UTC as well. Times are in UTC until you choose, and stay so in files,
@@ -190,6 +190,8 @@ admin can stop it.
 To hear when a colleague's search ends, open it and select **Tell me when this search ends**. To take over from them,
 choose **Search again**, then **Up to now**. That makes a search of your own.
 
+**To see who someone is** and how to reach them, click their name.
+
 **To see who is around,** look at the faces at the top, and select them for the search or investigation that each person has
 open. The page of a search or investigation names who else has it open. Everyone who did something in the last 5 minutes
 counts, and an open tab alone does not.
@@ -229,6 +231,7 @@ To delete several, tick them, or tick the box in the heading and choose **Select
   can arrive late. When you pass the result on, always include the time.
 - **Order of matches** shows what came first, from the first to the last match of each IOC.
 - **Say what a match is,** suspicious or expected, with a reason.
+- **Next steps** say what is still to do and who does it. Yours are on your home page too.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.
 - **Download the report** as a web page to read or print, or as CSV.

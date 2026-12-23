@@ -37,6 +37,7 @@ use crate::remote;
 use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
+use crate::steps;
 use crate::store::{self, Store};
 use crate::team_links;
 use crate::templates::{self, Chosen};
@@ -365,6 +366,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(profiles::router(server.clone()))
         .merge(preferences::router(server.clone()))
         .merge(reminders::router(server.clone()))
+        .merge(steps::router(server.clone()))
         .merge(restart::router(server.clone()))
         .merge(crate::import::router())
         // Runs after `require`, which says who it is
@@ -3858,7 +3860,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 90] = [
+    const AUDITED: [(&str, &str); 93] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3928,6 +3930,8 @@ pub mod tests {
         ("POST /api/investigations/{id}/notes/{note}", "change-investigation"),
         // It also opens the report
         ("POST /api/investigations/{id}/marks", "change-investigation"),
+        ("POST /api/investigations/{id}/steps", "change-investigation"),
+        ("POST /api/investigations/{id}/steps/{step}", "change-investigation"),
         ("GET /api/investigations/{id}/report", "open-report"),
         ("GET /api/investigations/{id}/report.html", "export-report"),
         ("GET /api/investigations/{id}/report.csv", "export-report"),
@@ -3936,6 +3940,7 @@ pub mod tests {
         ("POST /api/people/around", ""),
         ("GET /api/people/pictures/{name}", ""),
         ("POST /api/people/picture", "change-picture"),
+        ("POST /api/people/profile", "change-profile"),
         ("POST /api/admin/people/remove-picture", "change-picture"),
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
@@ -4158,6 +4163,7 @@ pub mod tests {
             ("GET /api/people", Value::Null),
             ("POST /api/people/around", json!({ "active": true, "at": null })),
             ("POST /api/people/picture", json!({ "picture": PICTURE })),
+            ("POST /api/people/profile", json!({ "role": "say", "contact": "", "time_zone": null })),
             ("GET /api/preferences", Value::Null),
             ("POST /api/preferences", json!({ "time_zone": "Asia/Tokyo" })),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
@@ -4175,6 +4181,8 @@ pub mod tests {
             ("POST /api/investigations/{id}/searches", json!({ "add": [id] })),
             ("POST /api/investigations/{id}/notes", json!({ "text": "say 198.51.100.1" })),
             ("POST /api/investigations/{id}/notes/{note}", json!({ "version": 1, "text": "say it" })),
+            ("POST /api/investigations/{id}/steps", json!({ "text": "say 198.51.100.1" })),
+            ("POST /api/investigations/{id}/steps/{step}", json!({ "version": 1, "text": "say it", "done": true })),
             ("GET /api/investigations/{id}/report", Value::Null),
             ("POST /api/investigations/{id}/marks", mark),
             ("GET /api/investigations/{id}/report.html", Value::Null),
@@ -4189,7 +4197,10 @@ pub mod tests {
         test.new_actions(&mut seen);
         for (request, body) in calls {
             let (method, path) = request.split_once(" /api/").unwrap();
-            let path = path.replace("{note}", "1").replace("{id}", if path.starts_with("searches") { id } else { "1" });
+            let path = path
+                .replace("{note}", "1")
+                .replace("{step}", "1")
+                .replace("{id}", if path.starts_with("searches") { id } else { "1" });
             if method == "GET" {
                 assert_eq!(ann.status(&path).await, 200, "{request}");
             } else {

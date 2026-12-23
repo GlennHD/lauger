@@ -314,7 +314,7 @@ page sends it when it asks for notifications, so that a forgotten tab is still s
 `GET /api/home` replies with everything on the home page at once:
 
 ```json
-{ "team": false, "made": true, "templates": 3, "due": [...], "searches": [...], "found": [...], "investigations": [...] }
+{ "team": false, "made": true, "templates": 3, "due": [...], "searches": [...], "found": [...], "steps": [...], "investigations": [...] }
 ```
 
 - `searches`: up to 8, first those that are running or waiting, then the newest. They are as in `GET /api/searches`, with
@@ -322,6 +322,8 @@ page sends it when it asks for notifications, so that a forgotten tab is still s
 - `due`: searches that you have a [reminder](#post-apisearchesidreminder) for that is due, the oldest first, with `reminder`.
 - `found`: the 5 newest searches of the last 30 days, of anyone, in which you can see a match. Nothing says that others
   were left out, because that would tell that they matched.
+- `steps`: up to 8 steps that you have to do in open investigations, such as `{"investigation": 3, "title": "Phish",
+  "text": "Block it"}`.
 - `investigations`: the 5 open ones that changed last, as in `GET /api/investigations`.
 - `?team=false` limits `searches` and `investigations` to your own, and `?team=true` shows everyone's. Without it you get
   your own, or everyone's if you have made no search yet. `team` says which.
@@ -333,13 +335,15 @@ page sends it when it asks for notifications, so that a forgotten tab is still s
 
 ```json
 { "me": "native1/ann", "people": [
-  { "id": "native1/bob", "name": "bob", "names": ["bob"], "picture": "5f0c...", "around": true,
+  { "id": "native1/bob", "name": "bob", "names": ["bob"], "picture": "5f0c...", "role": "Night shift",
+    "contact": "#soc", "time_zone": "Asia/Tokyo", "around": true,
     "at": { "search": "20261222T031500123Z", "name": "Beacons", "first_ioc": "192.0.2.77", "ioc_count": 3 } }
 ] }
 ```
 
 - `names` also has the names that an admin linked to this one. Two people can have the same name in different realms.
 - `around` means that they did something in the last 5 minutes. An open tab is not enough, and scripts don't count.
+- `role`, `contact` and `time_zone` are what they say about themselves, or null.
 - `at` is the search or investigation (`{"investigation": 3, "name": "..."}`) that they have open, or null.
 - Without sign-in there is nobody: `me` is null and `people` is empty.
 
@@ -349,6 +353,8 @@ The other requests:
   replies like `GET /api/people`. `active` is false if the person did nothing in that minute.
 - `POST /api/people/picture` takes `{"picture": "<a JPEG or PNG file in base64>"}` of up to 2048 by 2048 pixels, or null to
   remove your own. lauger saves a new picture of 256 by 256 pixels, and never the file itself.
+- `POST /api/people/profile` replaces your own `{"role": "...", "contact": "...", "time_zone": "Asia/Tokyo"}`. What is missing
+  is removed.
 - `GET /api/people/pictures/{name}` replies with a picture, as a JPEG. A new picture has a new name.
 
 ## GET and POST /api/preferences
@@ -1111,7 +1117,7 @@ see.
   Replies 201 with the investigation.
 - `GET /api/investigations/{id}` has everything but results: `version`, `title`,
   `summary`, `link`, `status`, `conclusion`, `owner` (the lead), `people`, `tags`,
-  `searches`, `notes`, `changes` and `known_people`.
+  `searches`, `steps`, `notes`, `changes` and `known_people`.
 - `POST /api/investigations/{id}` changes the parts it names: `{"version": 3, "title":
   "...", "summary": "...", "link": "...", "tags": [...], "owner": "<person>", "people":
   ["<person>"], "status": "closed", "conclusion": "..."}`. Closing needs a conclusion. A
@@ -1120,6 +1126,9 @@ see.
 - `POST /api/investigations/{id}/notes`: `{"text": "..."}`.
 - `POST /api/investigations/{id}/notes/{note}`: `{"version": 1, "text": "..."}`. An empty
   text removes the note. `GET` lists all its `versions`.
+- `POST /api/investigations/{id}/steps` adds something to do: `{"text": "...", "person": "<person>"}`. `person` is optional.
+- `POST /api/investigations/{id}/steps/{step}` replaces it: `{"version": 1, "text": "...", "person": null, "done": true}`. An
+  empty text removes the step.
 - `POST /api/investigations/{id}/marks` says what a match is: `{"ioc": "...", "ioc_type":
   "ip", "mark": "expected", "reason": "...", "replaces": null}`. `mark` is `expected`,
   `suspicious` or null, and `replaces` is the `id` of the mark you saw, if any. It needs

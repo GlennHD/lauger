@@ -247,6 +247,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
   has every state in it.
+- Next steps (`src/steps.rs`, `web/steps.js`) belong to an investigation and go through `change_one`, like notes. Someone's own
+  are on their home page.
 - People (`src/profiles.rs`, `web/profiles.js`): wherever the page names someone, use `person(name, id)`, which adds their
   picture, and never "you". A picture is an untrusted file, so only what `redraw` made of it is saved. Being around counts
   what someone did, not an open tab, and what they have open stays in memory.

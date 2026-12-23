@@ -19,6 +19,7 @@ use crate::ioc::{self, Kind};
 use crate::journal::iso;
 use crate::names::is_unfit;
 use crate::report;
+use crate::steps;
 use crate::time::Time;
 use anyhow::Result;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -108,7 +109,7 @@ pub fn router(server: Arc<Server>) -> Router {
 // Checking what analysts send
 
 /// One line that others will see
-fn line(name: &str, text: &str, most: usize) -> Reply<String> {
+pub fn line(name: &str, text: &str, most: usize) -> Reply<String> {
     let text = text.trim();
     if text.chars().count() > most || text.chars().any(is_unfit) {
         return Err(bad(format!("{name} can have up to {most} characters, on one line")));
@@ -155,11 +156,11 @@ fn now() -> i64 {
     Time::now().millis()
 }
 
-fn person(id: &str) -> Value {
+pub fn person(id: &str) -> Value {
     json!({ "id": id, "name": owner_name(id).unwrap_or_else(|| id.into()) })
 }
 
-fn person_name(id: Option<String>) -> Option<String> {
+pub fn person_name(id: Option<String>) -> Option<String> {
     owner_name(&id?)
 }
 
@@ -177,7 +178,7 @@ pub fn is_there(db: &Connection, id: i64) -> Reply<()> {
 }
 
 /// Closed ones stay as they are, so that a report can be trusted later.
-fn check_open(db: &Connection, id: i64) -> Reply<()> {
+pub fn check_open(db: &Connection, id: i64) -> Reply<()> {
     is_there(db, id)?;
     let status: String = db.query_row("SELECT status FROM investigation WHERE id = ?1", [id], |row| row.get(0))?;
     if status == "open" {
@@ -253,6 +254,7 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
         searches.push(line);
     }
     record["searches"] = json!(searches);
+    record["steps"] = json!(steps::of(db, id)?);
     record["notes"] = json!(notes(db, id)?);
     record["expiry"] = expiry::of_investigation(db, id).map_err(broken)?;
     let mut find = db.prepare_cached(
@@ -269,11 +271,11 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
     Ok(record)
 }
 
-/// Everyone who made a search or worked on an investigation
+/// Everyone who signed in, made a search or worked on an investigation
 pub fn known_people(db: &Connection, caller: &Caller) -> rusqlite::Result<BTreeSet<String>> {
     let mut find = db.prepare_cached(
         "SELECT owner FROM past_search WHERE owner IS NOT NULL UNION SELECT person FROM investigation_person
-         UNION SELECT person FROM investigation_change WHERE person IS NOT NULL",
+         UNION SELECT person FROM investigation_change WHERE person IS NOT NULL UNION SELECT id FROM person",
     )?;
     let mut people: BTreeSet<String> = find.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     people.extend(caller.owner.clone());
@@ -285,7 +287,7 @@ pub fn known_people(db: &Connection, caller: &Caller) -> rusqlite::Result<BTreeS
 /// One change to an investigation, in one transaction. If it can't be written to the
 /// audit log, it does not happen. `work` returns what it did, for the list of changes
 /// and for the audit log. Nothing if there was nothing to do.
-async fn change_one(
+pub async fn change_one(
     server: &Arc<Server>,
     caller: &Caller,
     id: i64,
@@ -308,14 +310,14 @@ async fn change_one(
     done.await?
 }
 
-struct Did {
+pub struct Did {
     what: Value,
     /// For the audit log, so nothing that was written
     details: Map<String, Value>,
 }
 
 impl Did {
-    fn new(what: Value, details: Value) -> Reply<Option<Self>> {
+    pub fn new(what: Value, details: Value) -> Reply<Option<Self>> {
         let Value::Object(details) = details else { unreachable!("details are an object") };
         Ok(Some(Self { what, details }))
     }
@@ -330,7 +332,7 @@ fn add_change(db: &Transaction, id: i64, caller: &Caller, what: &Value) -> rusql
 }
 
 /// Somebody else was faster. They get the latest, so that nothing is lost.
-fn conflict(current: Value) -> Failure {
+pub fn conflict(current: Value) -> Failure {
     let error = "someone else changed this in the meantime: look at their version first";
     Failure(StatusCode::CONFLICT, json!({ "error": error, "current": current }))
 }

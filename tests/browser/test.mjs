@@ -191,6 +191,25 @@ async function investigate(page, id) {
   await page.locator(".note-card", { hasText: "My version" }).waitFor();
   await accessible(page, "investigation");
 
+  // Steps: someone else's change is shown, and what is done folds away
+  await page.getByLabel("New step").fill("Ask <b>IT</b> for the disk");
+  await page.getByRole("button", { name: "Add step" }).click();
+  await page.getByRole("checkbox", { name: "Ask <b>IT</b> for the disk" }).waitFor();
+  check((await page.getByLabel("New step").inputValue()) === "", "a step that was added is still in the box");
+  await page.getByRole("button", { name: "Change step: Ask" }).click();
+  await page.getByLabel("Step", { exact: true }).fill("Mine");
+  const { steps } = await (await fetch(investigation)).json();
+  await fetch(`${investigation}/steps/${steps[0].id}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: 1, text: "Theirs", done: false }),
+  });
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.locator("dialog").getByText("Theirs").last().waitFor();
+  await accessible(page, "step changed by two people");
+  await page.getByRole("button", { name: "Save mine anyway" }).click();
+  await page.getByRole("checkbox", { name: "Mine" }).click();
+  await page.getByText("1 done").waitFor();
+  await accessible(page, "investigation with a step that is done");
+
   // As if only newer events were not searched for one of them
   await page.route(/investigations\/\d+\/report$/, async (route) => {
     const reply = await route.fetch();
@@ -956,13 +975,30 @@ async function meetPeople(browser, cluster) {
     return canvas.toDataURL("image/png").split(",")[1];
   }), "base64");
   await dialog.locator("input[type=file]").setInputFiles({ name: "a.png", mimeType: "image/png", buffer: png });
-  await dialog.getByRole("button", { name: "Save" }).waitFor();
+  await dialog.getByRole("button", { name: "Save", exact: true }).waitFor();
   await ann.evaluate(() => lookAround()); // the preview stays when news about people comes in
   check((await dialog.locator(".face img").getAttribute("src")).startsWith("data:image/jpeg"), "the preview is gone");
   await accessible(ann, "profile picture");
-  await dialog.getByRole("button", { name: "Save" }).click();
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   await ann.waitForFunction(() => document.querySelector("#user-button img")?.naturalWidth === 256);
+
+  // What she says about herself, for colleagues. Quick find leads there without a mouse.
+  await ann.getByRole("button", { name: "Menu of ann.lee" }).click();
+  await ann.getByRole("button", { name: "ann.lee Profile" }).click();
+  await dialog.getByLabel("Role").fill("Night shift");
+  await dialog.getByLabel("How to reach you").fill("javascript:alert(1)");
+  await dialog.getByLabel("Show my local time").check();
+  await accessible(ann, "own profile");
+  await dialog.getByRole("button", { name: "Save profile" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await admin.keyboard.press("Control+k");
+  await admin.getByRole("combobox", { name: "Quick find" }).fill("night");
+  await admin.getByRole("option", { name: "ann.lee Night shift" }).click();
+  await admin.locator("dialog").getByText("Local time").waitFor();
+  check((await admin.locator("dialog .person-facts a").count()) === 0, "a contact that is no web address became a link");
+  await accessible(admin, "profile of a colleague");
+  await admin.keyboard.press("Escape");
 
   // The admin sees her, and what she has open
   const made = await ann.evaluate(() => api("searches", { target: "logs-*", iocs: "203.0.113.9", last: "7d", name: "Beacons" }));
@@ -987,6 +1023,22 @@ async function meetPeople(browser, cluster) {
   await row.locator(".person", { hasText: "ann.lee" }).waitFor();
   check(!/\byou\b/i.test(await ann.locator("#searches").innerText()), "the list of searches says you");
   await accessible(ann, "searches of a team");
+  await row.locator(".person").click();
+  await ann.locator("dialog").getByText("This is how others see you.").waitFor();
+  await ann.keyboard.press("Escape");
+
+  // A step for her is on her home page
+  await admin.evaluate(async () => {
+    const { id, known_people: people } = await api("investigations", { title: "Phish" });
+    await api(`investigations/${id}/steps`, { text: "Look at the proxy", person: people.find(({ name }) => name === "ann.lee").id });
+  });
+  await ann.goto(`${other}/#/`);
+  await ann.getByRole("heading", { name: "Your next steps" }).waitFor();
+  await accessible(ann, "home page with a step");
+  await ann.getByRole("link", { name: "Look at the proxy" }).click();
+  await ann.getByRole("checkbox", { name: "Look at the proxy" }).waitFor();
+  await ann.goto(`${other}/#/searches`);
+  await row.waitFor();
   await ann.getByRole("button", { name: "Filter by analyst" }).click();
   await ann.locator(".column-filter label", { hasText: "ann.lee" }).click();
   await ann.locator(".view-filters", { hasText: "Analyst: ann.lee" }).waitFor();

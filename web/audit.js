@@ -29,6 +29,7 @@ const ACTIONS = {
   "check-for-updates": "Checked for updates",
   "ask-for-update": "Chose to update now",
   "change-picture": "Changed a profile picture",
+  "change-profile": "Changed their profile",
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",
   "change-limits": "Changed the limits",

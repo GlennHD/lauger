@@ -60,6 +60,7 @@ pub enum Action {
     CheckForUpdates,
     AskForUpdate,
     ChangePicture,
+    ChangeProfile,
     /// By an admin, unlike the others
     StopOther,
     ChangePriority,
@@ -113,6 +114,7 @@ impl Action {
             Action::CheckForUpdates => ("check-for-updates", "configuration", "info"),
             Action::AskForUpdate => ("ask-for-update", "configuration", "info"),
             Action::ChangePicture => ("change-picture", "configuration", "change"),
+            Action::ChangeProfile => ("change-profile", "configuration", "change"),
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),

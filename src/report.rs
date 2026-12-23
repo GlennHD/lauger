@@ -459,6 +459,22 @@ pub fn html(investigation: &Value, report: &Value) -> String {
         }),
     );
 
+    let steps: Vec<&Value> = list(&investigation["steps"]).collect();
+    if !steps.is_empty() {
+        out.push_str("<h2>Next steps</h2>");
+        table(
+            &mut out,
+            &["Step", "Who", "Done"],
+            steps.iter().map(|step| {
+                let by =
+                    if step["done_by"].is_string() { format!(" by {}", text(&step["done_by"])) } else { String::new() };
+                let done =
+                    if step["done"].is_string() { format!("{}{by}", time(&step["done"])) } else { "not yet".into() };
+                vec![text(&step["text"]), text(&step["person"]["name"]), done]
+            }),
+        );
+    }
+
     let notes: Vec<&Value> = list(&investigation["notes"]).filter(|note| note["text"] != "").collect();
     if !notes.is_empty() {
         out.push_str("<h2>Notes</h2>");

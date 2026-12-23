@@ -317,7 +317,9 @@ async function openInvestigation() {
   invFilter.result = null;
   findIoc.value = "";
   invAffected.forget();
-  invParts = Object.fromEntries(["head", "report", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
+  invParts = Object.fromEntries(["head", "steps", "newStep", "report", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
+  invParts.newStep.append(newStepForm());
+  invParts.newStep.hidden = true;
   const text = el("textarea", { rows: 3, id: "new-note" });
   const add = el("button", { type: "button", onclick: () => act(add, async () => {
     await api(`investigations/${inv.id}/notes`, { text: text.value });
@@ -360,6 +362,7 @@ async function refreshInvestigation() {
 function drawInvestigation() {
   if (tipFor) setTimeout(() => { if (tipFor && !tipFor.isConnected) hideTip(); });
   drawInvHead();
+  drawSteps();
   drawInvReport();
   drawInvSearches();
   drawNotes();
@@ -570,10 +573,11 @@ async function openVersions(note) {
 }
 
 function drawChanges() {
-  const words = ({ created, added = [], removed = [], changed, note, how, status, owner, people }) => [
+  const words = ({ created, added = [], removed = [], changed, note, step, how, status, owner, people }) => [
     created && "opened the investigation",
     added.length && `added ${plural(added.length, "search", "searches")}`, removed.length && `took out ${plural(removed.length, "search", "searches")}`,
     note && `${how} a note`,
+    step && ({ added: `added the step “${step}”`, done: `did “${step}”`, removed: `removed the step “${step}”` }[how] ?? `${how === "changed" ? "changed" : "opened"} the step “${step}”${how === "changed" ? "" : " again"}`),
     ...Object.entries(changed ?? {}).map(([name, before]) => ({
       status: status === "closed" ? "closed it" : "opened it again", owner: `made ${owner?.name} the lead${before ? ` instead of ${before}` : ""}`,
       people: `changed who is on it to ${people?.length ? names(people) : "nobody"}`,
