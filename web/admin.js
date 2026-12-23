@@ -39,11 +39,11 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), updates: el("div"), updateSettings: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), updates: el("div"), updateSettings: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div"), kibana: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.updates, adminParts.updateSettings, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.names);
+    adminParts.load, adminParts.limits, adminParts.updates, adminParts.updateSettings, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.kibana, adminParts.names);
   drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
@@ -64,6 +64,7 @@ async function refreshAdmin(byItself = false) {
     const oldCommon = JSON.stringify(adminState?.common_values);
     const oldUpdates = adminState && updateChoices(adminState.updates);
     const oldLinks = JSON.stringify(adminState?.team_links);
+    const oldKibana = JSON.stringify(adminState?.kibana);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
@@ -74,6 +75,7 @@ async function refreshAdmin(byItself = false) {
     if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
     if (first || JSON.stringify(latest.common_values) !== oldCommon) drawCommonValues();
     if (first || JSON.stringify(latest.team_links) !== oldLinks) drawTeamLinks();
+    if (first || JSON.stringify(latest.kibana) !== oldKibana) drawKibana();
   } catch (error) {
     if (mine !== visit) return;
     lost = true;

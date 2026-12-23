@@ -111,6 +111,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   `web/app.js` puts Elasticsearch's errors in plain words and keeps the original one click away.
 - The menu at the top right has the links that admins set (`src/team_links.rs`, `web/team-links.js`). Everyone can
   click them, so only `http` and `https` addresses may be saved. The top bar is full: put what isn't a page for all in the menu.
+- **Open in Kibana** (`src/kibana.rs`, `web/kibana.js`) only makes a link, and lauger never contacts Kibana. The link goes through
+  Kibana's `/app/r`, with everything as compressed JSON: never put an IOC into an address or a query as text.
 - The home page (`src/home.rs`, `web/home.js`) is "#/", and a new search is "#/new". It gets everything in one request, from
   the same functions as the lists, so the access rules are the same. A search in "found" says that it matched, so it is only
   there for whoever can read it, and the page never says that some are missing.

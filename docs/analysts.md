@@ -111,6 +111,11 @@ searched.
 Open the events of an IOC to see them over time, and to filter by their values. You can download events as CSV. The menu
 (**More**) has the search as one Elasticsearch request for Kibana, and its results file.
 
+**Open in Kibana**, next to a match, shows its events in Discover, from a minute before the first match to a minute
+after the last. You only see it if an admin has set the address of Kibana. The data, the fields and the filters are
+those of the search. Kibana reads all of it in one request, so a match over many months can be slow there. If Kibana
+says that shards failed, it does not show everything: trust the count in lauger.
+
 ### Search again
 
 **Search again** offers what works for that search:

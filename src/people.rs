@@ -58,7 +58,7 @@ fn part_of(action: &str) -> Option<&'static str> {
         "create-search" | "start-search" | "stop-search" | "name-search" | "delete-search" | "take-over-search" => {
             "searches"
         }
-        "open-results" | "open-events" => "results",
+        "open-results" | "open-events" | "open-in-kibana" => "results",
         "export-events" | "export-file" | "export-report" => "exports",
         "create-investigation" | "change-investigation" | "open-investigation" | "open-report" => "investigations",
         "create-template" | "change-template" | "delete-template" => "templates",
@@ -66,6 +66,7 @@ fn part_of(action: &str) -> Option<&'static str> {
         | "change-priority"
         | "change-limits"
         | "change-webhook"
+        | "change-kibana"
         | "change-common-values"
         | "change-team-links"
         | "change-updates"
