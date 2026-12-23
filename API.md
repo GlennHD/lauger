@@ -81,7 +81,7 @@ in the same way: fields keep their names and meaning, and none are taken away. N
 fields and new optional settings can come at any time, so ignore what you don't know.
 A change that could break a script gets a new `/api/v2/`, next to the old one.
 
-`session`, `targets`, `fields`, `iocs`, `import`, `history`, and `searches` with everything under it.
+`session`, `targets`, `GET /templates`, `fields`, `iocs`, `import`, `history`, and `searches` with everything under it.
 
 Everything else in this document is made for the page. It accepts keys too, but can change
 with any version. That includes the same requests without `v1`.
@@ -292,18 +292,84 @@ Elastic itself and are left out, but can still be typed as a target.
 
 ## Templates
 
-A template is a named selection of data, kept in the database in the results
-folder. Everyone sees all of them, but only the owner can change or delete one. It
-holds names only: searches still run with the analyst's own access.
+A template describes one kind of log: which data it is in, and which of its fields hold IPs,
+domains and hashes. Templates are kept in the database in the results folder. Everyone can use
+all of them, and only the owner and admins can change or delete one. They hold names
+only: searches still run with the analyst's own access.
 
-- `GET /api/templates` replies `{"templates": [{"id": 1, "name": "Web", "target":
-  "logs-web-*,logs-dns", "fields": {...}, "owner": "bob", "yours": true}]}`. `owner`
-  is null if it was made without sign-in.
-- `POST /api/templates` takes `{"name": "Web", "target": "logs-web-*,logs-dns"}` and
-  replies with the new template. `fields` is optional, as described below. 409 means
-  that the name is taken.
-- `POST /api/templates/{id}` takes the same, and changes a template.
-- `POST /api/templates/{id}/delete` takes `{}`.
+`GET /api/templates` lists them:
+
+```json
+{
+  "templates": [
+    {
+      "id": 1, "version": 3, "name": "Firewall", "description": "Firewalls of all sites",
+      "target": "logs-panw.panos-*,logs-fortinet.*", "fields": { "ip": { "add": [], "leave_out": ["nat.*"] }, ... },
+      "owner": "bob", "yours": false, "can_change": false,
+      "changed": "2026-12-22T10:00:00+00:00", "changed_by": "bob",
+      "searches": 12, "last_used": "2026-12-23T09:00:00+00:00", "last_used_by_you": null
+    }
+  ]
+}
+```
+
+- `owner` and `changed_by` are null without sign-in. `changed` is null for a template from
+  before lauger wrote it down.
+- `searches` counts the searches of the whole team that used it.
+
+`POST /api/templates` takes `name`, `target`, and optionally `description` and `fields` (see
+[Fields](#fields)). It replies 201 with the new template, or 409 if the name is taken.
+
+`GET /api/templates/{id}` replies with one, and with all of its `versions`, newest first.
+
+`POST /api/templates/{id}` changes one. It takes the same as a new one, and the
+`version` that the change is based on. If someone else changed it since, the reply is 409 with
+the `current` template, and nothing is saved.
+
+`POST /api/templates/{id}/delete` takes `{}`. Searches that used it stay as they are.
+
+### What a template covers
+
+`POST /api/templates/check` takes `{"target": "...", "fields": {...}}`, saved or not. It reads the
+mappings of that data, but no events, and says where a search could look for each type of IOC:
+
+```json
+{
+  "sources": [
+    {
+      "name": "logs-panw.panos-emea", "indices": 26, "unread": 0,
+      "types": {
+        "ip": { "covered": 26, "perhaps": 0, "fields": [{ "field": "source.ip", "type": "ip", "indices": 26 }], "not_searchable": [] },
+        "domain+subdomains": { "covered": 0, "perhaps": 0, "fields": [], "not_searchable": [] },
+        ...
+      }
+    }
+  ],
+  "empty": ["logs-fortinet.*"]
+}
+```
+
+- Each data stream and standalone index is one source. `types` also has `md5`, `sha1` and `sha256`.
+- `covered` counts the indices with a field for that type. `perhaps` counts those with nothing but an
+  object that can hold any field (`flattened`), and `unread` those whose mapping could not be read.
+- `not_searchable` lists fields that can't be searched, as `{"detail": "...", "indices": 3}`.
+- `empty` has the names that find nothing you can read. A search with one of them does not start.
+
+This is what you can read now. Only the report of a search says what was searched.
+
+### Searching with templates
+
+`POST /api/searches` takes `"templates": [{"id": 1}, {"id": 4, "version": 2}]`. The search covers
+the data of all of them, and that of `target`, which can then be left out.
+
+- Fields that any of them adds are added for all of the data.
+- A field is left out only if every template leaves it out and `target` has no other data. So
+  together they never search less than each would alone. `fields` of the search itself still wins.
+- A template that leaves out data (`-logs-old-*`) can only be used on its own, because
+  Elasticsearch would take that away from the others too. Otherwise the reply is 400.
+- With `version`, the reply is 409 if the template has changed since.
+- The search gets its own copy, as its `target` and `fields`. Its `templates` say where that
+  came from, with the versions. Changing or deleting a template never changes a search.
 
 ## GET /api/metrics
 
@@ -525,7 +591,9 @@ tier needs a choice or there is no data in the range, and `message` says so.
 }
 ```
 
-- `target`: data streams, indices or patterns, separated by commas.
+- `target`: data streams, indices or patterns, separated by commas. Can be left out with
+  `templates`.
+- `templates`: optional. See [Searching with templates](#searching-with-templates).
 - Range: either `last` in days, or `from` and `to` (`to` defaults to now).
   `last` starts at midnight UTC of that day. The reply has the exact `from` and `to`.
 - `iocs`: text or rows, as above.
@@ -577,6 +645,7 @@ Poll this while the search is `planning` or `searching`.
   "search_message": false,
   "filters": [],
   "fields": { "ip": { "add": [], "leave_out": [] }, "...": {} },
+  "templates": [{ "id": 1, "version": 3, "name": "Firewall" }],
   "ioc_count": 2,
   "matches": 1,
   "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["*"], "automatic_fields": true, "comment": "" }],

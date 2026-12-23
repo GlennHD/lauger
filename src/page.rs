@@ -23,6 +23,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/notify.js", get(|| async { file("text/javascript", include_str!("../web/notify.js")) }))
         .route("/restart.js", get(|| async { file("text/javascript", include_str!("../web/restart.js")) }))
         .route("/metrics.js", get(|| async { file("text/javascript", include_str!("../web/metrics.js")) }))
+        .route("/templates.js", get(|| async { file("text/javascript", include_str!("../web/templates.js")) }))
         .route("/style.css", get(|| async { file("text/css", include_str!("../web/style.css")) }))
         .route("/icons.svg", get(|| async { file("image/svg+xml", include_str!("../web/icons.svg")) }))
 }

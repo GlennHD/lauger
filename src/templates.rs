@@ -839,7 +839,8 @@ mod tests {
         assert_eq!(ann.get("searches").await["searches"].as_array().unwrap().len(), 1);
 
         // Nothing changed for the search, also after a restart
-        let again = test.restarted(with_admins(elastic_with_users(Arc::default()).await)).await.browser("ann").await;
+        let restarted = test.restarted(with_admins(elastic_with_users(Arc::default()).await)).await;
+        let again = restarted.browser("ann").await;
         for ann in [&ann, &again] {
             let shown = ann.get(&format!("searches/{id}")).await;
             assert_eq!((&shown["templates"], &shown["target"]), (&used, &json!("day,partial-old")));

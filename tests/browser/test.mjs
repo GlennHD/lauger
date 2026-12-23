@@ -192,6 +192,111 @@ async function searchAtOnce(page) {
   check(report.results[0].reasons.includes("excluded"), "frozen data was not left out");
 }
 
+/// Make a template, change it together with a colleague, and search with it.
+async function useTemplates(page) {
+  const send = async (path, body) => {
+    const reply = await fetch(`${site}/api/${path}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    check(reply.ok, `${path} was refused: ${await reply.clone().text()}`);
+    return reply.json();
+  };
+  const change = ({ id, name, description, target, fields, version }, now) =>
+    send(`templates/${id}`, { name, description, target, fields, version, ...now });
+  const latest = async () => (await (await fetch(`${site}/api/templates`)).json()).templates;
+  const heading = (name) => page.locator("#template").getByRole("heading", { name, level: 1, exact: true }).waitFor();
+  const covers = page.locator("#template .coverage table");
+
+  await page.goto(`${site}/#/templates`);
+  await page.getByRole("heading", { name: "Start with your data" }).waitFor();
+  await accessible(page, "no templates");
+  await page.getByRole("button", { name: "New template" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Web");
+  await page.locator("#template-find").fill(".ds-logs-*");
+  await page.locator("#template-find").press("Enter");
+  await covers.waitFor();
+  await accessible(page, "new template");
+  await page.getByRole("button", { name: "Save template" }).click();
+  await heading("Web");
+  await covers.waitFor();
+  await accessible(page, "template");
+
+  // A colleague is faster, so nothing may be overwritten without asking
+  await page.getByRole("link", { name: "Edit" }).click();
+  await page.getByLabel("Description").fill("Mine");
+  const [web] = await latest();
+  await change(web, { name: "Theirs" });
+  await page.getByRole("button", { name: "Save template" }).click();
+  await page.getByText("Renamed from Web.").waitFor();
+  check((await page.getByLabel("Description").inputValue()) === "Mine", "the text being written was lost");
+  await accessible(page, "template changed by two people");
+  await page.getByRole("button", { name: "Save mine anyway" }).click();
+  await heading("Web");
+  await page.getByRole("button", { name: "Bring back version 2" }).waitFor();
+  await accessible(page, "versions of a template");
+
+  // The page shows what will be searched, and the server decides it. Both must agree.
+  const fields = (add, leave_out) => ({ ip: { add, leave_out } });
+  const others = [
+    await send("templates", { name: "A", target: "a-*,b", fields: fields(["one"], ["x", "y"]) }),
+    await send("templates", { name: "B", target: "b,c", fields: fields(["two"], ["y", "z"]) }),
+  ];
+  for (const [ids, extra, own] of [
+    [[others[0].id], [], fields([], [])], [others.map(({ id }) => id), [], fields([], [])],
+    [others.map(({ id }) => id), [], fields(["y"], ["one"])], [others.map(({ id }) => id), ["b", "d"], fields(["three"], ["x"])],
+    [[others[1].id], ["d"], fields([], [])], [[], ["d"], fields(["one"], ["x"])],
+  ]) {
+    const here = await page.evaluate(async ([ids, extra, own]) => {
+      await loadTemplates();
+      const { names, fields } = combineTemplates(ids.map((id) => templates.find((one) => one.id === id)), extra, { ...noRules(), ...own });
+      return { target: names.join(","), fields };
+    }, [ids, extra, own]);
+    const { target, fields: there } = await send("searches", {
+      target: extra.join(","), templates: ids.map((id) => ({ id })), fields: own, iocs: "203.0.113.9", last: "1d",
+    });
+    check(target === here.target, `the page shows ${here.target}, but ${target} is searched`);
+    for (const name of ["ip", "domain", "hash"]) {
+      for (const list of ["add", "leave_out"]) {
+        const [a, b] = [here.fields[name][list], there[name][list]].map((one) => String([...one].sort()));
+        check(a === b, `the page shows ${a} to ${list} for ${JSON.stringify([ids, extra, own])}, but the server uses ${b}`);
+      }
+    }
+  }
+  for (const { id } of others) await send(`templates/${id}/delete`, {});
+
+  await page.goto(`${site}/#/templates`);
+  await page.getByRole("button", { name: "Search with Web" }).waitFor();
+  await accessible(page, "list of templates");
+  await page.getByRole("button", { name: "Search with Web" }).click();
+  await page.getByRole("group", { name: "Template Web" }).waitFor();
+  await accessible(page, "new search with a template");
+  await page.getByRole("textbox", { name: "IOC" }).first().fill("203.0.113.9");
+  await page.getByRole("button", { name: "Check coverage" }).click();
+  await page.locator("#search .from").getByRole("link", { name: "Web" }).waitFor();
+  await page.getByRole("button", { name: "Start search" }).waitFor();
+  const search = page.url();
+
+  // The search has its own copy. The template may be used as it is now, but only if asked
+  const [now] = await latest();
+  await change(now, { target: ".ds-logs-*,more" });
+  const again = async () => {
+    await page.goto(search);
+    await page.getByRole("button", { name: "Change search" }).click();
+    await page.locator("#picked").getByRole("button", { name: "Remove .ds-logs-*" }).waitFor();
+  };
+  await page.reload(); // forget the version that the page had
+  await again();
+  await page.getByRole("button", { name: "Use it as now" }).click();
+  await page.getByRole("group", { name: "Template Web" }).waitFor();
+  check((await page.evaluate(() => wholeChoice().names.join())) === ".ds-logs-*,more", "the template is not used as it is now");
+  await send(`templates/${now.id}/delete`, {});
+  await page.goto(`${site}/#/searches`);
+  await page.goto(`${site}/#/`);
+  await page.locator("#picked").getByRole("button", { name: "Remove more" }).waitFor();
+  await again();
+  check((await page.getByRole("button", { name: "Use it as now" }).count()) === 0, "a deleted template is offered");
+}
+
 async function run() {
   const build = spawnSync("cargo", ["build", "--locked", "--bin", "lauger"], { cwd: root, stdio: "inherit" });
   check(build.status === 0, "lauger did not build");
@@ -284,6 +389,7 @@ async function run() {
     check((await page.evaluate(() => iocRecords().length)) === 3, "removing the very common row left something else");
     await page.reload();
     await searchAtOnce(page);
+    await useTemplates(page);
 
     for (const [name, hash, heading] of [
       ["list of searches", "#/searches", "Searches"],

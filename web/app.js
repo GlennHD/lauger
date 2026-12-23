@@ -114,11 +114,12 @@ const actionsHead = () => el("th", {}, el("span", { className: "unseen" }, "Acti
 const empty = (...text) => el("p", { className: "sub" }, ...text);
 
 /// The data of a search in a table, linked to the search. Hover shows all of it.
-function dataCell(id, target) {
+function dataCell(id, target, from = []) {
   const names = target.split(",");
   const shown = names.slice(0, names.length > 3 ? 2 : 3);
   const more = names.length - shown.length;
   return el("td", { className: "data" }, el("a", { href: `#/search/${id}`, className: "mono", data: { tip: names.join("\n") } },
+    from.length > 0 && el("span", { className: "from" }, icon("bookmark"), from.map(({ name }) => name).join(", ")),
     shown.map((name, i) => el("span", {}, name, i < shown.length - 1 && ", ")), more > 0 && el("span", {}, ` and ${count(more)} more`)));
 }
 
@@ -128,9 +129,9 @@ function targetName(target) {
   return names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
 }
 
-async function api(path, body, headers = {}) {
-  const options = body === undefined ? { headers } : {
-    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+async function api(path, body, headers = {}, signal = undefined) {
+  const options = body === undefined ? { headers, signal } : {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal,
   };
   let reply;
   try {
@@ -175,13 +176,14 @@ $("dialog").addEventListener("close", () => {
 
 // ---- Signing in ----
 
+const PAGES = ["new", "searches", "search", "ioc", "templates", "template", "investigations", "investigation", "metrics", "admin"];
 let user = null; // stays null on a server without sign-in
 let admin = false; // only decides what to show: the server checks each request
 
 function showSignIn() {
   clearTimeout(pollTimer);
   visit += 1;
-  for (const id of ["nav", "user", "new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin", "version"]) $(id).hidden = true;
+  for (const id of ["nav", "user", "version", ...PAGES]) $(id).hidden = true;
   $("sign-in").hidden = false;
   stopNews();
 }
@@ -261,30 +263,41 @@ let fieldsTimer;
 let checkNumber = 0;
 
 let targetsLoaded = false;
-async function loadTargets() {
+/// What there is to search, and the templates
+async function loadData() {
   const found = await api("targets");
-  targetsLoaded = true;
   targets = [
     ...found.data_streams.map((name) => ({ name, note: "" })),
     ...found.patterns.map(({ pattern, indices }) => ({ name: pattern, note: plural(indices, "index", "indices") })),
   ];
-  drawTargets();
-  await Promise.all([loadTemplates(), pickAsLastTime()]);
+  targetsLoaded = true;
 }
+
+/// For the search form, each time it opens
+async function loadForm() {
+  const isFirst = !formLoaded;
+  formLoaded = true;
+  // Others may have changed the templates since
+  await Promise.all([loadTemplates(), targetsLoaded || loadData()]);
+  drawTargets();
+  if (isFirst && !chosenFor) await pickAsLastTime();
+}
+let formLoaded = false;
 
 /// Begin with the data of the analyst's last search, as far as it is still there.
 async function pickAsLastTime() {
-  if (picked.size) return;
+  if (picked.size || used.size) return;
   const { searches: [last] } = await api("searches?mine=true&limit=1");
-  if (!last || picked.size) return;
-  last.target.split(",").forEach((name) => picked.add(name));
-  notListed().forEach((name) => picked.delete(name));
+  if (!last || picked.size || used.size) return;
+  // Fields that were changed only for that search are not kept, but those of a template are
+  chooseAs(last.templates.length ? last : { ...last, fields: noRules() });
+  notListed([...picked]).forEach((name) => picked.delete(name));
   drawTargets();
-  $("as-last-time").hidden = !picked.size;
+  $("as-last-time").hidden = !picked.size && !used.size;
 }
 
-function shownTargets() {
-  const find = $("find").value.trim().toLowerCase();
+function shownTargets(text) {
+  const find = text.toLowerCase();
   // With a * it is a pattern, otherwise any part of the name matches
   const parts = find.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
   const pattern = new RegExp(find.includes("*") ? `^${parts.join(".*")}$` : parts[0]);
@@ -293,20 +306,22 @@ function shownTargets() {
 
 function drawTargets() {
   const find = $("find").value.trim();
-  const shown = shownTargets();
+  const shown = shownTargets(find);
+  const { names: all, fields: allRules } = wholeChoice();
   const toggle = (name) => (event) => {
     if (event.target.checked) picked.add(name); else picked.delete(name);
     drawTargets();
   };
-  const pattern = coveredBy();
+  const pattern = coveredBy(all);
+  const inTemplate = new Map(usedTemplates().flatMap((one) => splitNames(one.target).map((name) => [name, one.name])));
   const rows = shown.map(({ name, note }) => {
-    const by = !picked.has(name) && pattern(name);
+    const by = !picked.has(name) && (inTemplate.get(name) ?? (pattern(name) && (inTemplate.get(pattern(name)) ?? pattern(name))));
     return el("label", {},
       el("input", { type: "checkbox", checked: picked.has(name) || Boolean(by), disabled: Boolean(by), onchange: toggle(name) }),
       el("span", {}, name), (by || note) && el("span", { className: "hint" }, by ? `in ${by}` : note));
   });
   const top = $("targets").scrollTop;
-  $("targets").replaceChildren(...(rows.length ? rows : [el("p", {}, targets.length ? "Nothing in the list matches." : targetsLoaded ? "Your Elasticsearch access has no data to search." : "Loading.")]));
+  $("targets").replaceChildren(...templateRows(find), ...(rows.length ? rows : [el("p", {}, targets.length ? "Nothing in the list matches." : targetsLoaded ? "Your Elasticsearch access has no data to search." : "Loading.")]));
   $("targets").scrollTop = top;
 
   // Hundreds of names would push the rest of the page away
@@ -321,125 +336,46 @@ function drawTargets() {
   if (find && !picked.has(find)) {
     chips.push(el("button", { type: "button", onclick: addTyped }, icon("plus"), `Add ${find}`));
   }
-  $("picked").replaceChildren(...chips);
+  $("picked").replaceChildren(...templateChips(), ...chips);
   $("as-last-time").hidden = true; // true only until something changes
-  const target = [...picked].join(",");
-  if (known.key !== fieldsKey(target)) {
+  const target = all.join(",");
+  if (known.key !== fieldsKey(target, allRules)) {
     known = NOTHING_KNOWN;
     clearTimeout(fieldsTimer);
     fieldsTimer = setTimeout(() => loadFields().then(iocsChanged).catch(() => {}), 500);
   }
   drawFields();
-  $("target-count").textContent = picked.size ? `${count(picked.size)} chosen` : "";
+  $("target-count").textContent = [used.size && plural(used.size, "template"), picked.size && `${count(picked.size)} ${used.size ? "more" : "chosen"}`].filter(Boolean).join(", ");
   setIcon($("select-all"), "list-checks", find ? `Select the ${count(shown.length)} shown` : `Select all ${count(shown.length)}`);
   $("select-all").disabled = shown.every(({ name }) => picked.has(name) || pattern(name));
-  $("select-none").disabled = !picked.size;
-  const missing = notListed();
+  $("select-none").disabled = !picked.size && !used.size;
+  const missing = notListed(all);
   $("not-listed").hidden = !missing.length;
   $("not-listed").textContent = missing.length
     ? `Not in the list below: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}. It may be gone, or you may not have access. A name that does not exist stops the search.` : "";
-  drawTemplates();
+  // A single template as it is needs no other one
+  $("save-template").disabled = !all.length || (used.size === 1 && !picked.size && !rulesText(rules));
+  if (!all.length) changedSince = null;
+  $("template-notes").replaceChildren(...templateNotes());
 }
 const MAX_CHIPS = 8;
 let allChips = false;
 
 const wildcard = (pattern) => new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
 
-/// Finds the chosen pattern that includes a name, if there is one.
-function coveredBy() {
-  const names = [...picked];
+/// Finds the pattern in a list of names that includes a name, if there is one.
+function coveredBy(names) {
   const patterns = names.filter((name) => name.includes("*") && !name.startsWith("-")).map((name) => [name, wildcard(name)]);
   const without = names.filter((name) => name.startsWith("-")).map((name) => wildcard(name.slice(1)));
   return (name) => (without.some((one) => one.test(name)) ? undefined : patterns.find(([, one]) => one.test(name))?.[0]);
 }
 
-/// Chosen names that fit nothing in the list, such as ones from a template of
-/// someone who can read more. Elastic's own are never listed.
-function notListed() {
+/// Names that fit nothing in the list, such as ones from a template of someone who can
+/// read more. Elastic's own are never listed.
+function notListed(names) {
   if (!targets.length) return [];
-  return [...picked].filter((name) => !/^[-.*]/.test(name)
+  return names.filter((name) => !/^[-.*]/.test(name)
     && !targets.some((target) => wildcard(name).test(target.name) || wildcard(target.name).test(name)));
-}
-
-// Templates: named selections, shared by everyone on this server
-
-let templates = [];
-let template = null; // the id of the one in use
-
-async function loadTemplates() {
-  ({ templates } = await api("templates"));
-  drawTemplates();
-}
-
-function drawTemplates() {
-  const names = (list) => [...list].sort().join();
-  const used = templates.find(({ id }) => id === template);
-  // After any change to the selection it is not that template any more
-  if (!used || names(used.target.split(",")) !== names(picked)) template = null;
-  $("template").replaceChildren(
-    el("option", { value: "" }, templates.length ? "Use a template" : "No templates yet"),
-    ...templates.map(({ id, name, owner, yours }) => el("option", { value: id }, yours || !owner ? name : `${name} (${owner})`)));
-  $("template").value = template ?? "";
-  $("template").disabled = !templates.length;
-  $("save-template").disabled = !picked.size;
-  $("edit-template").hidden = template === null || !used.yours;
-  const changed = template !== null && JSON.stringify(used.fields) !== JSON.stringify(rules);
-  $("template-changed").hidden = !changed;
-  $("template-changed").textContent = `The fields are not as in the template. To keep them, ${used?.yours ? "edit the template" : "save a template of your own"}.`;
-}
-
-function useTemplate(id) {
-  const chosen = templates.find((one) => one.id === id);
-  if (!chosen) return;
-  template = id;
-  rules = structuredClone(chosen.fields);
-  picked.clear();
-  chosen.target.split(",").forEach((name) => picked.add(name));
-  $("find").value = "";
-  drawTargets();
-}
-
-/// Make a template from the current selection, or change one.
-function editTemplate(old) {
-  const name = el("input", { type: "text", id: "template-name", maxLength: 80, value: old?.name ?? "", autocomplete: "off" });
-  const list = el("textarea", { id: "template-target", className: "mono", rows: 8, spellcheck: false, value: (old ? old.target.split(",") : [...picked]).join("\n") });
-  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
-  // Errors go in the dialog, because it covers the usual place
-  const run = async (button, work) => {
-    button.disabled = true;
-    problem.hidden = true;
-    try {
-      const saved = await work();
-      await loadTemplates();
-      $("dialog").close();
-      if (saved) useTemplate(saved.id);
-    } catch (error) {
-      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
-      problem.hidden = false;
-    }
-    button.disabled = false;
-  };
-  const save = el("button", { className: "primary" }, icon("check"), "Save template");
-  let sure = false;
-  const remove = old && el("button", { type: "button", className: "danger", onclick: () => {
-    if (sure) return run(remove, () => api(`templates/${old.id}/delete`, {}));
-    sure = true;
-    remove.replaceChildren(icon("trash-2"), user ? "Delete for everyone?" : "Really delete?");
-  } }, icon("trash-2"), "Delete");
-  openDialog(old ? "Edit template" : "Save as template",
-    el("form", { onsubmit: (event) => {
-      event.preventDefault();
-      run(save, () => api(old ? `templates/${old.id}` : "templates",
-        { name: name.value, target: list.value.split(/[\s,]+/).filter(Boolean).join(","), fields: rules }));
-    } },
-    el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: name.id }, "Name")), name),
-    el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: list.id }, "Data streams, indices and patterns")), list,
-      el("p", { className: "hint" }, `One per line. A pattern such as logs-* also finds data that is added later.${user ? " Everyone who signs in can use this template, but only you can change it. It gives nobody access to more data." : ""}`)),
-    el("div", { className: "field" }, el("div", { className: "label" }, el("span", { className: "strong" }, "Fields")),
-      el("p", { className: "hint" }, rulesText(rules) || "The ones lauger finds. To define your own, change the fields in the search form first.")),
-    problem,
-    el("p", { className: "buttons" }, save, remove)));
-  name.focus();
 }
 
 function addTyped() {
@@ -727,7 +663,7 @@ const CLASSES = { ip: "IPs", domain: "Domains", hash: "Hashes" };
 const classOf = (type) => (["ip", "cidr"].includes(type) ? "ip" : type.startsWith("domain") ? "domain" : "hash");
 const noRules = () => ({ ip: { add: [], leave_out: [] }, domain: { add: [], leave_out: [] }, hash: { add: [], leave_out: [] } });
 
-/// What this analyst or template says about the fields of each class, besides
+/// What this analyst says about the fields of each class, besides the templates and
 /// what lauger finds by itself. Names, and patterns such as *_ip.
 let rules = noRules();
 
@@ -735,19 +671,21 @@ let rules = noRules();
 /// ones to search and others that may be worth adding
 const NOTHING_KNOWN = { key: "", fields: null, used: {}, suggested: {} };
 let known = NOTHING_KNOWN;
-const fieldsKey = (target) => (target ? `${target} ${JSON.stringify(rules)}` : "");
+const fieldsKey = (target, fields) => (target ? `${target} ${JSON.stringify(fields)}` : "");
+const listFields = (fields) => $("known-fields").replaceChildren(...Object.entries(fields).map(([name, type]) => el("option", { value: name }, type)));
 
 /// Look up the fields of the chosen data. Searches work without it.
 async function loadFields() {
-  const target = [...picked].join(",");
-  const key = fieldsKey(target);
+  const { names, fields } = wholeChoice();
+  const target = names.join(",");
+  const key = fieldsKey(target, fields);
   if (!target || known.key === key) return;
   known = { ...NOTHING_KNOWN, key };
   try {
-    const reply = await api("fields", { target, fields: rules });
+    const reply = await api("fields", { target, fields });
     if (known.key !== key) return;
     known = { key, ...reply };
-    $("known-fields").replaceChildren(...Object.entries(known.fields).map(([name, type]) => el("option", { value: name }, type)));
+    listFields(known.fields);
     drawFields();
   } catch (error) {
     if (known.key === key) known = NOTHING_KNOWN; // try again next time
@@ -788,25 +726,25 @@ function drawFields(problem) {
   });
   const suggested = Object.values(known.suggested).flat().length;
   const own = rulesText(rules);
+  const theirs = rulesText(combineTemplates(usedTemplates(), [...picked], noRules()).fields);
   $("fields").replaceChildren(...(known.fields ? lines
-    : [el("p", { className: "hint" }, problem ?? (picked.size ? "Looking up the fields." : "Choose data first. lauger then finds its IP, domain and hash fields."))]),
+    : [el("p", { className: "hint" }, problem ?? (picked.size || used.size ? "Looking up the fields." : "Choose data first. lauger then finds its IP, domain and hash fields."))]),
+  theirs && el("p", { className: "hint" }, `From the ${used.size > 1 ? "templates" : "template"}. ${theirs}`),
   own && el("p", { className: "hint" }, `Changed here. ${own}`),
   suggested ? el("p", { className: "hint" }, `${plural(suggested, "other field")} may hold IOCs too.`) : "");
 }
 
-/// Let the analyst define which fields hold IPs, domains and hashes. This is
-/// for the whole search, and templates keep it.
-function openRules() {
-  const draft = structuredClone(rules);
+/// A form to define which fields hold IPs, domains and hashes. It changes the rules it is
+/// given, and then calls `changed`. `about` returns what is known of the fields, like `known`.
+function rulesEditor(draft, about, changed = () => {}) {
   const body = el("div");
-  const done = el("button", { type: "button", className: "primary" }, icon("check"), "Use these fields");
-  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   const without = (list, name) => list.splice(0, Infinity, ...list.filter((one) => one !== name));
   const has = (list, name) => list.some((one) => wildcard(one).test(name));
   const inputs = {};
 
   const section = (name) => {
     const rule = draft[name];
+    const known = about();
     const type = (field) => known.fields?.[field] ?? "";
     // What was found with the rules so far, then what this dialog changes
     const rows = new Map();
@@ -826,6 +764,7 @@ function openRules() {
         if (!field.includes("*") || automatic) rule.leave_out.push(field);
       }
       draw();
+      changed();
     };
     const box = (field, checked, automatic, hint) => el("label", { className: "check" },
       el("input", { type: "checkbox", checked, onchange: toggle(field, automatic) }), el("span", { className: "mono" }, field), el("span", { className: "hint" }, hint));
@@ -843,6 +782,7 @@ function openRules() {
       }
       input.value = "";
       draw();
+      changed();
     };
     input.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); add(); input.focus(); } };
     input.add = add;
@@ -860,10 +800,23 @@ function openRules() {
     body.replaceChildren(...Object.keys(CLASSES).map(section));
     body.querySelectorAll(".choices").forEach((list, i) => { list.scrollTop = tops[i] ?? 0; });
   };
+  const finish = () => Object.values(inputs).forEach((input) => { if (input.value.trim()) input.add(); });
+  return { node: body, draw, finish };
+}
+
+/// Change the fields for the whole search. Templates stay as they are.
+function openRules() {
+  const draft = structuredClone(wholeChoice().fields);
+  const editor = rulesEditor(draft, () => known);
+  const done = el("button", { type: "button", className: "primary" }, icon("check"), "Use these fields");
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   done.addEventListener("click", async () => {
-    Object.values(inputs).forEach((input) => { if (input.value.trim()) input.add(); });
-    const before = rules;
-    rules = structuredClone(draft);
+    editor.finish();
+    const before = { rules, used: [...used], picked: [...picked] };
+    const own = ownRules(draft, usedTemplates(), [...picked]);
+    // Taking back what a template says means that it is not that template any more
+    if (!own) takeApart();
+    rules = own ?? structuredClone(draft);
     done.disabled = true;
     problem.hidden = true;
     try {
@@ -873,7 +826,11 @@ function openRules() {
       drawTargets();
       iocsChanged();
     } catch (error) {
-      rules = before;
+      rules = before.rules;
+      used.clear();
+      picked.clear();
+      before.used.forEach((id) => used.add(id));
+      before.picked.forEach((name) => picked.add(name));
       problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
       problem.hidden = false;
       loadFields().catch(() => {});
@@ -882,10 +839,10 @@ function openRules() {
   });
   openDialog("Fields to search",
     el("p", { className: "sub" }, "lauger finds these from the mapping of each index, and searches each index by the ones it has. Untick a field to leave it out. To leave out a pattern, type it with a minus: -nat.*"),
-    body, problem,
-    el("p", { className: "buttons" }, done, iconButton("rotate-ccw", "Back to what lauger finds", () => { Object.assign(draft, noRules()); draw(); })));
-  draw();
-  loadFields().then(draw).catch(() => {});
+    editor.node, problem,
+    el("p", { className: "buttons" }, done, iconButton("rotate-ccw", "Back to what lauger finds", () => { Object.assign(draft, noRules()); editor.draw(); })));
+  editor.draw();
+  loadFields().then(editor.draw).catch(() => {});
 }
 
 /// Let the analyst choose which fields to search for one IOC, or for all of its type.
@@ -1060,9 +1017,11 @@ function searchAgain(moreFilters = []) {
   })));
   iocsChanged();
   $("pasted").textContent = "";
-  picked.clear();
-  search.target.split(",").forEach((name) => picked.add(name));
-  rules = structuredClone(search.fields);
+  // The form may not have been open yet
+  const choose = () => { chooseAs(search); drawTargets(); };
+  chosenFor = true;
+  choose();
+  if (search.templates.length && !templates.length) loadTemplates().then(choose).catch(showError);
   $("range").value = "dates";
   const minute = 60_000;
   $("from").value = new Date(search.from).toISOString().slice(0, 16);
@@ -1073,7 +1032,6 @@ function searchAgain(moreFilters = []) {
   searchFilters.splice(0, Infinity, ...structuredClone(filters));
   searchFilterBar.draw();
   drawRange();
-  drawTargets();
   location.hash = "#/";
   window.scrollTo(0, 0);
 }
@@ -1092,11 +1050,15 @@ async function createSearch(atOnce) {
     iocRows().find((row) => row.className === "bad")?.scrollIntoView({ block: "nearest" });
     throw new Error("Fix or remove the IOC rows marked in red.");
   }
-  if (!picked.size) throw new Error("Choose at least one data stream or index.");
+  if (!picked.size && !used.size) throw new Error("Choose a template, or at least one data stream or index.");
   const search = await api("searches", {
-    target: [...picked].join(","), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
+    target: [...picked].join(","), templates: usedTemplates().map(({ id, version }) => ({ id, version })), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
     fields: rules, search_message: $("message").checked, ...readRange(),
     start: atOnce && !iocRows().some((row) => row.found?.common),
+  }).catch(async (error) => {
+    // A template may have changed or gone since. Show it as it is now.
+    if (used.size) await loadTemplates().then(drawTargets, () => {});
+    throw error;
   });
   await joinInvestigation(search.id);
   // Yesterday's IOCs and filters must not slip into the next search. The data and the
@@ -1150,7 +1112,7 @@ async function drawSearches() {
     const shared = Boolean(user) || searches.some((search) => search.owner);
     const rows = searches.map((search) => [
       time(search.created),
-      dataCell(search.id, search.target),
+      dataCell(search.id, search.target, search.templates),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
       el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
       search.filters.map(filterText).join("; "),
@@ -1244,7 +1206,9 @@ function drawHead() {
         el("h1", { data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from)} to ${utc(search.to)} UTC. Made ${search.owner ? `by ${search.yours ? "you" : search.owner} ` : ""}on ${utc(search.created)} UTC. `,
-          el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
+          el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`)),
+        search.templates.length > 0 && el("p", { className: "sub from" }, icon("bookmark"), "From ", search.templates.flatMap(({ id, version, name }, i) => [i > 0 && ", ",
+          el("a", { href: `#/template/${id}`, data: { tip: `Version ${version} of this template. The search has its own copy, so changing the template does not change it.` } }, name)]))),
       el("div", { className: "buttons" },
         again,
         query,
@@ -1923,11 +1887,11 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = location.hash.split("/");
-  if (!["", "search", "searches", "ioc", "investigations", "investigation", "metrics", ...(admin ? ["admin"] : [])].includes(page)) return location.replace("#/searches");
-  for (const id of ["new", "searches", "search", "ioc", "investigations", "investigation", "metrics", "admin"]) $(id).hidden = id !== (page || "new");
+  if (page && (!PAGES.includes(page) || page === "new" || (page === "admin" && !admin))) return location.replace("#/searches");
+  for (const id of PAGES) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     // The page of one search is under Searches, and so on
-    const part = { search: "searches", ioc: "searches", investigation: "investigations" }[page] ?? page;
+    const part = { search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
     if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === location.hash ? "page" : "true"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
@@ -1939,6 +1903,10 @@ function route() {
     openInvestigations().catch(showError);
   } else if (page === "investigation") {
     openInvestigation().catch(showError);
+  } else if (page === "templates") {
+    openTemplates().catch(showError);
+  } else if (page === "template") {
+    openTemplate().catch(showError);
   } else if (page === "metrics") {
     drawMetrics().catch(showError);
   } else if (page === "admin") {
@@ -1952,7 +1920,7 @@ function route() {
     Object.values(parts).forEach((part) => part.replaceChildren());
     refresh();
   } else {
-    if (!targets.length) loadTargets().catch(showError);
+    loadForm().catch(showError);
     // So that IOCs can be pasted right away. On a phone this would open the keyboard.
     if (matchMedia("(hover: hover)").matches && iocRecords().every(isBlank)) cell(iocRows()[0], "ioc").focus({ preventScroll: true });
   }
@@ -1967,15 +1935,13 @@ $("form").addEventListener("submit", (event) => {
 $("check").addEventListener("click", () => act($("check"), () => createSearch(false)));
 $("find").addEventListener("input", drawTargets);
 $("select-all").addEventListener("click", () => {
-  const pattern = coveredBy();
-  shownTargets().filter(({ name }) => !pattern(name)).forEach(({ name }) => picked.add(name));
+  const pattern = coveredBy(wholeChoice().names);
+  shownTargets($("find").value.trim()).filter(({ name }) => !pattern(name)).forEach(({ name }) => picked.add(name));
   drawTargets();
 });
-$("select-none").addEventListener("click", () => { picked.clear(); allChips = false; drawTargets(); });
-$("template").addEventListener("change", (event) => { if (event.target.value) useTemplate(Number(event.target.value)); });
-$("save-template").addEventListener("click", () => editTemplate(null));
+$("select-none").addEventListener("click", () => { picked.clear(); used.clear(); allChips = false; drawTargets(); });
+$("save-template").addEventListener("click", saveAsTemplate);
 $("change-fields").addEventListener("click", openRules);
-$("edit-template").addEventListener("click", () => editTemplate(templates.find(({ id }) => id === template)));
 $("find").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); if ($("find").value.trim()) addTyped(); }
 });

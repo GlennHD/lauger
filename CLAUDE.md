@@ -31,6 +31,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- search logs-lauger.fake-default --iocs iocs.txt --last 365d
     cargo run --bin lauger -- search --again results.ndjson
     cargo run --bin lauger -- import report.json --out iocs.txt
+    cargo run --bin lauger -- search --template Firewall --iocs iocs.txt --last 365d
     cargo run --bin lauger -- serve
     cargo run --bin lauger -- serve --sign-in
 
@@ -185,6 +186,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   reply is 409 with the `current` one, and nothing is saved.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
+- A template (`src/templates.rs`, `web/templates.js`) is one kind of log: its data and fields, and nothing that
+  belongs to a single search. `combine` puts several together and must never search less than each would
+  alone. `combineTemplates` in the page does the same, and the browser test compares them. A search
+  keeps its own data and fields, so nothing may look them up in a template later.
 - An IOC that would find a very common value (`src/common_values.rs`, `web/common-values.js`)
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test

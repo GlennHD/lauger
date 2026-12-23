@@ -188,6 +188,7 @@ Everyone with that Elasticsearch role is an admin. It can be an empty role, beca
 Admins see no more results than before. On the **Admin** page they can:
 
 - **Stop a search** or give it low priority, with a reason. Its owner keeps what was found and can carry on.
+- **Change or delete any template,** for example when its owner has left.
 - **Set limits** on searches and requests at once, for each analyst and for the team. Analysts already take turns.
   `--parallel` (8) and `--parallel-frozen` (half of that) are the most requests that the server ever runs at once.
 - **Set hours for frozen data,** in UTC. Searches do all other data first, then wait and go on by themselves.

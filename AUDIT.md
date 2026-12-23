@@ -32,7 +32,7 @@ never deletes it.
 | `sign-in` | Someone signed in, or was refused |
 | `sign-out` | Someone signed out |
 | `use-api-key` | A script sent an API key with a request, or one was refused |
-| `create-search` | A search was made, with its data, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
+| `create-search` | A search was made, with its data, templates, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out. A new search that starts by itself has this right after `create-search` |
 | `stop-search` | A search was stopped by its owner |
 | `take-over-search` | Someone carries on with a search that is not theirs, and gets its results. The new search is in the next entry, `create-search` |
@@ -47,7 +47,7 @@ never deletes it.
 | `open-events` | Someone looked at saved events, or at the chart of them |
 | `export-events` | Someone downloaded events as CSV |
 | `export-file` | Someone downloaded the results file |
-| `create-template`, `change-template`, `delete-template` | A template was changed |
+| `create-template`, `change-template`, `delete-template` | A template was made, changed or deleted |
 | `change-setting` | A setting for the whole team was changed |
 | `change-common-values` | An admin changed the list of very common values, with the value |
 | `create-investigation` | An investigation was opened, with the searches put in it |

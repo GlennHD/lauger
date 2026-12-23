@@ -10,6 +10,7 @@
 <script src="/admin.js" defer></script>
 <script src="/audit.js" defer></script>
 <script src="/common-values.js" defer></script>
+<script src="/templates.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/import.js" defer></script>
 <script src="/history.js" defer></script>
@@ -21,7 +22,7 @@
 <body>
 <header class="top">
   <a class="brand" href="#/">lauger</a>
-  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a><a id="admin-link" href="#/admin" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a></nav>
+  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a><a id="admin-link" href="#/admin" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a></nav>
   <span id="bell" class="bell" hidden><button id="bell-button" type="button" class="icon-only" popovertarget="news" aria-label="Notifications" data-tip="Notifications"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bell"/></svg><span id="bell-count" class="bell-count" aria-hidden="true" hidden></span></button><span id="bell-status" class="unseen" role="status"></span></span>
   <section id="news" class="news" popover aria-label="Notifications"></section>
   <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
@@ -55,7 +56,7 @@
 <main id="new" hidden>
   <h1>New search</h1>
   <div id="add-to" class="notice" hidden></div>
-  <form id="form">
+  <form id="form" class="two">
     <section class="field wide" id="ioc-section">
       <div class="label"><span id="ioc-label" class="strong">IOCs</span><span id="ioc-count" aria-live="polite"></span></div>
       <div class="scroll sheet">
@@ -76,23 +77,19 @@
       </p>
     </section>
     <section class="field">
-        <div class="label"><label for="find">Data streams and indices</label><span id="target-count"></span></div>
-        <div class="template-row">
-          <select id="template" aria-label="Template"></select>
-          <button id="save-template" type="button" class="icon-only" aria-label="Save as template" data-tip="Save as template"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark-plus"/></svg></button>
-          <button id="edit-template" type="button" class="icon-only" aria-label="Edit template" data-tip="Edit template" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button>
-        </div>
-        <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
+        <div class="label"><label for="find">Data</label><span id="target-count"></span></div>
+        <input id="find" type="text" placeholder="Find a template or data, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
         <div id="picked" class="chips"></div>
         <p id="as-last-time" class="hint" hidden>The same data as in your last search.</p>
+        <div id="template-notes"></div>
         <p id="not-listed" class="hint warn" hidden></p>
         <div class="select-row">
           <button id="select-all" type="button" class="icon-only" aria-label="Select all" data-tip="Select all"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-checks"/></svg></button>
           <button id="select-none" type="button" class="icon-only" aria-label="Clear the selection" data-tip="Clear the selection"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
+          <button id="save-template" type="button" class="icon-only" aria-label="Save this data and its fields as a template" data-tip="Save this data and its fields as a template"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark-plus"/></svg></button>
           <span class="hint">System indices are left out. To add one, type its name.</span>
         </div>
         <div id="targets" class="targets"></div>
-        <p id="template-changed" class="hint warn" hidden></p>
     </section>
     <div>
       <section class="field">
@@ -131,6 +128,8 @@
 <main id="searches" hidden></main>
 <main id="search" hidden></main>
 <main id="ioc" hidden></main>
+<main id="templates" hidden></main>
+<main id="template" hidden></main>
 <main id="investigations" hidden></main>
 <main id="investigation" hidden></main>
 <main id="metrics" hidden></main>

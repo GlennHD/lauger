@@ -13,7 +13,8 @@ access. You see only results from data that you can read.
 1. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP
    ranges, domains, MD5, SHA-1 and SHA-256. `bad[.]example` works too. lauger fills
    in the type and how it is matched, and you can change both.
-2. **Choose the data.** The data of your last search is already chosen.
+2. **Choose the data.** Tick one or more [templates](#templates), such as Firewall and DNS, or single data
+   streams and indices. The data of your last search is already chosen.
 3. **Choose the time range,** and select **Search**.
 
 If the range includes frozen data, lauger asks whether to search it. It is slow and
@@ -36,8 +37,25 @@ Good to know:
 - **Fields** shows where lauger looks. It reads this from your data: every field of type `ip`, and common
   names for domains and hashes. Add your own names or patterns, such as `*_ip`. `host.ip`, `observer.ip`
   and `threat.*` are left out unless you add them, because they don't show what happened.
-- **Save as template** keeps the chosen data and fields under a name. Everyone can use it.
 - **Also search raw message text** is very heavy. Use it only for a few IOCs and a short range.
+
+### Templates
+
+A template is one kind of log, such as Firewall: which data it is in, and which of its fields hold IPs, domains and
+hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can make a copy.
+
+![The page of a template, with the fields it finds in each data stream](images/template.png)
+
+- **To make one,** open **Templates**. For data that is in no template yet, lauger suggests some by its name.
+  In a new search, the bookmark button saves the chosen data and fields as a template.
+- **What it covers** shows where IPs, domains and hashes would be searched in each data stream, before you
+  search. Look for "none" where you expect some, and add the field.
+- **Prefer patterns** such as `logs-panw.panos-*`. They also find data that is added later.
+- **Several templates at once** search all of their data. A field that one of them leaves out is still searched if
+  other data may need it. The page then says so, and you can leave it out everywhere.
+- **Each search keeps its own copy.** Changing or deleting a template never changes a search that used it. When
+  you repeat one, you can switch to the template as it is now.
+- **Every version is kept,** with who changed what, and can be brought back.
 
 ## Read the results
 

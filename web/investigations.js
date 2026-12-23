@@ -259,6 +259,8 @@ function searchFor(rows) {
     // Without it, this would cover less than a search that had it
     $("message").checked = rows.some(({ fields }) => fields.includes("message"));
     picked.clear();
+    used.clear();
+    chosenFor = true;
     known.flatMap(({ target }) => target.split(",")).forEach((name) => picked.add(name));
     const minute = 60_000;
     $("range").value = "dates";

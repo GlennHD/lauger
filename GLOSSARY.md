@@ -110,6 +110,7 @@ out without searching, which is not a gap.
 | exact * | The whole value is the same, apart from upper and lower case. For a domain, subdomains don't count. |
 | with subdomains * | The domain itself and every name below it. This is how domains are matched unless you choose exact. |
 | very common value * | Something that is in nearly every log, such as 8.8.8.8 or the team's own domain. Admins keep the list. An IOC that would find one gets a warning, and is searched and reported like any other. |
+| template * | One kind of log, such as Firewall: the data it is in, and which of its fields hold IOCs. A search can use several, and keeps its own copy. Not an Elasticsearch index template. |
 | automatic fields * | The fields that lauger finds in the mapping of each index for a type of IOC: by type for IPs, and by name. Templates and searches can add to them or leave some out. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |
