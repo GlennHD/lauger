@@ -3,6 +3,7 @@ mod api;
 mod audit;
 mod auth;
 mod backup;
+mod columns;
 mod combined;
 mod common_values;
 mod deletion;

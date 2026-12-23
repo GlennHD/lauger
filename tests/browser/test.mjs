@@ -313,6 +313,65 @@ async function deleteSearches(page, kept) {
   await page.keyboard.press("Escape");
 }
 
+/// Filter and sort the list by its headings, and delete all that fit, but not what others need.
+async function filterAndDeleteSeveral(page) {
+  const make = async (name) => {
+    const reply = await fetch(`${site}/api/searches`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ target: ".ds-logs-*", iocs: "203.0.113.9", last: "1d", name }) });
+    const { id } = await reply.json();
+    while ((await (await fetch(`${site}/api/searches/${id}`)).json()).state === "planning") await new Promise((resolve) => { setTimeout(resolve, 50); });
+    return id;
+  };
+  // More than one page of the list
+  const ids = [];
+  for (let n = 0; n < 53; n += 1) ids.push(await make(`Bulk ${String(n).padStart(2, "0")}`));
+  await fetch(`${site}/api/investigations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "Needs one", searches: [ids[0]] }) });
+  const rows = page.locator("#searches tbody tr");
+  const first = rows.first().getByRole("link");
+  const firstIs = (name) => page.waitForFunction((text) => document.querySelector("#searches tbody a")?.textContent === text, name);
+
+  await page.goto(`${site}/#/searches`);
+  await first.waitFor();
+  await page.getByRole("button", { name: "Filter by name" }).click();
+  await page.locator(".column-filter").getByRole("searchbox", { name: "Name" }).fill("bulk");
+  await firstIs("Bulk 52");
+  await accessible(page, "filter of a column");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Name", exact: true }).click();
+  await firstIs("Bulk 00");
+  await page.getByRole("button", { name: "Filter by state" }).click();
+  await page.getByLabel("Ready", { exact: true }).check();
+  await page.keyboard.press("Escape");
+  // The address has it all
+  await page.reload();
+  await firstIs("Bulk 00");
+  check(/name=bulk/.test(page.url()) && /sort=name/.test(page.url()) && /state=ready/.test(page.url()), `the address is ${page.url()}`);
+  check((await rows.count()) === 50, `the first page has ${await rows.count()} searches`);
+
+  await page.getByLabel("Select all shown").check();
+  await page.locator(".select-bar").getByText("50 selected").waitFor();
+  await page.getByRole("button", { name: "Select all that fit" }).click();
+  await page.locator(".select-bar").getByText("53 selected").waitFor();
+  await accessible(page, "searches selected");
+  await page.locator(".select-bar").getByRole("button", { name: "Delete" }).click();
+  const dialog = page.locator("#dialog");
+  await dialog.getByRole("heading", { name: "Delete 52 searches?" }).waitFor();
+  await dialog.getByText("1 is in an investigation").waitFor();
+  await accessible(page, "deleting several searches");
+  await dialog.getByRole("button", { name: "Delete 52 searches" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.querySelectorAll("#searches tbody tr").length === 1);
+  check((await first.innerText()) === "Bulk 00", "the search in an investigation was deleted");
+  check(!(await page.locator(".select-bar").isVisible()), "deleted searches are still selected");
+  // Filters stay in reach when nothing fits
+  await page.getByRole("button", { name: "Filter by matched" }).click();
+  await page.getByRole("checkbox", { name: "Match", exact: true }).check();
+  await page.getByText("No searches fit this view.").waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Remove all filters" }).click();
+  await rows.nth(1).waitFor();
+}
+
 /// Make a template, change it together with a colleague, and search with it.
 async function useTemplates(page) {
   const send = async (path, body) => {
@@ -536,6 +595,7 @@ async function run() {
     await page.reload();
     await searchQuickly(page);
     await deleteSearches(page, id);
+    await filterAndDeleteSeveral(page);
     await useTemplates(page);
     await updateUnderneath(page);
 

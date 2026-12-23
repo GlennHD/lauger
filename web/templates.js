@@ -431,40 +431,58 @@ function suggestionCard({ name, icon: sign, description, names }) {
 }
 
 const usedText = ({ searches, last_used }) => (searches ? `${plural(searches, "search", "searches")}, last on ${day(last_used)}` : "Not used yet");
-let findTemplate = null;
+
+const templateOwners = async () => [...new Set(templates.filter(({ yours }) => !yours).map(({ owner }) => owner))].filter(Boolean).sort().map((name) => [name, name]);
+
+const TEMPLATE_COLUMNS = [
+  { name: "name", label: "Template", sort: "up", key: ({ name }) => name.toLowerCase(), filters: [textFilter("name", "Name")],
+    cell: (one) => el("td", { className: "template-name" }, el("a", { href: `#/template/${one.id}` }, icon("bookmark"), one.name), one.description && el("p", { className: "sub" }, one.description)) },
+  { name: "data", label: "Data", filters: [textFilter("data", "Data")], cell: templateData },
+  { name: "owner", label: "Owner", sort: "up", key: ({ owner, yours }) => (yours ? "" : (owner ?? "").toLowerCase()), when: () => templates.some(({ owner }) => owner),
+    filters: [listFilter("owner", "Owner", async () => [["me", "You"], ...await templateOwners()])], cell: ({ owner, yours }) => (yours ? "You" : owner ?? "") },
+  { name: "used", label: "Used", sort: "down", key: ({ searches }) => searches, cell: usedText },
+];
+
+function templateData({ target }) {
+  const names = splitNames(target);
+  const gone = !names.some((name) => !name.startsWith("-") && targets.some((target) => wildcard(name).test(target.name) || wildcard(target.name).test(name)));
+  return el("td", { className: "data", data: { tip: names.length > 3 ? names.join("\n") : "" } }, el("span", { className: "mono" }, names.slice(0, names.length > 3 ? 2 : 3).map((name) => el("span", {}, name)), names.length > 3 && el("span", {}, `and ${count(names.length - 2)} more`)),
+    gone && el("p", { className: "hint warn" }, "Finds nothing that you can read"));
+}
+
+/// The templates that fit, in the order that was chosen
+function templatesIn({ find = "", name = "", data = "", owner = "", sort }) {
+  const holds = (text, part) => text.toLowerCase().includes(part.toLowerCase());
+  const shown = templates.filter((one) => fitsTemplate(one, find) && holds(one.name, name) && holds(one.target, data)
+    && (!owner || (owner === "me" ? one.yours : !one.yours && one.owner === owner))).sort(byUse);
+  const column = TEMPLATE_COLUMNS.find((one) => one.name === sort?.replace("-", "") && one.key);
+  if (!column) return shown;
+  const way = sort.startsWith("-") ? -1 : 1;
+  const compare = (a, b) => (typeof a === "number" ? a - b : a.localeCompare(b));
+  return shown.sort((a, b) => way * compare(column.key(a), column.key(b)));
+}
 
 async function openTemplates() {
   const mine = visit;
   await Promise.all([loadTemplates(), targetsLoaded || loadData()]);
   if (mine !== visit) return; // the analyst has moved on
-  findTemplate ??= el("input", { type: "search", placeholder: "Find by name, data or owner", ariaLabel: "Find a template by name, data or owner" });
-  const list = el("div");
-  const draw = () => {
-    const shown = templates.filter((one) => fitsTemplate(one, findTemplate.value.trim())).sort(byUse);
-    const shared = templates.some(({ owner }) => owner);
-    list.replaceChildren(shown.length ? table(["Template", "Data", ...(shared ? ["Owner"] : []), "Used", actionsHead()], shown.map((one) => {
-      const names = splitNames(one.target);
-      const gone = !names.some((name) => !name.startsWith("-") && targets.some((target) => wildcard(name).test(target.name) || wildcard(target.name).test(name)));
-      return [
-        el("td", { className: "template-name" }, el("a", { href: `#/template/${one.id}` }, icon("bookmark"), one.name), one.description && el("p", { className: "sub" }, one.description)),
-        el("td", { className: "data", data: { tip: names.length > 3 ? names.join("\n") : "" } }, el("span", { className: "mono" }, names.slice(0, names.length > 3 ? 2 : 3).map((name) => el("span", {}, name)), names.length > 3 && el("span", {}, `and ${count(names.length - 2)} more`)),
-          gone && el("p", { className: "hint warn" }, "Finds nothing that you can read")),
-        ...(shared ? [one.yours ? "You" : one.owner ?? ""] : []),
-        el("td", {}, usedText(one)),
-        el("td", { className: "tools" }, el("div", { className: "buttons" },
-          el("button", { type: "button", ariaLabel: `Use ${one.name}`, onclick: () => searchWith(one.id) }, icon("search"), "Use"),
-          one.can_change && iconButton("pencil", "Edit", () => { location.hash = `#/template/${one.id}/edit`; }, { label: `Edit ${one.name}` }),
-          iconButton("copy", "Duplicate", () => copyTemplate(one), { label: `Duplicate ${one.name}` }))),
-      ];
-    })) : empty("No templates fit this view."));
-  };
-  findTemplate.oninput = draw;
+  const view = readView(["find", "sort", "name", "data", "owner"]);
+  const find = el("input", { type: "search", value: view.find ?? "", placeholder: "Find by name, data or owner", ariaLabel: "Find a template by name, data or owner",
+    oninput: () => list.set({ find: find.value.trim() }) });
+  const draw = () => list.draw(templatesIn(view));
+  const list = smartTable({
+    label: "Templates", view, changed: draw, nothing: "No templates fit this view.",
+    columns: [...TEMPLATE_COLUMNS, { name: "tools", label: el("span", { className: "unseen" }, "Actions"), cell: (one) => el("td", { className: "tools" }, el("div", { className: "buttons" },
+      el("button", { type: "button", ariaLabel: `Use ${one.name}`, onclick: () => searchWith(one.id) }, icon("search"), "Use"),
+      one.can_change && iconButton("pencil", "Edit", () => { location.hash = `#/template/${one.id}/edit`; }, { label: `Edit ${one.name}` }),
+      iconButton("copy", "Duplicate", () => copyTemplate(one), { label: `Duplicate ${one.name}` }))) }],
+  });
   const kinds = templates.length ? [] : suggestions();
   $("templates").replaceChildren(
     el("div", { className: "head" },
       el("div", {}, el("h1", {}, "Templates"), el("p", { className: "sub" }, "One for each kind of log: its data, and the fields to search.")),
       el("div", { className: "buttons" }, el("button", { type: "button", className: templates.length ? "" : "primary", onclick: () => { templateDraft = null; location.hash = "#/template/new"; } }, icon("bookmark-plus"), "New template"))),
-    ...(templates.length ? [el("div", { className: "tools-row" }, findTemplate), list] : []),
+    ...(templates.length ? [el("div", { className: "tools-row" }, find), list.node] : []),
     ...(kinds.length ? [
       el("h2", {}, "Start with your data"),
       el("p", { className: "sub" }, "Suggested from the names of your data."),

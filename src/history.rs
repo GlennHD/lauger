@@ -11,6 +11,7 @@
 
 use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
+use crate::columns::{Columns, Conditions, PageEnd, Seen};
 use crate::expiry::{self, Run};
 use crate::ioc::{Group, Ioc, Kind, refang};
 use crate::journal::{Scope, iso, note_like};
@@ -23,7 +24,8 @@ use crate::store::Store;
 use crate::time::Time;
 use anyhow::{Context, Result};
 use ipnet::IpNet;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1026,7 +1028,10 @@ pub struct Listing {
     pub owners: Option<Vec<Option<String>>>,
     /// Only these
     pub ids: Option<Vec<String>>,
-    pub before: Option<Before>,
+    pub columns: Columns,
+    /// For what depends on who asks: see `Server::look`
+    pub seen: Seen,
+    pub before: Option<PageEnd>,
     pub limit: usize,
 }
 
@@ -1039,7 +1044,7 @@ pub struct Listed {
     pub record: Value,
 }
 
-/// One page of the list, newest first
+/// One page of the list
 pub struct List {
     pub lines: Vec<Listed>,
     pub next: Option<String>,
@@ -1080,60 +1085,78 @@ fn holds_ioc(db: &Connection, text: &str, parameter: &str) -> rusqlite::Result<S
     })
 }
 
-/// The states in `live` are newer than the index.
-pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) -> Result<List> {
+/// Which searches fit, in SQL, with what to sort by and the order. The states in `live` are
+/// newer than the index.
+fn fitting(db: &Connection, listing: &Listing, live: &Live) -> Result<(Conditions, String, String)> {
     let clean = |text: &Option<String>| {
         let text = refang(text.as_deref().unwrap_or_default().trim()).to_lowercase();
         text.trim_start_matches("*.").to_string()
     };
     let (ioc, find) = (clean(&listing.ioc), clean(&listing.find));
-    let states: BTreeMap<&String, &str> = live.iter().map(|(id, state)| (id, state.name())).collect();
-    let states = serde_json::to_string(&states)?;
+    let mut all = Conditions::default();
+    let (key, order) = listing.columns.add_to(&mut all, live, &listing.seen, listing.before.as_ref());
+    if !ioc.is_empty() {
+        let text = all.value(ioc.clone());
+        all.and(&holds_ioc(db, &ioc, &text)?);
+    }
+    if !find.is_empty() {
+        let text = all.value(find.clone());
+        let in_ioc = holds_ioc(db, &find, &text)?;
+        all.and(&format!(
+            "(instr(lower(s.target), {text}) OR instr(lower(n.name), {text})
+              OR instr(lower(substr(s.owner, instr(s.owner, '/') + 1)), {text})
+              OR instr(coalesce(r.state, s.state), {text})
+              OR EXISTS (SELECT 1 FROM json_each(s.filters) f
+               WHERE instr(lower(f.value ->> 'field'), {text}) OR instr(lower(f.value ->> 'values'), {text}))
+              OR {in_ioc})"
+        ));
+    }
+    if let Some(owners) = &listing.owners {
+        let owners = all.value(serde_json::to_string(owners)?);
+        all.and(&format!("EXISTS (SELECT 1 FROM json_each({owners}) o WHERE o.value IS s.owner)"));
+    }
+    if let Some(ids) = &listing.ids {
+        let ids = all.value(serde_json::to_string(ids)?);
+        all.and(&format!("s.id IN (SELECT value FROM json_each({ids}))"));
+    }
+    Ok((all, key, order))
+}
+
+pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) -> Result<List> {
     store.read(|db| {
-        let mut wanted = String::new();
-        if !ioc.is_empty() {
-            wanted += &format!(" AND {}", holds_ioc(db, &ioc, "?4")?);
-        }
-        if !find.is_empty() {
-            wanted += &format!(
-                " AND (instr(lower(s.target), ?5)
-                 OR EXISTS (SELECT 1 FROM search_name n WHERE n.search = s.id AND instr(lower(n.name), ?5))
-                 OR instr(lower(substr(s.owner, instr(s.owner, '/') + 1)), ?5)
-                 OR instr(coalesce((SELECT value FROM json_each(?7) WHERE key = s.id), s.state), ?5)
-                 OR EXISTS (SELECT 1 FROM json_each(s.filters) f
-                  WHERE instr(lower(f.value ->> 'field'), ?5) OR instr(lower(f.value ->> 'values'), ?5))
-                 OR {})",
-                holds_ioc(db, &find, "?5")?
-            );
-        }
-        if listing.owners.is_some() {
-            wanted += " AND EXISTS (SELECT 1 FROM json_each(?6) o WHERE o.value IS s.owner)";
-        }
-        if listing.ids.is_some() {
-            wanted += " AND s.id IN (SELECT value FROM json_each(?8))";
-        }
-        // The last condition is always true, but SQLite wants every parameter used
-        let mut query = db.prepare_cached(&format!(
-            "SELECT s.*, (SELECT name FROM search_name WHERE search = s.id) AS name FROM past_search s WHERE (s.created, s.number) < (?1, ?2){wanted}
-              AND coalesce(?4, ?5, ?6, ?7, ?8) IS NOT NULL
-             ORDER BY s.created DESC, s.number DESC LIMIT ?3"
-        ))?;
-        let (created, number) = listing.before.unwrap_or((i64::MAX, i64::MAX));
-        let owners = serde_json::to_string(&listing.owners)?;
-        let ids = serde_json::to_string(&listing.ids)?;
+        let (mut all, key, order) = fitting(db, listing, live)?;
         let limit = listing.limit;
-        let rows =
-            query.query_map(params![created, number, limit as i64 + 1, ioc, find, owners, states, ids], |row| {
-                let place: Before = (row.get("created")?, row.get("number")?);
-                Ok((place, Listed::read(row)?))
-            })?;
+        let most = all.value(limit as i64 + 1);
+        let mut query = db.prepare_cached(&format!(
+            "SELECT s.*, n.name AS name, {key} AS sort_key FROM {} WHERE 1{} ORDER BY {order} LIMIT {most}",
+            all.tables, all.sql
+        ))?;
+        let rows = query.query_map(params_from_iter(all.values), |row| {
+            let place: Before = (row.get("created")?, row.get("number")?);
+            let key = match row.get_ref("sort_key")? {
+                ValueRef::Integer(number) => json!(number),
+                ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
+                _ => Value::Null,
+            };
+            Ok((place, key, Listed::read(row)?))
+        })?;
         let mut lines = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let more = lines.len() > limit;
         lines.truncate(limit);
-        let next = lines.last().filter(|_| more).map(|((created, number), _)| format!("{created}.{number}"));
-        let lines: Vec<Listed> = lines.into_iter().map(|(_, line)| line).collect();
+        let next = lines.last().filter(|_| more).map(|(place, key, _)| listing.columns.next(*place, key.clone()));
+        let lines: Vec<Listed> = lines.into_iter().map(|(.., line)| line).collect();
         let unsure = lines.iter().filter(|line| analyst.needs_check(&line.owner)).filter_map(|line| line.sources);
         Ok(List { sources: Sources::read(db, unsure)?, lines, next })
+    })
+}
+
+/// The ids and owners of all that fit, on every page
+pub fn ids(store: &Store, listing: &Listing, live: &Live) -> Result<Vec<(String, Option<String>)>> {
+    store.read(|db| {
+        let (all, ..) = fitting(db, listing, live)?;
+        let mut find = db.prepare_cached(&format!("SELECT s.id, s.owner FROM {} WHERE 1{}", all.tables, all.sql))?;
+        let ids = find.query_map(params_from_iter(all.values), |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
     })
 }
 
@@ -1145,12 +1168,15 @@ impl Listed {
         };
         let created: i64 = row.get("created")?;
         let owner = text("owner")?;
+        let work = parse("work")?;
+        let tiers = ["tiers", "reused"].iter().filter_map(|part| work[part].as_array()).flatten();
+        let tiers: BTreeSet<&str> = tiers.filter_map(|sum| sum["tier"].as_str()?.split('+').into()).flatten().collect();
         let record = json!({
             "id": text("id")?, "created": (created > 0).then(|| iso(created)),
             "state": text("state")?, "coverage": text("coverage")?, "message": text("message")?,
             "owner": owner.as_deref().and_then(api::owner_name),
             "name": text("name")?, "first_ioc": text("first_ioc")?, "left_out": json_in(text("left_out")?),
-            "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
+            "tiers": tiers, "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
             "search_message": row.get::<_, bool>("search_message")?,
             "filters": parse("filters")?, "fields": parse("fields")?,
             "ioc_count": row.get::<_, i64>("ioc_count")?, "matches": row.get::<_, Option<i64>>("matches")?
@@ -1242,17 +1268,17 @@ pub fn add_up(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::filter::{Filter, Operator};
     use crate::ioc;
     use crate::store::TestDir;
 
-    const DAY: i64 = 86_400_000;
+    pub const DAY: i64 = 86_400_000;
 
     /// The results file of a finished search. Each index is searched, unmapped or
     /// missed for everything.
-    fn file(iocs: &str, owner: Option<&str>, indices: &[(&str, Status)], matched: &[&str]) -> String {
+    pub fn file(iocs: &str, owner: Option<&str>, indices: &[(&str, Status)], matched: &[&str]) -> String {
         let time = |ms| Time::from_millis(ms).unwrap();
         let scope = Scope {
             target: "logs-*".into(),
@@ -1306,7 +1332,7 @@ mod tests {
         lines.iter().map(|line| format!("{line}\n")).collect()
     }
 
-    fn analyst() -> Analyst {
+    pub fn analyst() -> Analyst {
         let queue = crate::queue::Queue::start(1, 1);
         let elastic = crate::Elastic::new(
             reqwest::Client::new(),
@@ -1318,22 +1344,22 @@ mod tests {
         Analyst::new(None, None, false, elastic)
     }
 
-    struct Folder {
+    pub struct Folder {
         dir: TestDir,
-        store: Store,
+        pub store: Store,
     }
 
     impl Folder {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let dir = TestDir::new(name);
             Self { store: Store::open(&dir.0).unwrap(), dir }
         }
 
-        fn write(&self, id: &str, text: &str) {
+        pub fn write(&self, id: &str, text: &str) {
             std::fs::write(self.dir.0.join(format!("{id}.ndjson")), text).unwrap();
         }
 
-        fn catch_up(&self) {
+        pub fn catch_up(&self) {
             let files =
                 std::fs::read_dir(&self.dir.0).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap());
             let mut ids: Vec<String> =
@@ -1519,7 +1545,7 @@ mod tests {
                 assert!(list.lines.len() <= 4);
                 all.extend(list.lines.into_iter().map(|line| (line.id, line.record["matches"].clone())));
                 match list.next {
-                    Some(next) => before = parse_before(&next),
+                    Some(next) => before = PageEnd::parse(&next),
                     None => return all,
                 }
             }

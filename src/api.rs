@@ -10,6 +10,7 @@
 use crate::admin::{self, Notice};
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
+use crate::columns;
 use crate::combined;
 use crate::common_values;
 use crate::expiry;
@@ -198,7 +199,7 @@ pub fn bad(error: impl std::fmt::Display) -> Failure {
     failure(StatusCode::BAD_REQUEST, error)
 }
 
-fn gone() -> Failure {
+pub fn gone() -> Failure {
     failure(StatusCode::NOT_FOUND, "no such search: its owner may have deleted it")
 }
 
@@ -338,6 +339,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(expiry::router(server.clone()))
         .merge(deletion::router(server.clone()))
         .merge(names::router(server.clone()))
+        .merge(columns::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
@@ -662,10 +664,11 @@ impl Server {
     /// Some searches as this analyst may see them, and the `next` of the page after
     pub async fn summaries(
         self: &Arc<Self>,
-        listing: Listing,
+        mut listing: Listing,
         analyst: &Arc<Analyst>,
     ) -> Reply<(Vec<Value>, Option<String>)> {
         let (this, live, caller) = (self.clone(), self.live(), analyst.clone());
+        self.look(&mut listing, &live, analyst).await?;
         let list = blocking(move || {
             this.read_unread()?;
             let mut list = history::list(&this.store, &listing, &live, &caller)?;
@@ -689,7 +692,9 @@ impl Server {
         let searches = self.searches();
         let shown = list.lines.iter().map(|line| {
             if let Some(entry) = searches.get(&line.id).filter(|entry| entry.is_live()) {
-                return entry.summary(&line.id, analyst);
+                let mut record = entry.summary(&line.id, analyst);
+                record["tiers"] = line.record["tiers"].clone(); // of what it did before
+                return record;
             }
             let can_read = list.can_read(analyst, line);
             let mut record = line.record.clone();
@@ -1118,7 +1123,7 @@ impl Entry {
     }
 }
 
-fn audit_details(id: &str, owner: &Option<String>) -> Value {
+pub fn audit_details(id: &str, owner: &Option<String>) -> Value {
     json!({ "search": { "id": id, "owner": owner } })
 }
 
@@ -1649,26 +1654,14 @@ async fn again(
     server.make(&caller, scope, labels, repeat, false).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Listed {
-    /// Only searches with this in one of their IOCs or comments
-    ioc: Option<String>,
-    /// The same, or in their data, analyst, state or filters
-    find: Option<String>,
-    /// Only the analyst's own
-    #[serde(default)]
-    mine: bool,
-    before: Option<String>,
-    limit: Option<usize>,
+pub fn page_size(limit: Option<usize>) -> Reply<usize> {
+    let limit = limit.unwrap_or(50);
+    if (1..=200).contains(&limit) { Ok(limit) } else { Err(bad("\"limit\" must be between 1 and 200")) }
 }
 
 /// Read the `limit` and `before` of a page of searches.
 fn page_of(limit: Option<usize>, before: Option<String>) -> Reply<(usize, Option<history::Before>)> {
-    let limit = limit.unwrap_or(50);
-    if !(1..=200).contains(&limit) {
-        return Err(bad("\"limit\" must be between 1 and 200"));
-    }
+    let limit = page_size(limit)?;
     let wrong = || bad("\"before\" must be the \"next\" of another page");
     Ok((limit, before.map(|text| history::parse_before(&text).ok_or_else(wrong)).transpose()?))
 }
@@ -1676,12 +1669,9 @@ fn page_of(limit: Option<usize>, before: Option<String>) -> Reply<(usize, Option
 async fn list(
     Shared(server): Shared<Arc<Server>>,
     Extension(analyst): Extension<Arc<Analyst>>,
-    listed: Result<Query<Listed>, QueryRejection>,
+    asked: Result<Query<columns::Asked>, QueryRejection>,
 ) -> Reply<Json<Value>> {
-    let Query(Listed { ioc, find, mine, before, limit }) = listed?;
-    let (limit, before) = page_of(limit, before)?;
-    let owners = mine.then(|| analyst.names());
-    let listing = Listing { ioc, find, owners, ids: None, before, limit };
+    let listing = asked?.0.listing(&server, &analyst)?;
     let (shown, next) = server.summaries(listing, &analyst).await?;
     let searches = server.searches();
     // The page may not hold all of these
@@ -3744,7 +3734,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 64] = [
+    const AUDITED: [(&str, &str); 68] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3773,12 +3763,19 @@ pub mod tests {
         ("GET /api/history", "open-history"),
         // Only how many IOCs matched
         ("GET /api/searches", ""),
+        // Which searches the list has, and whose they are
+        ("GET /api/searches/ids", ""),
+        ("GET /api/searches/analysts", ""),
         ("POST /api/searches", "create-search"),
         ("POST /api/searches/{id}/start", "start-search"),
         ("POST /api/searches/{id}/again", "create-search"),
         ("POST /api/searches/{id}/stop", "stop-search"),
         ("POST /api/searches/{id}/name", "name-search"),
         ("POST /api/searches/{id}/delete", "delete-search"),
+        // Once for each search
+        ("POST /api/searches/delete", "delete-search"),
+        // Only which of them could be deleted
+        ("POST /api/searches/delete/check", ""),
         // Only once there are results
         ("GET /api/searches/{id}", "open-results"),
         ("GET /api/searches/{id}/events", "open-events"),
@@ -3992,6 +3989,9 @@ pub mod tests {
             ("POST /api/templates/{id}", template),
             ("POST /api/templates/{id}/delete", json!({})),
             ("GET /api/searches", Value::Null),
+            ("GET /api/searches/ids", Value::Null),
+            ("GET /api/searches/analysts", Value::Null),
+            ("POST /api/searches/delete/check", json!({ "ids": [id] })),
             ("POST /api/history", json!({ "iocs": [{ "ioc": "198.51.100.1", "ioc_type": "ip" }] })),
             ("GET /api/notifications", Value::Null),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
@@ -4133,6 +4133,16 @@ pub mod tests {
         }
         assert_eq!(test.new_actions(&mut seen), ["bob delete-search failure", "ann delete-search success"]);
         called.insert("POST /api/searches/{id}/delete");
+        for (who, outcome) in [(&bob, "failure"), (&ann, "success")] {
+            let planned = ann.create().await;
+            ann.wait(&planned, "ready").await;
+            test.new_actions(&mut seen);
+            let ids = json!({ "ids": [planned.strip_prefix("searches/").unwrap()] });
+            assert_eq!(who.post("searches/delete", ids).await.0, 200);
+            assert_eq!(test.new_actions(&mut seen).len(), 1, "{outcome}");
+            assert!(test.audited().pop().unwrap()["event"]["outcome"] == outcome);
+        }
+        called.insert("POST /api/searches/delete");
 
         // Refusals
         for path in ["events", "timeline", "events.csv", "file"] {

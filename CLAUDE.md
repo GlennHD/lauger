@@ -198,7 +198,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   keeps its own data and fields, so nothing may look them up in a template later.
 - `coverageView` in `web/templates.js` is the one table that shows what data and fields cover, and changes them: on the
   page of a template, in its editor and in the fields of a search.
-- Owners can delete a search (`src/deletion.rs`), but not while it runs, is in an investigation or is kept. The results
+- `smartTable` in `web/table.js` makes tables that filter and sort by their headings. What is chosen is in the address
+  (`#/searches?state=partial&sort=name`), so links to a filtered list work. `src/columns.rs` does it for searches, over all
+  of them. A filter or order that depends on what was found must use `Seen`, or being listed would tell of a match.
+- Owners can delete a search (`src/deletion.rs`), or several one by one, but not while it runs, is in an investigation or is kept. The results
   file goes last, after the audit log and everything in the database. A new table with something about a search
   needs a line in `TABLES` there.
 - An IOC that would find a very common value (`src/common_values.rs`, `web/common-values.js`)
