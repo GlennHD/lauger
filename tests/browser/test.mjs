@@ -137,6 +137,47 @@ async function investigate(page, id) {
   check(file.ok && !(await file.text()).includes("<b>real</b>"), "the report does not escape what people write");
 }
 
+/// A tab that was open during an update gets the new page, but never while someone is writing.
+async function updateUnderneath(page) {
+  let id = "a newer page";
+  const pretend = async (route) => {
+    const reply = await route.fetch();
+    await route.fulfill({ response: reply, headers: { ...reply.headers(), "x-lauger-page": id } });
+  };
+  const loads = [];
+  const note = (request) => request.isNavigationRequest() && loads.push(request.url());
+  const updated = page.locator("#updated");
+  await page.goto(`${site}/#/`);
+  await page.reload();
+  const ioc = page.getByLabel("IOC", { exact: true }).first();
+  await ioc.fill("203.0.113.77");
+  page.on("request", note);
+  await page.route(/\/api\//, pretend);
+  await page.evaluate(() => checkNews());
+  await updated.waitFor();
+  await accessible(page, "after an update");
+  await page.getByRole("link", { name: "Metrics" }).click();
+  await page.getByRole("heading", { name: "Metrics", level: 1 }).waitFor();
+  check(loads.length === 0, "the page was loaded again while someone was writing");
+  await page.getByRole("link", { name: "New search" }).click();
+  check((await ioc.inputValue()) === "203.0.113.77", "an update lost what someone wrote");
+  // With nothing to lose, the next page is the new one
+  await ioc.fill("");
+  await page.getByRole("link", { name: "Metrics" }).click();
+  await page.waitForFunction(() => performance.getEntriesByType("navigation")[0].type === "reload" && sessionStorage.getItem("loaded-page"));
+  await page.getByRole("heading", { name: "Metrics", level: 1 }).waitFor();
+  // Something still serves the old page here, so it says so, and does not go on forever
+  await updated.waitFor();
+  await page.getByRole("link", { name: "Searches" }).click();
+  await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
+  check(loads.length === 1, `the page was loaded ${loads.length} times after an update`);
+  await page.unroute(/\/api\//);
+  page.off("request", note);
+  await page.reload();
+  await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
+  check(!(await updated.isVisible()), "the page says that it is old, but it is not");
+}
+
 /// Each state offers only ways to search again that the server accepts in it.
 async function waysAreRight(page) {
   const all = { can_start: true, can_read: true, report: null };
@@ -447,6 +488,7 @@ async function run() {
     await searchQuickly(page);
     await deleteSearches(page, id);
     await useTemplates(page);
+    await updateUnderneath(page);
 
     for (const [name, hash, heading] of [
       ["list of searches", "#/searches", "Searches"],

@@ -167,6 +167,7 @@ async function api(path, body, headers = {}, signal = undefined) {
   } catch {
     throw new Error("Can't reach the lauger server. Searches carry on while it is running.");
   }
+  noticeUpdate(reply.headers.get("X-Lauger-Page"));
   const json = await reply.json().catch(() => ({}));
   if (reply.status === 401 && path !== "sign-in") {
     showSignIn();
@@ -174,6 +175,43 @@ async function api(path, body, headers = {}, signal = undefined) {
   }
   if (!reply.ok) throw Object.assign(new Error(json.error || `The server replied ${reply.status}`), json);
   return json;
+}
+
+// ---- After an update of lauger ----
+
+let newPage = null; // the page that the server has now, if it isn't this one
+let startData = "[[],[]]"; // the data that the form began with
+const writing = new Set(); // what someone typed in, outside the search form
+
+document.addEventListener("input", ({ target }) => {
+  if (target.type !== "search" && !target.closest("#new, #sign-in")) writing.add(target);
+});
+
+const formData = () => JSON.stringify([[...picked], [...used]]);
+
+/// Would loading the page again lose something?
+function isWriting() {
+  for (const field of writing) if (!field.isConnected || !field.value) writing.delete(field);
+  const [, page = "", id, edit] = location.hash.split("/");
+  return $("dialog").open || writing.size > 0 || !iocRecords().every(isBlank) || searchFilters.length > 0
+    || (page === "" && formData() !== startData) || (page === "template" && (id === "new" || Boolean(edit)));
+}
+
+/// Every reply names the page that belongs to the server.
+function noticeUpdate(page) {
+  if (!page || page === document.documentElement.dataset.page) return;
+  newPage = page;
+  $("updated").hidden = false;
+  if (document.hidden) loadNewPage();
+}
+
+/// Load the new page after an update, if nobody would notice. Returns whether it does.
+function loadNewPage() {
+  // Only once for each, or a proxy that keeps the old page would make this go on forever
+  if (!newPage || sessionStorage.getItem("loaded-page") === newPage || isWriting()) return false;
+  sessionStorage.setItem("loaded-page", newPage);
+  location.reload();
+  return true;
 }
 
 function showError(error) {
@@ -209,6 +247,7 @@ let user = null; // stays null on a server without sign-in
 let admin = false; // only decides what to show: the server checks each request
 
 function showSignIn() {
+  if (loadNewPage()) return;
   clearTimeout(pollTimer);
   visit += 1;
   for (const id of ["nav", "user", "version", ...PAGES]) $(id).hidden = true;
@@ -219,12 +258,14 @@ function showSignIn() {
 function showUser({ user: name, admin: isAdmin, version }) {
   // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
+  if (loadNewPage()) return;
   user = name;
   admin = isAdmin === true;
   $("admin-link").hidden = !admin;
   $("user-name").textContent = name ?? "";
   $("user").hidden = !name;
-  if (version) $("version").textContent = `lauger ${version}`;
+  // An old page must not say that it is the new version
+  if (version && !newPage) $("version").textContent = `lauger ${version}`;
   $("version").hidden = !version;
   $("nav").hidden = false;
   $("sign-in").hidden = true;
@@ -308,7 +349,10 @@ async function loadForm() {
   // Others may have changed the templates since
   await Promise.all([loadTemplates(), targetsLoaded || loadData()]);
   drawTargets();
-  if (isFirst && !chosenFor) await pickAsLastTime();
+  if (isFirst && !chosenFor) {
+    await pickAsLastTime();
+    startData = formData();
+  }
 }
 let formLoaded = false;
 
@@ -1980,7 +2024,9 @@ $("find").addEventListener("keydown", (event) => {
 $("range").addEventListener("change", drawRange);
 $("days").addEventListener("input", drawRange);
 $("message").addEventListener("change", () => { iocsChanged(); drawOptions(); });
-window.addEventListener("hashchange", () => { if ($("sign-in").hidden) route(); });
+window.addEventListener("hashchange", () => { if ($("sign-in").hidden && !loadNewPage()) route(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) loadNewPage(); });
+$("reload").addEventListener("click", () => location.reload());
 $("sign-in-form").addEventListener("submit", (event) => {
   event.preventDefault();
   act($("sign-in-button"), signIn);

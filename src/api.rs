@@ -343,6 +343,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .route_layer(middleware::from_fn_with_state(access.clone(), auth::require))
         .merge(sign_in)
         .merge(page::router())
+        .layer(middleware::map_response(page::name_page))
         .layer(Extension(audit))
         .layer(middleware::from_fn_with_state(access, auth::guard))
         // For load balancers, which ask without the right host name
@@ -3186,6 +3187,13 @@ pub mod tests {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
         let nobody = json!({ "sign_in": true, "user": null, "admin": false, "sso": [], "version": null });
         assert_eq!(test.get("session").await, nobody);
+        // Also a reply that refuses says which page is the newest, so that an open tab
+        // notices an update before anyone signs in on it
+        let origin = test.url.strip_suffix("/api").unwrap();
+        let page = test.client.get(origin).send().await.unwrap().text().await.unwrap();
+        let refused = test.client.get(format!("{}/searches", test.url)).send().await.unwrap();
+        let id = refused.headers()["x-lauger-page"].to_str().unwrap();
+        assert!(refused.status() == 401 && page.contains(&format!("data-page=\"{id}\"")), "{id}");
         for path in
             ["targets", "searches", "searches/x", "searches/x/events", "searches/x/events.csv", "searches/x/file"]
         {

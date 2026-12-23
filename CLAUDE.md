@@ -199,6 +199,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
   has every state in it.
+- A tab can stay open during an update. Each reply has the id of the newest page (`src/page.rs`), and
+  `loadNewPage` in `web/app.js` loads it unless `isWriting`. So a new place to write in must count there.
 - `lauger backup` (`src/backup.rs`) copies every file in the results folder and below
   it, except `*.tmp` and the lock. So new kinds of files need nothing extra.
 - The metrics page (`src/metrics.rs`, `web/metrics.js`) adds up what each search

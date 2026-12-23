@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-page="{{page}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -27,6 +27,7 @@
   <section id="news" class="news" popover aria-label="Notifications"></section>
   <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
 </header>
+<div id="updated" class="notice updated" role="status" hidden><p><strong>lauger was updated.</strong> This tab still shows the old version. Finish what you are writing, then reload. <button id="reload" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#rotate-ccw"/></svg> Reload</button></p></div>
 <p id="error" class="error" role="alert" hidden></p>
 
 <main id="sign-in" class="narrow" hidden>

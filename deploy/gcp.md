@@ -123,7 +123,8 @@ was, and the VM waits for the next build.
 | Enter a new GitHub token | `sudo lauger-update token` |
 | See everything it did | `journalctl -u lauger-update` |
 
-The version is also at the bottom of every page in lauger. You can go back for 30 days, or until the next update. If the
+The version is also at the bottom of every page in lauger. A tab that was open during an update
+loads the new page by itself, or shows a **Reload** button if someone is writing in it. You can go back for 30 days, or until the next update. If the
 update changed the format of the database, notes, templates and settings that people saved after it are set aside, in
 the update's folder in `/var/backups/lauger`. Searches stay.
 
