@@ -54,12 +54,14 @@ never deletes it.
 | `open-results` | Someone opened a search with results that they may see |
 | `open-history` | Someone was shown what a search found for an IOC, while entering it or on its page |
 | `open-events` | Someone looked at saved events, or at the chart of them |
+| `open-in-kibana` | Someone asked for a link that opens a match in Kibana. What they do there is only in the logs of Kibana and Elasticsearch |
 | `export-events` | Someone downloaded events as CSV |
 | `export-file` | Someone downloaded the results file |
 | `create-template`, `change-template`, `delete-template` | A template was made, changed or deleted |
 | `change-setting` | A setting for the whole team was changed |
 | `change-common-values` | An admin changed the list of very common values, with the value |
 | `change-team-links` | An admin changed the links in the menu, with the name and address |
+| `change-kibana` | An admin set or removed the address of Kibana, with the address |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |

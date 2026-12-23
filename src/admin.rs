@@ -12,6 +12,7 @@ use crate::common_values;
 use crate::expiry;
 use crate::history;
 use crate::journal::iso;
+use crate::kibana;
 use crate::links::{self, Link};
 use crate::names::is_unfit;
 use crate::queue::{Load, Slots};
@@ -204,6 +205,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/names/remove", post(unlink_name))
         .route("/api/admin/common-values", post(common_values::add))
         .route("/api/admin/common-values/remove", post(common_values::remove))
+        .route("/api/admin/kibana", post(kibana::change))
         .route("/api/admin/team-links", post(team_links::add))
         .route("/api/admin/team-links/remove", post(team_links::remove))
         .route("/api/admin/searches/{id}/stop", post(stop))
@@ -252,6 +254,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
         Some("webhook") => Action::ChangeWebhook,
+        Some("kibana") => Action::ChangeKibana,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
         Some("audit") => Action::OpenAudit,
@@ -274,6 +277,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
     let names = links::all(&server.store).map_err(broken)?;
     let common = common_values::all(&server.store).map_err(broken)?;
     let team_links = team_links::all(&server.store).map_err(broken)?;
+    let kibana = kibana::setting(&server)?;
     let owners = known_owners(&server)?;
     let webhook = server.webhook.record(&server.store).map_err(broken)?;
     let (load, frozen) = server.load();
@@ -293,7 +297,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
         "searches": active, "names": names, "owners": owners, "common_values": common, "webhook": webhook,
-        "team_links": team_links
+        "team_links": team_links, "kibana": kibana
     })))
 }
 

@@ -20,6 +20,7 @@ use crate::history::{self, Listing, Live};
 use crate::investigations;
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
+use crate::kibana;
 use crate::links::Links;
 use crate::metrics::{self, Setting, Totals};
 use crate::notify;
@@ -344,6 +345,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(notify::router(server.clone()))
         .merge(home::router(server.clone()))
         .merge(team_links::router(server.clone()))
+        .merge(kibana::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
@@ -562,7 +564,7 @@ impl Server {
 
     /// Everything that returns matches or events must call this first. It also
     /// writes the audit log.
-    async fn check_access(&self, id: &str, caller: &Caller, action: Action) -> Reply<()> {
+    pub async fn check_access(&self, id: &str, caller: &Caller, action: Action) -> Reply<()> {
         let (can_read, details) = self.can_read(id, caller).await?;
         if can_read {
             return self.record(caller, action, details);
@@ -1057,8 +1059,17 @@ impl Entry {
         Data::of(&self.report.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// An IOC that matched, with the times of its first and last match
+    pub fn match_of(&self, ioc: &str, ioc_type: &str) -> Option<(&Ioc, Time, Time)> {
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        let row = report["results"].as_array()?.iter().find(|row| row["ioc"] == ioc && row["ioc_type"] == ioc_type)?;
+        let time = |name: &str| Time::parse(row[name].as_str()?).ok();
+        let ioc = self.scope.iocs.iter().find(|one| one.value == ioc && one.group.kind.name() == ioc_type)?;
+        Some((ioc, time("first_match")?, time("last_match")?))
+    }
+
     /// The fields found in the data, or null if it was never planned
-    fn survey(&self) -> Value {
+    pub fn survey(&self) -> Value {
         match &self.plan["fields"] {
             Value::Null => self.report.lock().unwrap_or_else(PoisonError::into_inner)["fields"].clone(),
             planned => planned.clone(),
@@ -1616,6 +1627,7 @@ impl Server {
             record["common"] = common.map(|(ioc, found)| json!({ "ioc": ioc.value, "common": found })).collect();
         }
         if !record["report"]["results"].is_null() {
+            record["kibana"] = json!(kibana::setting(self)?.is_some());
             self.record(caller, Action::OpenResults, entry.audit_details(id))?;
             record["expiry"] = expiry::of_search(self, id).map_err(broken)?;
         }
@@ -2352,6 +2364,36 @@ pub mod tests {
         }
         assert_eq!(eve.post("admin/team-links", link("Too many", "https://a.example")).await.0, 400);
         assert_eq!(eve.post("admin/team-links", link("Wiki", "https://b.example")).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn a_match_opens_in_kibana_for_who_can_read_it() {
+        let elastic = elastic_with(Arc::default(), Arc::default()).await;
+        let test = Test::with_server("kibana", with_admins(elastic), |_| ()).await;
+        let (ann, eve) = (test.browser("ann").await, test.browser("eve").await); // eve is an admin
+        let search = ann.create().await;
+        ann.wait(&search, "ready").await;
+        ann.post(&format!("{search}/start"), json!({ "tiers": { "frozen": "search" } })).await;
+        assert_eq!(ann.wait(&search, "complete").await["kibana"], false);
+        let link = |ioc: &str| format!("{search}/kibana?ioc={ioc}&ioc_type=ip");
+        assert_eq!(ann.status(&link("198.51.100.1")).await, 404, "no address yet");
+
+        let set = |address: Value| json!({ "address": address });
+        assert_eq!(eve.post("admin/kibana", set(json!("javascript:alert(1)"))).await.0, 400);
+        assert_eq!(ann.post("admin/kibana", set(json!("https://evil.example"))).await.0, 403);
+        let copied = "https://kibana.example/s/soc/app/discover#/?_a=()";
+        assert_eq!(eve.post("admin/kibana", set(json!(copied))).await.0, 200);
+        assert_eq!(eve.get("admin").await["kibana"]["address"], "https://kibana.example/s/soc");
+        assert_eq!(ann.get(&search).await["kibana"], true);
+        let address = ann.get(&link("198.51.100.1")).await["address"].as_str().unwrap().to_string();
+        assert!(address.starts_with("https://kibana.example/s/soc/app/r?l=DISCOVER_APP_LOCATOR&v="), "{address}");
+        assert_eq!(ann.status(&link("192.0.2.200")).await, 404, "not in this search");
+        // She sees neither the frozen data nor what was found in it
+        assert_eq!(eve.status(&link("198.51.100.1")).await, 403);
+
+        assert_eq!(eve.post("admin/kibana", set(Value::Null)).await.0, 200);
+        assert_eq!(eve.get("admin").await["kibana"], Value::Null);
+        assert_eq!(ann.get(&search).await["kibana"], false);
     }
 
     #[tokio::test]
@@ -3765,7 +3807,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 72] = [
+    const AUDITED: [(&str, &str); 74] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3813,6 +3855,7 @@ pub mod tests {
         ("GET /api/searches/{id}/timeline", "open-events"),
         // What was asked for, which everyone sees anyway
         ("GET /api/searches/{id}/query", ""),
+        ("GET /api/searches/{id}/kibana", "open-in-kibana"),
         ("GET /api/searches/{id}/events.csv", "export-events"),
         ("GET /api/searches/{id}/file", "export-file"),
         // What the team wrote, and which searches there are
@@ -3840,6 +3883,7 @@ pub mod tests {
         ("POST /api/investigations/{id}/keep", "keep-events"),
         ("POST /api/admin/limits", "change-limits"),
         ("POST /api/admin/webhook", "change-webhook"),
+        ("POST /api/admin/kibana", "change-kibana"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/common-values", "change-common-values"),
@@ -4085,6 +4129,7 @@ pub mod tests {
             ("POST /api/admin/expiry", json!({ "days": 90, "seen": 0 })),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
             ("POST /api/admin/webhook", json!({ "address": null })),
+            ("POST /api/admin/kibana", json!({ "address": "https://kibana.example.com/s/soc" })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
             ("POST /api/admin/common-values", json!({ "value": "*.corp.example", "what": "our own" })),
@@ -4110,6 +4155,10 @@ pub mod tests {
             }
             called.insert(request);
         }
+        let request = format!("{search}/kibana?ioc=198.51.100.1&ioc_type=ip");
+        assert_eq!((ann.status(&request).await, eve.status(&request).await), (200, 403));
+        assert_eq!(test.new_actions(&mut seen), ["ann open-in-kibana success", "eve open-in-kibana failure"]);
+        called.insert("GET /api/searches/{id}/kibana");
         // Reading the log is in the log too, once for each filter
         let request = "admin/audit?user=ann&before=5";
         assert_eq!((ann.status(request).await, eve.status(request).await), (403, 200));

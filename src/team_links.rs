@@ -63,7 +63,7 @@ fn check_name(name: &str) -> Result<String> {
 }
 
 /// The address as a browser reads it, so that what is shown is where it goes
-fn check_address(address: &str) -> Result<String> {
+pub fn check_address(address: &str) -> Result<String> {
     let url = Url::parse(address.trim()).context("use an address such as https://kibana.example.com")?;
     ensure!(matches!(url.scheme(), "https" | "http"), "the address must start with https:// or http://");
     ensure!(url.username().is_empty() && url.password().is_none(), "use an address without a user name or password");

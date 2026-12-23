@@ -130,6 +130,7 @@ How one standalone index moves through them, and what Elasticsearch calls it the
 | with subdomains * | The domain itself and every name below it. This is how domains are matched unless you choose exact. |
 | very common value * | Something that is in nearly every log, such as 8.8.8.8 or the team's own domain. Admins keep the list. An IOC that would find one gets a warning, and is searched and reported like any other. |
 | team link * | A link that an admin put in the menu at the top right, such as one to Kibana. |
+| open in Kibana * | A link from a match to Kibana's Discover, with the IOC, data, filters and time filled in. An admin sets the address of Kibana. |
 | template * | One kind of log, such as Firewall: the data it is in, and which of its fields hold IOCs. A search can use several, and keeps its own copy. Not an Elasticsearch index template. |
 | automatic fields * | The fields that lauger finds in the mapping of each index for a type of IOC: by type for IPs, and by name. Templates and searches can add to them or leave some out. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |

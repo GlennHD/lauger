@@ -260,6 +260,42 @@ async function openMenu(page) {
   await page.reload();
 }
 
+/// A match opens in Kibana in a tab of its own, and a refusal is shown on the page. The server has
+/// no admins here, so the replies are made up.
+async function openInKibana(page, id) {
+  const button = page.getByRole("button", { name: "Open 198.51.100.3 in Kibana" });
+  check(!(await button.isVisible()), "there is a button for Kibana, but no address");
+  const search = new RegExp(`/api/searches/${id}$`);
+  await page.route(search, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), kibana: true } });
+  });
+  let reply = { json: { address: `${site}/icon.svg?kibana` } };
+  let asked;
+  await page.route(/\/kibana\?/, (route) => { asked = new URL(route.request().url()).searchParams; return route.fulfill(reply); });
+  await page.reload();
+  await button.waitFor();
+  check((await page.getByRole("button", { name: /in Kibana$/ }).count()) === 1, "an IOC without a match can be opened in Kibana");
+  await accessible(page, "results with Kibana");
+  const [tab] = await Promise.all([page.waitForEvent("popup"), button.click()]);
+  await tab.waitForURL(/icon\.svg\?kibana$/);
+  check(String(asked) === "ioc=198.51.100.3&ioc_type=ip", `the link was asked for with ${asked}`);
+  check(await tab.evaluate(() => window.opener === null), "Kibana can control lauger's tab");
+  await tab.close();
+  for (const [bad, shown] of [
+    [{ json: { address: "javascript:alert(1)" } }, "not a web address"],
+    [{ status: 404, json: { error: "no admin has set it" } }, "No admin has set it"],
+  ]) {
+    reply = bad;
+    const [closed] = await Promise.all([page.waitForEvent("popup"), button.click()]);
+    if (!closed.isClosed()) await closed.waitForEvent("close");
+    await page.locator("#error", { hasText: shown }).waitFor();
+  }
+  await page.unroute(search);
+  await page.unroute(/\/kibana\?/);
+  await page.reload();
+}
+
 /// Each state offers only ways to search again that the server accepts in it.
 async function waysAreRight(page) {
   const all = { can_start: true, can_read: true, report: null };
@@ -650,6 +686,7 @@ async function run() {
     check(result["8.8.8.8"] === "partial", `the very common IP was ${result["8.8.8.8"]}, not searched like the others`);
     await accessible(page, "results");
 
+    await openInKibana(page, id);
     await investigate(page, id);
     await visitHome(page);
     await page.goto(`${site}/#/search/${id}`);

@@ -21,6 +21,8 @@ const ACTIONS = {
   "delete-template": "Deleted a template",
   "change-setting": "Changed a setting",
   "change-common-values": "Changed the very common values",
+  "change-kibana": "Changed the address of Kibana",
+  "open-in-kibana": "Opened a match in Kibana",
   "change-team-links": "Changed the links in the menu",
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",
