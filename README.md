@@ -1,13 +1,13 @@
-# Test coverage: 94.2%
+# Test coverage: 94.3%
 
-`cargo test` and the browser test run 14,745 of 15,648 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,837 of 15,736 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `0dd6f68`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `8916782`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -15,14 +15,14 @@ Measured for `0dd6f68`. GitHub Actions writes this branch after each change to t
 | `src/plan.rs` | 85.9% | 358 of 417 |
 | `src/search.rs` | 86.5% | 1,523 of 1,760 |
 | `src/import.rs` | 86.8% | 627 of 722 |
-| `src/report.rs` | 86.9% | 378 of 435 |
 | `src/main.rs` | 86.9% | 313 of 360 |
+| `src/report.rs` | 87.1% | 384 of 441 |
 | `src/sso.rs` | 89.2% | 91 of 102 |
 | `src/fields.rs` | 91.3% | 700 of 767 |
 | `src/deletion.rs` | 91.3% | 157 of 172 |
 | `src/filter.rs` | 91.7% | 55 of 60 |
-| `src/reuse.rs` | 92.4% | 231 of 250 |
 | `src/request.rs` | 92.4% | 73 of 79 |
+| `src/reuse.rs` | 92.8% | 232 of 250 |
 | `src/restart.rs` | 92.9% | 92 of 99 |
 | `src/monitor.rs` | 93.7% | 163 of 174 |
 | `src/unseen.rs` | 94.0% | 109 of 116 |
@@ -32,19 +32,20 @@ Measured for `0dd6f68`. GitHub Actions writes this branch after each change to t
 | `src/webhook.rs` | 95.8% | 138 of 144 |
 | `src/related.rs` | 96.5% | 55 of 57 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.6% | 1,430 of 1,481 |
+| `src/api.rs` | 96.6% | 1,431 of 1,482 |
 | `src/steps.rs` | 96.7% | 117 of 121 |
 | `src/people.rs` | 96.8% | 184 of 190 |
 | `src/common_values.rs` | 97.1% | 102 of 105 |
 | `src/store.rs` | 97.2% | 210 of 216 |
-| `src/investigations.rs` | 97.4% | 745 of 765 |
+| `src/investigations.rs` | 97.4% | 746 of 766 |
 | `src/remote.rs` | 97.4% | 150 of 154 |
+| `src/timeline.rs` | 97.5% | 78 of 80 |
 | `src/notify.rs` | 97.7% | 168 of 172 |
 | `src/reminders.rs` | 97.7% | 84 of 86 |
-| `src/history.rs` | 97.9% | 838 of 856 |
 | `src/ioc.rs` | 98.0% | 401 of 409 |
 | `src/templates.rs` | 98.4% | 540 of 549 |
 | `src/updates.rs` | 98.4% | 121 of 123 |
+| `src/history.rs` | 98.5% | 843 of 856 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
 | `src/admin.rs` | 98.7% | 307 of 311 |
 | `src/checklists.rs` | 98.7% | 157 of 159 |
