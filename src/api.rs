@@ -3254,7 +3254,7 @@ pub mod tests {
     #[tokio::test]
     async fn searches_are_shared_but_results_need_access() {
         let test = Test::with_sign_in("owners", elastic_with_users(Arc::default()).await).await;
-        let nobody = json!({ "sign_in": true, "user": null, "admin": false, "sso": [], "version": null });
+        let nobody = json!({ "sign_in": true, "user": null, "id": null, "admin": false, "sso": [], "version": null });
         assert_eq!(test.get("session").await, nobody);
         // Also a reply that refuses says which page is the newest, so that an open tab
         // notices an update before anyone signs in on it

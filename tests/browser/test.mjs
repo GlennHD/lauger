@@ -580,6 +580,91 @@ async function useTemplates(page) {
   check((await page.getByRole("button", { name: "Use the current version" }).count()) === 0, "a deleted template is offered");
 }
 
+/// Two analysts and an admin on a server with sign-in see each other, by name and picture.
+async function meetPeople(browser, cluster) {
+  const other = "http://127.0.0.1:8767";
+  await start(
+    join(root, "target/debug/lauger"),
+    ["serve", "--sign-in", "--admin-role", "lauger_admin", "--port", "8767", "--dir", join(dir, "people")],
+    { ELASTIC_URL: cluster },
+    /lauger is running/,
+  );
+  const signIn = async (name) => {
+    const context = await browser.newContext();
+    const reply = await context.request.post(`${other}/api/sign-in`, { data: { username: name, password: "pw" }, headers: { origin: other } });
+    check(reply.ok(), `${name} can't sign in: ${reply.status()}`);
+    const page = await context.newPage();
+    page.setDefaultTimeout(30_000);
+    page.on("pageerror", (error) => problems.push(`${name}: ${error.message}`));
+    await page.goto(`${other}/#/`);
+    await page.getByRole("button", { name: `Menu of ${name}` }).waitFor();
+    return page;
+  };
+  const [ann, admin] = [await signIn("ann.lee"), await signIn("admin")];
+
+  // A picture from a file, which only leaves the computer as a small new one
+  await ann.getByRole("button", { name: "Menu of ann.lee" }).click();
+  await ann.getByRole("button", { name: "Profile picture" }).click();
+  const dialog = ann.locator("dialog");
+  const wrong = { name: "a.png", mimeType: "image/png", buffer: Buffer.from("<svg onload='alert(1)'/>") };
+  await dialog.locator("input[type=file]").setInputFiles(wrong);
+  await dialog.getByText("This browser can't read that picture").waitFor();
+  const png = Buffer.from(await ann.evaluate(() => {
+    const canvas = Object.assign(document.createElement("canvas"), { width: 900, height: 500 });
+    const draw = canvas.getContext("2d");
+    draw.fillStyle = "#3060c0";
+    draw.fillRect(0, 0, 900, 500);
+    return canvas.toDataURL("image/png").split(",")[1];
+  }), "base64");
+  await dialog.locator("input[type=file]").setInputFiles({ name: "a.png", mimeType: "image/png", buffer: png });
+  await dialog.getByRole("button", { name: "Save" }).waitFor();
+  await ann.evaluate(() => lookAround()); // the preview stays when news about people comes in
+  check((await dialog.locator(".face img").getAttribute("src")).startsWith("data:image/jpeg"), "the preview is gone");
+  await accessible(ann, "profile picture");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await ann.waitForFunction(() => document.querySelector("#user-button img")?.naturalWidth === 256);
+
+  // The admin sees her, and what she has open
+  const made = await ann.evaluate(() => api("searches", { target: "logs-*", iocs: "203.0.113.9", last: "7d", name: "Beacons" }));
+  await ann.goto(`${other}/#/search/${made.id}`);
+  await ann.getByRole("heading", { name: "Beacons" }).waitFor();
+  await ann.evaluate(() => lookAround());
+  await admin.evaluate(() => lookAround());
+  await admin.getByRole("button", { name: "Around now: 1" }).click();
+  const list = admin.locator("#around-list");
+  await list.getByText("Has a search open:").waitFor();
+  check(await list.locator(".face img").evaluate((img) => img.complete && img.naturalWidth === 256), "her picture is not shown");
+  await accessible(admin, "around now");
+  await list.getByRole("link", { name: "Beacons" }).click();
+  await admin.getByText("ann.lee has this open too").waitFor();
+  await ann.evaluate(() => lookAround());
+  await ann.getByText("admin has this open too").waitFor();
+  await accessible(ann, "a search that someone else has open");
+
+  // People are named, also to themselves
+  await ann.goto(`${other}/#/searches`);
+  const row = ann.locator("#searches tbody tr").first();
+  await row.locator(".person", { hasText: "ann.lee" }).waitFor();
+  check(!/\byou\b/i.test(await ann.locator("#searches").innerText()), "the list of searches says you");
+  await accessible(ann, "searches of a team");
+  await ann.getByRole("button", { name: "Filter by analyst" }).click();
+  await ann.locator(".column-filter label", { hasText: "ann.lee" }).click();
+  await ann.locator(".view-filters", { hasText: "Analyst: ann.lee" }).waitFor();
+
+  // An admin can take a picture away
+  await admin.goto(`${other}/#/admin`);
+  await admin.getByRole("button", { name: "Remove the picture of ann.lee" }).click();
+  await admin.getByRole("heading", { name: "Profile pictures" }).waitFor({ state: "detached" });
+  await accessible(admin, "admin page of a team");
+  await ann.evaluate(() => lookAround());
+  await ann.waitForFunction(() => !document.querySelector("#user-button img"));
+  await ann.evaluate(() => signOut());
+  await ann.getByRole("heading", { name: "Sign in" }).waitFor();
+  await admin.evaluate(() => lookAround());
+  await admin.locator("#around").waitFor({ state: "hidden" });
+}
+
 async function run() {
   const build = spawnSync("cargo", ["build", "--locked", "--bin", "lauger"], { cwd: root, stdio: "inherit" });
   check(build.status === 0, "lauger did not build");
@@ -597,6 +682,11 @@ async function run() {
   );
 
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
+  if (process.argv.includes("people")) {
+    await meetPeople(browser, cluster).finally(() => browser.close());
+    check(problems.length === 0, problems.join("\n"));
+    return;
+  }
   try {
     const page = await (await browser.newContext()).newPage();
     page.setDefaultTimeout(60_000);
@@ -698,6 +788,7 @@ async function run() {
       await page.waitForFunction(() => !document.querySelector("main:not([hidden]) [inert]")); // the list from before is gone
       await accessible(page, name);
     }
+    await meetPeople(browser, cluster);
     check(errors.length === 0, `errors in the page:\n${errors.join("\n")}`);
   } finally {
     await browser.close();

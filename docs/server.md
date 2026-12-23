@@ -207,6 +207,7 @@ Admins see no more results than before. On the **Admin** page, in the menu at th
 - **Pause new searches,** for example during an upgrade of the cluster.
 - **Keep the list of very common values,** such as your own domains, for which analysts get a warning.
 - **Put links in the menu** at the top right, such as to Kibana. Everyone sees them, so leave out anything secret.
+- **Remove a profile picture** that doesn't belong there.
 - **Let saved events expire.** See [below](#expiry).
 - **Link an old user name to a new one,** so that old searches and templates are theirs again. Make sure that both
   are the same person. This gives nobody access to results.

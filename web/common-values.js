@@ -22,7 +22,7 @@ function drawCommonValues() {
       await api("admin/common-values/remove", { value: entry.value });
       await refreshAdmin();
     }), { label: `Remove ${entry.value} from the list` });
-    return [mono(entry.value), entry.what, entry.time ? `${entry.by} on ${day(entry.time)}` : "Came with lauger", el("td", { className: "tools" }, change, remove)];
+    return [mono(entry.value), entry.what, entry.time ? el("span", {}, person(entry.by), ` on ${day(entry.time)}`) : "Came with lauger", el("td", { className: "tools" }, change, remove)];
   });
   const top = adminParts.common.querySelector(".preview")?.scrollTop ?? 0;
   adminParts.common.replaceChildren(

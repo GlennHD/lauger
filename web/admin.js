@@ -39,11 +39,12 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div"), pictures: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.names);
+    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.names, adminParts.pictures);
+  drawPictures(adminParts.pictures).catch(showError);
   drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
@@ -100,9 +101,9 @@ function drawLoad() {
         }), { data: { key: `priority ${id}` } });
     return [
       searchCell(search),
-      search.yours ? "You" : search.owner ?? "",
+      person(search.owner),
       el("td", {}, search.rests_until == null ? search.state : `waiting for frozen hours, from ${hour(search.rests_until)} UTC`,
-        low && el("span", { className: "why" }, `Low priority, by ${low.by}: ${low.reason}`)),
+        low && el("span", { className: "why" }, "Low priority, by ", person(low.by), `: ${low.reason}`)),
       num(progress?.total ? `${count(progress.done)} of ${count(progress.total)}` : ""),
       num(count(load.running)),
       num(count(load.waiting)),
@@ -202,7 +203,7 @@ function drawWebhook() {
   adminParts.webhook.replaceChildren(
     el("h2", {}, "Messages to a channel"),
     el("p", { className: "sub" }, set
-      ? `When a search ends, a message goes to ${set.site}. Set by ${set.by} on ${utc(set.time)} UTC.`
+      ? el("span", {}, `When a search ends, a message goes to ${set.site}. Set by `, person(set.by), ` on ${utc(set.time)} UTC.`)
       : "Off. lauger can write in a channel of your team's chat when a search ends."),
     el("p", { className: "sub" }, "Messages say which search it was, who ran it and how it ended. They never say whether something matched."),
     adminParts.last,
@@ -245,7 +246,7 @@ function drawNames() {
       await api("admin/names/remove", { old: link.old });
       await refreshAdmin();
     }));
-    return [link.old, link.new, link.reason, `${link.by} on ${utc(link.time)} UTC`, el("td", { className: "tools" }, remove)];
+    return [link.old, link.new, link.reason, el("span", {}, person(link.by), ` on ${utc(link.time)} UTC`), el("td", { className: "tools" }, remove)];
   });
   adminParts.names.replaceChildren(
     el("h2", {}, "Changed user names"),

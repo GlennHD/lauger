@@ -439,7 +439,7 @@ const TEMPLATE_COLUMNS = [
     cell: (one) => el("td", { className: "template-name" }, el("a", { href: `#/template/${one.id}` }, icon("bookmark"), one.name), one.description && el("p", { className: "sub" }, one.description)) },
   { name: "data", label: "Data", filters: [textFilter("data", "Data")], cell: templateData },
   { name: "owner", label: "Owner", sort: "up", key: ({ owner, yours }) => (yours ? "" : (owner ?? "").toLowerCase()), when: () => templates.some(({ owner }) => owner),
-    filters: [listFilter("owner", "Owner", async () => [["me", "You"], ...await templateOwners()])], cell: ({ owner, yours }) => (yours ? "You" : owner ?? "") },
+    filters: [listFilter("owner", "Owner", async () => [...(user ? [["me", user]] : []), ...await templateOwners()], personOption)], cell: ({ owner }) => person(owner) },
   { name: "used", label: "Used", sort: "down", key: ({ searches }) => searches, cell: usedText },
 ];
 
@@ -542,14 +542,14 @@ async function showTemplate(id) {
     el("p", {}, `${one.searches ? "Searches made with it stay as they are. " : ""}This can't be undone.`),
     problem, el("p", { className: "buttons" }, remove));
   const people = [
-    one.owner && `Belongs to ${one.yours ? "you" : one.owner}.`,
-    one.changed && `Changed ${one.changed_by && one.changed_by !== one.owner ? `by ${one.changed_by} ` : ""}on ${utc(one.changed)} UTC.`,
+    one.owner && el("span", {}, "Belongs to ", person(one.owner), "."),
+    one.changed && el("span", {}, "Changed ", ...(one.changed_by && one.changed_by !== one.owner ? ["by ", person(one.changed_by), " "] : []), `on ${utc(one.changed)} UTC.`),
     `${usedText(one)}.`,
-  ].filter(Boolean).join(" ");
+  ];
   const { versions } = one;
   $("template").replaceChildren(
     el("div", { className: "head" },
-      el("div", {}, el("h1", {}, icon("bookmark"), one.name), one.description && el("p", {}, one.description), el("p", { className: "sub" }, people)),
+      el("div", {}, el("h1", {}, icon("bookmark"), one.name), one.description && el("p", {}, one.description), el("p", { className: "sub" }, joined(people, " "))),
       el("div", { className: "buttons" },
         el("button", { type: "button", className: "primary", onclick: () => searchWith(one.id) }, icon("search"), "Use"),
         one.can_change && el("a", { href: `#/template/${id}/edit`, className: "button" }, icon("pencil"), "Edit"),
@@ -559,7 +559,7 @@ async function showTemplate(id) {
     view.node,
     ...(versions.length > 1 ? [
       el("details", { className: "versions" }, el("summary", {}, `${count(versions.length)} versions`), table([num("Version", "th"), "Changed (UTC)", ...(one.owner ? ["By"] : []), "What changed", ...(one.can_change ? [actionsHead()] : [])], versions.map((version, i) => [
-        num(String(version.version)), time(version.changed), ...(one.owner ? [version.changed_by ?? ""] : []), changeText(version, versions[i + 1]),
+        num(String(version.version)), time(version.changed), ...(one.owner ? [person(version.changed_by)] : []), changeText(version, versions[i + 1]),
         ...(one.can_change ? [el("td", { className: "tools" }, i > 0 && iconButton("history", "Bring this version back", () => { templateDraft = { ...version, version: one.version }; location.hash = `#/template/${id}/edit`; }, { label: `Bring back version ${version.version}` }))] : []),
       ]))),
     ] : []));
@@ -651,7 +651,7 @@ async function editTemplate(id) {
         data.node, editor.node),
       el("div", { className: "wide" }, problem),
       el("p", { className: "actions" }, save, el("a", { href: old ? `#/template/${id}` : draft?.forSearch ? "#/new" : "#/templates", className: "button" }, "Cancel"),
-        user && !old && el("span", { className: "hint" }, "Everyone can use it. Only you and admins can change it."))));
+        user && !old && el("span", { className: "hint" }, "Everyone can use it. Only its owner and admins can change it."))));
   drawTitle();
   if (matchMedia("(hover: hover)").matches) name.focus({ preventScroll: true });
   look().catch(showError);

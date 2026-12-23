@@ -12,7 +12,7 @@ const WHY = {
   "not checked": "events without a time were not checked", "no @timestamp": "a matching event has no time",
   unmapped: "the data has no fields for it", "no data": "there was no data to search",
   "older version": "an older version of lauger missed some ways to log this",
-  hidden: "some searches are hidden from you", running: "a search is still running",
+  hidden: "the results of some searches are hidden", running: "a search is still running",
   "nothing searched": "a search did not search anything", lost: "the results of a search are gone",
 };
 /// The reasons as text. The more exact ones make "not searched" needless.
@@ -30,10 +30,10 @@ let invChoices = { people: [], tags: [] }; // from the last list
 
 const INVESTIGATION_COLUMNS = [
   { name: "title", label: "Title", cell: (one) => el("td", { className: "data" }, el("a", { href: `#/investigation/${one.id}` }, one.title)) },
-  { name: "lead", label: "Lead", when: (rows) => rows.some(({ owner }) => owner), cell: ({ owner }) => owner?.name ?? "" },
+  { name: "lead", label: "Lead", when: (rows) => rows.some(({ owner }) => owner), cell: ({ owner }) => person(owner?.name, owner?.id) },
   // The filter also finds who leads one
-  { name: "people", label: "People", when: () => invChoices.people.length > 0, cell: ({ people }) => names(people),
-    filters: [listFilter("person", "Lead or member", async () => [["me", "You"], ...invChoices.people.filter(({ name }) => name !== user).map(({ id, name }) => [id, name])])] },
+  { name: "people", label: "People", when: () => invChoices.people.length > 0, cell: ({ people }) => el("td", {}, personList(people)),
+    filters: [listFilter("person", "Lead or member", async () => [...(user ? [["me", user]] : []), ...invChoices.people.filter(({ name }) => name !== user).map(({ id, name }) => [id, name])], personOption)] },
   { name: "tags", label: "Tags", filters: [listFilter("tag", "Tag", async () => invChoices.tags.map((tag) => [tag, tag]))], cell: ({ tags }) => tags.join(", ") },
   { name: "searches", label: "Searches", num: true, cell: ({ search_count }) => count(search_count) },
   { name: "notes", label: "Notes", num: true, cell: ({ note_count }) => count(note_count) },
@@ -126,7 +126,7 @@ function editInvestigation(old, searches = []) {
   lead.value = old?.owner?.id ?? "";
   const on = new Set(old?.people.map(({ id }) => id));
   const boxes = el("fieldset", { className: "choices" }, el("legend", { className: "unseen" }, "People"), people.map(({ id, name }) => el("label", { className: "check" },
-    el("input", { type: "checkbox", checked: on.has(id), onchange: (event) => { if (event.target.checked) on.add(id); else on.delete(id); } }), name)));
+    el("input", { type: "checkbox", checked: on.has(id), onchange: (event) => { if (event.target.checked) on.add(id); else on.delete(id); } }), person(name, id))));
   const values = () => ({
     title: title.value, summary: summary.value, link: link.value, tags: tags.value.split(","),
     ...(people.length && lead.value && { owner: lead.value }), ...(people.length && { people: [...on] }),
@@ -225,7 +225,7 @@ function investigationButton({ id }) {
         $("dialog").close();
         await api(`investigations/${one.id}/searches`, { add: [id] });
         await show();
-      }) }, el("span", {}, one.title), el("span", { className: "sub" }, [one.owner?.name, `changed ${day(one.updated)}`].filter(Boolean).join(", ")));
+      }) }, el("span", {}, one.title), el("span", { className: "sub" }, joined([person(one.owner?.name, one.owner?.id), `changed ${day(one.updated)}`], ", ")));
       return choose;
     }));
     openDialog("Add to an investigation",
@@ -285,7 +285,7 @@ function pickSearches() {
     list.append(...page.searches.filter(({ id }) => !there.has(id)).map((one) => el("label", { className: "check" },
       el("input", { type: "checkbox", checked: chosen.has(one.id), onchange: (event) => { if (event.target.checked) chosen.add(one.id); else chosen.delete(one.id); } }),
       el("span", {}, searchLabel(one), el("span", { className: "why wide-why" },
-        [one.created && `made ${utc(one.created)}`, one.owner && `by ${one.owner}`, searchData(one), `${day(one.from)} to ${day(one.to)}`, stateText(one)].filter(Boolean).join(", "))))));
+        joined([one.created && `made ${utc(one.created)}`, one.owner && el("span", {}, "by ", person(one.owner)), searchData(one), `${day(one.from)} to ${day(one.to)}`, stateText(one)], ", "))))));
     if (!list.children.length && !next) list.append(empty("No other searches."));
     further.hidden = !next;
   };
@@ -376,11 +376,11 @@ function drawInvHead() {
   const join = user && open && me && inv.owner?.id !== me.id && !inv.joined
     && iconButton("user-plus", "Join: put me on this", () => change(join, { people: [...people, me.id] }));
   const reopen = el("button", { type: "button", onclick: () => change(reopen, { status: "open" }) }, icon("rotate-ccw"), "Open again");
-  const facts = [upper(inv.status), inv.owner && `led by ${inv.owner.name}`, inv.people.length && `with ${names(inv.people)}`,
-    `opened ${day(inv.created)}${inv.created_by && inv.created_by !== inv.owner?.name ? ` by ${inv.created_by}` : ""}`];
+  const facts = [upper(inv.status), inv.owner && el("span", {}, "led by ", person(inv.owner.name, inv.owner.id)), inv.people.length > 0 && el("span", {}, "with ", personList(inv.people)),
+    el("span", {}, `opened ${day(inv.created)}`, ...(inv.created_by && inv.created_by !== inv.owner?.name ? [" by ", person(inv.created_by)] : []))];
   invParts.head.replaceChildren(
     el("div", { className: "head" },
-      el("div", {}, el("h1", {}, inv.title), el("p", { className: "sub" }, facts.filter(Boolean).join(", ")),
+      el("div", {}, el("h1", {}, inv.title), el("p", { className: "sub" }, joined(facts, ", ")), hereToo(),
         inv.tags.length > 0 && el("p", { className: "filters inv-tags" }, inv.tags.map((tag) => el("button", { type: "button", className: "tag", data: { tip: "Show others with this tag" },
           onclick: () => { location.hash = `#/investigations?${new URLSearchParams({ status: "all", tag })}`; } }, tag))),
         inv.link && el("p", {}, el("a", { href: inv.link, target: "_blank", rel: "noreferrer" }, inv.link))),
@@ -456,11 +456,11 @@ function invRow(row, matches, open) {
     el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, bare(row.ioc)), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
     ...(matches ? [
       el("td", { className: "comment" }, row.result !== "match" ? "" : marked
-        ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, marked), el("span", { className: "why wide-why" }, `${row.mark.reason}${row.mark.by ? ` (${row.mark.by}, ${day(row.mark.time)})` : ""}`)]
+        ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, marked), el("span", { className: "why wide-why" }, row.mark.reason, ...(row.mark.by ? [" (", person(row.mark.by), `, ${day(row.mark.time)})`] : []))]
         : el("span", { className: "sub" }, "not assessed")),
       num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
       el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
-      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, [one.owner, utc(one.created).slice(0, 16)].filter(Boolean).join(", "))))),
+      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, joined([person(one.owner), utc(one.created).slice(0, 16)], ", "))))),
     ] : []),
     el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, total ? `${count(searched)} of ${count(total - unmapped)}` : ""),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
@@ -484,7 +484,7 @@ function assess(row) {
     await refreshInvestigation();
   }, (current) => {
     replaces = current.id;
-    return [el("p", {}, el("strong", {}, `${current.by ?? "Someone"} was faster: `), `${current.mark || "not assessed"}. ${current.reason}`)];
+    return [el("p", {}, el("strong", {}, person(current.by) || "Someone", " was faster: "), `${current.mark || "not assessed"}. ${current.reason}`)];
   });
 }
 
@@ -521,7 +521,7 @@ function drawInvSearches() {
         const state = gone ? "its results file is gone" : part[one.id] === "hidden" ? `${stateText(one)}, results hidden` : part[one.id] === "nothing searched" ? `${one.state}, nothing searched` : stateText(one);
         return [
           gone ? el("td", { className: "data" }, one.target ? searchName(one) : el("span", { className: "mono" }, one.id)) : searchCell(one), time(one.created),
-          ...(shared ? [one.owner ?? ""] : []),
+          ...(shared ? [person(one.owner)] : []),
           el("td", { className: "time" }, one.from ? `${day(one.from)} to ${day(one.to)}` : ""), ...(filtered ? [(one.filters ?? []).map(filterText).join("; ")] : []),
           num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", { className: gone ? "r-bad" : stateClass(one) }, state),
           el("td", { className: "tools" }, remove),
@@ -536,7 +536,7 @@ function drawNotes() {
     const earlier = note.edited && iconButton("history", "Earlier versions", () => act(earlier, () => openVersions(note.id)));
     return el("article", { className: "note-card" },
       el("div", { className: "head" },
-        el("p", { className: "sub" }, `${note.author ? `${note.author}, ` : ""}${utc(note.time)}${note.edited ? `, edited ${note.edited.by ? `by ${note.edited.by} ` : ""}${utc(note.edited.time)}` : ""}`),
+        el("p", { className: "sub" }, joined([person(note.author), utc(note.time), note.edited && el("span", {}, "edited ", ...(note.edited.by ? ["by ", person(note.edited.by), " "] : []), utc(note.edited.time))], ", ")),
         el("div", { className: "buttons" }, earlier, open && iconButton("pencil", "Change note", () => editNote(note)))),
       el("p", { className: "note-text" }, note.text));
   }));
@@ -551,7 +551,7 @@ function editNote(note) {
     await refreshInvestigation();
   }, (current) => {
     version = current.version;
-    return [el("p", {}, el("strong", {}, `${current.author ?? "Someone"} changed this note in the meantime. `), "Yours is not saved yet. Take over what you need from theirs:"),
+    return [el("p", {}, el("strong", {}, person(current.author) || "Someone", " changed this note in the meantime. "), "Yours is not saved yet. Take over what you need from theirs:"),
       el("p", { className: "note-text" }, current.text || "(removed)")];
   });
 }
@@ -559,7 +559,7 @@ function editNote(note) {
 async function openVersions(note) {
   const { versions } = await api(`investigations/${inv.id}/notes/${note}`);
   openDialog("Earlier versions", ...versions.reverse().map((one) => el("div", { className: "note-card" },
-    el("p", { className: "sub" }, `${one.author ? `${one.author}, ` : ""}${utc(one.time)}`), el("p", { className: "note-text" }, one.text || "(removed)"))));
+    el("p", { className: "sub" }, joined([person(one.author), utc(one.time)], ", ")), el("p", { className: "note-text" }, one.text || "(removed)"))));
 }
 
 function drawChanges() {
@@ -576,5 +576,5 @@ function drawChanges() {
   ].filter(Boolean).join(", ");
   const was = invParts.changes.querySelector("details")?.open ?? false;
   invParts.changes.replaceChildren(el("details", { className: "counting", open: was }, el("summary", {}, "Changes"),
-    el("ul", {}, inv.changes.map(({ time: when, by, what }) => el("li", {}, `${utc(when)}: ${by ?? "Someone"} ${words(what)}`)))));
+    el("ul", {}, inv.changes.map(({ time: when, by, what }) => el("li", {}, `${utc(when)}: `, person(by) || "Someone", ` ${words(what)}`)))));
 }

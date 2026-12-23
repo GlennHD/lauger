@@ -52,7 +52,7 @@ function drawPast(problem) {
   ].filter(Boolean).join(" ");
 }
 
-const analystOf = ({ owner, yours }) => (yours && owner ? "You" : owner ?? "Someone");
+const analystOf = ({ owner }) => person(owner) || "Someone";
 
 /// What an earlier search looked at, compared with everything there was
 function pastIndices({ indices }) {
@@ -96,10 +96,10 @@ function pastNote({ ioc, ioc_type, searches, related_searches, running, latest, 
       look.filters.length && "only filtered events", !look.automatic_fields && "only chosen fields",
     ].filter(Boolean);
     return el("span", { data: { tip: [targetName(look.target), `${day(look.from)} to ${day(look.to)}`, ...pastLimits(look)].join("\n") } },
-      el("strong", { className }, upper(result)), `: ${[`${analystOf(look)}${look.created ? ` on ${day(look.created)}` : ""}`, plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
+      el("strong", { className }, upper(result)), ": ", analystOf(look), look.created && ` on ${day(look.created)}`, `, ${[plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
   };
   return [
-    running && el("span", {}, `${analystOf(running)} ${running.yours && running.owner ? "are" : "is"} searching for this now. `),
+    running && el("span", {}, analystOf(running), " is searching for this now. "),
     latest && sentence(latest),
     latest_match && latest_match.id !== latest.id && sentence(latest_match),
     el("a", { href: historyLink({ ioc, ioc_type }) }, !latest ? "Show it" : all > 1 ? `All ${all >= 1000 ? "1,000+" : count(all)} searches` : "Details"),
