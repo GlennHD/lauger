@@ -1,13 +1,13 @@
 # Test coverage: 94.2%
 
-`cargo test` and the browser test run 14,662 of 15,566 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,687 of 15,590 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `e1fbfd3`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `fddd4a0`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -36,17 +36,17 @@ Measured for `e1fbfd3`. GitHub Actions writes this branch after each change to t
 | `src/steps.rs` | 96.7% | 117 of 121 |
 | `src/people.rs` | 96.8% | 183 of 189 |
 | `src/common_values.rs` | 97.1% | 102 of 105 |
-| `src/remote.rs` | 97.2% | 139 of 143 |
 | `src/store.rs` | 97.2% | 210 of 216 |
 | `src/investigations.rs` | 97.4% | 745 of 765 |
+| `src/remote.rs` | 97.4% | 150 of 154 |
 | `src/notify.rs` | 97.7% | 168 of 172 |
 | `src/reminders.rs` | 97.7% | 84 of 86 |
-| `src/history.rs` | 97.8% | 837 of 856 |
+| `src/history.rs` | 97.9% | 838 of 856 |
 | `src/ioc.rs` | 98.0% | 401 of 409 |
 | `src/templates.rs` | 98.4% | 540 of 549 |
 | `src/updates.rs` | 98.4% | 121 of 123 |
-| `src/admin.rs` | 98.7% | 298 of 302 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
+| `src/admin.rs` | 98.7% | 304 of 308 |
 | `src/checklists.rs` | 98.7% | 157 of 159 |
 | `src/combined.rs` | 98.8% | 425 of 430 |
 | `src/profiles.rs` | 98.9% | 279 of 282 |
@@ -62,7 +62,7 @@ Measured for `e1fbfd3`. GitHub Actions writes this branch after each change to t
 | `src/message.rs` | 100.0% | 14 of 14 |
 | `src/names.rs` | 100.0% | 52 of 52 |
 | `src/page.rs` | 100.0% | 30 of 30 |
-| `src/preferences.rs` | 100.0% | 55 of 55 |
+| `src/preferences.rs` | 100.0% | 62 of 62 |
 | `src/repeats.rs` | 100.0% | 38 of 38 |
 | `src/team_links.rs` | 100.0% | 75 of 75 |
 | `src/time.rs` | 100.0% | 63 of 63 |
