@@ -12,7 +12,10 @@
 //! ```
 
 use crate::time::Time;
-use crate::{admin, common_values, expiry, history, investigations, links, metrics, names, notify, repeats, templates};
+use crate::{
+    admin, common_values, expiry, history, investigations, links, metrics, names, notify, repeats, team_links,
+    templates,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -54,6 +57,7 @@ const STEPS: &[(&str, Change)] = &[
     ("search names", names::make_table),
     ("history of what was left out", history::add_left_out),
     ("many ignored fields", history::read_again),
+    ("team links", team_links::make_table),
 ];
 
 pub struct Store {

@@ -220,6 +220,12 @@ matches or events that they have no access to.
   `GET /api/admin` lists them as `common_values`, with `by` and `time`, which are null for
   the ones that came with lauger.
 - `POST /api/admin/common-values/remove` takes `{"value": "*.corp.example"}`.
+- `POST /api/admin/team-links` takes `{"name": "Kibana", "address": "https://kibana.corp.example"}`
+  and puts a link in everyone's menu, or changes the address of the one with this name. It
+  must start with https:// or http:// and have no user name or password. `GET /api/admin`
+  lists them as `team_links`, with `by` and `time`.
+- `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
+- `GET /api/team-links` is for everyone: `{"links": [{"name": "Kibana", "address": "..."}]}`.
 
 - `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
   nothing: `{"days": null, "starts": null, "set_by": null, "set_at": null, "kept": [...],
