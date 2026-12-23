@@ -176,12 +176,19 @@ const api = async (page, path, data) => {
 
 async function makeTemplates(page) {
   const none = { add: [], leave_out: [] };
-  for (const [name, description, target] of [
-    ["Firewall", "Connections that were allowed or blocked", "logs-firewall.*,vpn-*"],
-    ["DNS", "Names that were looked up", "logs-dns.*"],
-    ["Proxy", "Web traffic", "logs-proxy.*"],
-    ["Endpoint", "Files on computers", "logs-endpoint.*"],
-  ]) await api(page, "templates", { name, description, target, fields: { ip: none, domain: none, hash: none } });
+  for (const [name, types, description, target] of [
+    ["Firewall", ["ip"], "Connections that were allowed or blocked", "logs-firewall.*,vpn-*"],
+    ["DNS", ["ip", "domain"], "Names that were looked up", "logs-dns.*"],
+    ["Proxy", ["ip", "domain"], "Web traffic", "logs-proxy.*"],
+    ["Endpoint", ["hash"], "Files on computers", "logs-endpoint.*"],
+  ]) for (const type of types) await api(page, "templates", { name, type, description, target, fields: { ip: none, domain: none, hash: none } });
+}
+
+/// Tick the templates with this name, for every type of IOC that has one.
+async function tick(film, page, name) {
+  for (const box of await page.locator("#template-choices").getByRole("checkbox", { name }).all()) {
+    if (!(await box.isChecked())) await film.click(box, 200);
+  }
 }
 
 const paste = (page, lines) => page.evaluate((text) => {
@@ -203,16 +210,13 @@ async function search(page, name, phone) {
   await page.locator("#look-up-past li").nth(1).waitFor();
   await film.shot(2000);
   await film.click(page.getByRole("button", { name: "Search for these" }), 100);
-  await page.locator("#template-choices").getByText("Firewall").waitFor();
+  await page.locator("#template-choices").getByText("Firewall", { exact: true }).waitFor();
   await page.locator("#iocs").getByText(/^Match/).first().waitFor();
   await film.shot(700);
   await film.click(page.locator("#search-name"), 150);
   await film.type("Phishing kit");
   await film.scroll(page.locator("#data-label"), "center");
-  for (const template of ["Firewall", "DNS", "Proxy"]) {
-    const box = page.locator("#template-choices").getByRole("checkbox", { name: template });
-    if (!(await box.isChecked())) await film.click(box, 200);
-  }
+  for (const template of ["Firewall", "DNS", "Proxy"]) await tick(film, page, template);
   await page.locator("#range").selectOption("180");
   await film.shot(500);
   await film.click(page.getByRole("button", { name: "Check coverage" }), 100);
@@ -373,7 +377,7 @@ const GUIDE = {
   async "new-search"(film, page) {
     await page.locator("#nav").getByRole("link", { name: "Searches" }).click();
     await page.locator("#searches").getByRole("link", { name: "New search" }).click();
-    await page.locator("#template-choices").getByText("Firewall").waitFor();
+    await page.locator("#template-choices").getByText("Firewall", { exact: true }).waitFor();
     await film.begin();
     await film.click(page.locator("#search-name"), 150);
     await film.type("Phishing kit, December");
@@ -384,8 +388,7 @@ const GUIDE = {
     await page.locator("#range").selectOption("180");
     await film.shot(900);
     for (const name of ["Firewall", "DNS"]) {
-      const box = page.locator("#template-choices").getByRole("checkbox", { name });
-      if (!(await box.isChecked())) await film.click(box, 100);
+      await tick(film, page, name);
       await page.waitForTimeout(600); // it can add a line, which moves the button
       await film.shot(700);
     }

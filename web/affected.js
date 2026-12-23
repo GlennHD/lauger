@@ -89,7 +89,7 @@ function summaryText() {
   const inWords = (row) => resultText(row) + (row.left_out && row.result !== "match" ? " in the tiers that were searched" : "");
   const events = (row) => (row.events_minimum ? row.events > 0 && `at least ${plural(row.events, "event")}` : plural(row.events, "event"));
   const lines = [
-    `${searchName(search)}: ${upper(stateText(search))}`,
+    `${searchName(search)}: ${stateMark(search).textContent}`,
     `${location.origin}/#/search/${search.id}`,
     "",
     `Data: ${targetName(search.target)}`,
@@ -98,7 +98,7 @@ function summaryText() {
     ...(search.filters.length ? [`Filters: ${search.filters.map(filterText).join("; ")}`] : []),
     ...(report.problem ? [`Not complete: ${report.problem}`] : []),
   ];
-  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[a.result] - ORDER[b.result]), inWords);
+  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[resultText(a)] - ORDER[resultText(b)]), inWords);
   for (const [result, rows] of groups) {
     lines.push("", `${upper(result)} (${count(rows.length)})`);
     for (const row of rows.slice(0, 50)) {

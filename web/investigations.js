@@ -10,7 +10,7 @@ const WHY = {
   failed: "some requests failed", excluded: "some data was excluded by choice", "not searchable": "some fields can't be searched",
   "limited by a role": "a role hid events or fields from whoever searched",
   "not checked": "events without a time were not checked", "no @timestamp": "a matching event has no time",
-  unmapped: "the data has no fields for it", "no data": "there was no data to search",
+  unmapped: "the data has no fields for it", "not chosen": "no data was chosen for this type of IOC", "no data": "there was no data to search",
   "older version": "an older version of lauger missed some ways to log this",
   hidden: "the results of some searches are hidden", running: "a search is still running",
   "nothing searched": "a search did not search anything", lost: "the results of a search are gone",
@@ -18,11 +18,11 @@ const WHY = {
 /// The reasons as text. The more exact ones make "not searched" needless.
 function whyText({ reasons }) {
   const exact = reasons.some((reason) =>
-    ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version"].includes(reason));
+    ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version", "not chosen"].includes(reason));
   return reasons.filter((reason) => !(exact && reason === "not searched")).map((reason) => WHY[reason] ?? reason).join("; ");
 }
 /// Whether an IOC can't be ruled out yet. Tiers that were left out by choice are shown with it instead.
-const isOpen = (row) => resultText(row) === "partial";
+const isOpen = (row) => ["partial", "not searched"].includes(resultText(row));
 const upper = (text) => text && text[0].toUpperCase() + text.slice(1);
 const names = (people) => people.map(({ name }) => name).join(", ");
 

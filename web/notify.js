@@ -79,7 +79,7 @@ function foundText(search) {
 function newsText({ kind, search }) {
   if (kind === "match") return `${plural(search.matches, "IOC")} matched so far`;
   const then = { ...search, state: kind };
-  return [upper(stateText(then)), foundText(then), search.left_out && `searched ${listed(searchedTiers(search))}`].filter(Boolean).join(", ");
+  return [upper(stateText(then)) + typesLeftOut(then), foundText(then), search.left_out && `searched ${listed(searchedTiers(search))}`].filter(Boolean).join(", ");
 }
 const foundColor = ({ state, matches }) => (state === "failed" ? "r-bad" : matches > 0 ? "r-match" : "");
 

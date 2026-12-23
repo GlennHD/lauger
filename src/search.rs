@@ -9,14 +9,15 @@
 //! least one index had a field that could hold it. See GLOSSARY.md for the terms.
 
 use crate::auth::{self, Data};
-use crate::fields::{self, AUTOMATIC, Blocked, Field, How, Lookup, Rules, Survey, Usable};
+use crate::fields::{self, AUTOMATIC, Blocked, CLASSES, Class, Field, How, Lookup, Rules, Survey, Usable};
 use crate::filter::Filter;
 use crate::ioc::{self, BELOW, DOT, Group, Ioc, Kind};
-use crate::journal::{self, Found, Journal, Scope, Searched, iso};
+use crate::journal::{self, Found, Journal, OnlyFor, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
 use crate::reuse::{self, Mark, Reuse, SEARCHES_LIKE, missed_by};
+use crate::templates::{self, Chosen};
 use crate::time::{Time, last_days};
 use crate::unseen;
 use crate::{Elastic, HttpError, is_too_heavy, store};
@@ -60,6 +61,8 @@ const PUBLISH_SHARE: u32 = 20;
 /// The least time between two reports. The page asks every 1.5 seconds. With 40 searches
 /// running, a report for each reply from Elasticsearch took all of the server's time.
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
+/// The reason if no data was chosen for this type of IOC
+pub const NOT_CHOSEN: &str = "not chosen";
 /// How often to look for results that were not shared yet
 const LATE: Duration = Duration::from_millis(250);
 
@@ -70,6 +73,8 @@ pub struct Options {
     /// The results file of a search to do again, without what has not changed since
     pub again: Option<PathBuf>,
     pub target: Option<String>,
+    /// More data and fields, from these
+    pub templates: Vec<templates::Content>,
     pub iocs: Option<PathBuf>,
     pub days: Option<i64>,
     pub out: Option<PathBuf>,
@@ -254,6 +259,9 @@ pub struct Results<W> {
     searched: BTreeSet<Group>,
     /// Does the search have filters? Their fields can be unmapped too.
     filtered: bool,
+    /// See `Scope::not_chosen`
+    not_chosen: BTreeSet<Class>,
+    only: OnlyFor,
     /// Indices where the fields for some groups of IOCs, or for a filter, are unmapped
     unmapped: Vec<(String, Vec<Group>)>,
     /// See `Journal`
@@ -304,6 +312,7 @@ struct Search<'a, W> {
     manageable: Mutex<HashMap<Arc<str>, Manageable>>,
     /// How many patterns to use in one search
     most_patterns: AtomicUsize,
+    only: OnlyFor,
     /// All the data this search has touched, by `source_name`
     data: Data,
     progress: Option<Progress>,
@@ -344,6 +353,7 @@ pub struct Ready {
     unconfirmed: BTreeSet<String>,
     /// See `Journal::limited`
     limited: BTreeSet<String>,
+    only: OnlyFor,
     /// What comes from an earlier search
     pub reuse: Option<Reuse>,
 }
@@ -375,14 +385,19 @@ pub async fn prepare(
         plan::check_patterns(elastic, &scope.target, limits).await?;
     }
     let plan = plan::fetch(elastic, &scope.target, scope.start, scope.end, limits).await?;
+    let only = only_for(elastic, &scope, &plan, &journal).await?;
     // Neighbours by name are often from one source, with the same fields. That
     // keeps the replies small.
     let mut names: Vec<String> = plan.rows.iter().map(|row| row.name.clone()).collect();
     names.sort_by(|a, b| original_name(a).cmp(original_name(b)));
-    let survey = fields::survey(elastic, &scope, names, limits.parallel, source_name).await;
+    let survey = fields::survey(elastic, &scope, &only, names, limits.parallel, source_name).await;
     let access = reuse::access(elastic).await;
     let mark = |row: &Row| {
-        let mark = Mark::new(row.version.as_ref()?, survey.fingerprints.get(&row.name)?, access.as_ref()?);
+        let mut fields = survey.fingerprints.get(&row.name)?.clone();
+        if let Some(only) = only.get(original_name(&row.name)) {
+            fields += &format!(" {only:?}");
+        }
+        let mark = Mark::new(row.version.as_ref()?, &fields, access.as_ref()?);
         Some((original_name(&row.name).to_string(), mark))
     };
     // What was searched with less access is not searched again when this one is resumed
@@ -407,7 +422,42 @@ pub async fn prepare(
         unconfirmed.extend(journal.unconfirmed.difference(&now).cloned());
         unconfirmed.extend(auth::unconfirmed(elastic, now).await);
     }
-    Ok(Ready { scope, journal, plan, survey, marks, unconfirmed, limited, reuse })
+    Ok(Ready { scope, journal, plan, survey, marks, unconfirmed, limited, only, reuse })
+}
+
+/// Which indices are not in scope for every type of IOC, including those from earlier runs.
+/// An index stays in scope for the same types when a search is resumed, because the results
+/// file says of it as a whole that it is done.
+async fn only_for(elastic: &Elastic, scope: &Scope, plan: &Plan, journal: &Journal) -> Result<OnlyFor> {
+    let mut all = journal.only.clone();
+    if scope.targets.is_empty() {
+        return Ok(all);
+    }
+    let mut found = OnlyFor::new();
+    for (class, target) in &scope.targets {
+        for name in plan::list(elastic, target).await?.keys() {
+            found.entry(original_name(name).into()).or_default().insert(*class);
+        }
+    }
+    // An index that was there before and after these lists was there during all of them.
+    // Another one could be missing from only some, so search it for everything.
+    let after = plan::list(elastic, &scope.target).await?;
+    let after: BTreeSet<&str> = after.keys().map(|name| original_name(name)).collect();
+    for name in plan_names(plan).map(original_name).filter(|name| !journal.planned.contains_key(*name)) {
+        let classes = found.remove(name).filter(|_| after.contains(name));
+        let classes = classes.unwrap_or_else(|| scope.targets.keys().copied().collect());
+        if classes.len() < CLASSES.len() {
+            all.insert(name.into(), classes);
+        }
+    }
+    Ok(all)
+}
+
+/// Those of the groups that an index is in scope for
+fn groups_for(groups: &[Group], only: &OnlyFor, index: &str) -> Vec<Group> {
+    let only = only.get(original_name(index));
+    let is_in_scope = |group: &&Group| only.is_none_or(|classes| classes.contains(&Class::of(group.kind)));
+    groups.iter().filter(is_in_scope).cloned().collect()
 }
 
 impl Ready {
@@ -453,9 +503,10 @@ pub async fn search(
 ) -> Result<Finished> {
     let Tiers { exclude, last } = tiers;
     let rows = ready.left();
-    let Ready { scope, mut journal, plan, survey, marks, unconfirmed, limited, mut reuse } = ready;
+    let Ready { scope, mut journal, plan, survey, marks, unconfirmed, limited, only, mut reuse } = ready;
     let mut file = open_results(path, &scope, &journal)?;
-    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks, &unconfirmed, &limited)?;
+    let gone = save_plan(&mut file, &scope, &journal, &plan, &marks, &unconfirmed, &limited, &only)?;
+    journal.only = only.clone();
     for row in &plan.rows {
         journal.work.plan(original_name(&row.name), Size::of(row));
     }
@@ -498,17 +549,18 @@ pub async fn search(
     search.results.get_mut().expect("a search panicked").no_data_before = no_data_before(&plan.rows, scope.start);
     search.results.get_mut().expect("a search panicked").reuse = reuse;
     search.exclude(&excluded);
-    let groups = groups_of(&scope.iocs);
+    let all_groups = groups_of(&scope.iocs);
+    let groups = |index: &str| groups_for(&all_groups, &only, index);
     let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
     for index in &plan.failed {
         let why = if index.timed_out { Why::TimedOut } else { Why::Failed };
-        search.add_gap(&index.name, groups.clone(), scope_slice, why, index.reason.clone());
+        search.add_gap(&index.name, groups(&index.name), scope_slice, why, index.reason.clone());
     }
     for (index, slice) in limited_slices(&plan, &limited, scope_slice) {
-        search.add_gap(index, groups.clone(), slice, Why::Limited, "a role hides some of its events or fields".into());
+        search.add_gap(index, groups(index), slice, Why::Limited, "a role hides some of its events or fields".into());
     }
     for (index, slice) in gone {
-        search.add_gap(&index, groups.clone(), slice, Why::Failed, "deleted before it was searched".into());
+        search.add_gap(&index, groups(&index), slice, Why::Failed, "deleted before it was searched".into());
     }
     search.publish(&search.results.lock().expect("a search panicked"), true);
     search.search_all(first).await?;
@@ -540,6 +592,7 @@ fn is_on_any(row: &Row, tiers: &[String]) -> bool {
 
 /// Write down which indices are in scope. Returns those that an earlier run
 /// still had to search, but that are not there any more.
+#[allow(clippy::too_many_arguments)]
 fn save_plan(
     file: &mut File,
     scope: &Scope,
@@ -548,6 +601,7 @@ fn save_plan(
     marks: &BTreeMap<String, Mark>,
     unconfirmed: &BTreeSet<String>,
     limited: &BTreeSet<String>,
+    only: &OnlyFor,
 ) -> Result<BTreeMap<String, Slice>> {
     let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
     let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
@@ -564,6 +618,9 @@ fn save_plan(
             }
             if let Some(mark) = marks.get(*index) {
                 record["mark"] = json!(mark);
+            }
+            if let Some(classes) = only.get(*index) {
+                record["only_for"] = json!(classes);
             }
             record
         })
@@ -665,7 +722,8 @@ pub fn mark_outdated(report: &mut Value) {
 /// choice is no fault, so it must be told apart from the other reasons for "partial".
 ///
 /// Each result gets `left_out` if everything else was searched for it, and the report
-/// if that is true of every result.
+/// if that is true of every result. Types of IOC that no data was chosen for, such as
+/// "hashes", are such a choice too, and also in the report's list.
 pub fn mark_left_out(report: &mut Value) {
     let tiers = report["tiers"].as_array().cloned().unwrap_or_default();
     let count = |tier: &Value, field: &str| tier[field].as_u64().unwrap_or(0);
@@ -673,9 +731,15 @@ pub fn mark_left_out(report: &mut Value) {
         tiers.iter().filter(|tier| count(tier, "excluded") > 0).filter_map(|tier| tier["tier"].as_str()).collect();
     let searched: u64 = tiers.iter().map(|tier| count(tier, "searched") + count(tier, "partial")).sum();
     let undated = report["undated_events"] != 0;
+    let classes = report["not_chosen"].as_array().into_iter().flatten();
+    let not_chosen: Vec<&str> =
+        classes.filter_map(|class| Class::from_name(class.as_str()?)).map(|class| class.plural()).collect();
     let Some(results) = report.get_mut("results").and_then(Value::as_array_mut) else { return };
-    let mut only_that = !left_out.is_empty() && !undated;
+    let mut only_that = !(left_out.is_empty() && not_chosen.is_empty()) && !undated;
     for result in results.iter_mut().filter(|result| result["coverage"] != "complete") {
+        if result["reasons"] == json!([NOT_CHOSEN]) {
+            continue; // a choice too, and the report says it for the whole type
+        }
         // If none of the searched data has the fields, nothing was searched for this IOC
         let without = result["indices_without_fields"].as_u64().unwrap_or(0);
         if !left_out.is_empty() && result["reasons"] == json!([Why::Excluded.name()]) && without < searched {
@@ -685,7 +749,7 @@ pub fn mark_left_out(report: &mut Value) {
         }
     }
     if only_that && report["coverage"] != "complete" {
-        report["left_out"] = json!(left_out);
+        report["left_out"] = json!([left_out, not_chosen].concat());
     }
 }
 
@@ -720,10 +784,14 @@ fn journal_sources(journal: &Journal) -> BTreeSet<String> {
     journal.planned.keys().chain(journal.done.keys()).chain(searched).map(|index| source_name(index)).collect()
 }
 
+fn plan_names(plan: &Plan) -> impl Iterator<Item = &str> {
+    let rows = plan.rows.iter().map(|row| row.name.as_str());
+    let others = plan.empty.iter().map(|index| index.name.as_str());
+    rows.chain(others).chain(plan.failed.iter().map(|index| index.name.as_str()))
+}
+
 fn plan_sources(plan: &Plan) -> BTreeSet<String> {
-    let rows = plan.rows.iter().map(|row| &row.name);
-    let others = plan.empty.iter().map(|index| &index.name).chain(plan.failed.iter().map(|index| &index.name));
-    rows.chain(others).map(|name| source_name(name)).collect()
+    plan_names(plan).map(source_name).collect()
 }
 
 /// The name that access to an index is granted by: its data stream, if it is
@@ -762,6 +830,10 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     plan::print_totals(plan);
     print_data_start(&plan.rows, scope.start);
     ready.survey.print();
+    let not_chosen = scope.not_chosen();
+    if !not_chosen.is_empty() {
+        println!("\nNO DATA CHOSEN for {}: they will not be searched.", Scope::not_chosen_text(&not_chosen));
+    }
     let not_in_text = if scope.search_message { not_in_text(&scope.iocs) } else { None };
     if let Some(kinds) = &not_in_text {
         println!("\nRaw message text will not be searched for {kinds}: they can't be looked up in text.");
@@ -812,10 +884,13 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
 fn problem<W>(iocs: &[Ioc], results: &Results<W>, undated: &Result<u64>) -> Option<String> {
     if !results.gaps.is_empty() {
         Some(format!("{} parts of the data in scope were not searched", results.gaps.len()))
-    } else if !iocs.iter().all(|ioc| results.searched.contains(&ioc.group)) {
+    } else if !iocs.iter().all(|ioc| results.searched.contains(&ioc.group) || results.is_not_chosen(&ioc.group)) {
         Some("no index searched has a field for some of the IOCs, or for a filter".into())
     } else {
         match undated {
+            Ok(0) if !results.not_chosen.is_empty() => {
+                Some(format!("no data was chosen for {}", Scope::not_chosen_text(&results.not_chosen)))
+            }
             Ok(0) => None,
             Ok(1) => Some("1 matching event has no @timestamp and is not in the results".into()),
             Ok(count) => Some(format!("{count} matching events have no @timestamp and are not in the results")),
@@ -880,7 +955,7 @@ fn report<W>(
         .collect();
     let groups = groups_of(iocs);
     let nothing_to_search: BTreeSet<&str> = (results.unmapped.iter())
-        .filter(|(_, absent)| groups.iter().all(|group| absent.contains(group)))
+        .filter(|(index, absent)| groups_for(&groups, &results.only, index).iter().all(|group| absent.contains(group)))
         .map(|(index, _)| original_name(index))
         .collect();
     let tiers: Vec<Value> = by_tier
@@ -901,6 +976,7 @@ fn report<W>(
         "progress": { "done": results.done.len(), "total": total },
         "results": found,
         "tiers": tiers,
+        "not_chosen": results.not_chosen,
         "no_data_before": results.no_data_before.map(|time| iso(time.millis())),
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
@@ -980,12 +1056,21 @@ fn new_search(options: &Options) -> Result<(Scope, Journal)> {
     let path = options.iocs.as_ref().context("no IOC list given")?;
     let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
     let (start, end) = last_days(options.days.context("no time range given")?, Time::now());
+    let iocs = ioc::parse_list(&text)?;
+    let templates: Vec<&templates::Content> = options.templates.iter().collect();
+    let Chosen { target, targets, rules } = templates::combine(
+        &templates,
+        options.target.as_deref().unwrap_or_default(),
+        &options.rules,
+        &classes_of(&iocs),
+    )?;
     let scope = Scope {
-        target: options.target.clone().context("no target given")?,
+        target,
+        targets,
         start,
         end,
-        iocs: ioc::parse_list(&text)?,
-        rules: options.rules.clone(),
+        iocs,
+        rules,
         filters: Vec::new(),
         search_message: options.search_message,
         earlier: None,
@@ -1076,12 +1161,14 @@ type Earlier = HashMap<(String, usize), Searched>;
 impl<W> Results<W> {
     /// Start from what an earlier run found.
     fn new(scope: &Scope, journal: Journal, out: W) -> (Self, Earlier) {
-        let Journal { done: finished, searched: earlier, found, work, matches, reused, like, removed_at, .. } = journal;
+        let Journal { done: finished, searched: earlier, found, work, matches, reused, like, removed_at, only, .. } =
+            journal;
+        let groups = groups_of(&scope.iocs);
         let mut searched = BTreeSet::new();
         let mut unmapped = Vec::new();
         let mut done = BTreeSet::new();
         for (index, absent) in finished {
-            searched.extend(scope.iocs.iter().map(|ioc| &ioc.group).filter(|group| !absent.contains(group)).cloned());
+            searched.extend(groups_for(&groups, &only, &index).into_iter().filter(|group| !absent.contains(group)));
             done.insert(index.clone());
             if !absent.is_empty() {
                 unmapped.push((index, absent));
@@ -1092,6 +1179,8 @@ impl<W> Results<W> {
             gaps: Vec::new(),
             searched,
             filtered: !scope.filters.is_empty(),
+            not_chosen: scope.not_chosen(),
+            only,
             unmapped,
             like: like.unwrap_or(SEARCHES_LIKE).min(SEARCHES_LIKE),
             work,
@@ -1108,6 +1197,10 @@ impl<W> Results<W> {
             removed_at,
         };
         (results, earlier)
+    }
+
+    fn is_not_chosen(&self, group: &Group) -> bool {
+        self.not_chosen.contains(&Class::of(group.kind))
     }
 
     /// Everything not searched. What the analyst chose to exclude comes last, so
@@ -1150,6 +1243,7 @@ impl Gap {
 
 impl<'a, W: Write> Search<'a, W> {
     fn new(elastic: &'a Elastic, limits: &Limits, scope: &'a Scope, journal: Journal, out: W) -> Self {
+        let only = journal.only.clone();
         let (results, earlier) = Results::new(scope, journal, out);
         Self {
             elastic,
@@ -1166,6 +1260,7 @@ impl<'a, W: Write> Search<'a, W> {
             excluded: Vec::new(),
             manageable: Mutex::default(),
             most_patterns: AtomicUsize::new(MOST_PATTERNS),
+            only,
             data: Data::default(),
             progress: None,
             published: Mutex::default(),
@@ -1275,12 +1370,13 @@ impl<'a, W: Write> Search<'a, W> {
     /// Record indices the analyst chose not to search.
     fn exclude(&self, rows: &[Row]) {
         for row in rows {
-            self.add_gap(&row.name, self.groups(), whole(row), Why::Excluded, format!("{} tier", row.actual));
+            self.add_gap(&row.name, self.groups(&row.name), whole(row), Why::Excluded, format!("{} tier", row.actual));
         }
     }
 
-    fn groups(&self) -> Vec<Group> {
-        groups_of(self.iocs)
+    /// The groups of IOCs that this index is in scope for
+    fn groups(&self, index: &str) -> Vec<Group> {
+        groups_for(&groups_of(self.iocs), &self.only, index)
     }
 
     /// Look for matches that have no @timestamp, then save the list of gaps.
@@ -1337,7 +1433,7 @@ impl<'a, W: Write> Search<'a, W> {
             index = name.clone();
         }
         if let Some(tier) = self.moved_to_excluded(&index) {
-            self.add_gap(&index, groups_of(self.iocs), whole, Why::Excluded, format!("moved to the {tier} tier"));
+            self.add_gap(&index, self.groups(&index), whole, Why::Excluded, format!("moved to the {tier} tier"));
             self.finish_index(&index);
             return Ok(());
         }
@@ -1345,7 +1441,7 @@ impl<'a, W: Write> Search<'a, W> {
             self.results.lock().expect("a search panicked").failed_rows.push(row.clone());
             return Ok(());
         }
-        let groups = self.groups();
+        let groups = self.groups(&index);
         let unseen = match &caps {
             Ok((index, caps)) if self.lookup.blocked(caps).is_none() => {
                 let used = groups.iter().flat_map(|group| self.lookup.usable(caps, group).fields).collect();
@@ -1962,14 +2058,19 @@ impl<'a, W: Write> Search<'a, W> {
         } else {
             self.lookup.fetch(self.elastic, &names.join(",")).await?
         };
-        let groups = self.groups();
+        let groups = groups_of(self.iocs);
         let mut alike: BTreeMap<Vec<Vec<Field>>, Vec<&str>> = BTreeMap::new();
         for name in names {
             let caps = caps.remove(name).with_context(|| format!("could not read the fields of {name}"))?;
             if self.lookup.blocked(&caps) == Some(Blocked::Unmapped) {
                 continue; // nothing in it can pass the filters
             }
-            let fields = groups.iter().map(|group| self.lookup.usable(&caps, group).fields).collect();
+            let in_scope = self.groups(name);
+            let usable = |group: &Group| match in_scope.contains(group) {
+                true => self.lookup.usable(&caps, group).fields,
+                false => Vec::new(),
+            };
+            let fields = groups.iter().map(usable).collect();
             alike.entry(fields).or_default().push(name);
         }
 
@@ -2249,6 +2350,10 @@ fn groups_of<'a>(iocs: impl IntoIterator<Item = &'a Ioc>) -> Vec<Group> {
     groups.into_iter().cloned().collect()
 }
 
+pub fn classes_of(iocs: &[Ioc]) -> BTreeSet<Class> {
+    iocs.iter().map(|ioc| Class::of(ioc.group.kind)).collect()
+}
+
 fn type_names(groups: &[Group]) -> Vec<&'static str> {
     let mut names: Vec<_> = groups.iter().map(|group| group.kind.name()).collect();
     names.dedup(); // groups are sorted by kind
@@ -2261,13 +2366,17 @@ fn undated_key(ioc: &Ioc) -> (Group, String) {
 
 /// Was everything in scope searched for this IOC?
 fn covered<W>(ioc: &Ioc, results: &Results<W>) -> bool {
-    results.searched.contains(&ioc.group)
+    !results.is_not_chosen(&ioc.group)
+        && results.searched.contains(&ioc.group)
         && !results.gaps.iter().any(|gap| gap.groups.contains(&ioc.group))
         && results.undated.as_ref().is_some_and(|undated| !undated.contains_key(&undated_key(ioc)))
 }
 
 /// Why not everything was searched for this IOC. The opposite of `covered`.
 fn reasons<W>(ioc: &Ioc, results: &Results<W>) -> BTreeSet<&'static str> {
+    if results.is_not_chosen(&ioc.group) {
+        return BTreeSet::from([NOT_CHOSEN]);
+    }
     let gaps = results.gaps.iter().filter(|gap| gap.groups.contains(&ioc.group));
     let mut reasons: BTreeSet<_> = gaps.map(|gap| gap.why.name()).collect();
     if reasons.is_empty() && !results.searched.contains(&ioc.group) {
@@ -2338,6 +2447,12 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
         println!(
             "  {count} of {} indices have no {label} fields{filter} so \"no match\" says nothing about them.",
             results.done.len()
+        );
+    }
+    if !results.not_chosen.is_empty() {
+        println!(
+            "  No data was chosen for {}, so they were not searched.",
+            Scope::not_chosen_text(&results.not_chosen)
         );
     }
     if results.gaps.is_empty() {
@@ -2487,6 +2602,7 @@ mod tests {
     fn scope(iocs: &[Ioc]) -> Scope {
         Scope {
             target: "logs".into(),
+            targets: Default::default(),
             start: Time::from_millis(0).unwrap(),
             end: Time::from_millis(4 * HOUR).unwrap(),
             iocs: iocs.to_vec(),
@@ -2504,6 +2620,7 @@ mod tests {
 
     fn options() -> Options {
         Options {
+            templates: Vec::new(),
             resume: None,
             again: None,
             target: None,
@@ -3200,7 +3317,7 @@ mod tests {
 
         let options = options();
         let search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
-        search.add_gap("day", search.groups(), Slice { from: 0, to: HOUR }, Why::Limited, "a role".into());
+        search.add_gap("day", search.groups("day"), Slice { from: 0, to: HOUR }, Why::Limited, "a role".into());
         search.search_all(vec![row("day")]).await.unwrap();
         let (results, _) = search.finish(&BTreeSet::new()).await.unwrap();
         assert_eq!(verdict(&iocs[0], &results.found[0], &results, true), Verdict::Partial);

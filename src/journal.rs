@@ -14,7 +14,7 @@
 //! deleted before it was searched, a resumed search can then say so. Its "time" is
 //! when that run began, which decides when the events after it expire (see expiry.rs).
 
-use crate::fields::Rules;
+use crate::fields::{CLASSES, Class, Rules};
 use crate::filter::Filter;
 use crate::ioc::{Group, Ioc};
 use crate::metrics::{Size, Work};
@@ -30,10 +30,19 @@ use std::path::Path;
 
 const VERSION: u64 = 1;
 
+/// Indices that are not in scope for every type of IOC, by original name, with the types
+/// that they are in scope for
+pub type OnlyFor = BTreeMap<String, BTreeSet<Class>>;
+
 /// What the analyst asked for. Resuming never changes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scope {
+    /// All the data
     pub target: String,
+    /// The data for each type of IOC, because a template is only for one type. A type that
+    /// is not in here has no data, so its IOCs are not searched. If this is empty, all of
+    /// `target` is for every type.
+    pub targets: BTreeMap<Class, String>,
     pub start: Time,
     pub end: Time,
     pub iocs: Vec<Ioc>,
@@ -108,6 +117,7 @@ pub struct Journal {
     pub unconfirmed: BTreeSet<String>,
     /// Indices in which a role hid something from whoever searched, by original name
     pub limited: BTreeSet<String>,
+    pub only: OnlyFor,
     /// Matching events in each index, by original name and the place of the IOC
     pub matches: BTreeMap<String, BTreeMap<usize, u64>>,
     /// Indices with results from an earlier search, and which one searched them
@@ -121,6 +131,22 @@ pub struct Journal {
 }
 
 impl Scope {
+    /// The data to search for a type of IOC, if any was chosen
+    pub fn target_for(&self, class: Class) -> Option<&str> {
+        if self.targets.is_empty() { Some(&self.target) } else { self.targets.get(&class).map(String::as_str) }
+    }
+
+    /// Types of IOC in the list that no data was chosen for
+    pub fn not_chosen(&self) -> BTreeSet<Class> {
+        let asked = self.iocs.iter().map(|ioc| Class::of(ioc.group.kind));
+        asked.filter(|class| self.target_for(*class).is_none()).collect()
+    }
+
+    /// In a sentence, such as "domains and hashes"
+    pub fn not_chosen_text(classes: &BTreeSet<Class>) -> String {
+        classes.iter().map(|class| class.plural()).collect::<Vec<_>>().join(" and ")
+    }
+
     /// The same search again, up to a later time. It can use results of this one.
     pub fn follow(&self, name: &str, end: Time) -> Self {
         Self { end: end.max(self.end), earlier: Some(name.into()), ..self.clone() }
@@ -128,7 +154,7 @@ impl Scope {
 
     pub fn record(&self) -> Value {
         json!({
-            "type": "search", "version": VERSION, "target": self.target,
+            "type": "search", "version": VERSION, "target": self.target, "targets": self.targets,
             "start": iso(self.start.millis()), "end": iso(self.end.millis()),
             "search_message": self.search_message, "owner": self.owner, "earlier": self.earlier, "filters": self.filters, "fields": self.rules,
             "iocs": self.iocs.iter().map(|ioc| [ioc.group.name(), ioc.value.clone(), ioc.comment.clone()]).collect::<Vec<_>>()
@@ -151,6 +177,10 @@ impl Scope {
         let date = |field: &str| Time::from_millis(millis(&record[field])?).context("date out of range");
         Ok(Self {
             target: record["target"].as_str().context("no target in the file")?.to_string(),
+            targets: match record.get("targets") {
+                Some(targets) => serde_json::from_value(targets.clone()).context("bad targets")?,
+                None => BTreeMap::new(), // an older file
+            },
             start: date("start")?,
             end: date("end")?,
             iocs: iocs.collect::<Result<_>>()?,
@@ -281,6 +311,9 @@ impl Journal {
                     let name = index["index"].as_str().context("no index")?;
                     let slice = Slice { from: millis(&index["from"])?, to: millis(&index["to"])? };
                     self.planned.insert(name.into(), slice);
+                    if let Some(only) = only_for(index)? {
+                        self.only.insert(name.into(), only);
+                    }
                     // Older files have no sizes
                     if let (Some(tier), Some(events)) = (index["tier"].as_str(), index["events"].as_u64()) {
                         self.work.plan(name, Size { tier: tier.into(), events, bytes: index["bytes"].as_u64() });
@@ -346,6 +379,13 @@ pub fn note_like(like: &mut Option<u32>, record: &Value) {
     }
 }
 
+/// The types of IOC that an index in a "plan" record is in scope for. None if all are.
+pub fn only_for(index: &Value) -> Result<Option<BTreeSet<Class>>> {
+    let Some(only) = index.get("only_for") else { return Ok(None) };
+    let only: BTreeSet<Class> = serde_json::from_value(only.clone()).context("unknown IOC type")?;
+    Ok((only.len() < CLASSES.len()).then_some(only))
+}
+
 pub fn iso(millis: i64) -> String {
     Time::from_millis(millis).map_or("?".into(), Time::iso)
 }
@@ -371,6 +411,7 @@ mod tests {
     fn scope() -> Scope {
         Scope {
             target: "logs".into(),
+            targets: BTreeMap::from([(Class::Ip, "logs".into())]),
             start: Time::from_millis(0).unwrap(),
             end: Time::from_millis(9_000).unwrap(),
             iocs: vec![Ioc {

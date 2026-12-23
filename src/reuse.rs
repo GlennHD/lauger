@@ -189,7 +189,7 @@ impl Earlier {
         let old = Scope::read(&serde_json::from_slice(&first)?)?;
         let asked =
             |scope: &Scope| (scope.iocs.clone(), scope.rules.clone(), scope.filters.clone(), scope.search_message);
-        ensure!(asked(&old) == asked(scope), "it did not search for the same");
+        ensure!(asked(&old) == asked(scope) && old.targets == scope.targets, "it did not search for the same");
         let mut earlier = Self {
             path: path.into(),
             name: name.into(),

@@ -139,7 +139,7 @@ const empty = (...text) => el("p", { className: "sub" }, ...text);
 
 /// What to call a search. Many have no name, so `searchHint` tells those apart.
 const searchName = ({ name }) => name || "Untitled";
-const searchData = ({ target, templates: from = [] }) => (from.length ? from.map(({ name }) => name).join(", ") : target ? targetName(target) : "");
+const searchData = ({ target, templates: from = [] }) => (from.length ? unique(from.map(({ name }) => name)).join(", ") : target ? targetName(target) : "");
 function searchHint({ name, first_ioc, ioc_count = 1 }) {
   if (name || !first_ioc) return "";
   const ioc = bare(first_ioc);
@@ -151,11 +151,16 @@ const searchLabel = (one) => [searchName(one), searchHint(one)].filter(Boolean).
 const listed = (names) => new Intl.ListFormat("en").format(names);
 
 /// How a search ended, in one word. What the analyst left out by choice is no fault, so then
-/// it is completed too. Always show `tierMarks` with it, or that would hide what was left out.
+/// it is completed too. Always show `tierMarks` and `typesLeftOut` with it, or that would hide what was left out.
 const stateText = ({ state, left_out }) => (state === "complete" || (state === "partial" && left_out) ? "completed" : state);
 const stateClass = (one) => ({ failed: "r-bad", partial: "r-partial" }[stateText(one)] ?? "");
 /// The same for one IOC, which also needs `tierMarks` if it has `left_out`
-const resultText = ({ result, left_out }) => (result === "partial" && left_out ? "no match" : result);
+const resultText = ({ result, reasons, left_out }) => (result !== "partial" ? result : reasons?.join() === "not chosen" ? "not searched" : left_out ? "no match" : result);
+/// Types of IOC that no data was chosen for, as text to put after how a search ended
+const typesLeftOut = ({ left_out }) => {
+  const types = (left_out ?? []).filter((name) => Object.values(CLASS_NAMES).includes(name));
+  return types.length ? `, ${listed(types)} not searched` : "";
+};
 
 const STATE_ICONS = { planning: "search", searching: "search", waiting: "pause", ready: "play", stopped: "square", partial: "circle-alert", failed: "x", completed: "circle-check" };
 
@@ -165,7 +170,7 @@ function stateMark(one, more = "") {
   // Rounded down, so that it never says 100% while something is left
   const share = state === "searching" && progress?.total > 0 ? ` ${Math.min(99, Math.floor((progress.done / progress.total) * 100))}%` : "";
   const text = stateText(one);
-  return el("span", { className: `state ${text} ${stateClass(one)}` }, STATE_ICONS[text] && icon(STATE_ICONS[text]), `${upper(text)}${share}${more}`);
+  return el("span", { className: `state ${text} ${stateClass(one)}` }, STATE_ICONS[text] && icon(STATE_ICONS[text]), `${upper(text)}${share}`, el("span", {}, typesLeftOut(one), more));
 }
 
 /// The tiers in which data was searched. Some of a tier that was left out may have been
@@ -410,6 +415,9 @@ let fieldsTimer;
 let checkNumber = 0;
 
 let targetsLoaded = false;
+/// How many IOCs of each type are in the table
+let askedFor = { ip: 0, domain: 0, hash: 0 };
+const listsAny = () => Object.values(askedFor).some(Boolean);
 /// What there is to search, and the templates
 async function loadData() {
   const found = await api("targets");
@@ -441,6 +449,7 @@ async function pickAsLastTime() {
   if (!last || picked.size || used.size) return;
   // Fields that were changed only for that search are not kept, but those of a template are
   chooseAs(last.templates.length ? last : { ...last, fields: noRules() });
+  if (changedSince) await useTemplatesNow(changedSince);
   notListed([...picked]).forEach((name) => picked.delete(name));
   drawTargets();
 }
@@ -456,9 +465,9 @@ function shownTargets(text) {
 /// Everything about the data in the form: the templates, and below them the data streams
 /// and indices, which stay out of the way until someone asks for them
 function drawTargets() {
-  const { names: all, fields: allRules } = wholeChoice();
+  const { names: all } = wholeChoice();
   drawTemplateChoices();
-  drawRaw(all);
+  drawRaw();
 
   // Hundreds of names would push the rest of the page away
   const some = allChips || picked.size <= MAX_CHIPS + 1 ? [...picked] : [...picked].slice(0, MAX_CHIPS);
@@ -470,8 +479,7 @@ function drawTargets() {
       allChips ? "Show fewer" : `and ${count(picked.size - MAX_CHIPS)} more`));
   }
   $("picked").replaceChildren(...chips);
-  const target = all.join(",");
-  if (known.key !== fieldsKey(target, allRules)) {
+  if (known.key !== fieldsKey(wholeChoice())) {
     known = NOTHING_KNOWN;
     clearTimeout(fieldsTimer);
     fieldsTimer = setTimeout(() => loadFields().then(iocsChanged).catch(() => {}), 500);
@@ -482,14 +490,14 @@ function drawTargets() {
   $("not-listed").hidden = !missing.length;
   $("not-listed").textContent = missing.length
     ? `Not found: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}. Remove what does not exist, or the search fails.` : "";
-  // A single template as it is needs no other one
-  $("save-template").hidden = !all.length || (used.size === 1 && !picked.size && !rulesText(rules));
+  // Templates as they are need no other one
+  $("save-template").hidden = !all.length || (!picked.size && !rulesText(rules));
   if (!all.length) changedSince = null;
   $("template-notes").replaceChildren(...templateNotes());
 }
 
 /// The list of data streams and indices, once it is open
-function drawRaw(all) {
+function drawRaw() {
   const open = !$("raw").hidden;
   $("show-raw").ariaExpanded = String(open);
   $("show-raw").lastElementChild.textContent = `${open ? "Hide" : "Show"} data streams and indices`;
@@ -500,13 +508,16 @@ function drawRaw(all) {
     if (event.target.checked) picked.add(name); else picked.delete(name);
     drawTargets();
   };
-  const pattern = coveredBy(all);
-  const inTemplate = new Map(usedTemplates().flatMap((one) => splitNames(one.target).map((name) => [name, one.name])));
+  const pattern = coveredBy([...picked]);
+  // What a template has is only for its type, so it can still be added for all of them
+  const inTemplates = Map.groupBy(usedTemplates().flatMap((one) => splitNames(one.target).map((name) => [name, one])), ([name]) => name);
   const rows = shown.map(({ name, note }) => {
-    const by = !picked.has(name) && (inTemplate.get(name) ?? (pattern(name) && (inTemplate.get(pattern(name)) ?? pattern(name))));
+    const by = !picked.has(name) && pattern(name);
+    const from = by ? [] : [...inTemplates].filter(([data]) => wildcard(data).test(name)).flatMap(([, all]) => all.map(([, one]) => one));
+    const hint = by ? `in ${by}` : from.length ? `for ${listed(typesOf(from))}: ${unique(from.map((one) => one.name)).join(", ")}` : note;
     return el("label", {},
       el("input", { type: "checkbox", checked: picked.has(name) || Boolean(by), disabled: Boolean(by), onchange: toggle(name) }),
-      el("span", {}, name), (by || note) && el("span", { className: "hint" }, by ? `in ${by}` : note));
+      el("span", {}, name), hint && el("span", { className: "hint" }, hint));
   });
   if (text && !picked.has(text)) rows.unshift(el("button", { type: "button", className: "more", onclick: addTyped }, icon("plus"), `Add ${text}`));
   if (!shown.length) rows.push(el("p", {}, targets.length ? "Nothing in the list matches." : targetsLoaded ? "Your Elasticsearch access has no data to search." : "Loading."));
@@ -516,7 +527,6 @@ function drawRaw(all) {
   setIcon($("select-all"), "list-checks", text ? `Select the ${count(shown.length)} shown` : `Select all ${count(shown.length)}`);
   $("select-all").disabled = shown.every(({ name }) => picked.has(name) || pattern(name));
   $("select-none").disabled = !picked.size && !used.size;
-  $("take-apart").hidden = !used.size;
 }
 const MAX_CHIPS = 8;
 let allChips = false;
@@ -614,6 +624,9 @@ async function checkIocs() {
   // Blank rows are sent too, so that line numbers are row numbers
   const reply = await api("iocs", { iocs: records.map((row) => (isBlank(row) ? { ioc: "" } : row)) });
   if (number !== checkNumber) return null;
+  const before = JSON.stringify(askedFor);
+  askedFor = Object.fromEntries(Object.keys(CLASSES).map((name) => [name, reply.iocs.filter(({ ioc_type }) => classOf(ioc_type) === name).length]));
+  if (JSON.stringify(askedFor) !== before && formLoaded) drawTargets();
   const found = new Map(reply.lines.map((line) => [line.line, line]));
   const reasons = new Map(reply.rejected.map((line) => [line.line, line.reason]));
   const first = new Map(); // IOC -> the row it is first on
@@ -653,9 +666,10 @@ function drawRow(row, line, reason, earlier) {
     reason ?? (earlier ? `Same as row ${earlier}. Searched once.`
       : line?.common ? commonText(line.common)
       : line && findsMore(line) ? "Not exact: registered domain fields also find subdomains."
+      : line && notChosen(classOf(line.ioc_type)) ? `Not searched: no data is chosen for ${CLASS_NAMES[classOf(line.ioc_type)]}.`
       : line && isUnmapped(line) ? "This data has no fields for it."
       : line && $("message").checked && !inText(line) ? `Not searched in raw message text${bareType(line) === "domain" ? ". Choose Exact for that" : ""}.` : "");
-  row.classList.toggle("unmapped", Boolean(line && (line.common || findsMore(line) || isUnmapped(line))));
+  row.classList.toggle("unmapped", Boolean(line && (line.common || findsMore(line) || notChosen(classOf(line.ioc_type)) || isUnmapped(line))));
   cell(row, "type").options[0].textContent = line ? `${TYPES[bareType(line)]} (auto)` : "Auto";
   const domain = Boolean(line?.ioc_type.startsWith("domain"));
   const match = cell(row, "match");
@@ -834,6 +848,11 @@ $("clear-iocs").addEventListener("click", () => {
 // ---- Fields ----
 
 const CLASSES = { ip: "IPs", domain: "Domains", hash: "Hashes" };
+/// The same in a sentence, as the server says it
+const CLASS_NAMES = { ip: "IPs", domain: "domains", hash: "hashes" };
+const CLASS_ICONS = { ip: "network", domain: "globe", hash: "hash" };
+/// A type of IOC with its own colour and sign, which are the same everywhere
+const typeBadge = (name, text = CLASSES[name]) => el("span", { className: `ioc-type ${name}` }, icon(CLASS_ICONS[name]), text);
 const classOf = (type) => (["ip", "cidr"].includes(type) ? "ip" : type.startsWith("domain") ? "domain" : "hash");
 const noRules = () => ({ ip: { add: [], leave_out: [] }, domain: { add: [], leave_out: [] }, hash: { add: [], leave_out: [] } });
 
@@ -845,18 +864,26 @@ let rules = noRules();
 /// ones to search and others that may be worth adding
 const NOTHING_KNOWN = { key: "", fields: null, used: {}, suggested: {} };
 let known = NOTHING_KNOWN;
-const fieldsKey = (target, fields) => (target ? `${target} ${JSON.stringify(fields)}` : "");
+const fieldsKey = ({ names, fields, by }) => (names.length ? JSON.stringify([names, fields, by]) : "");
+/// What to look up for a choice: all of its data, and what each type is searched in
+const dataOf = ({ names, fields, by }) => ({
+  target: names.join(","), fields, targets: Object.fromEntries(Object.entries(by).filter(([, data]) => data.length).map(([name, data]) => [name, data.join(",")])),
+});
+/// Whether there is data in the form, but none for this type of IOC
+function notChosen(name) {
+  const { names, by } = wholeChoice();
+  return names.length > 0 && !by[name].length;
+}
 const listFields = (fields) => $("known-fields").replaceChildren(...Object.entries(fields).map(([name, type]) => el("option", { value: name }, type)));
 
 /// Look up the fields of the chosen data. Searches work without it.
 async function loadFields() {
-  const { names, fields } = wholeChoice();
-  const target = names.join(",");
-  const key = fieldsKey(target, fields);
-  if (!target || known.key === key) return;
+  const choice = wholeChoice();
+  const key = fieldsKey(choice);
+  if (!key || known.key === key) return;
   known = { ...NOTHING_KNOWN, key };
   try {
-    const reply = await api("fields", { target, fields });
+    const reply = await api("fields", dataOf(choice));
     if (known.key !== key) return;
     known = { key, ...reply };
     listFields(known.fields);
@@ -896,6 +923,7 @@ function drawFields(problem) {
     const names = found.slice(0, 4).map(({ field }) => field).join(", ");
     return el("p", { data: { tip: found.length > 4 ? found.map(({ field }) => field).join("\n") : "" } }, el("span", { className: "key" }, title), " ",
       found.length ? el("span", { className: "mono" }, names, found.length > 4 && ` and ${found.length - 4} more`)
+        : notChosen(name) ? el("span", { className: askedFor[name] ? "r-partial" : "hint" }, "no data chosen")
         : el("span", { className: "r-partial" }, "no fields for these in the chosen data"));
   });
   const own = rulesText(rules);
@@ -912,25 +940,22 @@ function drawOptions() {
 
 /// Change the fields for the whole search. Templates stay as they are.
 function openRules() {
-  const draft = structuredClone(wholeChoice().fields);
-  const names = wholeChoice().names;
+  const { names, by, fields } = wholeChoice();
+  const draft = structuredClone(fields);
   const about = { ...known };
   let timer;
   const look = () => {
     editor.update(names.join(","), draft);
-    if (names.length) api("fields", { target: names.join(","), fields: draft }).then((reply) => { Object.assign(about, reply); listFields(reply.fields); editor.draw(); }).catch(() => {});
+    if (names.length) api("fields", dataOf({ names, by, fields: draft })).then((reply) => { Object.assign(about, reply); listFields(reply.fields); editor.draw(); }).catch(() => {});
   };
-  const editor = coverageView({ about: () => about, changed: () => { clearTimeout(timer); timer = setTimeout(look, 500); } });
+  const editor = coverageView({ about: () => about, changed: () => { clearTimeout(timer); timer = setTimeout(look, 500); } }, () => ({ types: Object.keys(CLASSES), by }));
   const done = el("button", { type: "button", className: "primary" }, icon("check"), "Use these fields");
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   done.addEventListener("click", async () => {
     editor.finish();
     clearTimeout(timer);
-    const before = { rules, used: [...used], picked: [...picked] };
-    const own = ownRules(draft, usedTemplates(), [...picked]);
-    // Taking back what a template says means that it is not that template any more
-    if (!own) takeApart();
-    rules = own ?? structuredClone(draft);
+    const before = rules;
+    rules = rulesOver(draft, usedTemplates(), [...picked]);
     done.disabled = true;
     problem.hidden = true;
     try {
@@ -940,11 +965,7 @@ function openRules() {
       drawTargets();
       iocsChanged();
     } catch (error) {
-      rules = before.rules;
-      used.clear();
-      picked.clear();
-      before.used.forEach((id) => used.add(id));
-      before.picked.forEach((name) => picked.add(name));
+      rules = before;
       problem.textContent = `${upper(error.message)}.`;
       problem.hidden = false;
       loadFields().catch(() => {});
@@ -1253,8 +1274,9 @@ function drawHead() {
     el("div", { className: "head" },
       el("div", {},
         el("h1", { className: search.name ? "" : "untitled" }, searchName(search), " ", search.yours !== false && iconButton("pencil", "Rename", () => renameSearch(search))),
-        search.templates.length > 0 && el("p", { className: "sub from" }, icon("bookmark"), search.templates.flatMap(({ id, version, name }, i) => [i > 0 && ", ",
-          el("a", { href: `#/template/${id}`, data: { tip: `Version ${version}. The search keeps its own copy.` } }, name)])),
+        search.templates.length > 0 && el("div", { className: "from" }, [...Map.groupBy(search.templates, ({ type }) => type)].map(([type, all]) =>
+          el("span", {}, type ? typeBadge(type) : icon("bookmark"), el("span", {}, all.flatMap(({ id, version, name }, i) => [i > 0 && ", ",
+            el("a", { href: `#/template/${id}`, data: { tip: `Version ${version}. The search keeps its own copy.` } }, name)]))))),
         el("p", { className: "sub mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC`, ...(search.owner ? [", by ", person(search.owner)] : []), ". ",
@@ -1508,9 +1530,11 @@ function startPanel(run) {
 /// Which fields were found for each type of IOC, and in how much of the data
 function fieldsFound(found, before = false) {
   if (!found?.types.length) return [];
-  const rows = found.types.map(({ ioc_type, asked, fields, not_searchable, indices_without, without, without_count }) => {
+  // Reports from before each type had its own data don't have "indices" for it
+  const rows = found.types.map(({ ioc_type, asked, fields, not_searchable, indices: total = found.indices, indices_without, without, without_count }) => {
+    if (search.not_chosen?.includes(classOf(ioc_type))) return [TYPES[ioc_type], el("td", { className: "r-partial" }, "Not searched: no data chosen"), ""];
     const shown = fields.slice(0, 6).flatMap(({ field, indices }, i) =>
-      [i > 0 && ", ", el("span", { className: "mono" }, field), indices < found.indices && el("span", { className: "hint" }, ` in ${count(indices)}`)]);
+      [i > 0 && ", ", el("span", { className: "mono" }, field), indices < total && el("span", { className: "hint" }, ` in ${count(indices)}`)]);
     const all = fields.map(({ field, type, indices }) => `${field} (${type}): ${plural(indices, "index", "indices")}`).join("\n");
     const bad = not_searchable.slice(0, 3).map(({ detail, indices }) => el("span", { className: "why wide-why r-bad" }, `Can't be searched in ${plural(indices, "index", "indices")}: ${detail}`));
     const names = without.slice(0, 3).join(", ");
@@ -1518,7 +1542,7 @@ function fieldsFound(found, before = false) {
     return [
       el("td", {}, TYPES[ioc_type], asked.join() !== "*" && el("span", { className: "why" }, fieldsText({ fields: asked }))),
       el("td", { data: { tip: all } }, fields.length ? shown : el("span", { className: "r-partial" }, "None"), fields.length > 6 && ` and ${fields.length - 6} more`, bad),
-      el("td", { data: { tip: without.join("\n") } }, indices_without ? `${count(indices_without)} of ${plural(found.indices, "index", "indices")}` : "None", none),
+      el("td", { data: { tip: without.join("\n") } }, indices_without ? `${count(indices_without)} of ${plural(total, "index", "indices")}` : "None", none),
     ];
   });
   const suggested = Object.values(found.suggested).flat().map(({ field }) => field);
@@ -1542,7 +1566,7 @@ const REASONS = {
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
   excluded: "excluded by choice", "limited by a role": "a role hides some events or fields",
   unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
-  "older version": "an older lauger missed some ways to log this",
+  "older version": "an older lauger missed some ways to log this", "not chosen": "no data was chosen for this type",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
@@ -1620,6 +1644,11 @@ function drawReport() {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Waiting until ${hour(search.rests_until)} UTC. `), "Only frozen data is left. The search goes on by itself.")));
   }
   add(...expiryNotices(search));
+  if (search.not_chosen?.length) {
+    const names = listed(search.not_chosen.map((name) => CLASS_NAMES[name]));
+    add(el("div", { className: "notice warn not-chosen" }, el("p", {}, search.not_chosen.map((name) => typeBadge(name)), el("strong", {}, state === "ready" ? "Will not be searched." : "Not searched."),
+      ` No data was chosen for ${names}: ${count(search.iocs.filter(({ ioc_type }) => search.not_chosen.includes(classOf(ioc_type))).length)} of ${plural(search.ioc_count, "IOC")}.`)));
+  }
   const noData = plan?.total.indices === 0;
   if (message && !(noData && state === "ready")) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, errorNodes(message)));
   if (plan?.failed_indices) {
@@ -1658,7 +1687,7 @@ function drawReport() {
   if (focus) [...parts.report.querySelectorAll("button")].find((b) => b.dataset.ioc === focus)?.focus();
 }
 
-const ORDER = { match: 0, partial: 1, "no match until": 2, "no match": 3 };
+const ORDER = { match: 0, partial: 1, "not searched": 2, "no match until": 3, "no match": 4 };
 const view = { sort: "result", down: false, result: null };
 const find = el("input", { type: "search", placeholder: "Find in results", ariaLabel: "Find in results" });
 find.addEventListener("input", () => drawReport());
@@ -1743,7 +1772,7 @@ function results(report) {
 }
 
 function coverage(report) {
-  const out = [el("h2", {}, `Coverage: ${report.left_out ? listed(searchedTiers({ ...report, tiers: tiersOf(report) })) || "partial" : report.coverage}`)];
+  const out = [el("h2", {}, `Coverage: ${report.left_out ? (listed(searchedTiers({ ...report, tiers: tiersOf(report) })) || "partial") + typesLeftOut(report) : report.coverage}`)];
   if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${upper(report.problem)}.`));
   if (report.tiers.length) {
     const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
@@ -2022,9 +2051,8 @@ $("show-raw").addEventListener("click", () => {
   drawTargets();
   if (!$("raw").hidden) $("find").focus();
 });
-$("take-apart").addEventListener("click", () => { takeApart(); drawTargets(); });
 $("select-all").addEventListener("click", () => {
-  const pattern = coveredBy(wholeChoice().names);
+  const pattern = coveredBy([...picked]);
   shownTargets($("find").value.trim()).filter(({ name }) => !pattern(name)).forEach(({ name }) => picked.add(name));
   drawTargets();
 });

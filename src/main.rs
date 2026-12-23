@@ -240,9 +240,14 @@ struct TemplateArgs {
 }
 
 impl TemplateArgs {
+    fn read(&self) -> Result<Vec<templates::Content>> {
+        templates::from_folder(&self.dir, &self.template)
+    }
+
     /// The data and fields to search, with what the other options add
-    fn combine(&self, target: Option<&str>, rules: &Rules) -> Result<(String, Rules)> {
-        templates::from_folder(&self.dir, &self.template, target, rules)
+    fn combine(&self, target: Option<&str>, rules: &Rules) -> Result<templates::Chosen> {
+        let all = self.read()?;
+        templates::combine(&all.iter().collect::<Vec<_>>(), target.unwrap_or_default(), rules, &fields::CLASSES.into())
     }
 }
 
@@ -635,7 +640,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Audit { dir } => audit::run(&dir),
         Command::Plan { target, templates, last, limits } => {
-            let (target, _) = templates.combine(target.as_deref(), &Rules::default())?;
+            let target = templates.combine(target.as_deref(), &Rules::default())?.target;
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
             plan::run(&elastic, &target, last, &limits)
@@ -643,9 +648,9 @@ async fn main() -> Result<()> {
                 .context("PLAN INCOMPLETE: do not treat this target as covered")
         }
         Command::Fields { target, templates, rules } => {
-            let (target, rules) = templates.combine(target.as_deref(), &rules.rules()?)?;
+            let chosen = templates.combine(target.as_deref(), &rules.rules()?)?;
             let elastic = Elastic::from_env(&plan::Limits { parallel: 1, frozen: 1, timeout: 60 })?;
-            fields::print_target(&elastic, &target, &rules).await
+            fields::print_target(&elastic, &chosen).await
         }
         Command::Search {
             resume,
@@ -662,18 +667,14 @@ async fn main() -> Result<()> {
             yes,
             no,
         } => {
-            let mut rules = rules.rules()?;
-            let mut target = target;
-            if !templates.template.is_empty() {
-                let (all, fields) = templates.combine(target.as_deref(), &rules)?;
-                (target, rules) = (Some(all), fields);
-            }
+            let (rules, templates) = (rules.rules()?, templates.read()?);
             let limits = limits.limits(1);
             let elastic = Elastic::from_env(&limits)?;
             let options = search::Options {
                 resume,
                 again,
                 target,
+                templates,
                 iocs,
                 days: last,
                 out,

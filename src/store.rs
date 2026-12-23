@@ -59,6 +59,7 @@ const STEPS: &[(&str, Change)] = &[
     ("many ignored fields", history::read_again),
     ("team links", team_links::make_table),
     ("people", profiles::make_table),
+    ("templates for one type", templates::split),
 ];
 
 pub struct Store {
@@ -445,8 +446,9 @@ mod tests {
         for _ in 0..2 {
             let store = Store::open(&dir.0).unwrap();
             let now = templates::all(&store).unwrap();
-            assert_eq!((now[0].id, now[0].version, now[0].owner.as_deref()), (3, 1, Some("native1/bob")));
-            assert_eq!((now[1].content.name.as_str(), now[1].changed), ("DNS", None));
+            assert_eq!((now[0].id, now[0].version, now[0].owner.as_deref()), (3, 2, Some("native1/bob")));
+            // Each became one for IPs, one for domains and one for hashes
+            assert_eq!((now.len(), now[1].id, now[1].content.name.as_str()), (6, 7, "DNS"));
             assert_eq!(now[1].content.fields.ip.add, ["client"]);
             assert_eq!(now[0].content.fields, Rules::default());
             let setting: Setting = store.setting(metrics::SETTING).unwrap();
@@ -462,7 +464,7 @@ mod tests {
         std::fs::write(&old, "[{").unwrap();
         assert!(error(Store::open(&dir.0)).contains("templates.json is damaged"));
         std::fs::write(&old, r#"[{"id":1,"name":"Web","target":"logs","owner":null}]"#).unwrap();
-        assert_eq!(templates::all(&Store::open(&dir.0).unwrap()).unwrap().len(), 1);
+        assert_eq!(templates::all(&Store::open(&dir.0).unwrap()).unwrap().len(), 3);
     }
 
     #[test]
@@ -495,6 +497,7 @@ mod tests {
         let dir = TestDir::new("failed");
         let content = templates::Content {
             name: "Web".into(),
+            class: Some(crate::fields::Class::Ip),
             description: String::new(),
             target: "logs".into(),
             fields: Default::default(),

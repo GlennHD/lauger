@@ -12,7 +12,7 @@
 use crate::api::{Entry, Reply, Server, State, bad, broken, failure, owner_name};
 use crate::audit::{Action, Outcome};
 use crate::auth::{Caller, is_this_computer};
-use crate::journal::iso;
+use crate::journal::{Scope, iso};
 use crate::store;
 use crate::time::Time;
 use anyhow::{Result, anyhow};
@@ -140,12 +140,14 @@ pub fn parse_site(text: &str) -> Result<String, String> {
 
 /// What to say about a state, or None if it is no news for a whole team. Partial must
 /// never sound as if everything was searched.
-/// `tiers` are those that were searched, if the rest was left out by choice.
-fn news(state: State, by_admin: bool, tiers: Option<&[String]>) -> Option<String> {
+/// `tiers` are those that were searched, if the rest was left out by choice. `not_chosen` are
+/// the types of IOC that no data was chosen for, such as "hashes".
+fn news(state: State, by_admin: bool, tiers: Option<&[String]>, not_chosen: &str) -> Option<String> {
+    let types = if not_chosen.is_empty() { String::new() } else { format!(", {not_chosen} not searched") };
     Some(match state {
         State::Complete => "Search completed".into(),
         State::Partial if tiers.is_some_and(|tiers| !tiers.is_empty()) => {
-            format!("Search completed in {}", tiers.unwrap_or_default().join(", "))
+            format!("Search completed in {}{types}", tiers.unwrap_or_default().join(", "))
         }
         State::Partial => "Search partial, not everything was searched".into(),
         State::Failed => "Search failed".into(),
@@ -174,8 +176,9 @@ fn which(name: Option<&str>, owner: Option<&str>, target: &str) -> String {
 
 /// Tell the channel how a search ended. This never waits, and never fails the search.
 pub fn tell(server: &Arc<Server>, id: &str, entry: &Entry) {
+    let not_chosen = Scope::not_chosen_text(&entry.scope.not_chosen());
     let tiers = entry.left_out_only().then(|| entry.tiers_searched());
-    let Some(news) = news(entry.state, entry.stopped_by.is_some(), tiers.as_deref()) else { return };
+    let Some(news) = news(entry.state, entry.stopped_by.is_some(), tiers.as_deref(), &not_chosen) else { return };
     let setting = match server.store.setting::<Option<Setting>>(SETTING) {
         Ok(Some(setting)) => setting,
         Ok(None) => return,
@@ -425,17 +428,17 @@ mod tests {
 
     #[test]
     fn messages_say_no_more_than_the_state() {
-        let say = |state| news(state, false, None);
+        let say = |state| news(state, false, None, "");
         assert_eq!(say(State::Partial).unwrap(), "Search partial, not everything was searched");
         assert_eq!(
-            news(State::Partial, false, Some(&["hot".into(), "warm".into()])).unwrap(),
-            "Search completed in hot, warm"
+            news(State::Partial, false, Some(&["hot".into(), "warm".into()]), "hashes").unwrap(),
+            "Search completed in hot, warm, hashes not searched"
         );
-        assert_eq!(news(State::Partial, false, Some(&[])), say(State::Partial), "it searched no tier in full");
+        assert_eq!(news(State::Partial, false, Some(&[]), ""), say(State::Partial), "it searched no tier in full");
         for state in [State::Planning, State::Waiting, State::Searching, State::Stopped] {
             assert_eq!(say(state), None, "{state:?}");
         }
-        assert!(news(State::Stopped, true, None).unwrap().contains("by an admin"));
+        assert!(news(State::Stopped, true, None, "").unwrap().contains("by an admin"));
 
         assert_eq!(which(None, Some("bob"), "a,b,c,d,e"), "Untitled by `bob`, in `a, b, c` and 2 more");
         assert_eq!(which(Some("a`<!channel>\nb"), Some("bob"), "secret"), "`a!channelb` by `bob`");

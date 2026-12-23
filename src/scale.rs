@@ -4,6 +4,7 @@ use crate::Elastic;
 use crate::auth::Analyst;
 use crate::combined::{self, Evidence, Input};
 use crate::expiry;
+use crate::fields::{CLASSES, Class};
 use crate::filter::{Filter, Operator};
 use crate::history::{self, Status};
 use crate::ioc::{self, Ioc};
@@ -38,6 +39,21 @@ fn ip(n: usize) -> String {
     format!("198.51.100.{n}")
 }
 
+/// Was this index chosen for this type of IOC?
+fn in_scope(scope: &Scope, class: Class, index: &Index) -> bool {
+    let is_one = |name: &str| index.original.starts_with(name.trim_end_matches('*'));
+    scope.target_for(class).is_some_and(|target| target.split(',').any(is_one))
+}
+
+/// Choose the data of some sources for each type of IOC, as templates do.
+fn choose(scope: &mut Scope, sources: [std::ops::Range<usize>; 3]) {
+    let names = |sources: std::ops::Range<usize>| sources.map(|n| format!(".ds-logs-source{n:03}*"));
+    let all: std::collections::BTreeSet<String> = sources.iter().cloned().flat_map(names).collect();
+    scope.target = all.into_iter().collect::<Vec<_>>().join(",");
+    let chosen = CLASSES.into_iter().zip(sources).filter(|(_, sources)| !sources.is_empty());
+    scope.targets = chosen.map(|(class, sources)| (class, names(sources).collect::<Vec<_>>().join(","))).collect();
+}
+
 fn result<'a>(report: &'a Value, ioc: &str) -> &'a Value {
     report["results"].as_array().unwrap().iter().find(|result| result["ioc"] == ioc).unwrap()
 }
@@ -59,6 +75,7 @@ impl Case {
         let _ = std::fs::remove_file(&path);
         let scope = Scope {
             target: ".ds-logs-*".into(),
+            targets: Default::default(),
             start: time(END - days * DAY),
             end: time(END - 1),
             iocs,
@@ -103,8 +120,21 @@ impl Case {
 
     fn check(&self, world: &World, report: &Value, all: &[Index]) {
         let (start, end) = (self.scope.start.millis(), self.scope.end.millis());
-        let wrong = world.false_claims(report, all, &self.scope.iocs, start, end);
-        assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
+        for class in CLASSES {
+            let (iocs, results): (Vec<Ioc>, Vec<Value>) = (self.scope.iocs.iter().cloned())
+                .zip(report["results"].as_array().unwrap().iter().cloned())
+                .filter(|(ioc, _)| Class::of(ioc.group.kind) == class)
+                .unzip();
+            if self.scope.not_chosen().contains(&class) {
+                let honest =
+                    |result: &Value| result["result"] == "partial" && result["reasons"] == json!(["not chosen"]);
+                assert!(results.iter().all(honest), "something is claimed about {class:?}");
+                continue;
+            }
+            let all: Vec<Index> = all.iter().filter(|index| in_scope(&self.scope, class, index)).cloned().collect();
+            let wrong = world.false_claims(&json!({ "results": results }), &all, &iocs, start, end);
+            assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
+        }
         // The metrics must not claim more either, however often it was resumed
         let covered: u64 =
             report["work"]["tiers"].as_array().unwrap().iter().map(|tier| tier["events"].as_u64().unwrap()).sum();
@@ -129,7 +159,8 @@ impl Case {
             for (name, looked) in &looked {
                 let Some(index) = by_name.get(name.as_str()) else {
                     // Deleted while it was being planned
-                    assert!(looked.groups.iter().all(|status| *status == Status::Missed), "{name} was deleted");
+                    let honest = |status: &Status| matches!(status, Status::Missed | Status::Outside);
+                    assert!(looked.groups.iter().all(honest), "{name} was deleted");
                     continue;
                 };
                 for (group, status) in groups.iter().zip(&looked.groups) {
@@ -138,6 +169,7 @@ impl Case {
                         Status::Searched => iocs.all(|ioc| world.was_covered(index, ioc, start, end)),
                         Status::Unmapped => iocs.all(|ioc| index.fields_for(ioc).is_empty()),
                         Status::Partial | Status::Missed => true,
+                        Status::Outside => !in_scope(&self.scope, Class::of(group.kind), index),
                     };
                     assert!(fits, "{name} is not {status:?} for {}", group.name());
                 }
@@ -155,7 +187,9 @@ impl Case {
                 );
                 let reasons = result["reasons"].as_array().into_iter().flatten();
                 let gaps = reasons
-                    .filter(|reason| !["unmapped", "not checked", "no @timestamp"].contains(&reason.as_str().unwrap()))
+                    .filter(|reason| {
+                        !["unmapped", "not checked", "no @timestamp", "not chosen"].contains(&reason.as_str().unwrap())
+                    })
                     .count();
                 assert!(missed || gaps == 0, "{}: the index does not say what was missed", ioc.value);
             }
@@ -281,6 +315,37 @@ async fn data_that_moves_to_an_excluded_tier_is_left_alone() {
     assert_eq!(world.frozen_searches, 0, "frozen was searched after a no");
     assert_eq!(report["coverage"], "partial");
     case.check(&world, &report, &all);
+}
+
+/// Firewall logs have no hashes and the others no IPs. With data for each type, nothing is
+/// partial because of that, and nothing is looked for where it can't be.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_type_is_complete_in_its_own_data() {
+    let mut indices = sim::big_cluster(3, 5, END);
+    for (n, index) in indices.iter_mut().enumerate() {
+        index.fields = [vec!["source.ip"], vec!["url.domain"], vec!["file.hash.sha256"]][n / 5].clone();
+    }
+    indices[2].trouble.push(Trouble::Red); // firewall data, so only IPs are partial
+    let all = indices.clone();
+    let (sim, elastic) = sim::start(World { indices, ..Default::default() }).await;
+    let mut case = Case::new("types", hundred(), 5);
+    choose(&mut case.scope, [0..1, 1..2, 2..3]);
+    let report = case.search(&elastic, &[]).await.unwrap();
+    case.check(&sim.lock().unwrap(), &report, &all);
+    let hash = format!("{:064x}", 1);
+    let seen =
+        |ioc: &str| (result(&report, ioc)["result"].clone(), result(&report, ioc)["indices_without_fields"].clone());
+    assert_eq!(seen(&hash), (json!("no match"), json!(0)));
+    assert_eq!(seen(&ip(1)), (json!("partial"), json!(0)));
+
+    // Without data for hashes, they are not "no match", and nothing else is to blame
+    let mut case = Case::new("no-type", hundred(), 5);
+    choose(&mut case.scope, [0..0, 1..2, 0..0]);
+    let report = case.search(&elastic, &[]).await.unwrap();
+    case.check(&sim.lock().unwrap(), &report, &all);
+    assert_eq!((&report["coverage"], &report["left_out"]), (&json!("partial"), &json!(["IPs", "hashes"])));
+    assert_eq!(report["not_chosen"], json!(["ip", "hash"]));
+    assert_eq!(report["problem"], "no data was chosen for IPs and hashes");
 }
 
 /// Analysts can pick streams one by one, which makes a target too long for one
@@ -434,7 +499,12 @@ async fn chaos(seed: u64) {
     for ioc in iocs.iter_mut().filter(|ioc| ioc.value.starts_with("198.51.100.3")) {
         ioc.group.fields = vec!["custom.ip".into()];
     }
-    let case = Case::new(&format!("chaos{seed}"), iocs, 40);
+    let mut case = Case::new(&format!("chaos{seed}"), iocs, 40);
+    match seed % 4 {
+        1 => choose(&mut case.scope, [0..4, 2..6, 5..6]),
+        2 => choose(&mut case.scope, [1..6, 0..3, 0..0]),
+        _ => {}
+    }
     let exclude: &[&str] = if seed.is_multiple_of(3) { &["frozen"] } else { &[] };
     let ready = case.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
     // What is deleted before a plan is finished was never in scope
@@ -456,7 +526,8 @@ async fn chaos(seed: u64) {
     case.check(&sim.lock().unwrap(), &report, &all);
     let deleted = count > sim.lock().unwrap().indices.len();
     println!("seed {seed}: then {}", report["coverage"]);
-    assert!(deleted || report["coverage"] == "complete", "seed {seed}: {}", report["not_searched"]);
+    let complete = report["coverage"] == "complete" || report["left_out"].is_array();
+    assert!(deleted || complete, "seed {seed}: {}", report["not_searched"]);
 
     // The same search again and again, while the data goes on changing
     let mut earlier = case;
@@ -516,7 +587,8 @@ async fn chaos(seed: u64) {
             std::fs::File::options().write(true).open(&next.path).unwrap().set_len(keep as u64).unwrap();
             report = next.search(&elastic, &[]).await.unwrap();
             next.check(&sim.lock().unwrap(), &report, &all);
-            assert_eq!(report["coverage"], "complete", "seed {seed}: {}", report["not_searched"]);
+            let complete = report["coverage"] == "complete" || report["left_out"].is_array();
+            assert!(complete, "seed {seed}: {}", report["not_searched"]);
         }
         println!("seed {seed}: round {round} {}, {} indices reused", report["coverage"], report["earlier"]["indices"]);
         earlier = next;
@@ -716,6 +788,9 @@ async fn several(seed: u64) -> [usize; 4] {
         let hour = (random.below(3) * random.below(24)) as i64 * HOUR / 2;
         case.scope.end = Time::from_millis(END - 1 - to * DAY - if to > 0 { hour } else { 0 }).unwrap();
         case.scope.target = [".ds-logs-*", ".ds-logs-source000*"][if n < 3 { 0 } else { random.below(2) }].into();
+        if n % 2 == 1 && !seed.is_multiple_of(3) {
+            choose(&mut case.scope, [0..2, 0..1 + random.below(3), random.below(2)..2]);
+        }
         let exclude: &[&str] = if random.below(5) == 0 { &["frozen"] } else { &[] };
         sim.lock().unwrap().search = n;
         let ready = case.plan(&elastic).await.unwrap();
@@ -752,7 +827,9 @@ async fn several(seed: u64) -> [usize; 4] {
                 .unwrap()] += 1;
             let mut planted = 0;
             for index in &all {
-                for piece in combined.scope.get(&index.original).into_iter().flatten() {
+                let class = Class::of(ioc.group.kind);
+                let pieces = combined.scope.get(&index.original).into_iter().flatten();
+                for piece in pieces.filter(|piece| piece.is_for(class)) {
                     let hits = index.hits.iter().filter(|hit| hit.ioc == row.ioc);
                     planted += hits.filter(|hit| (piece.from..piece.to).contains(&hit.time)).count();
                     if row.complete {

@@ -288,6 +288,10 @@ A server set up with [gcp-setup.sh](../deploy/gcp.md#automatic-updates) can do t
 
 The new version updates the database when it starts, all or nothing, and first keeps a copy such as `lauger.db.version-2`.
 
+Templates used to be for every type of IOC at once. The version that changed this turns each into one for IPs, one for
+domains and one for hashes, with the same name, data and owner. Earlier searches and versions stay as they were. **Templates**
+then offers to delete those whose data has no fields for their type.
+
 An older version refuses to open a newer database. To go back, stop lauger, delete `lauger.db`, `lauger.db-wal` and
 `lauger.db-shm`, rename the copy to `lauger.db`, and start the older version. Notes, templates and settings saved after the
 upgrade are lost, but not searches.
