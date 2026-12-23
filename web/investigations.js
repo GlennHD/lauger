@@ -443,6 +443,7 @@ function drawInvReport() {
   out.push(rows.length ? table(
     ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), actionsHead()],
     rows.map((row) => invRow(row, matches, open))) : empty("No results fit this view."));
+  out.push(...orderOfMatches(report.results));
   if (matches) out.push(invAffected.show(`investigations/${inv.id}/affected`, JSON.stringify([inv.id, { ...report, made: null }])));
   out.push(...invGaps(report));
   invParts.report.replaceChildren(...out.filter(Boolean));

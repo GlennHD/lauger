@@ -49,7 +49,7 @@ impl Preferences {
 }
 
 /// Without sign-in there is only one person, who has no name.
-fn person(server: &Server, caller: &Caller) -> String {
+pub fn person(server: &Server, caller: &Caller) -> String {
     caller.owner.as_ref().map(|owner| server.links.now(owner)).unwrap_or_default()
 }
 

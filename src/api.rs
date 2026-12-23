@@ -32,6 +32,7 @@ use crate::preferences;
 use crate::profiles::{self, Around};
 use crate::queue::{Load, Member, Watch};
 use crate::quiet::Quiet;
+use crate::reminders;
 use crate::remote;
 use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
@@ -363,6 +364,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(kibana::router(server.clone()))
         .merge(profiles::router(server.clone()))
         .merge(preferences::router(server.clone()))
+        .merge(reminders::router(server.clone()))
         .merge(restart::router(server.clone()))
         .merge(crate::import::router())
         // Runs after `require`, which says who it is
@@ -1657,6 +1659,7 @@ impl Server {
         let mut record = entry.record(id, caller);
         let limits = self.team_limits.lock().unwrap_or_else(PoisonError::into_inner);
         record["frozen_hours"] = json!(limits.frozen_hours);
+        record["reminder"] = reminders::of(self, caller, id).map_err(broken)?;
         if entry.state == State::Ready {
             // The last chance to notice, because the search can be very heavy
             let list = common_values::List::load(&self.store)?;
@@ -1704,7 +1707,11 @@ async fn again(
         // Its results go into the new search
         server.check_access(&id, &caller, Action::TakeOver).await?;
     }
-    server.make(&caller, scope, labels, repeat, false).await
+    let (status, made) = server.make(&caller, scope, labels, repeat, false).await?;
+    if let Some(new) = made["id"].as_str() {
+        reminders::carried_on(&server, &caller, &id, new);
+    }
+    Ok((status, made))
 }
 
 pub fn page_size(limit: Option<usize>) -> Reply<usize> {
@@ -3851,7 +3858,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 88] = [
+    const AUDITED: [(&str, &str); 89] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3958,6 +3965,8 @@ pub mod tests {
         ("GET /api/notifications", ""),
         ("POST /api/notifications/read", ""),
         ("POST /api/searches/{id}/follow", ""),
+        // Only what someone wants to be reminded of
+        ("POST /api/searches/{id}/reminder", ""),
         // The same lists of searches and investigations
         ("GET /api/home", ""),
         // Which of the caller's own searches a restart cut off
@@ -4152,6 +4161,7 @@ pub mod tests {
             ("POST /api/preferences", json!({ "time_zone": "Asia/Tokyo" })),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
             ("POST /api/searches/{id}/follow", json!({ "follow": true })),
+            ("POST /api/searches/{id}/reminder", json!({ "days": 7 })),
             ("GET /api/searches/{id}/events", Value::Null),
             ("GET /api/searches/{id}/query", Value::Null),
             ("GET /api/searches/{id}/events.csv", Value::Null),

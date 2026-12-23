@@ -605,3 +605,20 @@ main > .title h1 { margin: 0; }
 .quick li[aria-selected=true] { background: var(--panel); box-shadow: inset 0 0 0 1px var(--accent); }
 .quick li > :nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
 .quick li > .hint { margin-left: auto; white-space: nowrap; }
+
+/* Searches to repeat */
+.due .rows { background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; }
+.due .head { margin: 20px 0 10px; }
+.due .line { align-items: center; gap: 8px 16px; }
+
+/* The order of matches in an investigation */
+.order ol { margin: 0; padding: 0; list-style: none; }
+.order li { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr) 100px; gap: 12px; align-items: center; padding: 3px 0; }
+.order .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.order .span { position: relative; height: 16px; margin-right: 6px; background: linear-gradient(var(--line), var(--line)) center / 100% 1px no-repeat; }
+.order i { position: absolute; top: 3px; height: 10px; min-width: 8px; --bar: var(--accent); background: color-mix(in srgb, var(--bar) 35%, transparent); border: solid var(--bar); border-width: 0 4px; border-radius: 2px; }
+.order i.suspicious { --bar: var(--bad); }
+.order i.expected { --bar: var(--dim); }
+.order li > .hint { margin: 0; text-align: right; }
+.order .axis { margin: 4px 118px 0 232px; }
+@media (max-width: 760px) { .order li { grid-template-columns: minmax(0, 110px) minmax(0, 1fr) 80px; gap: 8px; } .order .axis { margin: 4px 94px 0 118px; } }

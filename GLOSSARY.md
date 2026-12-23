@@ -85,6 +85,7 @@ out without searching, which is not a gap.
 | Term | Meaning |
 |---|---|
 | notification * | The last thing that happened to a search: it ended, needs a choice, or found something while it was still searching. |
+| reminder * | Says on the home page that it is time to search up to now again, every few days. Nothing starts by itself. |
 | follow * | Get notifications about a colleague's search. Gives no access to its results. |
 
 ## Investigations
@@ -98,6 +99,7 @@ out without searching, which is not a gap.
 | no match until * | In the report of an investigation: the same, but only for events up to that time. Not all of the later ones were searched. Always say it with the time. |
 | hidden * | A search in it whose results you may not see. It makes every IOC without a match partial for you. |
 | expected, suspicious * | What an analyst says a match is, with a reason. |
+| order of matches * | The first and last match of each IOC, one below the other. It doesn't say what was in between. |
 | computers and users * | Who is in the matching events that lauger saved, also in a single search. An address is the one on the other side of the IOC. |
 | closed * | Ended, with a conclusion. Nothing in it can change until it is opened again. |
 

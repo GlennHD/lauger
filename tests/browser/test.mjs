@@ -208,6 +208,18 @@ async function investigate(page, id) {
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await page.locator("dialog").getByText("1 IOC had no match only until the time in the table").waitFor();
   await page.keyboard.press("Escape");
+  // What came first, with a word about what may be missing
+  const order = await page.evaluate(() => {
+    const one = (ioc, from, to, more) => ({ ioc, first_match: from, last_match: to, events: 3, coverage: "complete", ...more });
+    const day = (n) => `2026-07-0${n}T00:00:00Z`;
+    const lines = (rows) => orderOfMatches(rows).flatMap((node) => [...node.querySelectorAll("li")].map((line) => [line.firstChild.textContent, line.querySelector("i").style.left, line.querySelector("i").style.width, /may be more/.test(line.textContent)].join()));
+    const rows = [one("b", day(3), day(5), { coverage: "partial" }), one("a", day(1), day(1)), one("c", null, null)];
+    const many = orderOfMatches(Array.from({ length: 20 }, () => rows[0]))[0];
+    const few = many.querySelectorAll("li").length;
+    many.querySelector("button").click();
+    return [...lines(rows), lines(rows.slice(1)).length, few, many.querySelectorAll("li").length].join(" ");
+  });
+  check(order === "a,0%,0%,false b,50%,50%,true 0 15 20", `the order of matches is ${order}`);
   await page.unroute(/investigations\/\d+\/report$/);
 
   await page.goto(`${site}/#/search/${id}`);
@@ -289,6 +301,40 @@ async function openMenu(page) {
   await page.unroute(/\/api\/team-links$/);
   await page.goto(`${site}/#/`);
   await page.reload();
+}
+
+/// A reminder is set on the page of a search, and offers to search up to now when it is due.
+async function remind(page) {
+  await page.goto(`${site}/#/searches`);
+  await page.locator("#searches tbody tr", { hasText: "Partial" }).first().locator("a").first().click();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("button", { name: "Remind me to search again" }).click();
+  await page.getByLabel("Remind me").selectOption("14");
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.getByText(/^Every 2 weeks: next on \d{4}-/).waitFor();
+  const id = page.url().split("/").at(-1);
+
+  // As if two weeks went by
+  const { searches } = await (await fetch(`${site}/api/searches?limit=200`)).json();
+  const one = { ...searches.find((search) => search.id === id), reminder: { days: 14, due: "2026-01-01T00:00:00Z" } };
+  let due = [one];
+  await page.route(/\/api\/home/, async (route) => {
+    const reply = await route.fetch();
+    await route.fulfill({ response: reply, json: { ...await reply.json(), due } });
+  });
+  await page.goto(`${site}/#/`);
+  await page.getByRole("heading", { name: "Time to search again" }).waitFor();
+  await accessible(page, "a reminder that is due");
+  due = [];
+  await page.getByRole("button", { name: /^Skip this time/ }).click();
+  await page.getByRole("heading", { name: "Time to search again" }).waitFor({ state: "detached" });
+  await page.unroute(/\/api\/home/);
+
+  await page.goto(`${site}/#/search/${id}`);
+  await page.getByRole("button", { name: "Change reminder" }).click();
+  await page.getByLabel("Remind me").selectOption({ label: "Never" });
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Change reminder" }).waitFor({ state: "detached" });
 }
 
 /// Ctrl+K finds searches, pages and what is known about an IOC, with the keyboard alone
@@ -1066,6 +1112,7 @@ async function run() {
     await openMenu(page);
     await choosePreferences(page);
     await quickFind(page);
+    await remind(page);
     await aboutAndUpdates(page);
     await metricsByPerson(page);
     await updateUnderneath(page);

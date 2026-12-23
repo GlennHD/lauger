@@ -309,11 +309,12 @@ page sends it when it asks for notifications, so that a forgotten tab is still s
 `GET /api/home` replies with everything on the home page at once:
 
 ```json
-{ "team": false, "made": true, "templates": 3, "searches": [...], "found": [...], "investigations": [...] }
+{ "team": false, "made": true, "templates": 3, "due": [...], "searches": [...], "found": [...], "investigations": [...] }
 ```
 
 - `searches`: up to 8, first those that are running or waiting, then the newest. They are as in `GET /api/searches`, with
   `progress` (or null) while they run.
+- `due`: searches that you have a [reminder](#post-apisearchesidreminder) for that is due, the oldest first, with `reminder`.
 - `found`: the 5 newest searches of the last 30 days, of anyone, in which you can see a match. Nothing says that others
   were left out, because that would tell that they matched.
 - `investigations`: the 5 open ones that changed last, as in `GET /api/investigations`.
@@ -351,6 +352,12 @@ What each analyst chose for themselves: `{"time_zone": "America/Chicago", "kiban
 `time_zone` is null for UTC, or `computer` for the one of the browser. `kibana_space` is the space that
 **Open in Kibana** uses, or null for the one of the team, which is `team_space` and null without a Kibana address.
 POST takes the first two. The API always replies with times in UTC.
+
+## POST /api/searches/{id}/reminder
+
+`{"days": 7}` reminds you to search up to now every 7 days, and null stops that. Replies `{"reminder": {"days": 7, "due":
+"2026-12-30T00:00:00.000+00:00"}}`, which `GET /api/searches/{id}` has too. Nothing is searched by itself: the search is in `due` of
+`GET /api/home` from then on. Setting it again starts a new wait. `POST /api/searches/{id}/again` moves your reminder to the new search.
 
 ## GET /api/targets
 
