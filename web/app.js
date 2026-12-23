@@ -1211,6 +1211,7 @@ function drawHead() {
   }, icon(begun ? "repeat" : "pencil"), begun ? "Search again" : "Change search");
   const query = el("button", { type: "button", onclick: () => act(query, openQuery) }, icon("code"), "Show query");
   const more = menuButton("More", [
+    search.report?.results && !ACTIVE.includes(search.state) && el("button", { type: "button", onclick: openSummary }, icon("copy"), "Summary for a ticket"),
     query,
     search.report?.results && el("a", { href: `/api/searches/${search.id}/file`, download: "", className: "button" }, icon("file-down"), "Download results file"),
     admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button" }, icon("shield"), "Audit log"),
@@ -1613,7 +1614,10 @@ function drawReport() {
       add(el("p", { className: "sub" }, total === null ? `${plural(done, "index", "indices")} done before it stopped.`
         : `${count(done)} of ${plural(total, "index", "indices")} done before it stopped.`));
     }
-    if (report.results) add(...results(report));
+    if (report.results) {
+      add(...results(report));
+      if (!ACTIVE.includes(state) && report.results.some((row) => row.events_saved)) add(searchAffected.show(`searches/${search.id}/affected`, `${search.id} ${JSON.stringify(report.results)}`));
+    }
     else add(el("div", { className: "notice" }, el("p", {}, "You have no access to this data, so the results are hidden. Use Search again to search with your own access.")));
     add(...coverage(report));
   }
@@ -1769,9 +1773,8 @@ function flatten(value, path = "", found = new Map()) {
 }
 
 /// Matching events of one IOC, or of all of them, to look through and filter.
-function openEvents(row) {
+function openEvents(row, filters = []) {
   const id = search.id;
-  const filters = [];
   const columns = [];
   let after = null;
   let number = 0; // of the latest load, because an older reply can come late
@@ -1961,6 +1964,7 @@ function route() {
     gapsOpen = fieldsOpen = earlierOpen = false;
     view.result = null;
     find.value = "";
+    searchAffected.forget();
     Object.values(parts).forEach((part) => part.replaceChildren());
     refresh();
   } else if (page === "") {

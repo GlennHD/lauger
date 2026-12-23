@@ -314,6 +314,7 @@ async function openInvestigation() {
   invDrawn = "";
   invFilter.result = null;
   findIoc.value = "";
+  invAffected.forget();
   invParts = Object.fromEntries(["head", "report", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
   const text = el("textarea", { rows: 3, id: "new-note" });
   const add = el("button", { type: "button", onclick: () => act(add, async () => {
@@ -438,6 +439,7 @@ function drawInvReport() {
   out.push(rows.length ? table(
     ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), actionsHead()],
     rows.map((row) => invRow(row, matches, open))) : empty("No results fit this view."));
+  if (matches) out.push(invAffected.show(`investigations/${inv.id}/affected`, JSON.stringify([inv.id, { ...report, made: null }])));
   out.push(...invGaps(report));
   invParts.report.replaceChildren(...out.filter(Boolean));
   if (focus) findIoc.focus();

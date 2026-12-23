@@ -8,6 +8,7 @@
 //! Nothing gets lost: a change made on top of a version that is no longer the latest is
 //! refused with the latest one, earlier texts are kept, and every change is listed.
 
+use crate::affected::Affected;
 use crate::api::{Failure, Reply, Server, State, bad, blocking, broken, failure, owner_name};
 use crate::audit::Action;
 use crate::auth::Caller;
@@ -30,7 +31,7 @@ use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -97,6 +98,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/investigations/{id}/notes/{note}", get(show_note).post(change_note))
         .route("/api/investigations/{id}/marks", post(mark))
         .route("/api/investigations/{id}/report", get(show_report))
+        .route("/api/investigations/{id}/affected", get(show_affected))
         .route("/api/investigations/{id}/report.html", get(export_html))
         .route("/api/investigations/{id}/report.csv", get(export_csv))
         .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -940,6 +942,41 @@ async fn show_report(
     report_reply(&server, &caller, id, Action::OpenReport).await.map(|(report, _)| Json(report))
 }
 
+/// The computers, users and addresses in the matches of its searches, as far as this analyst
+/// may read them. Matches that someone called expected are left out.
+async fn affected(server: &Arc<Server>, report: &Value) -> Reply<Value> {
+    let rows = || report["results"].as_array().into_iter().flatten();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let expected = rows().filter(|row| row["mark"]["mark"] == "expected");
+    let expected: HashSet<_> = expected.map(|row| (text(&row["ioc_type"]), text(&row["ioc"]))).collect();
+    let parts = report["searches"].as_array().into_iter().flatten();
+    let readable = parts.filter(|part| part["part"] == "counted" || part["part"] == "running");
+    let searches: Vec<String> = readable.map(|part| text(&part["id"])).collect();
+    let mut complete = report["coverage"] == "complete";
+    let this = server.clone();
+    blocking(move || {
+        let mut found = Affected::default();
+        for search in searches {
+            let path = this.path(&search);
+            complete &= this.evidence.read(&search, &path, true)?.has_all_events();
+            found.read(&path, &expected)?;
+        }
+        let mut record = found.record(complete);
+        record["expected"] = json!(expected.len());
+        Ok(record)
+    })
+    .await
+}
+
+async fn show_affected(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(id): UrlPath<i64>,
+) -> Reply<Json<Value>> {
+    let (report, _) = report_reply(&server, &caller, id, Action::OpenReport).await?;
+    affected(&server, &report).await.map(Json)
+}
+
 fn file(id: i64, ending: &str, kind: &str, text: String) -> Response {
     let name = format!("attachment; filename=\"investigation-{id}.{ending}\"");
     let headers = [(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, name)];
@@ -951,7 +988,8 @@ async fn export_html(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<i64>,
 ) -> Reply<Response> {
-    let (combined, investigation) = report_reply(&server, &caller, id, Action::ExportReport).await?;
+    let (mut combined, investigation) = report_reply(&server, &caller, id, Action::ExportReport).await?;
+    combined["affected"] = affected(&server, &combined).await?;
     Ok(file(id, "html", "text/html; charset=utf-8", report::html(&investigation, &combined)))
 }
 
@@ -1039,6 +1077,21 @@ mod tests {
         for ioc in [FOUND, CLEAN] {
             assert_eq!(result(&hidden, ioc), ("partial".into(), json!(["hidden"])), "{ioc}");
         }
+        // Nor who was affected. A match that someone called expected is left out for everyone.
+        let affected = async |who: &Test| {
+            let reply = who.get("investigations/1/affected").await;
+            [&reply["nameless"], &reply["complete"], &reply["expected"]].map(Value::to_string).join(" ")
+        };
+        assert_eq!((affected(&eve).await, affected(&ann).await), ("0 false 0".into(), "2 false 0".into()));
+        let report = ann.get("investigations/1/report").await;
+        let id =
+            report["results"].as_array().unwrap().iter().find(|row| row["ioc"] == FOUND).unwrap()["mark"]["id"].clone();
+        ann.post("investigations/1/marks", mark("expected", id)).await;
+        assert_eq!(affected(&ann).await, "2 false 1");
+        let report = ann.get("investigations/1/report").await;
+        let id =
+            report["results"].as_array().unwrap().iter().find(|row| row["ioc"] == FOUND).unwrap()["mark"]["id"].clone();
+        bob.post("investigations/1/marks", mark("suspicious", id)).await;
         let page = eve.get("investigations/1").await;
         let html = eve.text("investigations/1/report.html").await;
         let csv = eve.text("investigations/1/report.csv").await;

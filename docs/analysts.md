@@ -112,6 +112,13 @@ searched.
 Open the events of an IOC to see them over time, and to filter by their values. You can download events as CSV. The menu
 (**More**) has the search as one Elasticsearch request for Kibana, and its results file.
 
+**Computers and users** lists who is in the matching events: names, users, and the address on the other side of the IOC. Those
+with the most IOCs come first. It only knows events that lauger saved, and says when there may be more. The copy button
+takes the names along. In an investigation, it covers all searches together, without matches that you called expected.
+
+**Summary for a ticket**, under **More**, has the results as text, with what was not searched. IOCs are written as
+`bad[.]example`, so that nobody opens them by accident.
+
 **Open in Kibana**, next to a match, shows its events in Discover, from a minute before the first match to a minute
 after the last. You only see it if an admin has set the address of Kibana. The data, the fields and the filters are
 those of the search. Kibana reads all of it in one request, so a match over many months can be slow there. If Kibana
