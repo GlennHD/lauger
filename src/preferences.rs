@@ -1,5 +1,6 @@
 //! What each person chose for themselves: the time zone in which the page shows times, and the
-//! Kibana space that "Open in Kibana" goes to. Neither changes what is searched or found.
+//! Kibana space that "Open in Kibana" goes to, and the time range that a new search begins with.
+//! None of them changes a search that was made.
 
 use crate::api::{Reply, Server, bad, broken};
 use crate::auth::Caller;
@@ -15,6 +16,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
+/// As in the form for a new search
+const MOST_DAYS: u32 = 36_500;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
@@ -22,11 +26,19 @@ pub struct Preferences {
     time_zone: Option<String>,
     /// The id of a space, as in its address: /s/soc. None is the one that the admin set.
     pub kibana_space: Option<String>,
+    /// How far back a new search goes, until someone changes it in the form. None is 30.
+    days: Option<u32>,
 }
 
 /// For `store::STEPS`
 pub fn make_table(db: &Transaction, _: &Path) -> Result<()> {
     db.execute_batch("CREATE TABLE preference (person TEXT PRIMARY KEY, time_zone TEXT, kibana_space TEXT) STRICT")?;
+    Ok(())
+}
+
+/// For `store::STEPS`
+pub fn add_days(db: &Transaction, _: &Path) -> Result<()> {
+    db.execute_batch("ALTER TABLE preference ADD COLUMN days INTEGER")?;
     Ok(())
 }
 
@@ -49,6 +61,7 @@ impl Preferences {
             self.kibana_space.as_deref().is_none_or(|space| is(space, "_-")),
             "use the space as it is in the address of Kibana: only letters, digits, _ and -"
         );
+        ensure!(self.days.is_none_or(|days| (1..=MOST_DAYS).contains(&days)), "use 1 to {MOST_DAYS} days");
         Ok(self)
     }
 }
@@ -61,8 +74,8 @@ pub fn person(server: &Server, caller: &Caller) -> String {
 pub fn of(server: &Server, caller: &Caller) -> rusqlite::Result<Preferences> {
     let person = person(server, caller);
     let found = server.store.read(|db| {
-        db.query_row("SELECT time_zone, kibana_space FROM preference WHERE person = ?1", [person], |row| {
-            Ok(Preferences { time_zone: row.get(0)?, kibana_space: row.get(1)? })
+        db.query_row("SELECT time_zone, kibana_space, days FROM preference WHERE person = ?1", [person], |row| {
+            Ok(Preferences { time_zone: row.get(0)?, kibana_space: row.get(1)?, days: row.get(2)? })
         })
         .optional()
     });
@@ -77,7 +90,9 @@ pub fn router(server: Arc<Server>) -> Router {
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
     let own = of(&server, &caller).map_err(broken)?;
     let team = kibana::setting(&server)?.map(|setting| kibana::space_of(&setting.address));
-    Ok(Json(json!({ "time_zone": own.time_zone, "kibana_space": own.kibana_space, "team_space": team })))
+    Ok(Json(
+        json!({ "time_zone": own.time_zone, "kibana_space": own.kibana_space, "days": own.days, "team_space": team }),
+    ))
 }
 
 async fn change(
@@ -89,8 +104,8 @@ async fn change(
     let person = person(&shared.0, &caller);
     let save = |db: &Transaction| {
         db.execute(
-            "INSERT OR REPLACE INTO preference (person, time_zone, kibana_space) VALUES (?1, ?2, ?3)",
-            params![person, new.time_zone, new.kibana_space],
+            "INSERT OR REPLACE INTO preference (person, time_zone, kibana_space, days) VALUES (?1, ?2, ?3, ?4)",
+            params![person, new.time_zone, new.kibana_space, new.days],
         )
     };
     shared.0.store.write(save).map_err(broken)?;
@@ -107,14 +122,20 @@ mod tests {
         let test = Test::with_sign_in("preferences", elastic_with_users(Arc::default()).await).await;
         assert_eq!(test.status("preferences").await, 401);
         let (ann, bob) = (test.browser("ann").await, test.browser("bob").await);
-        let nothing = json!({ "time_zone": null, "kibana_space": null, "team_space": null });
+        let nothing = json!({ "time_zone": null, "kibana_space": null, "days": null, "team_space": null });
         assert_eq!(ann.get("preferences").await, nothing);
-        let new = json!({ "time_zone": "America/Chicago", "kibana_space": " tier-2 " });
+        let new = json!({ "time_zone": "America/Chicago", "kibana_space": " tier-2 ", "days": 90 });
         assert_eq!(ann.post("preferences", new).await.0, 200);
         let saved = ann.get("preferences").await;
         assert_eq!((&saved["time_zone"], &saved["kibana_space"]), (&json!("America/Chicago"), &json!("tier-2")));
+        assert_eq!(saved["days"], 90);
         assert_eq!(bob.get("preferences").await, nothing);
-        for bad in [json!({ "time_zone": "<b>" }), json!({ "kibana_space": "../app" }), json!({ "other": 1 })] {
+        for bad in [
+            json!({ "time_zone": "<b>" }),
+            json!({ "kibana_space": "../app" }),
+            json!({ "days": 0 }),
+            json!({ "other": 1 }),
+        ] {
             assert!(ann.post("preferences", bad.clone()).await.0 >= 400, "{bad}");
         }
         assert_eq!(ann.get("preferences").await, saved);

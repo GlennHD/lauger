@@ -14,7 +14,8 @@ your name to edit your profile: a picture, your role, how to reach you and your 
 
 **Find,** in the same menu or with Ctrl+K (⌘K on a Mac), looks for a search, IOC, investigation, person, template or page.
 
-**Preferences,** in the same menu, sets the time zone that the page shows, and the space that **Open in Kibana** goes to.
+**Preferences,** in the same menu, sets the time zone that the page shows, the space that **Open in Kibana** goes to,
+and how many days back a new search begins with.
 The name of the zone is next to the times, and hovering shows UTC as well. Times are in UTC until you choose, and stay so in files,
 summaries for a ticket, days to filter by and frozen hours.
 

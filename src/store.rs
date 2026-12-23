@@ -66,6 +66,7 @@ const STEPS: &[(&str, Change)] = &[
     ("profiles", profiles::add_details),
     ("IOC lists", lists::make_table),
     ("checklists", checklists::make_table),
+    ("time range of new searches", preferences::add_days),
 ];
 
 pub struct Store {

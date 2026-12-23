@@ -38,7 +38,7 @@ const askToStop = ({ id, owner }, after) =>
     });
 
 /// The parts of the page: the address, the name and what is on each
-const ADMIN_TABS = [["", "Status", ["load"]], ["limits", "Limits", ["limits"]], ["team", "Team", ["message", "links", "kibana", "common"]],
+const ADMIN_TABS = [["", "Status", ["load", "clusters"]], ["limits", "Limits", ["limits"]], ["team", "Team", ["message", "links", "kibana", "common"]],
   ["people", "People", ["names", "pictures"]], ["server", "Server", ["updates", "updateSettings", "webhook", "expiry"]]];
 
 async function openAdmin() {
@@ -55,6 +55,7 @@ async function openAdmin() {
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
     tabs, ...shown.map((part) => adminParts[part]));
   // The others are drawn too, but not on the page
+  if (shown.includes("clusters")) drawClusters(adminParts.clusters);
   if (shown.includes("pictures")) drawPictures(adminParts.pictures).catch(showError);
   if (shown.includes("expiry")) drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();

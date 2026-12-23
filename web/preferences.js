@@ -1,5 +1,5 @@
-// What each person chose for themselves: the time zone in which the page shows times, and the
-// Kibana space of "Open in Kibana". Uses the helpers in app.js, once both have loaded.
+// What each person chose for themselves: the time zone in which the page shows times, the
+// Kibana space of "Open in Kibana", and the time range of a new search. Uses the helpers in app.js, once both have loaded.
 "use strict";
 
 // ---- Times ----
@@ -42,9 +42,21 @@ function fromInput(text) {
 
 // ---- Choosing ----
 
+const USUAL_DAYS = 30;
+
+/// What the form for a new search begins with
+function setDays(days) {
+  const text = String(days ?? USUAL_DAYS);
+  const listed = [...$("range").options].some(({ value }) => value === text);
+  $("range").value = listed ? text : "days";
+  if (!listed) $("days").value = text;
+}
+
 async function loadPreferences() {
   try {
-    setZone((await api("preferences")).time_zone);
+    const { time_zone, days } = await api("preferences");
+    setZone(time_zone);
+    setDays(days);
   } catch {
     setZone(null); // the page works without
   }
@@ -67,6 +79,7 @@ async function openPreferences() {
   };
   drawNow();
   const space = now.team_space !== null && el("input", { id: "kibana-space", value: now.kibana_space ?? "", placeholder: now.team_space, autocomplete: "off", spellcheck: false, maxLength: 64 });
+  const days = el("input", { id: "usual-days", type: "number", min: 1, max: 36500, required: true, value: now.days ?? USUAL_DAYS });
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   const save = el("button", { className: "primary" }, icon("check"), "Save");
   const field = (input, label, hint) => el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: input.id }, label)), input, hint);
@@ -74,7 +87,7 @@ async function openPreferences() {
     event.preventDefault();
     save.disabled = true;
     try {
-      const saved = await api("preferences", { time_zone: zones.value || null, kibana_space: space ? space.value.trim() || null : now.kibana_space });
+      const saved = await api("preferences", { time_zone: zones.value || null, kibana_space: space ? space.value.trim() || null : now.kibana_space, days: Number(days.value) === USUAL_DAYS ? null : Number(days.value) });
       const times = ["from", "to"].map((id) => [$(id), fromInput($(id).value)]);
       setZone(saved.time_zone);
       for (const [input, time] of times) if (!isNaN(time)) input.value = toInput(time);
@@ -89,6 +102,7 @@ async function openPreferences() {
     }
   } },
   field(zones, "Time zone", example),
+  field(days, "Days back in a new search", null),
   space && field(space, "Kibana space", el("p", { className: "hint" }, "For Open in Kibana. It is the name after /s/ in Kibana's address. Empty uses the team's.")),
   problem, el("p", { className: "buttons" }, save)));
 }

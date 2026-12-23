@@ -1,4 +1,4 @@
-// For admins: how the server is doing, and the message at the top of everyone's page. Uses the
+// For admins: how the server and the other clusters are doing, and the message at the top of everyone's page. Uses the
 // helpers in app.js, admin.js and metrics.js.
 "use strict";
 
@@ -26,6 +26,33 @@ function healthProblems({ disk, elasticsearch }) {
     !elasticsearch && ["Elasticsearch did not answer the last request.", " Searches wait and try again."],
     disk?.low && ["The disk is nearly full.", " No search can start until there is more space."],
   ].filter(Boolean).map(([what, then]) => el("p", { className: "notice warn", role: "alert" }, el("strong", {}, what), then));
+}
+
+// ---- Other clusters ----
+
+/// Nothing when there are none. Asked when the tab opens, and not again until someone wants it.
+async function drawClusters(part) {
+  const head = (text) => [el("h2", {}, "Other clusters"), el("p", { className: "sub" }, text)];
+  let reply;
+  try {
+    reply = await api("admin/clusters");
+  } catch (error) {
+    part.replaceChildren(...head("Elasticsearch did not say which there are."), ...errorNodes(error.message));
+    return;
+  }
+  const { clusters, asked } = reply;
+  if (!clusters.length) return part.replaceChildren();
+  const lost = clusters.filter(({ connected, error }) => !connected || error).length;
+  const again = el("button", { onclick: () => act(again, () => drawClusters(part)) }, icon("rotate-ccw"), "Check again");
+  part.replaceChildren(
+    ...head(`${lost ? `${count(lost)} of ${count(clusters.length)} can't be searched now` : "All can be reached"}. Checked ${clock(asked).slice(0, 16)} ${zoneName()}.`),
+    table(["Cluster", "State", "Version"], clusters.map(({ name, connected, version, error }) => [
+      el("td", { className: "mono" }, `${name}:`),
+      el("td", {}, connected && !error ? "Connected" : el("strong", { className: "r-bad" }, connected ? "Refuses requests" : "Can't be reached"),
+        error && el("span", { className: "why" }, error)),
+      version ?? "unknown",
+    ])),
+    el("p", { className: "buttons" }, again));
 }
 
 // ---- The message ----

@@ -20,6 +20,7 @@ use crate::names::is_unfit;
 use crate::people;
 use crate::profiles;
 use crate::queue::{Load, Slots};
+use crate::remote;
 use crate::store::Store;
 use crate::team_links;
 use crate::templates;
@@ -203,6 +204,7 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/api/admin", get(show))
         .route("/api/admin/limits", post(change_limits))
+        .route("/api/admin/clusters", get(clusters))
         .route("/api/admin/webhook", post(webhook::change))
         .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/expiry", get(expiry::show).post(expiry::change))
@@ -223,6 +225,13 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
         .with_state(server)
+}
+
+/// The other clusters, with the access of the admin who asks
+async fn clusters(Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
+    let states = remote::states(&caller.elastic.share()).await;
+    let states = states.map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    Ok(Json(json!({ "clusters": states, "asked": Time::now().iso() })))
 }
 
 /// The audit log, newest first. Reading it is written down as well.

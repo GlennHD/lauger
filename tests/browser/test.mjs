@@ -487,6 +487,7 @@ async function choosePreferences(page) {
   await page.getByRole("button", { name: "Menu", exact: true }).click();
   await page.locator("#user-menu").getByRole("button", { name: "Preferences" }).click();
   await page.locator("#time-zone").selectOption("Asia/Tokyo");
+  await page.locator("#usual-days").fill("45");
   await accessible(page, "preferences");
   await page.locator("dialog").getByRole("button", { name: "Save" }).click();
   await page.getByRole("columnheader", { name: "Made (Tokyo)" }).waitFor();
@@ -494,11 +495,15 @@ async function choosePreferences(page) {
   const hours = (Date.parse(`${await made.innerText()}Z`) - Date.parse(`${before}Z`)) / 3_600_000;
   check(hours === 9, `Tokyo is ${hours} hours ahead`);
   check(await thereAndBack() === times.join(), "a time in Tokyo changed");
+  await page.goto(`${site}/#/new`);
+  const range = await page.evaluate(() => { const own = readRange().last; setDays(90); const listed = $("range").value; setDays(null); return [own, listed, readRange().last].join(); });
+  check(range === "45d,90,30d", `new searches begin with ${range}`);
   const summer = await page.evaluate(() => { setZone("America/Chicago"); return [fromInput("2026-07-01T07:00"), fromInput("2026-12-01T07:00")].map((time) => new Date(time).toISOString().slice(11, 16)).join(); });
   check(summer === "12:00,13:00", `7:00 in Chicago is ${summer}`);
   const odd = await page.evaluate(() => { setZone("Mars/Olympus"); return zoneName(); });
   check(odd === "UTC", `an unknown time zone is shown as ${odd}`);
-  await page.evaluate(() => api("preferences", { time_zone: null, kibana_space: null }));
+  await page.evaluate(() => api("preferences", { time_zone: null, kibana_space: null, days: null }));
+  await page.goto(`${site}/#/searches`);
   await page.reload();
   await page.getByRole("columnheader", { name: "Made (UTC)" }).waitFor();
 }
@@ -1130,6 +1135,21 @@ async function meetPeople(browser, cluster) {
   await ann.getByRole("button", { name: "Filter by analyst" }).click();
   await ann.locator(".column-filter label", { hasText: "ann.lee" }).click();
   await ann.locator(".view-filters", { hasText: "Analyst: ann.lee" }).waitFor();
+
+  // Admins see which other clusters can be reached, if there are any
+  await admin.goto(`${other}/#/admin`);
+  await admin.locator(".stats.health").waitFor();
+  check(await admin.getByRole("heading", { name: "Other clusters" }).count() === 0, "other clusters are shown without any");
+  const clusters = [{ name: "east", connected: true, version: "9.5.5", error: null }, { name: "west", connected: false, version: null, error: null }];
+  await admin.route(/\/api\/admin\/clusters$/, (route) => route.fulfill({ json: { clusters, asked: new Date().toISOString() } }));
+  await admin.reload();
+  await admin.getByText("1 of 2 can't be searched now").waitFor();
+  await admin.getByRole("row", { name: "west: Can't be reached" }).waitFor();
+  await accessible(admin, "other clusters");
+  clusters.pop();
+  await admin.getByRole("button", { name: "Check again" }).click();
+  await admin.getByText("All can be reached").waitFor();
+  await admin.unroute(/\/api\/admin\/clusters$/);
 
   // What an admin writes is on every page, until someone closes it
   await admin.goto(`${other}/#/admin/team`);
