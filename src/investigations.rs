@@ -14,6 +14,7 @@ use crate::audit::Action;
 use crate::auth::Caller;
 use crate::combined::{self, Combined, Input};
 use crate::expiry;
+use crate::given::{self, Given};
 use crate::history::{self, Live};
 use crate::ioc::{self, Kind};
 use crate::journal::iso;
@@ -485,6 +486,7 @@ async fn change(
             check(owner)?;
             changed.insert("owner".into(), before["owner"]["name"].clone());
             db.execute("UPDATE investigation SET owner = ?2 WHERE id = ?1", params![id, owner])?;
+            given::tell(db, caller, id, Given::Lead, owner)?;
         }
         if let Some(people) = &new.people
             && before["people"] != people.iter().map(|id| person(id)).collect::<Value>()
@@ -501,6 +503,9 @@ async fn change(
                     "INSERT INTO investigation_person (investigation, person) VALUES (?1, ?2)",
                     params![id, person],
                 )?;
+                if !before["people"].as_array().into_iter().flatten().any(|old| old["id"] == *person) {
+                    given::tell(db, caller, id, Given::Person, person)?;
+                }
             }
         }
         if changed.is_empty() {

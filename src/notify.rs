@@ -8,6 +8,7 @@
 
 use crate::api::{Reply, Server, State, bad, blocking, broken};
 use crate::auth::{Analyst, Caller};
+use crate::given;
 use crate::history::Listing;
 use crate::journal::iso;
 use crate::message;
@@ -166,9 +167,9 @@ fn followed(store: &Store, analyst: &Analyst) -> rusqlite::Result<Vec<String>> {
 
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Value>> {
     let (this, caller) = (server.clone(), analyst.clone());
-    let (news, following) = blocking(move || {
+    let (news, following, given) = blocking(move || {
         this.read_unread()?;
-        Ok((find(&this.store, &caller)?, followed(&this.store, &caller)?))
+        Ok((find(&this.store, &caller)?, followed(&this.store, &caller)?, given::to(&this.store, &caller)?))
     })
     .await?;
     let listing = Listing { ids: Some(news.keys().cloned().collect()), limit: MOST, ..Default::default() };
@@ -191,13 +192,16 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(analyst): Extension
     shown.sort_by_key(|(time, _)| -time);
     let shown: Vec<Value> = shown.into_iter().map(|(_, record)| record).collect();
     let message = message::current(&server)?;
-    Ok(Json(json!({ "notifications": shown, "following": following, "message": message })))
+    Ok(Json(json!({ "notifications": shown, "following": following, "given": given, "message": message })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Read {
     ids: Vec<i64>,
+    /// See given.rs
+    #[serde(default)]
+    given: Vec<i64>,
 }
 
 async fn mark_read(
@@ -205,11 +209,12 @@ async fn mark_read(
     Extension(caller): Extension<Caller>,
     body: Result<Json<Read>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let ids = body?.0.ids;
-    if ids.len() > MOST {
+    let Json(Read { ids, given }) = body?;
+    if ids.len() > MOST || given.len() > given::MOST {
         return Err(bad(format!("mark at most {MOST} at a time")));
     }
-    let mark = |db: &Transaction| {
+    let mark = |db: &Transaction| -> rusqlite::Result<()> {
+        given::mark_read(db, &caller, &given)?;
         ids.iter().try_for_each(|id| {
             // One that was replaced in the meantime is ignored
             db.execute(
@@ -218,7 +223,8 @@ async fn mark_read(
                 params![id, name(&caller)],
             )
             .map(drop)
-        })
+        })?;
+        Ok(())
     };
     server.store.write(mark)?;
     Ok(Json(json!({})))
@@ -304,7 +310,10 @@ mod tests {
         wait_for(&bob, &["match!"]).await;
         wait_for(&ann, &["match!"]).await;
         let id = search.trim_start_matches("searches/");
-        assert_eq!(eve.get("notifications").await, json!({ "notifications": [], "following": [id], "message": null }));
+        assert_eq!(
+            eve.get("notifications").await,
+            json!({ "notifications": [], "following": [id], "given": [], "message": null })
+        );
 
         // What one has read is still new to the other
         let first = bob.get("notifications").await["notifications"][0]["id"].clone();
