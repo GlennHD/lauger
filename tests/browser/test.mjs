@@ -39,6 +39,15 @@ function check(condition, message) {
 
 const problems = [];
 
+/// Let the list of searches take a while to load. Returns what ends that.
+async function slowList(page) {
+  await page.route(/\/api\/searches\?/, async (route) => {
+    await new Promise((resolve) => { setTimeout(resolve, 500); });
+    await route.continue();
+  });
+  return () => page.unrouteAll({ behavior: "wait" }); // or a request on its way would fail
+}
+
 /// axe in both color schemes
 async function accessible(page, name) {
   for (const colorScheme of ["light", "dark"]) {
@@ -335,15 +344,12 @@ async function deleteSearches(page, kept) {
   check((await status(id)) === 200, "a search was deleted without a yes");
   await askToDelete();
   // Even if the list takes a while to load, it never shows the deleted search
-  await page.route(/\/api\/searches\?/, async (route) => {
-    await new Promise((resolve) => { setTimeout(resolve, 500); });
-    await route.continue();
-  });
+  const undo = await slowList(page);
   await page.getByRole("button", { name: "Delete search" }).click();
   await page.waitForFunction(() => location.hash === "#/searches");
   check((await page.locator(`#searches a[href="#/search/${id}"]`).count()) === 0, "the old list shows a deleted search");
   await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
-  await page.unroute(/\/api\/searches\?/);
+  await undo();
   check((await status(id)) === 404, "the deleted search is still there");
   check((await page.locator(`#searches a[href="#/search/${id}"]`).count()) === 0, "the list shows a deleted search");
   await page.goto(`${site}/#/search/${kept}`);
@@ -371,11 +377,15 @@ async function filterAndDeleteSeveral(page) {
   const first = rows.first().getByRole("link");
   const firstIs = (name) => page.waitForFunction((text) => document.querySelector("#searches tbody a")?.textContent === text, name);
 
+  // While the list loads, the one from before is still there. A filter that is set now must not get lost.
+  const undo = await slowList(page);
   await page.goto(`${site}/#/searches`);
   await first.waitFor();
   await page.getByRole("button", { name: "Filter by name" }).click();
   await page.locator(".column-filter").getByRole("searchbox", { name: "Name" }).fill("bulk");
   await firstIs("Bulk 52");
+  await page.waitForFunction(() => location.hash.includes("name=bulk"));
+  await undo();
   await accessible(page, "filter of a column");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Name", exact: true }).click();
@@ -661,7 +671,7 @@ try {
   await run();
   console.log("Browser test passed");
 } catch (error) {
-  console.error(error.message);
+  console.error(error.stack); // says which line waited in vain
   process.exitCode = 1;
 } finally {
   for (const child of started) {

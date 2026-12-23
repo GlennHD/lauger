@@ -102,6 +102,8 @@ async function drawSearches() {
     },
   });
 
+  // Until then, the list of an earlier visit is shown. Only its links still work: a filter set there would be lost.
+  for (const old of $("searches").querySelectorAll("button, input")) old.inert = true;
   const page = await start();
   if (!page) return;
   const none = !searches.length && !Object.keys(view).some((key) => key !== "sort");
