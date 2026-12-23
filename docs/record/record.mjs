@@ -151,7 +151,7 @@ async function newPage(browser, name, phone) {
   const viewport = phone ? { width: 390, height: 720 } : { width: 1240, height: 780 };
   const context = await browser.newContext({ viewport, deviceScaleFactor: phone ? 2 : 1.4, locale: "en-GB" });
   const page = await context.newPage();
-  page.setDefaultTimeout(30_000);
+  page.setDefaultTimeout(12_000);
   await context.request.post(`${site}/api/sign-in`, { data: { username: name, password: "made-up" }, headers: { origin: site } });
   // Tips that appear under the pointer would be in the way
   await page.addInitScript(() => addEventListener("DOMContentLoaded", () => {
@@ -226,6 +226,54 @@ async function search(page, name, phone) {
   await film.scroll(page.getByRole("heading", { name: /^Coverage/ }), "center");
   await film.shot(3500);
   await film.scroll(page.locator("#search h1"), "start");
+  await film.shot(2500);
+  film.save();
+}
+
+/// Find some searches in the list by a filter, and delete them together
+async function searches(page, colleague) {
+  const none = { add: [], leave_out: [] };
+  const target = "logs-dns.*";
+  const run = async (who, name, iocs, last) => {
+    const { id } = await api(who, "searches", { name, target, fields: { ip: none, domain: none, hash: none }, iocs, last });
+    const one = async () => (await (await who.context().request.get(`${site}/api/searches/${id}`)).json()).state;
+    const until = async (states) => {
+      for (let n = 0; n < 200; n++) {
+        if (states.includes(await one())) return;
+        await who.waitForTimeout(100);
+      }
+      throw new Error(`${name} is ${await one()}`);
+    };
+    await until(["ready"]);
+    await api(who, `searches/${id}/start`, {});
+    await until(["complete", "partial"]);
+  };
+  for (const [who, name, iocs, last] of [
+    [page, "Phishing kit", "192.0.2.77\nlogin.bad.example", "30d"], [page, "Test of the DNS logs", "203.0.113.4", "3d"],
+    [colleague, "Beacon, week 50", "203.0.113.90\n203.0.113.91", "20d"], [page, "Test, exact names", "www.bad.example", "3d"],
+    [colleague, "Report of the sharing group", "198.51.100.20\nfiles.bad.example", "40d"], [page, "Test with one IP", "203.0.113.9", "3d"],
+  ]) await run(who, name, iocs, last);
+
+  const film = new Film(page, "searches", false);
+  await page.locator("#nav").getByRole("link", { name: "Searches" }).click();
+  const rows = page.locator("#searches tbody tr");
+  await rows.filter({ hasText: "Report of the sharing group" }).waitFor();
+  await film.pointer(film.x, film.y);
+  await film.shot(1500);
+  await film.click(page.locator("#searches").getByRole("button", { name: "Filter by name" }), 500);
+  await page.locator(".column-filter").getByRole("searchbox", { name: "Name" }).focus();
+  await film.type("test");
+  await rows.filter({ hasText: "Report of the sharing group" }).waitFor({ state: "detached" });
+  await film.shot(900);
+  await page.keyboard.press("Escape");
+  await film.shot(400);
+  await film.click(page.getByLabel("Select all shown"), 900);
+  await film.click(page.locator(".select-bar").getByRole("button", { name: "Delete" }), 1600);
+  await film.click(page.locator("dialog").getByRole("button", { name: /^Delete/ }), 100);
+  await rows.filter({ hasText: "Test with one IP" }).waitFor({ state: "detached" });
+  await film.shot(900);
+  await film.click(page.getByRole("button", { name: "Remove the filter" }).first(), 100);
+  await rows.filter({ hasText: "Report of the sharing group" }).waitFor();
   await film.shot(2500);
   film.save();
 }
@@ -315,6 +363,7 @@ async function main() {
       wanted("search") && search(maya, "search", false),
       wanted("search-phone") && search(sam, "search-phone", true),
     ]);
+    if (wanted("searches")) await searches(maya, sam);
     if (wanted("stills")) await stills(await newPage(browser, "maya", false));
   } finally {
     await browser.close();
