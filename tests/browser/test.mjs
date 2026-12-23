@@ -346,7 +346,7 @@ async function quickFind(page) {
   await page.evaluate(([id, text]) => api(`searches/${id}/name`, { name: text }), [address.split("/").at(-1), name]);
   const box = page.getByRole("combobox", { name: "Quick find" });
   const options = page.getByRole("listbox", { name: "Found" }).getByRole("option");
-  const press = async (text) => { await page.keyboard.press("Control+k"); await box.fill(text); };
+  const press = async (text) => { await page.locator("#nav").waitFor(); await page.keyboard.press("Control+k"); await box.fill(text); };
 
   await press(name);
   await options.filter({ hasText: name }).first().waitFor();
