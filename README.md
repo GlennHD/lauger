@@ -1,13 +1,13 @@
 # Test coverage: 94.1%
 
-`cargo test` and the browser test run 14,379 of 15,281 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,474 of 15,377 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `dc59088`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `2e4739a`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -21,8 +21,8 @@ Measured for `dc59088`. GitHub Actions writes this branch after each change to t
 | `src/fields.rs` | 91.3% | 700 of 767 |
 | `src/deletion.rs` | 91.3% | 157 of 172 |
 | `src/filter.rs` | 91.7% | 55 of 60 |
-| `src/reuse.rs` | 92.4% | 231 of 250 |
 | `src/request.rs` | 92.4% | 73 of 79 |
+| `src/reuse.rs` | 92.8% | 232 of 250 |
 | `src/restart.rs` | 92.9% | 92 of 99 |
 | `src/monitor.rs` | 93.7% | 163 of 174 |
 | `src/unseen.rs` | 94.0% | 109 of 116 |
@@ -30,8 +30,9 @@ Measured for `dc59088`. GitHub Actions writes this branch after each change to t
 | `src/backup.rs` | 94.8% | 164 of 173 |
 | `src/audit.rs` | 95.1% | 233 of 245 |
 | `src/webhook.rs` | 95.8% | 138 of 144 |
+| `src/related.rs` | 96.5% | 55 of 57 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.5% | 1,427 of 1,478 |
+| `src/api.rs` | 96.6% | 1,428 of 1,479 |
 | `src/steps.rs` | 96.7% | 117 of 121 |
 | `src/people.rs` | 96.8% | 183 of 189 |
 | `src/investigations.rs` | 97.0% | 715 of 737 |
@@ -49,13 +50,13 @@ Measured for `dc59088`. GitHub Actions writes this branch after each change to t
 | `src/combined.rs` | 98.8% | 425 of 430 |
 | `src/profiles.rs` | 98.9% | 279 of 282 |
 | `src/metrics.rs` | 99.0% | 199 of 201 |
-| `src/affected.rs` | 99.3% | 148 of 149 |
+| `src/affected.rs` | 99.3% | 151 of 152 |
 | `src/lists.rs` | 99.4% | 158 of 159 |
 | `src/columns.rs` | 100.0% | 252 of 252 |
 | `src/home.rs` | 100.0% | 55 of 55 |
 | `src/journal.rs` | 100.0% | 210 of 210 |
 | `src/keys.rs` | 100.0% | 29 of 29 |
-| `src/kibana.rs` | 100.0% | 83 of 83 |
+| `src/kibana.rs` | 100.0% | 118 of 118 |
 | `src/links.rs` | 100.0% | 64 of 64 |
 | `src/message.rs` | 100.0% | 14 of 14 |
 | `src/names.rs` | 100.0% | 52 of 52 |
