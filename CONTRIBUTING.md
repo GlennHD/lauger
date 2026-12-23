@@ -12,9 +12,6 @@ cd tests/browser && npm ci && npm test
 The tests use a simulated Elasticsearch, so they need no cluster. [lab](lab/README.md) has a real one, with all
 four data tiers and single sign-on.
 
-> [!WARNING]
-> Don't run the programs in `src/bin`. They write test data to the cluster in `.env`.
-
 ## Rules
 
 - lauger only reads from Elasticsearch.

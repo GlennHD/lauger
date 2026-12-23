@@ -184,5 +184,9 @@ If that fails, see [When something breaks](docs/server.md#when-something-breaks)
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to test and what to look out for, and [SECURITY.md](SECURITY.md) how to
 report a security problem.
 
+## License
+
+[MIT](LICENSE): use it for anything, and keep the copyright notice in copies.
+
 The icons in `web/icons.svg` are from [Lucide](https://lucide.dev), under the licenses in
 that file. They are built into the program, so the page loads nothing from outside.

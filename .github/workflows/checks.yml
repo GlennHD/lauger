@@ -1,7 +1,6 @@
-# Runs on main and on pull requests. The repository is private, so it uses the
-# account's included minutes: no scheduled runs, one small runner, and a newer push
-# cancels the run before it. On other branches, run the same checks by hand (see
-# CLAUDE.md) before merging.
+# Runs on main and on pull requests. To save minutes, there are no scheduled runs,
+# one small runner, and a newer push cancels the run before it. On other branches,
+# run the same checks by hand (see CLAUDE.md) before merging.
 #
 # After a push to main passed, `release` builds lauger, and servers that update
 # themselves (deploy/lauger-update) install that within minutes.

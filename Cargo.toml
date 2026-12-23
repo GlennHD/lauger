@@ -3,6 +3,9 @@ name = "lauger"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+description = "IOC searches in Elasticsearch over long time ranges, with a report of what was and was not searched"
+license = "MIT"
+repository = "https://github.com/GlennHD/lauger"
 
 [dependencies]
 jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }

@@ -1,7 +1,7 @@
 # Security
 
-Please don't open a public issue for a security problem. Report it to the owner of this repository, or
-to whoever runs lauger for your team.
+Please don't open a public issue for a security problem. [Report it privately](https://github.com/GlennHD/lauger/security/advisories/new)
+instead, or tell whoever runs lauger for your team.
 
 Say what someone could do with it, how to repeat it, and which version you have. Leave out real log data and keys.
 

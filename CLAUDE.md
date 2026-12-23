@@ -14,8 +14,6 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
 - Get time ranges from `@timestamp`, never from index names.
 - Support both data streams and standalone indices.
 - Never print or commit `.env` or the API key. Use the lab key only.
-- Do not run `src/bin/generate.rs` or `src/bin/generate_ds.rs`: they write the
-  lab test data.
 - Keep code simple.
 
 ## Build and run
@@ -148,7 +146,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
   name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
   restart cut off.
-- After a push to main passes, `checks.yml` publishes a build, and Glenn's Google Cloud VM installs it by
+- After a push to main passes, `checks.yml` publishes a build, and the hosted VM installs it by
   itself (`deploy/lauger-update`, `deploy/gcp.md`). So whatever reaches main reaches people. The updater needs
   `--version`, `backup`, `/ready` and these counters: `build_info`, `active_searches` and `unused_seconds`. It
   never updates itself or `lauger.service`, so a build must work with the old ones. `tests/updates/test.py` tries it.
