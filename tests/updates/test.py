@@ -127,8 +127,15 @@ def must(*command):
     assert code == 0, output
 
 
+def idle():
+    """Wait for a check that is going on, which could have read things before they changed"""
+    while run("systemctl", "show", "lauger-update.service", "-P", "ActiveState")[1].strip() == "activating":
+        time.sleep(0.1)
+
+
 def check():
     """As the timer does"""
+    idle()
     run("systemctl", "start", "lauger-update.service")
     return state()["news"]
 
@@ -157,8 +164,10 @@ def write_note(text):
     must("runuser", "-u", "lauger", "--", "/usr/bin/python3", "-c", code)
 
 
-def choose(automatic=True, hours=None, asked=None, text=None):
+def choose(automatic=True, hours=None, asked=None, text=None, wait=True):
     """As lauger does for an admin, in one step"""
+    if wait:
+        idle()
     text = text or json.dumps({"automatic": automatic, "hours": hours, "asked": asked})
     draft = WISHES.with_name("updates.tmp")
     must("runuser", "-u", "lauger", "--", "sh", "-c", 'printf %s "$1" > "$2" && mv "$2" "$3"', "sh", text, draft, WISHES)
@@ -174,7 +183,8 @@ def now():
 def soon(name):
     """What an admin chooses must work without waiting for the timer"""
     for _ in range(60):
-        if state().get("news") == f"{name} is installed":
+        # The check after it can be faster than this test
+        if state().get("news") in (f"{name} is installed", f"{name} is the newest"):
             return is_now(name)
         time.sleep(0.5)
     raise AssertionError(f"{name} was not installed: {state()}")
@@ -252,7 +262,7 @@ def test_choices():
 
     print("lauger changes its file all the time, and updates go on")
     for n in range(40):
-        choose(automatic=n % 2 == 0)
+        choose(automatic=n % 2 == 0, wait=False)
     choose()
     publish(12, format=2)
     choose(asked=now())
