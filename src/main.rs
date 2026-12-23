@@ -13,6 +13,7 @@ mod fake;
 mod fields;
 mod filter;
 mod history;
+mod home;
 mod import;
 mod investigations;
 mod ioc;

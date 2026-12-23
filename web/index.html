@@ -15,6 +15,7 @@
 <script src="/app.js" defer></script>
 <script src="/import.js" defer></script>
 <script src="/history.js" defer></script>
+<script src="/home.js" defer></script>
 <script src="/investigations.js" defer></script>
 <script src="/expiry.js" defer></script>
 <script src="/restart.js" defer></script>
@@ -24,7 +25,7 @@
 <body>
 <header class="top">
   <a class="brand" href="#/">lauger</a>
-  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a><a id="admin-link" href="#/admin" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a></nav>
+  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#house"/></svg> Home</a><a href="#/new"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a><a id="admin-link" href="#/admin" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a></nav>
   <span id="bell" class="bell" hidden><button id="bell-button" type="button" class="icon-only" popovertarget="news" aria-label="Notifications" data-tip="Notifications"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bell"/></svg><span id="bell-count" class="bell-count" aria-hidden="true" hidden></span></button><span id="bell-status" class="unseen" role="status"></span></span>
   <section id="news" class="news" popover aria-label="Notifications"></section>
   <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
@@ -54,6 +55,17 @@
     </div>
     <button id="sign-in-button" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-in"/></svg> Sign in</button>
   </form>
+</main>
+
+<main id="home" hidden>
+  <form id="look-up" class="look-up">
+    <h1><label for="look-up-iocs">Look up IOCs</label></h1>
+    <textarea id="look-up-iocs" rows="3" placeholder="Paste IPs, ranges, domains or hashes" autocomplete="off" spellcheck="false"></textarea>
+    <div class="buttons"><button id="look-up-search" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> <span>New search</span></button>
+      <p id="look-up-count" class="sub" role="status"></p></div>
+    <ul id="look-up-past" class="rows" hidden></ul>
+  </form>
+  <div id="home-lists"></div>
 </main>
 
 <main id="new" hidden>

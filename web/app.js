@@ -213,7 +213,7 @@ function isWriting() {
   for (const field of writing) if (!field.isConnected || !field.value) writing.delete(field);
   const [, page = "", id, edit] = addressParts();
   return $("dialog").open || writing.size > 0 || !iocRecords().every(isBlank) || $("search-name").value.trim() !== "" || searchFilters.length > 0
-    || (page === "" && formData() !== startData) || (page === "template" && (id === "new" || Boolean(edit)));
+    || (page === "new" && formData() !== startData) || (page === "template" && (id === "new" || Boolean(edit)));
 }
 
 /// Every reply names the page that belongs to the server.
@@ -276,7 +276,7 @@ $("dialog").addEventListener("close", () => {
 
 // ---- Signing in ----
 
-const PAGES = ["new", "searches", "search", "ioc", "templates", "template", "investigations", "investigation", "metrics", "admin"];
+const PAGES = ["home", "new", "searches", "search", "ioc", "templates", "template", "investigations", "investigation", "metrics", "admin"];
 let user = null; // stays null on a server without sign-in
 let admin = false; // only decides what to show: the server checks each request
 
@@ -677,9 +677,9 @@ function readCells(text) {
   return cells.length === 1 && separator !== "\t" ? cells[0].filter(Boolean).map((value) => [value]) : cells;
 }
 
-/// Turn pasted cells into rows. Columns that hold IOCs become rows, a column of
-/// types is used as such, and everything else goes into the comment.
-async function pasteCells(cells, row) {
+/// Make sense of pasted cells. Columns that hold IOCs become rows, a column of types is
+/// used as such, and everything else goes into the comment. Null if there is no IOC.
+async function readPasted(cells) {
   const columns = Array.from({ length: Math.max(...cells.map((line) => line.length)) }, (_, i) => cells.map((line) => line[i] ?? ""));
   const checks = await Promise.all(columns.map((column) => api("iocs", { iocs: column.map((ioc) => ({ ioc })) })));
   const known = checks.map(({ lines }) => new Set(lines.map((line) => line.line - 1)));
@@ -690,10 +690,7 @@ async function pasteCells(cells, row) {
   const filled = columns.map((column) => column.slice(body).filter(Boolean).length);
   const all = columns.map((_, i) => i);
   const used = all.length === 1 ? all : all.filter((i) => known[i].size && known[i].size * 2 >= filled[i]);
-  if (!used.length) {
-    $("pasted").textContent = "No column of IOCs was found in what you pasted, so nothing was added.";
-    return;
-  }
+  if (!used.length) return null;
   const others = all.filter((i) => !used.includes(i) && filled[i]);
   const types = used.length === 1
     ? others.find((i) => columns[i].slice(body).filter(typeNamed).length * 2 >= filled[i]) : undefined;
@@ -703,27 +700,43 @@ async function pasteCells(cells, row) {
     return name && !COMMENT_WORDS.includes(plain(name)) ? `${name}: ${line[i]}` : line[i];
   }).join("; ");
 
-  const added = cells.slice(body).flatMap((line) => {
+  const rows = cells.slice(body).flatMap((line) => {
     const iocs = used.filter((i) => line[i]).map((i) => ({
       ioc: line[i], type: types === undefined ? "" : typeNamed(line[types] ?? ""), comment: comment(line),
     }));
     // Never drop a line without a word: it shows up as a row with a problem
     return iocs.length || !comment(line) ? iocs : [{ comment: comment(line) }];
-  }).map((record) => iocRow({ ...record, type: record.type === "cidr" ? "ip" : record.type }));
+  }).map((record) => ({ ...record, type: record.type === "cidr" ? "ip" : record.type }));
+
+  const name = (i) => (heading && cells[0][i] ? `"${cells[0][i]}"` : `column ${i + 1}`);
+  const names = (list) => new Intl.ListFormat("en").format(list.map(name));
+  const summary = [
+    `Added ${plural(rows.length, "row")}${all.length > 1 ? ` from ${names(used)}` : ""}.`,
+    types !== undefined && `Types came from ${name(types)}.`,
+    comments.length && `${names(comments)} went into Comment.`,
+    heading && all.length === 1 && `Left out the heading ${name(0)}.`,
+  ].filter(Boolean).map((text) => text[0].toUpperCase() + text.slice(1)).join(" ");
+  return { rows, summary };
+}
+
+/// Put pasted cells into the table, at this row.
+async function pasteCells(cells, row) {
+  const pasted = await readPasted(cells);
+  if (!pasted) {
+    $("pasted").textContent = "No column of IOCs was found in what you pasted, so nothing was added.";
+    return;
+  }
+  addRows(pasted, row);
+}
+
+function addRows({ rows, summary }, row) {
+  const added = rows.map(iocRow);
   const target = row.isConnected ? row : iocRows().at(-1);
   if (isBlank(rowRecord(target))) target.before(...added); else target.after(...added);
   document.activeElement.blur(); // so that every row can be tidied
   iocsChanged();
   added.at(-1).scrollIntoView({ block: "nearest" });
-
-  const name = (i) => (heading && cells[0][i] ? `"${cells[0][i]}"` : `column ${i + 1}`);
-  const names = (list) => new Intl.ListFormat("en").format(list.map(name));
-  $("pasted").textContent = [
-    `Added ${plural(added.length, "row")}${all.length > 1 ? ` from ${names(used)}` : ""}.`,
-    types !== undefined && `Types came from ${name(types)}.`,
-    comments.length && `${names(comments)} went into Comment.`,
-    heading && all.length === 1 && `Left out the heading ${name(0)}.`,
-  ].filter(Boolean).map((text) => text[0].toUpperCase() + text.slice(1)).join(" ");
+  $("pasted").textContent = summary;
 }
 
 $("iocs").addEventListener("input", (event) => {
@@ -1092,7 +1105,7 @@ function searchAgain(moreFilters = []) {
   searchFilterBar.draw();
   drawRange();
   drawOptions();
-  location.hash = "#/";
+  location.hash = "#/new";
   window.scrollTo(0, 0);
 }
 
@@ -1122,6 +1135,7 @@ async function createSearch() {
     throw error;
   });
   await joinInvestigation(search.id);
+  past.clear(); // these have an earlier search now
   // Yesterday's IOCs and filters must not slip into the next search. The data and the
   // range stay, and "Search again" brings everything back.
   $("iocs").replaceChildren();
@@ -1900,8 +1914,8 @@ function route() {
   lost = false;
   showError(null);
   const [, page = ""] = addressParts();
-  if (page && (!PAGES.includes(page) || page === "new" || (page === "admin" && !admin))) return location.replace("#/searches");
-  for (const id of PAGES) $(id).hidden = id !== (page || "new");
+  if (page && (!PAGES.includes(page) || page === "home" || (page === "admin" && !admin))) return location.replace("#/");
+  for (const id of PAGES) $(id).hidden = id !== (page || "home");
   document.querySelectorAll("nav a").forEach((link) => {
     // The page of one search is under Searches, and so on
     const part = { search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
@@ -1932,6 +1946,8 @@ function route() {
     find.value = "";
     Object.values(parts).forEach((part) => part.replaceChildren());
     refresh();
+  } else if (page === "") {
+    openHome().catch(showError);
   } else {
     loadForm().catch(showError);
     // So that IOCs can be pasted right away. On a phone this would open the keyboard.

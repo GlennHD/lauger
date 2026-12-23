@@ -109,7 +109,7 @@ async function drawSearches() {
   const cut = await interruptedNotice(drawSearches);
   if (visited !== visit) return;
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
-    ? [empty("No searches yet."), el("p", {}, el("a", { href: "#/", className: "button primary" }, icon("search"), "New search"))]
+    ? [empty("No searches yet."), el("p", {}, el("a", { href: "#/new", className: "button primary" }, icon("search"), "New search"))]
     : [waiting > 0 && el("p", { className: "notice" }, `${count(waiting)} of your ${plural(active, "active search", "active searches")} ${waiting === 1 ? "waits" : "wait"} for a turn.`),
       cut,
       el("div", { className: "tools-row" }, find, user && el("label", { className: "check" }, onlyMine, "Only mine")),

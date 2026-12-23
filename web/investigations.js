@@ -264,7 +264,7 @@ function searchFor(rows) {
     drawTargets();
     iocsChanged();
   }
-  location.hash = "#/";
+  location.hash = "#/new";
   window.scrollTo(0, 0);
 }
 
