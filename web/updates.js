@@ -23,7 +23,7 @@ function updateNotes({ updater, automatic }) {
     news && !problem && el("p", { className: "sub" }, `${upper(news)}.`),
     problem && el("div", { className: "notice bad" }, el("p", {}, el("strong", {}, "The last update check failed. "), `${upper(problem)}.`)),
     checked && el("p", { className: "sub" }, `Last looked for a new build on ${utc(checked)} UTC.`),
-    asked && el("p", { className: "sub", role: "status" }, "You asked for an update. It usually begins within a minute, and after 10 at most."),
+    asked && el("p", { className: "sub", role: "status" }, "An update was asked for. It usually begins within a minute, and after 10 at most."),
     checked && Date.now() - Date.parse(checked) > SILENT && warn("The updater has not looked for over an hour. Run ", el("code", {}, "sudo lauger-update status"), " on the server."),
     tooOld && warn("Updates can't be set here yet, because the updater on the server is older than this page. ", guide("Run the setup again once")),
     paused && warn(el("strong", {}, "Updates are paused on the server, "), "and so are security fixes. To go on, run ", el("code", {}, "sudo lauger-update resume"), " there."),
@@ -113,6 +113,6 @@ function drawUpdateSettings() {
           el("div", {}, el("div", { className: "label" }, el("label", { htmlFor: from.id }, "Only from")), from),
           el("div", {}, el("div", { className: "label" }, el("label", { htmlFor: to.id }, "until (UTC)")), to)),
         el("p", { className: "hint", id: "hint-update" }, local, "New builds also wait until no search is running and nobody has used lauger for 10 minutes."))),
-    el("p", { className: "actions" }, save, set_at && el("span", { className: "hint" }, `Last changed by ${set_by} on ${utc(set_at)} UTC`))));
+    el("p", { className: "actions" }, save, set_at && el("span", { className: "hint" }, "Last changed by ", person(set_by), ` on ${utc(set_at)} UTC`))));
   draw();
 }

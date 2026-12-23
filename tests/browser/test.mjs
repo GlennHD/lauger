@@ -303,7 +303,7 @@ async function aboutAndUpdates(page) {
   await page.getByRole("button", { name: "Update now" }).click();
   await accessible(page, "updating now");
   await page.locator("dialog").getByRole("button", { name: "Update now" }).click();
-  await page.getByText("You asked for an update.").waitFor();
+  await page.getByText("An update was asked for.").waitFor();
   const hours = { from: 22, to: 1 };
   const expected = [["/api/admin/updates", { automatic: true, hours }], ["/api/admin/updates", { automatic: false, hours }], ["/api/admin/updates/now", {}]];
   check(JSON.stringify(sent) === JSON.stringify(expected), `an admin sent ${JSON.stringify(sent)}`);
