@@ -121,7 +121,7 @@ const homeInvestigation = ({ id, title, owner, search_count: searches, updated }
   el("p", { className: "hint" }, joined([owner && person(owner.name, owner.id), plural(searches, "search", "searches"), `changed ${ago(updated)}`])));
 
 const homeList = (title, all, href, rows) => el("section", {},
-  el("div", { className: "head" }, el("h2", {}, title), el("a", { href }, all)), el("ul", { className: "rows" }, rows));
+  el("div", { className: "head" }, el("h2", {}, title), all && el("a", { href }, all)), el("ul", { className: "rows" }, rows));
 
 /// What someone new does first
 function firstSteps({ templates: ready }) {
@@ -136,13 +136,14 @@ function firstSteps({ templates: ready }) {
 }
 
 function drawHome(home) {
-  const { team, made, searches, found, due, investigations } = home;
+  const { team, made, searches, found, due, steps, investigations } = home;
   const views = user && el("div", { className: "segments home-view", role: "group", ariaLabel: "Whose" }, [[false, "Mine"], [true, "Team"]].map(([value, label]) =>
     el("button", { type: "button", ariaPressed: String(value === team), onclick: () => {
       localStorage.setItem(HOME_TEAM, value);
       loadHome().then(() => showError(null)).catch(showError);
     } }, label)));
   const side = [
+    steps.length > 0 && homeList("Your next steps", "", "", steps.map(homeStep)),
     found.length > 0 && homeList("Found lately", "All matches", "#/searches?result=match", found.map((one) => homeSearch(one))),
     investigations.length > 0 && homeList("Open investigations", "All investigations", "#/investigations", investigations.map(homeInvestigation)),
   ].filter(Boolean);

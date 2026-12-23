@@ -49,6 +49,7 @@ mod search;
 #[cfg(test)]
 mod sim;
 mod sso;
+mod steps;
 mod store;
 mod team_links;
 mod templates;

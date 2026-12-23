@@ -11,7 +11,8 @@
 use crate::api::{self, Reply, Server, bad, blocking, broken, failure, owner_name};
 use crate::audit::Action;
 use crate::auth::{BY_ITSELF, Caller};
-use crate::investigations::known_people;
+use crate::investigations::{self, known_people};
+use crate::preferences::is_time_zone;
 use crate::store::Store;
 use crate::time::Time;
 use crate::{history, keys};
@@ -58,6 +59,16 @@ pub fn make_table(db: &Transaction, _: &Path) -> Result<()> {
         "CREATE TABLE person
          (id TEXT PRIMARY KEY, last_active INTEGER, picture BLOB, picture_name TEXT) STRICT;
          CREATE INDEX person_picture ON person (picture_name);",
+    )?;
+    Ok(())
+}
+
+/// For `store::STEPS`: what people say about themselves
+pub fn add_details(db: &Transaction, _: &Path) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE person ADD COLUMN role TEXT;
+         ALTER TABLE person ADD COLUMN contact TEXT;
+         ALTER TABLE person ADD COLUMN time_zone TEXT;",
     )?;
     Ok(())
 }
@@ -235,6 +246,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/people", get(show))
         .route("/api/people/around", post(around))
         .route("/api/people/picture", post(change_picture).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .route("/api/people/profile", post(change_profile))
         .route("/api/people/pictures/{name}", get(picture))
         .with_state(server)
 }
@@ -244,25 +256,31 @@ pub fn router(server: Arc<Server>) -> Router {
 fn everyone(server: &Server, caller: &Caller) -> Reply<Vec<Value>> {
     let around = places(server, caller)?;
     let activity = activity(server)?;
-    let (known, pictures) = server.store.read(|db| {
-        let mut find = db.prepare_cached("SELECT id, picture_name FROM person")?;
-        let pictures: HashMap<String, Option<String>> =
-            find.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok::<_, rusqlite::Error>((known_people(db, caller)?, pictures))
+    let (known, saved) = server.store.read(|db| {
+        let mut find = db.prepare_cached("SELECT id, picture_name, role, contact, time_zone FROM person")?;
+        let saved: HashMap<String, Value> = find
+            .query_map([], |row| {
+                let text = |place| row.get::<_, Option<String>>(place);
+                let own = json!({ "picture": text(1)?, "role": text(2)?, "contact": text(3)?, "time_zone": text(4)? });
+                Ok((row.get(0)?, own))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok::<_, rusqlite::Error>((known_people(db, caller)?, saved))
     })?;
     // With the names that they had before, which old searches still show
     let mut people: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Someone can be around before that is saved
-    for id in known.iter().chain(pictures.keys()).chain(activity.keys()) {
+    for id in known.iter().chain(saved.keys()).chain(activity.keys()) {
         let now = server.links.now(id);
         let names = people.entry(now.clone()).or_default();
         names.extend([owner_name(id), owner_name(&now)].into_iter().flatten());
     }
     let people = people.into_iter().map(|(id, names)| {
         let activity = activity.get(&id).copied().unwrap_or_default();
+        let own = saved.get(&id).unwrap_or(&Value::Null);
         json!({
-            "id": id, "name": owner_name(&id), "names": names, "picture": pictures.get(&id).cloned().flatten(),
-            "around": activity.around, "at": around.get(&id)
+            "id": id, "name": owner_name(&id), "names": names, "picture": own["picture"], "role": own["role"],
+            "contact": own["contact"], "time_zone": own["time_zone"], "around": activity.around, "at": around.get(&id)
         })
     });
     Ok(people.collect())
@@ -324,6 +342,56 @@ async fn around(
     show(Shared(server), Extension(caller)).await
 }
 
+/// Whose profile the caller may change
+fn own_name(server: &Server, caller: &Caller) -> Reply<String> {
+    let Some(owner) = caller.owner.clone() else {
+        return Err(failure(StatusCode::CONFLICT, "this server runs without sign-in, so there is nobody to show"));
+    };
+    if server.links.is_linked(&owner) {
+        return Err(failure(StatusCode::CONFLICT, "this user name was replaced: sign in with the new one"));
+    }
+    Ok(owner)
+}
+
+/// What people say about themselves. Everyone who uses lauger sees it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    role: Option<String>,
+    /// How to reach them
+    contact: Option<String>,
+    /// Such as "America/Chicago", if colleagues may see what time it is there
+    time_zone: Option<String>,
+}
+
+/// POST /api/people/profile: only one's own
+async fn change_profile(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Json<Profile>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(Profile { role, contact, time_zone }) = body?;
+    let owner = own_name(&server, &caller)?;
+    let text = |name, text: Option<String>, most| -> Reply<Option<String>> {
+        let text = investigations::line(name, &text.unwrap_or_default(), most)?;
+        Ok(Some(text).filter(|text| !text.is_empty()))
+    };
+    let (role, contact) = (text("the role", role, 100)?, text("how to reach you", contact, 200)?);
+    let time_zone = time_zone.filter(|zone| !zone.is_empty());
+    if time_zone.as_deref().is_some_and(|zone| !is_time_zone(zone)) {
+        return Err(bad("that is not a time zone"));
+    }
+    server.record(&caller, Action::ChangeProfile, json!({}))?;
+    server.store.write(|db| {
+        db.execute(
+            "INSERT INTO person (id, role, contact, time_zone) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET role = ?2, contact = ?3, time_zone = ?4",
+            (&owner, &role, &contact, &time_zone),
+        )
+    })?;
+    Ok(Json(json!({ "role": role, "contact": contact, "time_zone": time_zone })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewPicture {
@@ -338,12 +406,7 @@ async fn change_picture(
     body: Result<Json<NewPicture>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(NewPicture { picture }) = body?;
-    let Some(owner) = caller.owner.clone() else {
-        return Err(failure(StatusCode::CONFLICT, "this server runs without sign-in, so there is nobody to show"));
-    };
-    if server.links.is_linked(&owner) {
-        return Err(failure(StatusCode::CONFLICT, "this user name was replaced: sign in with the new one"));
-    }
+    let owner = own_name(&server, &caller)?;
     let picture = match picture {
         Some(text) => {
             let file = BASE64_STANDARD.decode(text).map_err(|_| bad("send the picture in base64"))?;
@@ -539,6 +602,29 @@ mod tests {
         by_itself(&eve, ping(true, Value::Null)).await;
         assert_eq!(eve.post("sign-out", json!({})).await.0, 200);
         assert_eq!(of(&bob.get("people").await, "native1/eve")["around"], false);
+    }
+
+    #[tokio::test]
+    async fn people_say_who_they_are() {
+        let elastic = elastic_with(Arc::default(), Arc::default()).await;
+        let test = Test::with_server("profiles", with_admins(elastic), |_| ()).await;
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await);
+        let picture = BASE64_STANDARD.encode(png(40, 40, [9, 9, 200, 255]));
+        assert_eq!(bob.post("people/picture", json!({ "picture": picture })).await.0, 200);
+        let new = json!({ "role": " Night shift ", "contact": "#soc", "time_zone": "Asia/Tokyo" });
+        assert_eq!(bob.post("people/profile", new).await.0, 200);
+        let seen = of(&eve.get("people").await, "native1/bob");
+        assert_eq!(
+            (&seen["role"], &seen["contact"], &seen["time_zone"]),
+            (&json!("Night shift"), &json!("#soc"), &json!("Asia/Tokyo"))
+        );
+        assert!(seen["picture"].is_string(), "the picture stays");
+        for wrong in [json!({ "role": "a\nb" }), json!({ "contact": "x".repeat(201) }), json!({ "time_zone": "<b>" })] {
+            assert_eq!(bob.post("people/profile", wrong.clone()).await.0, 400, "{wrong}");
+        }
+        assert_eq!(bob.post("people/profile", json!({ "id": "native1/eve" })).await.0, 400);
+        assert_eq!(bob.post("people/profile", json!({})).await.0, 200);
+        assert_eq!(of(&eve.get("people").await, "native1/bob")["role"], Value::Null);
     }
 
     #[tokio::test]

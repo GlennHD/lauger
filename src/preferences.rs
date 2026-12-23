@@ -30,16 +30,21 @@ pub fn make_table(db: &Transaction, _: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is(text: &str, others: &str) -> bool {
+    text.len() <= 64 && text.chars().all(|c| c.is_ascii_alphanumeric() || others.contains(c))
+}
+
+/// Could it be one? Only the browser knows them all, and it shows UTC for one that it doesn't know.
+pub fn is_time_zone(text: &str) -> bool {
+    is(text, "/_+-")
+}
+
 impl Preferences {
     fn check(mut self) -> Result<Self> {
         for value in [&mut self.time_zone, &mut self.kibana_space] {
             *value = value.take().map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
         }
-        let is = |text: &str, others: &str| {
-            text.len() <= 64 && text.chars().all(|c| c.is_ascii_alphanumeric() || others.contains(c))
-        };
-        // Only the browser knows all time zones, and it shows UTC for one that it doesn't know
-        ensure!(self.time_zone.as_deref().is_none_or(|zone| is(zone, "/_+-")), "that is not a time zone");
+        ensure!(self.time_zone.as_deref().is_none_or(is_time_zone), "that is not a time zone");
         ensure!(
             self.kibana_space.as_deref().is_none_or(|space| is(space, "_-")),
             "use the space as it is in the address of Kibana: only letters, digits, _ and -"

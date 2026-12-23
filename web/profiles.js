@@ -178,6 +178,49 @@ async function smallPicture(file) {
   return canvas.toDataURL("image/jpeg", 0.92);
 }
 
+const ownZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+/// The time where someone is, if they show it
+function localTime(zone) {
+  try {
+    const now = new Intl.DateTimeFormat("en-GB", { timeZone: zone, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date());
+    return `${now} in ${cityOf(zone)}`;
+  } catch {
+    return ""; // this browser doesn't know that zone
+  }
+}
+
+/// Who someone is, how to reach them and what they have open
+function openPerson(one) {
+  const picture = face(one.name, one.id);
+  picture.classList.add("large");
+  const isLink = /^https?:\/\/\S+$/.test(one.contact ?? "");
+  const line = (name, ...value) => el("div", {}, el("dt", {}, name), el("dd", {}, ...value));
+  const at = one.at && isAround(one);
+  openDialog(one.name, el("div", { className: "own-picture" }, picture, el("div", {},
+    one.role && el("p", { className: "own-name" }, one.role),
+    el("p", { className: "sub" }, one.id === me ? "This is how others see you." : one.around ? "Around now" : "Not around"))),
+  el("dl", { className: "person-facts" },
+    one.contact && line("Reach them", isLink ? el("a", { href: one.contact, target: "_blank", rel: "noreferrer" }, one.contact) : one.contact),
+    one.time_zone && localTime(one.time_zone) && line("Local time", localTime(one.time_zone)),
+    at && line("Has open", el("a", { href: one.at.search ? `#/search/${one.at.search}` : `#/investigation/${one.at.investigation}` }, one.at.search ? searchLabel(one.at) : one.at.name))),
+  el("p", { className: "buttons" },
+    el("a", { className: "button", href: `#/searches?${new URLSearchParams({ analyst: one.id })}` }, icon("history"), "Searches"),
+    el("a", { className: "button", href: `#/investigations?${new URLSearchParams({ status: "all", person: one.id })}` }, icon("folder-open"), "Investigations"),
+    one.id === me && el("button", { type: "button", onclick: () => { $("dialog").close(); openProfile(); } }, icon("pencil"), "Edit profile")));
+  $("dialog").querySelectorAll("a[href^='#']").forEach((link) => link.addEventListener("click", () => $("dialog").close()));
+}
+
+// A click on a name shows who that is, unless it does something else there. Quick find does the
+// same with a keyboard.
+document.addEventListener("click", ({ target }) => {
+  const name = target.closest?.(".person");
+  if (!name || target.closest("a, button, label, summary, [role=option]")) return;
+  const picture = name.querySelector(".face");
+  const one = personOf(picture.dataset.name, picture.dataset.id);
+  if (one) openPerson(one);
+});
+
 /// One's own page in the menu, to make it personal
 function openProfile() {
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
@@ -217,9 +260,36 @@ function openProfile() {
   const save = el("button", { type: "button", className: "primary", hidden: true, onclick: () => work(save, () => send(chosen)) }, icon("check"), "Save");
   const remove = people.get(me)?.picture && el("button", { type: "button", onclick: () => work(remove, () => send(null)) }, icon("trash-2"), "Remove picture");
   openDialog("Your profile", el("div", { className: "own-picture" }, preview, el("div", {}, el("p", { className: "own-name" }, user),
-    el("p", { className: "sub" }, "Everyone who uses lauger here sees your picture."),
+    el("p", { className: "sub" }, "Everyone who uses lauger here sees your profile."),
     el("p", { className: "buttons" }, save, choose, remove))),
-  file, status, problem);
+  file, status, problem, aboutForm(people.get(me)));
+}
+
+/// What someone says about themselves
+function aboutForm(own) {
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const role = el("input", { type: "text", id: "own-role", value: own?.role ?? "", maxLength: 100, placeholder: "Threat hunter, night shift", autocomplete: "off" });
+  const contact = el("input", { type: "text", id: "own-contact", value: own?.contact ?? "", maxLength: 200, placeholder: "#soc-hunting in Slack, phone 5512", autocomplete: "off" });
+  // Stays as it is until someone unticks it, also on a computer elsewhere
+  const zone = own?.time_zone ?? ownZone();
+  const shown = el("input", { type: "checkbox", id: "own-zone", checked: Boolean(own?.time_zone) });
+  const save = el("button", { className: "primary" }, icon("check"), "Save profile");
+  const field = (input, label) => el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: input.id }, label)), input);
+  return el("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    problem.hidden = true;
+    try {
+      await api("people/profile", { role: role.value, contact: contact.value, time_zone: shown.checked ? zone : null });
+      learnPeople(await api("people"));
+      $("dialog").close();
+    } catch (error) {
+      problem.textContent = `${upper(error.message)}.`;
+      problem.hidden = false;
+    }
+    save.disabled = false;
+  } }, field(role, "Role"), field(contact, "How to reach you"),
+  el("p", {}, el("label", { className: "check" }, shown, `Show my local time (${cityOf(zone)})`)), problem, el("p", { className: "buttons" }, save));
 }
 
 /// For admins: who has a picture, to remove one that doesn't belong here

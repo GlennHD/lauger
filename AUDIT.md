@@ -65,10 +65,11 @@ never deletes it.
 | `check-for-updates` | An admin chose **Check for updates**, with the version that ran then |
 | `ask-for-update` | An admin chose to update, with the version that ran then. If there is a newer one, `start-server` follows with its version |
 | `change-picture` | Someone saved or removed their profile picture, or an admin removed it, with whose it is |
+| `change-profile` | Someone changed what their profile says about them |
 | `change-message` | An admin changed or removed the message for everyone, with its text |
 | `change-kibana` | An admin set or removed the address of Kibana, with the address |
 | `create-investigation` | An investigation was opened, with the searches put in it |
-| `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
+| `change-investigation` | An investigation was changed: which parts, which note or step, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |
 | `open-report` | Someone was shown the combined results of an investigation, or the computers and users in them, with the searches whose results they saw |
 | `export-report` | Someone downloaded that as a report or CSV, with the same |

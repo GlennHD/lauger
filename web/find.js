@@ -1,4 +1,4 @@
-// Quick find: Ctrl+K opens a box that finds searches, investigations, templates, pages and
+// Quick find: Ctrl+K opens a box that finds searches, investigations, people, templates, pages and
 // what is known about an IOC. Uses the helpers in app.js, once both have loaded.
 "use strict";
 
@@ -39,6 +39,10 @@ async function quickFind(text) {
       quickLine("history", searchName(one), joined([one.owner && shortNames([one.owner])(one.owner), ago(one.created)].filter(Boolean)), `#/search/${one.id}`))),
     investigations: api(`investigations?${new URLSearchParams({ text, status: "all", limit: 4 })}`).then(({ investigations }) => investigations.map((one) =>
       quickLine("folder-open", one.title, one.status === "closed" ? "Closed investigation" : "Investigation", `#/investigation/${one.id}`))),
+    people: api("people").then((reply) => {
+      learnPeople(reply);
+      return reply.people.filter(({ names, role }) => [...names, role ?? ""].some(has)).slice(0, 4).map((one) => quickLine("circle-user-round", one.name, one.role ?? "Person", () => openPerson(one)));
+    }),
     templates: api("templates").then(({ templates: all }) => all.filter(({ name }) => has(name)).slice(0, 4).map((one) =>
       quickLine("bookmark", one.name, "Template", `#/template/${one.id}`))),
   };
@@ -58,7 +62,7 @@ function openQuickFind() {
   let timer;
   const list = el("ul", { id: "quick-list", className: "quick", role: "listbox", ariaLabel: "Found" });
   const note = el("p", { className: "hint", role: "status" });
-  const box = el("input", { type: "search", placeholder: "Find a search, IOC, investigation, template or page", ariaLabel: "Quick find", role: "combobox", autocomplete: "off", spellcheck: false });
+  const box = el("input", { type: "search", placeholder: "Find a search, IOC, investigation, person, template or page", ariaLabel: "Quick find", role: "combobox", autocomplete: "off", spellcheck: false });
   box.setAttribute("aria-controls", "quick-list");
   box.setAttribute("aria-expanded", "true");
 

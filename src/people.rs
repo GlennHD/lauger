@@ -429,6 +429,7 @@ mod tests {
             "open-history",
             "change-setting",
             "change-picture",
+            "change-profile",
             "keep-events",
             "remove-events",
             "open-people-metrics",
