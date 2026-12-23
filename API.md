@@ -226,6 +226,14 @@ matches or events that they have no access to.
   lists them as `team_links`, with `by` and `time`.
 - `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
 - `GET /api/team-links` is for everyone: `{"links": [{"name": "Kibana", "address": "..."}]}`.
+- `POST /api/admin/updates` takes `{"automatic": true, "hours": {"from": 2, "to": 5}}`, in UTC, or `null`
+  for any hour. It is for servers that [update themselves](deploy/gcp.md#automatic-updates), and others
+  reply 409. `GET /api/admin` has `updates`: these two, `set_by`, `set_at`, the `version` that runs, and
+  `updater`, which is null if there is none. That has its `news`, when it last `checked`, the `newer` build
+  that is ready or null, whether someone `paused` it on the server, whether it is `too_old` for this page, and
+  whether an update was `asked` for that it has not begun yet.
+- `POST /api/admin/updates/now` installs a newer build, if there is one, without waiting for a quiet moment.
+  It replies 202, or 409 if updates are paused on the server.
 
 - `GET /api/admin/expiry?days=90` shows what a limit for saved events would remove, and changes
   nothing: `{"days": null, "starts": null, "set_by": null, "set_at": null, "kept": [...],

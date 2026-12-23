@@ -60,6 +60,8 @@ never deletes it.
 | `change-setting` | A setting for the whole team was changed |
 | `change-common-values` | An admin changed the list of very common values, with the value |
 | `change-team-links` | An admin changed the links in the menu, with the name and address |
+| `change-updates` | An admin chose when new builds of lauger are installed: `automatic` or not, and between which hours |
+| `ask-for-update` | An admin chose **Update now**, with the version that ran then. If there is a newer one, `start-server` follows with its version |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |

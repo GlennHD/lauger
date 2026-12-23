@@ -10,7 +10,7 @@ access. You see only results from data that you can read.
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
 **The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. You also
-sign out there.
+sign out there, and **About lauger** says which build runs.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">

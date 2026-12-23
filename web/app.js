@@ -276,9 +276,10 @@ $("dialog").addEventListener("close", () => {
 
 // ---- Signing in ----
 
-const PAGES = ["home", "new", "searches", "search", "ioc", "templates", "template", "investigations", "investigation", "metrics", "admin"];
+const PAGES = ["home", "new", "searches", "search", "ioc", "templates", "template", "investigations", "investigation", "metrics", "admin", "about"];
 let user = null; // stays null on a server without sign-in
 let admin = false; // only decides what to show: the server checks each request
+let running = null; // the version of the server, such as "build-57"
 
 function showSignIn() {
   if (loadNewPage()) return;
@@ -297,6 +298,7 @@ function showUser({ user: name, admin: isAdmin, version }) {
   if (loadNewPage()) return;
   user = name;
   admin = isAdmin === true;
+  running = version;
   $("admin-link").hidden = !admin;
   // Without sign-in, the menu only has links
   $("user-name").textContent = name ?? "";
@@ -1923,7 +1925,7 @@ function route() {
   const [, page = ""] = addressParts();
   if (page && (!PAGES.includes(page) || page === "home" || (page === "admin" && !admin))) return location.replace("#/");
   for (const id of PAGES) $(id).hidden = id !== (page || "home");
-  document.querySelectorAll("nav a, #admin-link").forEach((link) => {
+  document.querySelectorAll("nav a, #admin-link, #about-link").forEach((link) => {
     // The page of one search is under Searches, and so on
     const part = { new: "searches", search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
     if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === addressParts().join("/") ? "page" : "true"; else link.removeAttribute("aria-current");
@@ -1945,6 +1947,8 @@ function route() {
     drawMetrics().catch(showError);
   } else if (page === "admin") {
     (location.hash.startsWith("#/admin/audit") ? drawAudit : openAdmin)().catch(showError);
+  } else if (page === "about") {
+    drawAbout();
   } else if (page === "search") {
     search = null;
     drawn = "";

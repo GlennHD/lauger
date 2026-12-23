@@ -271,7 +271,7 @@ This first checks that nothing in the backup is missing or damaged, and never ov
 
 ## Upgrade
 
-A server set up with [gcp-setup.sh](../deploy/gcp.md#automatic-updates) can do this by itself. By hand:
+A server set up with [gcp-setup.sh](../deploy/gcp.md#automatic-updates) can do this by itself, and admins choose when on the **Admin** page. By hand:
 
 1. Make a backup.
 2. Build the new version: `git pull`, then `cargo build --release` or `docker build`.

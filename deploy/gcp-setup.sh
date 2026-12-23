@@ -4,13 +4,24 @@
 #
 #   sudo ./gcp-setup.sh https://elasticsearch.example.com:9243
 #
-# Without an address it keeps the one it has. It needs the other files from its package
-# next to it. It asks for a GitHub token that can only read, for automatic updates, and
-# sends Elasticsearch one request without credentials, to check the address.
+# Without an address it keeps the one it has, and it always keeps options that were added
+# to lauger's service by hand. It needs the other files from its package next to it. It
+# asks for a GitHub token that can only read, for automatic updates, and sends
+# Elasticsearch one request without credentials, to check the address.
 set -euo pipefail
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }
+# Options for lauger that someone added to its service by hand, such as --admin-role
+added_options() {
+    [ ! -f "$1" ] || python3 -I - "$1" << 'END'
+import re, sys
+text = open(sys.argv[1]).read().replace("\\\n", " ")
+for options in re.findall(r"(?m)^ExecStart=\S+ serve(.*)", text)[-1:]:
+    ours = r"(?<!\S)--(sign-in|(port|public-url|proxy|dir|monitor)[ =]+\S+)(?!\S)"
+    print(" ".join(re.sub(ours, "", options).split()))
+END
+}
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=GlennHD/lauger
@@ -30,7 +41,7 @@ case "$ID $VERSION_ID $(uname -m)" in
 esac
 # Later packages can leave the program out, because it updates itself
 [ -f "$here/lauger" ] || [ -x /usr/local/bin/lauger ] || fail "lauger is missing next to this script"
-for file in lauger.service lauger-update lauger-update.service lauger-update.timer; do
+for file in lauger.service lauger-update lauger-update.service lauger-update.timer lauger-update.path; do
     [ -f "$here/$file" ] || fail "$file is missing next to this script"
 done
 
@@ -63,7 +74,7 @@ name=$(tailscale status --json | python3 -c 'import json, sys; print(json.load(s
 
 step "Installing lauger"
 # Not in the middle of an update
-systemctl stop lauger-update.timer 2> /dev/null || true
+systemctl stop lauger-update.timer lauger-update.path 2> /dev/null || true
 flock /run/lauger-update.lock true
 id lauger > /dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin lauger
 install -d -m 700 /etc/lauger
@@ -73,14 +84,17 @@ sed -i '/^ELASTIC_URL=/d' /etc/lauger/env
 echo "ELASTIC_URL=$url" >> /etc/lauger/env
 install -m 644 "$here/lauger.service" /etc/systemd/system/lauger.service
 install -d /etc/systemd/system/lauger.service.d
+service=/etc/systemd/system/lauger.service.d/tailscale.conf
+added=$(added_options "$service")
+[ -z "$added" ] || echo "Keeping the options that were added by hand: $added"
 # lauger only listens on this server, and Tailscale passes requests on to it. Passwords
 # and events in its memory must not reach the disk as swap.
-cat > /etc/systemd/system/lauger.service.d/tailscale.conf << END
+cat > "$service" << END
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/lauger serve --sign-in --port 8080 \\
     --public-url https://$name --proxy 127.0.0.1 \\
-    --dir /var/lib/lauger/searches --monitor 127.0.0.1:9100
+    --dir /var/lib/lauger/searches --monitor 127.0.0.1:9100${added:+ $added}
 MemorySwapMax=0
 END
 systemctl daemon-reload
@@ -123,7 +137,7 @@ echo "lauger is running."
 step "Turning on automatic updates"
 install -m 755 "$here/lauger-update" /usr/local/bin/lauger-update
 rm -f /usr/local/sbin/lauger-update # where it was at first, which not everyone's PATH has
-install -m 644 "$here/lauger-update.service" "$here/lauger-update.timer" /etc/systemd/system/
+install -m 644 "$here"/lauger-update.{service,timer,path} /etc/systemd/system/
 install -d -m 700 /etc/lauger-update
 install -d -m 755 /var/lib/lauger-update
 [ -f /etc/lauger-update/config.json ] || echo "{\"repository\": \"$repository\"}" > /etc/lauger-update/config.json
@@ -137,7 +151,7 @@ until [ -f /etc/lauger-update/token ] || lauger-update token; do
     fi
 done
 if [ -n "$updates" ]; then
-    systemctl enable --quiet --now lauger-update.timer
+    systemctl enable --quiet --now lauger-update.timer lauger-update.path
     lauger-update now || echo "That is tried again every 10 minutes."
     lauger-update status
 else

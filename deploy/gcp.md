@@ -106,10 +106,19 @@ For whoever manages users in the lab's Kibana:
 
 lauger needs no user or key of its own.
 
+### Make yourself an admin
+
+[Admins](../docs/server.md#admins) have an Elasticsearch role that you choose. In `/etc/systemd/system/lauger.service.d/tailscale.conf`,
+add `--admin-role` and its name after `--sign-in`, and then run `sudo systemctl daemon-reload && sudo systemctl restart lauger`. The
+setup keeps the options that you add there.
+
 ## Automatic updates
 
 After a change reaches `main` and passes the checks, GitHub builds lauger. The VM asks for a new build every 10 minutes and
 installs it once no search is running and nobody has used lauger for 10 minutes. People then have to sign in again.
+
+[Admins](#make-yourself-an-admin) can choose when that happens. On the **Admin** page, under **Updates**, they see what
+the updater is doing, turn automatic updates off, limit them to some hours, or select **Update now**, which waits for nobody.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../docs/images/update-dark.svg">
@@ -121,14 +130,14 @@ was, and the VM waits for the next build.
 
 | To | Run on the VM |
 |---|---|
-| See which version runs, the last news and when the token ends | `sudo lauger-update status` |
+| See which version runs, when updates happen, the last news and when the token ends | `sudo lauger-update status` |
 | Install the newest build now, even if people are using lauger | `sudo lauger-update now` |
-| Stop and start updates | `sudo lauger-update pause` and `sudo lauger-update resume` |
+| Stop and start updates, whatever admins chose | `sudo lauger-update pause` and `sudo lauger-update resume` |
 | Go back to the version before the last update, and pause | `sudo lauger-update back` |
 | Enter a new GitHub token | `sudo lauger-update token` |
 | See everything it did | `journalctl -u lauger-update` |
 
-The version is also at the bottom of every page in lauger. A tab that was open during an update
+The version is also at the bottom of every page in lauger, and under **About lauger** in the menu. A tab that was open during an update
 loads the new page by itself, or shows a **Reload** button if someone is writing in it. You can go back for 30 days, or until the next update. If the
 update changed the format of the database, notes, templates and settings that people saved after it are set aside, in
 the update's folder in `/var/backups/lauger`. Searches stay.
@@ -141,6 +150,10 @@ Only root on the VM can read it. It ends after a year at most, and updates then 
 updater, the service and its options change only when you run the setup again with a new package. But the program
 handles passwords, so whoever can push to `main` must be trusted with them.
 
+**What admins can change** is only when updates happen, and the audit log has it. Where builds come from, and the token, are
+out of reach of the page and of lauger itself. So someone who gets into an admin's account can hold back an update or restart
+lauger, but not install something else.
+
 **Backups** hold events from the logs. At most two of these stay, for 30 days at most. They are on the same disk, so they
 don't replace [a copy elsewhere](../docs/server.md#back-up-and-restore).
 
@@ -148,8 +161,15 @@ A second program on this VM must leave ports 8080 and 9100 to lauger.
 
 ## Later
 
-- **Change the address of Elasticsearch, or the setup itself:** run step 2.3 again with the new address or package. Searches
-  are kept. A package without the program `lauger` leaves the one on the VM as it is.
+- **Change the address of Elasticsearch, or the setup itself:** run step 2.3 again with the new address or package. Searches,
+  the token and options that you added are kept. A package without the program `lauger` leaves the one on the VM as it is.
+- **Get the newest setup and updater:** they never update themselves. This needs no package, and stops running searches:
+
+  ```
+  curl -fsSL https://github.com/GlennHD/lauger/archive/refs/heads/main.tar.gz | tar xz
+  sudo ./lauger-main/deploy/gcp-setup.sh
+  ```
+
 - **Look at the log:** `journalctl -u lauger -n 50`. See also [When something breaks](../docs/server.md#when-something-breaks).
 - **Back up:** see [Back up and restore](../docs/server.md#back-up-and-restore). Nothing is copied off this VM by itself.
 - **New events to search:** [`lab/live/`](../lab/live/README.md) keeps adding made-up ones to the lab, from this same VM.

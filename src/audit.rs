@@ -56,6 +56,8 @@ pub enum Action {
     ChangeSetting,
     ChangeCommonValues,
     ChangeTeamLinks,
+    ChangeUpdates,
+    AskForUpdate,
     /// By an admin, unlike the others
     StopOther,
     ChangePriority,
@@ -100,6 +102,8 @@ impl Action {
             Action::ChangeSetting => ("change-setting", "configuration", "change"),
             Action::ChangeCommonValues => ("change-common-values", "configuration", "change"),
             Action::ChangeTeamLinks => ("change-team-links", "configuration", "change"),
+            Action::ChangeUpdates => ("change-updates", "configuration", "change"),
+            Action::AskForUpdate => ("ask-for-update", "configuration", "info"),
             Action::StopOther => ("admin-stop-search", "database", "info"),
             Action::ChangePriority => ("change-priority", "database", "info"),
             Action::ChangeLimits => ("change-limits", "configuration", "change"),
