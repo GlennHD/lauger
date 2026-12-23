@@ -59,7 +59,7 @@ again. What still fails is a gap that you can see.
 
 - **All data tiers.** Cheap data first. Frozen data only if you say so.
 - **Carries on.** A search that was cut off continues where it stopped, and a repeated one reads only what is new.
-- **Finds the fields itself,** in data streams and standalone indices, however each product names them.
+- **Suggests the fields to search** from your own data, in data streams and standalone indices.
 - **For a team.** Everyone signs in with their own Elasticsearch access, and works on investigations together.
 - **Imports** MISP, STIX and CSV, and has an [API](API.md) for scripts and SOAR tools.
 

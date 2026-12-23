@@ -17,3 +17,5 @@ It takes about 2 minutes. To make only some of them, name them: `drawings`, `ter
   who asked their computer for less motion.
 - **Drawings** (`.svg`, in `drawings.mjs`) move with CSS, because GitHub doesn't run scripts.
 - **Light, dark and phone** versions are chosen by `<picture>` in the text.
+
+The recordings are 5 MB together, and Git keeps every version. So make them again only when the pages in them have changed.

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please leave out real log data, IOCs, host names and keys. For a security problem, see [SECURITY.md](../blob/main/SECURITY.md) instead.
+        Please leave out real log data, IOCs, host names and keys. For a security problem, see [SECURITY.md](https://github.com/GlennHD/lauger/blob/main/SECURITY.md) instead.
   - type: textarea
     id: happened
     attributes:

@@ -232,12 +232,13 @@ async function search(page, name, phone) {
 
 /// Pictures that don't move
 async function stills(page) {
-  const shoot = async (name, clip) => {
+  const shoot = async (name, height) => {
+    await page.setViewportSize({ width: 1320, height });
     await page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
     for (const theme of themes) {
       await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
       const png = join(work, `${name}-${theme}.png`);
-      await page.screenshot({ path: png, fullPage: true, clip: { x: 0, y: 0, width: 1240, height: clip } });
+      await page.screenshot({ path: png });
       still(png, `${name}-${theme}`);
     }
   };
@@ -256,7 +257,7 @@ async function stills(page) {
   };
   const first = await make("Phishing kit", "192.0.2.77,ip,server from the report\nlogin.bad.example,domain,fake sign-in page\n203.0.113.250", "90d", ids("Firewall", "DNS", "Proxy"));
   await page.locator("#search").getByRole("heading", { name: "Coverage: complete" }).waitFor();
-  await shoot("results", 800);
+  await shoot("results", 860);
   const second = await make("Its server, 180 days", "192.0.2.77", "180d", ids("Firewall"));
 
   const { id } = await api(page, "investigations", {
@@ -266,12 +267,12 @@ async function stills(page) {
   await page.goto(`${site}/#/investigations`);
   await page.goto(`${site}/#/investigation/${id}`);
   await page.locator("#investigation table").first().getByText("203.0.113.250").waitFor();
-  await shoot("investigation", 960);
+  await shoot("investigation", 1000);
 
   await page.goto(`${site}/#/template/${ids("Firewall")[0].id}`);
   await page.getByRole("link", { name: "Edit" }).click();
   await page.locator("#template .coverage table").getByText("client_ip").first().waitFor();
-  await shoot("template", 480);
+  await shoot("template", 640);
 
   await page.locator("#nav").getByRole("link", { name: "New search" }).click();
   await page.locator("#search-name").fill("Phishing kit, December");
@@ -279,7 +280,7 @@ async function stills(page) {
   await paste(page, ["192.0.2.77", "login.bad.example", "198.51.100.0/24"]);
   for (const name of ["Firewall", "DNS"]) await page.locator("#template-choices").getByRole("checkbox", { name }).check();
   await page.locator("#iocs").getByText(/^Match/).first().waitFor();
-  await shoot("new-search", 800);
+  await shoot("new-search", 880);
 }
 
 async function main() {
