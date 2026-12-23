@@ -4,7 +4,7 @@
 use crate::api::{List, MAX_IOC_BODY, Reply, Server, bad, failure, rejected_records};
 use crate::audit::{Action, Outcome};
 use crate::auth::Caller;
-use crate::investigations::conflict;
+use crate::investigations::{conflict, person_name};
 use crate::ioc;
 use crate::journal::iso;
 use crate::names;
@@ -49,7 +49,7 @@ struct Saved {
 impl Saved {
     fn record(&self, server: &Server, caller: &Caller) -> Value {
         json!({
-            "id": self.id, "version": self.version, "name": self.name, "owner": self.owner, "count": self.count,
+            "id": self.id, "version": self.version, "name": self.name, "owner": person_name(self.owner.clone()), "count": self.count,
             "changed": iso(self.changed), "can_change": editor(server, caller).owns(&self.owner)
         })
     }
@@ -250,7 +250,7 @@ mod tests {
         let (status, made) = bob.post("ioc-lists", new(" Fin  7 ", rows)).await;
         assert_eq!((status, &made["name"], &made["count"]), (201, &json!("Fin 7"), &json!(2)), "{made}");
         let seen = &ann.get("ioc-lists").await["lists"][0];
-        assert_eq!((&seen["owner"], &seen["can_change"]), (&json!("native1/bob"), &json!(false)), "{seen}");
+        assert_eq!((&seen["owner"], &seen["can_change"]), (&json!("bob"), &json!(false)), "{seen}");
 
         // What comes out can be searched for as it is
         let iocs = ann.get("ioc-lists/1").await["iocs"].clone();

@@ -77,7 +77,7 @@ function newStepForm() {
       await refreshInvestigation();
       text.focus();
     });
-  } }, text, add);
+  } }, text, add, iconButton("list-checks", "Checklists", () => openChecklists().catch(showError)));
   return form;
 }
 

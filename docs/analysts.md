@@ -237,10 +237,12 @@ To delete several, tick them, or tick the box in the heading and choose **Select
   it when a colleague searches for other IOCs later. The time can be up to 3 days before the search was made, because events
   can arrive late. When you pass the result on, always include the time.
 - **Order of matches** shows what came first, from the first to the last match of each IOC.
-- **Say what a match is,** suspicious or expected, with a reason.
+- **Say what a match is,** suspicious or expected, with a reason. **Assess** does it for all matches in the table that nobody
+  has assessed yet, so filter the table first.
 - **Same IOCs in** names other investigations with IOCs of this one, so that nobody works on the same incident twice.
   Point at one to see which. Very common values don't count.
-- **Next steps** say what is still to do and who does it. Yours are on your home page too.
+- **Next steps** say what is still to do and who does it. Yours are on your home page too. The button
+  next to **Add step** has the checklists of the team, such as what to do about phishing. Only the owner of one and admins can change it.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.
 - **Download the report** as a web page to read or print, or as CSV.

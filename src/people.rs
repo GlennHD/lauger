@@ -431,6 +431,7 @@ mod tests {
             "change-picture",
             "change-profile",
             "change-ioc-list",
+            "change-checklist",
             "keep-events",
             "remove-events",
             "open-people-metrics",
