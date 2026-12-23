@@ -27,12 +27,12 @@
   <section id="news" class="news" popover aria-label="Notifications"></section>
   <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
 </header>
-<div id="updated" class="notice updated" role="status" hidden><p><strong>lauger was updated.</strong> This tab still shows the old version. Finish what you are writing, then reload. <button id="reload" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#rotate-ccw"/></svg> Reload</button></p></div>
+<div id="updated" class="notice updated" role="status" hidden><p><strong>lauger was updated.</strong> Finish what you are writing, then reload. <button id="reload" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#rotate-ccw"/></svg> Reload</button></p></div>
 <p id="error" class="error" role="alert" hidden></p>
 
 <main id="sign-in" class="narrow" hidden>
   <h1>Sign in</h1>
-  <p class="sub">Use your own Elasticsearch access. You will see only the data it can read.</p>
+  <p class="sub">Use your Elasticsearch account.</p>
   <div id="sso" class="sso" hidden></div>
   <form id="sign-in-form">
     <div class="ways" role="radiogroup" aria-label="Sign in with">
@@ -48,7 +48,7 @@
     <div id="way-key" class="field" hidden>
       <div class="label"><label for="api-key">API key</label></div>
       <input id="api-key" type="password" autocomplete="off">
-      <p class="hint">You can create one in Kibana, under Stack Management, API keys.</p>
+      <p class="hint">Make one in Kibana: Stack Management, API keys.</p>
     </div>
     <button id="sign-in-button" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-in"/></svg> Sign in</button>
   </form>
@@ -58,6 +58,10 @@
   <h1>New search</h1>
   <div id="add-to" class="notice" hidden></div>
   <form id="form" class="two">
+    <section class="field wide range named">
+      <label for="search-name" class="strong">Name</label>
+      <input id="search-name" type="text" maxlength="100" placeholder="Untitled" autocomplete="off">
+    </section>
     <section class="field wide" id="ioc-section">
       <div class="label"><span id="ioc-label" class="strong">IOCs</span><span id="ioc-count" aria-live="polite"></span>
         <div class="buttons">
@@ -76,7 +80,7 @@
         </table>
       </div>
       <p id="past-summary" class="hint" aria-live="polite" hidden></p>
-      <p id="pasted" class="hint" aria-live="polite">Paste IPs, IP ranges, domains or hashes, one per line or from a spreadsheet. You can also drop a CSV, MISP or STIX file here.</p>
+      <p id="pasted" class="hint" aria-live="polite">Paste IPs, ranges, domains or hashes, or drop a CSV, MISP or STIX file.</p>
     </section>
     <section class="field wide range">
       <label for="range" class="strong">Time range</label>
@@ -106,10 +110,10 @@
           <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" aria-label="Find data streams and indices" autocomplete="off" spellcheck="false">
           <button id="select-all" type="button" class="icon-only" aria-label="Select all" data-tip="Select all"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-checks"/></svg></button>
           <button id="select-none" type="button" class="icon-only" aria-label="Clear the selection" data-tip="Clear the selection"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
-          <button id="take-apart" type="button" class="icon-only" aria-label="List the data of the templates one by one, to change it for this search" data-tip="List the data of the templates one by one, to change it for this search" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#ungroup"/></svg></button>
+          <button id="take-apart" type="button" class="icon-only" aria-label="Replace the templates with their data" data-tip="Replace the templates with their data" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#ungroup"/></svg></button>
         </div>
         <div id="targets" class="targets"></div>
-        <p class="hint">System indices are left out. To add one, type its name.</p>
+        <p class="hint">To add a system index, type its name.</p>
       </div>
     </section>
     <details id="options" class="wide field">
@@ -121,15 +125,15 @@
         </section>
         <div>
           <section class="field">
-            <div class="label"><span class="strong">Filters</span><span>Search only some of the events.</span></div>
+            <div class="label"><span class="strong">Filters</span></div>
             <div id="filters"></div>
           </section>
-          <label class="check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>
+          <label class="check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(slow, and not for IP ranges or subdomains)</span></span></label>
         </div>
       </div>
     </details>
     <p class="actions"><button id="check" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search-check"/></svg> Check coverage</button>
-      <span id="go-hint" class="hint">Shows what would be searched. Nothing is searched until you start it.</span></p>
+      <span id="go-hint" class="hint">See the data, size and fields before you search.</span></p>
   </form>
 </main>
 

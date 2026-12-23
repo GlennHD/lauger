@@ -78,7 +78,11 @@ async fn interrupted(server: &Server, caller: &Caller) -> Reply<Unfinished> {
 async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<Caller>) -> Reply<Json<Value>> {
     let list = interrupted(&server, &caller).await?;
     let searches = server.searches();
-    let shown = list.keys().filter_map(|id| Some(json!({ "id": id, "target": searches.get(id)?.scope.target })));
+    let shown = list.keys().filter_map(|id| {
+        let entry = searches.get(id)?;
+        let first = entry.scope.iocs.first().map(|ioc| &ioc.value);
+        Some(json!({ "id": id, "name": entry.name, "first_ioc": first, "target": entry.scope.target }))
+    });
     Ok(Json(json!({ "searches": shown.collect::<Vec<_>>() })))
 }
 

@@ -24,7 +24,7 @@ async function checkNews() {
     $("bell").hidden = false;
     $("bell-button").dataset.tip = "Notifications";
     if (changed) drawNews();
-    if (fresh.length) $("bell-status").textContent = `${plural(fresh.length, "new notification")}. ${fresh.map(newsText).join(" ")}`;
+    if (fresh.length) $("bell-status").textContent = `${plural(fresh.length, "new notification")}. ${fresh.map((one) => `${searchLabel(one.search)}: ${newsText(one)}.`).join(" ")}`;
     drawFollow();
     await readOpenSearch();
   } catch {
@@ -64,37 +64,41 @@ async function readOpenSearch() {
   await markRead(unread().filter((one) => one.search.id === search.id && (one.kind === "match" || one.kind === search.state)));
 }
 
-/// What happened, in one sentence. Partial must never sound as if everything was searched.
+/// What happened, in a few words. Partial must never sound as if everything was searched.
 function newsText({ kind, search }) {
-  const { matches, message, stopped_by, ioc_count } = search;
+  const { matches, message, stopped_by, left_out } = search;
   const some = matches > 0 && `${plural(matches, "IOC")} matched`;
-  const hidden = matches === null && !search.can_read && "You may not see its results.";
+  const hidden = matches === null && !search.can_read && "results hidden";
   switch (kind) {
-    case "match": return `Found something: ${some} so far. The search ${["planning", "waiting", "searching"].includes(search.state) ? "goes on" : `is ${search.state}`}.`;
-    case "complete": return `Complete: ${hidden || (some ? `${some}, of ${count(ioc_count)}.` : `no match for ${plural(ioc_count, "IOC")}.`)}`;
-    case "partial": return `Partial: not everything was searched. ${hidden || (some ? `${some} so far.` : "No match so far.")}`;
-    case "failed": return `Failed${message ? `: ${message.replace(/\.$/, "")}` : ""}.${some ? ` ${some} before that.` : ""}`;
-    case "ready": return message ? `${message[0].toUpperCase()}${message.slice(1).replace(/\.$/, "")}.` : "Needs a choice before it can go on.";
-    case "stopped": return `Stopped ${stopped_by ? `by ${stopped_by.by}, an admin: ${stopped_by.reason.replace(/\.$/, "")}` : "before it was finished"}.`;
+    case "match": return `${some} so far`;
+    case "complete": return upper(hidden ? `complete, ${hidden}` : some || "no match");
+    case "partial": return left_out ? `${upper(hidden || some || "no match")}, ${without(left_out)} not searched` : `Partial, ${hidden || (some ? `${some} so far` : "no match so far")}`;
+    case "failed": return `Failed${message ? `: ${plainError(message)[0]}` : ""}`;
+    case "ready": return message ? plainError(message)[0] : "Needs a choice";
+    case "stopped": return stopped_by ? `Stopped by ${stopped_by.by}` : "Stopped";
     default: return kind;
   }
 }
+const newsColor = ({ kind, search }) => kind === "failed" ? "r-bad" : search.matches > 0 ? "r-match" : kind === "partial" && !search.left_out ? "r-partial" : "";
 
-const NEWS_COLORS = { match: "r-match", partial: "r-partial", failed: "r-bad" };
+/// "5 min ago", because news is recent. Hover shows the time.
+function ago(time) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(time)) / 60_000));
+  return minutes < 1 ? "now" : minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.floor(minutes / 60)} h ago` : day(time);
+}
 
 function drawNews() {
   drawCount();
   const items = news.map((one) => {
-    const { kind, read, search, time } = one;
-    const [first, ...rest] = newsText(one).split(/(?=[:.])/);
+    const { read, search, time } = one;
     return el("li", { className: read ? "" : "new" },
-      el("p", {}, el("a", { href: `#/search/${search.id}`, className: "mono", onclick: () => $("news").hidePopover() }, targetName(search.target))),
-      el("p", {}, el("strong", { className: NEWS_COLORS[kind] ?? "" }, first), rest.join("")),
-      el("p", { className: "hint" }, `${utc(time)} UTC${search.owner && !search.yours ? `, search by ${search.owner}` : ""}`));
+      el("p", { className: "news-head" },
+        el("a", { href: `#/search/${search.id}`, className: search.name ? "" : "untitled", onclick: () => $("news").hidePopover() }, searchName(search)),
+        el("span", { className: "hint", data: { tip: `${utc(time)} UTC` } }, ago(time))),
+      el("p", { className: newsColor(one) }, newsText(one)),
+      el("p", { className: "hint" }, [search.owner, searchHint(search) || plural(search.ioc_count, "IOC")].filter(Boolean).join(" · ")));
   });
-  $("news").replaceChildren(el("h2", {}, "Notifications"), items.length
-    ? el("ul", {}, items)
-    : el("p", { className: "sub" }, "Nothing yet. This is where you are told when a search ends or finds something, so you don't have to keep looking."));
+  $("news").replaceChildren(el("h2", {}, "Notifications"), items.length ? el("ul", {}, items) : el("p", { className: "sub" }, "Nothing yet."));
 }
 
 function drawCount() {
@@ -143,11 +147,12 @@ const TITLES = {
 };
 
 /// The state of the open search comes first, because a tab shows only a few letters.
-function searchTitle({ state, report, target }) {
+function searchTitle(one) {
+  const { state, report } = one;
   const { done, total } = report?.progress ?? {};
   // Rounded down, so that it never says 100% while something is left
   const share = state === "searching" && total > 0 ? ` ${Math.min(99, Math.floor((done / total) * 100))}%` : "";
-  return `${lost ? "Not connected" : state[0].toUpperCase() + state.slice(1) + share}: ${targetName(target)}`;
+  return `${lost ? "Not connected" : upper(stateText(one)) + share}: ${searchLabel(one)}`;
 }
 
 function drawTitle() {

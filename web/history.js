@@ -76,7 +76,7 @@ function pastLimits(look) {
 function pastResult(look) {
   if (!look.can_read) return ["", "results hidden"];
   if (look.result === "match") return ["r-match", `match, ${count(look.events)}${look.events_minimum ? "+" : ""} ${look.events === 1 && !look.events_minimum ? "event" : "events"}`];
-  return look.result === "no match" ? ["r-none", "no match"] : ["r-partial", "no match so far, partial"];
+  return look.result === "no match" || look.left_out ? ["r-none", resultText(look)] : ["r-partial", resultText(look)];
 }
 
 const daysOf = ({ from, to }) => Math.max(1, Math.floor((Date.parse(to) - Date.parse(from)) / 86_400_000));
@@ -126,7 +126,7 @@ async function drawHistory() {
     const noted = searches.some((look) => look.comment);
     const limited = searches.some((look) => pastLimits(look).length);
     list.replaceChildren(table(
-      ["Made (UTC)", ...(shared ? ["Analyst"] : []), "Data", "Range (UTC)", "Result", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
+      ["Made (UTC)", ...(shared ? ["Analyst"] : []), "Search", "Range (UTC)", "Result", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
       searches.map((look) => historyRow(look, shared, noted, limited))));
     more.hidden = !next;
   };
@@ -138,29 +138,29 @@ async function drawHistory() {
   } }, icon("search"), "New search for this");
   $("ioc").replaceChildren(
     el("div", { className: "head" },
-      el("div", {}, el("h1", { className: "ioc-name" }, bare(ioc)), el("p", { className: "sub" }, `${TYPES[ioc_type]}. Searches by everyone on this server, newest first.`)),
+      el("div", {}, el("h1", { className: "ioc-name" }, bare(ioc)), el("p", { className: "sub" }, TYPES[ioc_type])),
       el("div", { className: "buttons" }, again)),
     ...(searches.length ? [
-      el("div", { className: "notice" }, el("p", {}, "This says what was searched, not that the IOC is harmless. Each search covers only its own data, dates, fields and filters, as far as its analyst could read them. Events that arrived later are not covered.")),
+      el("div", { className: "notice" }, el("p", {}, "Each search covers only its own data, dates, fields and filters.")),
       list, el("p", {}, more),
-    ] : [empty("Nobody has made a search for this IOC on this server.")]));
+    ] : [empty("Nobody has searched for this IOC yet.")]));
   draw();
 }
 
 function historyRow(look, shared, noted, limited) {
   const running = ["planning", "waiting", "searching"].includes(look.state);
   const [className, result] = look.searched ? pastResult(look) : ["r-none", running ? "" : "nothing searched"];
-  const why = look.can_read && look.searched ? (look.reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; ") : "";
+  const why = look.can_read && look.searched && !(look.left_out && look.result === "partial") ? whyIncomplete(look) : "";
   const { indices } = look;
   return [
     time(look.created),
     ...(shared ? [analystOf(look)] : []),
-    dataCell(look.id, look.target),
+    searchCell({ ...look, first_ioc: null }),
     el("td", { className: "time" }, `${day(look.from)} to ${day(look.to)}`),
     el("td", { className }, result, why && el("span", { className: "why" }, why[0].toUpperCase() + why.slice(1))),
     num(!look.searched && !indices ? "" : indices ? `${count(indices.searched)} of ${count(indices.total)}` : "not known"),
     ...(limited ? [el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit)))] : []),
     ...(noted ? [el("td", { className: "comment" }, look.comment)] : []),
-    el("td", { className: STATES[look.state] ?? "" }, look.state),
+    el("td", { className: look.state === "failed" ? "r-bad" : "" }, look.state),
   ];
 }

@@ -1,7 +1,7 @@
 //! Messages to a team channel, such as in Slack or Mattermost, when a search ends.
 //!
-//! Whoever reads the channel may have no access to the data. So a message has the name of
-//! the data, the state and a link, and never says whether something matched.
+//! Whoever reads the channel may have no access to the data. So a message says which search
+//! it is, how it ended and where to find it, and never whether something matched.
 //!
 //! An admin sets the address on the page, but only on a site that whoever runs the server
 //! allowed with `--webhook-site`. Otherwise an admin of lauger could make the server send
@@ -9,7 +9,7 @@
 //! channel, so it is a secret: it is only in the database, and never in a reply, the
 //! audit log, an error or the output.
 
-use crate::api::{Entry, Reply, Server, State, bad, broken, failure};
+use crate::api::{Entry, Reply, Server, State, bad, broken, failure, owner_name};
 use crate::audit::{Action, Outcome};
 use crate::auth::{Caller, is_this_computer};
 use crate::journal::iso;
@@ -138,33 +138,42 @@ pub fn parse_site(text: &str) -> Result<String, String> {
     Ok(url.origin().ascii_serialization())
 }
 
-/// What to say about a search, or None if it is no news for a whole team. Partial must
+/// What to say about a state, or None if it is no news for a whole team. Partial must
 /// never sound as if everything was searched.
-fn message(state: State, by_admin: bool, target: &str, link: &str) -> Option<String> {
-    let what = match state {
-        State::Complete => "Search complete",
-        State::Partial => "Search partial, not everything was searched",
-        State::Failed => "Search failed",
-        State::Ready => "Search needs a choice before it can go on",
-        State::Stopped if by_admin => "Search stopped by an admin",
+fn news(state: State, by_admin: bool, left_out: &Value) -> Option<String> {
+    let left_out: Vec<&str> = left_out.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    Some(match state {
+        State::Complete => "Search complete".into(),
+        State::Partial if !left_out.is_empty() => format!("Search done, {} not searched", left_out.join(" and ")),
+        State::Partial => "Search partial, not everything was searched".into(),
+        State::Failed => "Search failed".into(),
+        State::Ready => "Search needs a choice before it can go on".into(),
+        State::Stopped if by_admin => "Search stopped by an admin".into(),
         _ => return None,
-    };
-    let names: Vec<&str> = target.split(',').collect();
-    let mut name = names[..names.len().min(3)].join(", ");
+    })
+}
+
+/// Which search it is. One without a name is told apart by its data.
+fn which(name: Option<&str>, owner: Option<&str>, target: &str) -> String {
     // As code, nothing in it can become a link or call everyone in the channel
-    name.retain(|c| !c.is_control() && !"`<>".contains(c));
-    if name.chars().count() > MAX_NAME {
-        name = name.chars().take(MAX_NAME).chain(['…']).collect();
+    let code = |text: &str| {
+        let text: String = text.chars().filter(|c| !c.is_control() && !"`<>".contains(*c)).collect();
+        let long = text.chars().count() > MAX_NAME;
+        format!("`{}{}`", text.chars().take(MAX_NAME).collect::<String>(), if long { "…" } else { "" })
+    };
+    let by = owner.map(|owner| format!(" by {}", code(owner))).unwrap_or_default();
+    if let Some(name) = name {
+        return format!("{}{by}", code(name));
     }
+    let names: Vec<&str> = target.split(',').collect();
     let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
-    Some(format!("{what}: `{name}`{more}\n{link}"))
+    format!("Untitled{by}, in {}{more}", code(&names[..names.len().min(3)].join(", ")))
 }
 
 /// Tell the channel how a search ended. This never waits, and never fails the search.
 pub fn tell(server: &Arc<Server>, id: &str, entry: &Entry) {
-    if message(entry.state, entry.stopped_by.is_some(), "", "").is_none() {
-        return;
-    }
+    let left_out = entry.report_part("left_out");
+    let Some(news) = news(entry.state, entry.stopped_by.is_some(), &left_out) else { return };
     let setting = match server.store.setting::<Option<Setting>>(SETTING) {
         Ok(Some(setting)) => setting,
         Ok(None) => return,
@@ -172,7 +181,8 @@ pub fn tell(server: &Arc<Server>, id: &str, entry: &Entry) {
         Err(_) => return eprintln!("Could not read where to send messages about searches"),
     };
     let link = format!("{}/#/search/{id}", setting.lauger);
-    let text = message(entry.state, entry.stopped_by.is_some(), &entry.scope.target, &link).unwrap_or_default();
+    let owner = entry.scope.owner.as_deref().and_then(owner_name);
+    let text = format!("{news}: {}\n{link}", which(entry.name.as_deref(), owner.as_deref(), &entry.scope.target));
     let Ok(place) = server.webhook.places.clone().try_acquire_owned() else {
         return eprintln!("Too many messages are waiting to be sent, so there is none about {id}");
     };
@@ -347,7 +357,13 @@ mod tests {
         let search = bob.begin().await;
         bob.wait(&search, "complete").await;
         let got = chat.wait(2).await;
-        assert_eq!(got[1], format!("Search complete: `logs`\n{lauger}/#/{}", search.replace("searches", "search")));
+        assert_eq!(
+            got[1],
+            format!(
+                "Search complete: Untitled by `bob`, in `logs`\n{lauger}/#/{}",
+                search.replace("searches", "search")
+            )
+        );
 
         // The secret is only in the database
         assert!(!eve.get("admin").await.to_string().contains(SECRET));
@@ -407,15 +423,17 @@ mod tests {
 
     #[test]
     fn messages_say_no_more_than_the_state() {
-        let say = |state, target: &str| message(state, false, target, "LINK");
-        assert_eq!(say(State::Partial, "a").unwrap(), "Search partial, not everything was searched: `a`\nLINK");
-        assert_eq!(say(State::Complete, "a,b,c,d,e").unwrap(), "Search complete: `a, b, c` and 2 more\nLINK");
-        assert_eq!(say(State::Failed, "a`<!channel>").unwrap(), "Search failed: `a!channel`\nLINK");
-        assert!(say(State::Failed, &"é".repeat(5_000)).unwrap().chars().count() < 300);
+        let say = |state| news(state, false, &Value::Null);
+        assert_eq!(say(State::Partial).unwrap(), "Search partial, not everything was searched");
+        assert_eq!(news(State::Partial, false, &json!(["frozen"])).unwrap(), "Search done, frozen not searched");
         for state in [State::Planning, State::Waiting, State::Searching, State::Stopped] {
-            assert_eq!(say(state, "a"), None, "{state:?}");
+            assert_eq!(say(state), None, "{state:?}");
         }
-        assert!(message(State::Stopped, true, "a", "LINK").unwrap().contains("by an admin"));
+        assert!(news(State::Stopped, true, &Value::Null).unwrap().contains("by an admin"));
+
+        assert_eq!(which(None, Some("bob"), "a,b,c,d,e"), "Untitled by `bob`, in `a, b, c` and 2 more");
+        assert_eq!(which(Some("a`<!channel>\nb"), Some("bob"), "secret"), "`a!channelb` by `bob`");
+        assert!(which(None, None, &"é".repeat(5_000)).chars().count() < 300);
     }
 
     #[test]

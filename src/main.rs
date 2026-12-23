@@ -20,6 +20,7 @@ mod keys;
 mod links;
 mod metrics;
 mod monitor;
+mod names;
 mod notify;
 mod page;
 mod plan;

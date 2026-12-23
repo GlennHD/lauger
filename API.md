@@ -603,6 +603,7 @@ tier needs a choice or there is no data in the range, and `message` says so.
 - `fields`: optional. What to add to the fields that lauger finds, and what to leave
   out, as described under [Fields](#fields).
 - `search_message`: optional. Also search raw message text, which is very heavy.
+- `name`: optional, at most 100 characters. Only for people, so it need not be unique.
 
 Replies 201 with the search, as below, in state `planning`. A list with any
 rejected line is refused with 400, and `rejected` is added to the error.
@@ -616,11 +617,15 @@ far. `matches` is null if nothing was searched yet, and then `coverage` is null 
 With `coverage` `partial`, `matches` is a minimum. `created` is when the search was
 made, or null if its results file has another name.
 
+- `name` is what the owner called it, or null. `first_ioc` helps to tell searches without a name apart.
+- `left_out` lists tiers, such as `["frozen"]`, if the analyst left them out by choice and nothing else is
+  missing. The state is still `partial`. Otherwise it is null. Results of an IOC have it too, under the same rule.
+
 Query, all optional:
 
 - `limit` (1 to 200, default 50) and `before` (the `next` of the page before). `next`
   is null on the last page.
-- `find`: only searches with this text in an IOC, a comment, `target`, the name of the
+- `find`: only searches with this text in the name, an IOC, a comment, `target`, the name of the
   owner, the state, or the field or values of a filter.
 - `ioc`: the same, but only in IOCs and comments.
 - `mine`: `true` for only your own.
@@ -636,6 +641,9 @@ Poll this while the search is `planning` or `searching`.
 {
   "id": "20261222T031500123Z",
   "created": "2026-12-22T03:15:00+00:00",
+  "name": "Phishing kit, December",
+  "first_ioc": "198.51.100.7",
+  "left_out": null,
   "state": "searching",
   "coverage": "partial",
   "message": null,
@@ -820,6 +828,11 @@ The new search has the id of the old one in `earlier`, and its plan and report t
 
 No body. Finished work is kept. Replies 202; the state becomes `stopped` a
 moment later.
+
+## POST /api/searches/{id}/name
+
+`{"name": "Phishing kit"}`, or an empty one to take it away. For a search of the caller, at any time. Replies with the
+`name` as it was saved, without needless spaces. Not part of `/api/v1/`.
 
 ## POST /api/searches/{id}/delete
 

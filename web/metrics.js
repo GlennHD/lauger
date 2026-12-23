@@ -56,10 +56,8 @@ function savedPanel({ queries, minutes, timeouts, setting }) {
     el("div", {},
       el("p", { className: "formula" },
         el("strong", {}, count(queries)), ` ${queries === 1 ? "query" : "queries"} nobody had to run by hand × `, input, " minutes each"),
-      el("p", { className: "sub" }, queries
-        ? "The fewest extra queries it would take to cover the same time by hand without repeating one that was too large for lauger."
-        : "lauger has not recorded a search that was too large for one query, so it claims no time saved."),
-      el("p", { className: "sub" }, `${plural(timeouts, "timeout")} split into smaller searches automatically.`,
+      !queries && el("p", { className: "sub" }, "No search was too large for one query."),
+      el("p", { className: "sub" }, `${plural(timeouts, "timeout")} split into smaller searches.`,
         setting.set_by && ` Minutes set by ${setting.set_by}.`)));
 }
 
@@ -93,7 +91,7 @@ function foundPanel({ iocs, events, searches, hidden_searches }) {
       stat(short(events), "Matching events", null, count(events)),
       stat(short(searches), "Searches with a match", null, count(searches))),
     hidden_searches > 0 && el("p", { className: "sub" },
-      `${plural(hidden_searches, "search is", "searches are")} left out here, because Elasticsearch has not confirmed that you can read all of their data.`));
+      `${plural(hidden_searches, "search is", "searches are")} not counted, because you may have no access to their data.`));
 }
 
 const CHARTS = [
@@ -131,6 +129,7 @@ function trends({ steps, unit, searches, left_out }) {
 
 function counting({ left_out: { too_old, filtered, undated } }) {
   const notes = [
+    "Queries nobody had to run are the fewest extra ones that it would take to cover the same time by hand, without repeating one that was too large for lauger.",
     "Covered means that a search of the index finished. Elasticsearch can rule out much of the data without reading it.",
     "An event or IOC counts once for each search that covered it. Work done again after resuming a search counts once.",
     "Matching events count once for each IOC and search.",

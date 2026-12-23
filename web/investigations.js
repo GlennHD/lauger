@@ -4,7 +4,7 @@
 
 /// What each reason in the report means. src/report.rs has the same for the file.
 const WHY = {
-  "not asked": "no search looked for it in some of the data", "other times": "some times were not searched for it",
+  "not asked": "some data was not searched for it", "other times": "some times were not searched for it",
   filters: "some data was only searched with filters", fields: "some data was only searched in fewer fields",
   "not searched": "some data could not be searched, or was left out", "timed out": "some requests timed out",
   failed: "some requests failed", excluded: "some data was excluded by choice", "not searchable": "some fields can't be searched",
@@ -73,7 +73,7 @@ async function openInvestigations() {
         one.tags.join(", "), num(count(one.search_count)), num(count(one.note_count)), one.status,
         el("td", { className: "time" }, day(one.created)), time(one.updated)]))
       : empty(filtered ? "No investigations fit this view."
-        : invView.status === "open" ? "No open investigations. Start one to keep the searches, notes and results of an incident together." : "No investigations yet."));
+        : invView.status === "open" ? "No open investigations." : "No investigations yet."));
     more.hidden = !next;
   };
   let timer;
@@ -182,7 +182,7 @@ function closeInvestigation() {
     open > 0 && el("div", { className: "notice warn" }, el("p", {}, `${plural(open, "IOC")} can't be ruled out yet, because not everything was searched.`)),
     until > 0 && el("p", {}, `${plural(until, "IOC")} had no match only until the time in the table. Say so in the conclusion.`),
     labelled("Conclusion", conclusion, "For whoever finds this in a few years"),
-    el("p", { className: "hint" }, "It stays in the list under Closed, with everything in it. Anyone can open it again."),
+    el("p", { className: "hint" }, "Anyone can open it again."),
   ].filter(Boolean), async () => {
     await api(`investigations/${old.id}`, { version, status: "closed", conclusion: conclusion.value });
     await refreshInvestigation();
@@ -280,7 +280,7 @@ function searchFor(rows) {
 function pickSearches() {
   const there = new Set(inv.searches.map(({ id }) => id));
   const chosen = new Set();
-  const find = el("input", { type: "search", placeholder: "Find by IOC, data, analyst or state", ariaLabel: "Find a search by IOC, data, analyst or state" });
+  const find = el("input", { type: "search", placeholder: "Find by name, IOC, data or analyst", ariaLabel: "Find a search by name, IOC, data, analyst or state" });
   const list = el("div", { className: "choices" });
   let next = null;
   let number = 0; // only the newest request counts
@@ -293,8 +293,8 @@ function pickSearches() {
     if (!more) list.replaceChildren();
     list.append(...page.searches.filter(({ id }) => !there.has(id)).map((one) => el("label", { className: "check" },
       el("input", { type: "checkbox", checked: chosen.has(one.id), onchange: (event) => { if (event.target.checked) chosen.add(one.id); else chosen.delete(one.id); } }),
-      el("span", {}, targetName(one.target), el("span", { className: "why wide-why" },
-        [one.created && `made ${utc(one.created)}`, one.owner && `by ${one.owner}`, plural(one.ioc_count, "IOC"), `${day(one.from)} to ${day(one.to)}`, one.state].filter(Boolean).join(", "))))));
+      el("span", {}, searchLabel(one), el("span", { className: "why wide-why" },
+        [one.created && `made ${utc(one.created)}`, one.owner && `by ${one.owner}`, searchData(one), `${day(one.from)} to ${day(one.to)}`, stateText(one)].filter(Boolean).join(", "))))));
     if (!list.children.length && !next) list.append(empty("No other searches."));
     further.hidden = !next;
   };
@@ -415,20 +415,20 @@ function drawInvReport() {
   const until = report.results.filter((row) => row.until);
   const notes = [
     report.hidden_searches > 0 && el("p", {}, el("strong", {}, `${plural(report.hidden_searches, "search is", "searches are")} hidden. `),
-      "Your Elasticsearch access does not cover the data. What was found or covered there is left out here and in the files you download, so a colleague may see more."),
-    report.coverage === "complete" ? el("p", {}, "Together, these searches covered all of their data for every IOC.")
+      "You have no access to that data, so a colleague may see more."),
+    report.coverage === "complete" ? el("p", {}, "Everything was searched for every IOC.")
       : partial.length && partial.every(({ reasons }) => reasons.every((reason) => reason === "hidden")) ? el("p", {}, `From what you can see, ${plural(partial.length, "IOC")} can't be ruled out.`)
-      : el("p", {}, `Not everything was searched for every IOC, so ${[
-        partial.length && `${plural(partial.length, "IOC")} can't be ruled out`,
+      : el("p", {}, `${upper([
+        partial.length && `${plural(partial.length, "IOC")} can't be ruled out yet`,
         until.length && `${plural(until.length, "IOC")} had no match only until the time shown`,
-        report.matches && "there may be more events than shown"].filter(Boolean).join(" and ") || "this is not the whole picture"}.`),
-    report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}. This says nothing about others.`),
+        report.matches && "there may be more events"].filter(Boolean).join(", and ") || "not everything was searched")}.`),
+    report.filters.length > 0 && el("p", {}, `Only events where ${report.filters.map(filterText).join(" and ")}.`),
     report.left_out.length > 0 && el("p", {}, `Fields that were not searched: ${report.left_out.join(", ")}.`),
-    report.no_data_before && el("p", {}, `At least one search found no data before ${utc(report.no_data_before)} UTC.`),
-    report.events_removed_at && el("p", {}, `Copies of some matching events expired and were removed by ${day(report.events_removed_at)}. The results and counts are from when the data was searched, and have not changed.`),
+    report.no_data_before && el("p", {}, `At least one search found no data before ${utc(report.no_data_before).slice(0, 16)} UTC.`),
+    report.events_removed_at && el("p", {}, `Some saved events expired and were removed by ${day(report.events_removed_at)}. Results and counts have not changed.`),
   ];
   out.push(el("div", { className: `notice ${report.coverage === "complete" ? "" : "warn"}` }, notes.filter(Boolean)),
-    report.from && el("p", { className: "sub" }, `${plural(report.indices, "index", "indices")}, with events from ${utc(report.from)} to ${utc(report.to)} UTC.`));
+    report.from && el("p", { className: "sub" }, `${plural(report.indices, "index", "indices")}, ${utc(report.from).slice(0, 16)} to ${utc(report.to).slice(0, 16)} UTC.`));
 
   const tally = Object.keys(ORDER).map((name) => [name, report.results.filter(({ result }) => result === name).length]).filter(([, n]) => n);
   if (!tally.some(([name]) => name === invFilter.result)) invFilter.result = null;
@@ -469,7 +469,7 @@ function invRow(row, matches, open) {
         : el("span", { className: "sub" }, "not assessed")),
       num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
       el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
-      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.owner && `${one.owner}${one.created ? ", " : ""}`, el("span", {}, one.created ? utc(one.created).slice(0, 16) : one.owner ? "" : "a search"))))),
+      el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, [one.owner, utc(one.created).slice(0, 16)].filter(Boolean).join(", "))))),
     ] : []),
     el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, total ? `${count(searched)} of ${count(total - unmapped)}` : ""),
     el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
@@ -520,19 +520,19 @@ function drawInvSearches() {
   invParts.searches.replaceChildren(
     el("div", { className: "head" }, el("h2", {}, "Searches"), open && el("div", { className: "buttons" }, pick,
       el("button", { type: "button", onclick: () => searchFor([]) }, icon("search"), "New search"))),
-    ...(inv.searches.length ? [table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), "State", actionsHead()],
+    ...(inv.searches.length ? [table(["Name", "Made (UTC)", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), "State", actionsHead()],
       inv.searches.map((one) => {
         const gone = one.state === "lost" || part[one.id] === "lost";
         const remove = open && iconButton("circle-minus", "Take it out of this investigation", () => act(remove, async () => {
           await api(`investigations/${inv.id}/searches`, { remove: [one.id] });
           await refreshInvestigation();
-        }), { label: `Take the search of ${one.target ?? one.id} out of this investigation` });
-        const state = gone ? "its results file is gone" : part[one.id] === "hidden" ? `${one.state}, results hidden` : part[one.id] === "nothing searched" ? `${one.state}, nothing searched` : one.state;
+        }), { label: `Take ${gone ? one.id : searchLabel(one)} out of this investigation` });
+        const state = gone ? "its results file is gone" : part[one.id] === "hidden" ? `${stateText(one)}, results hidden` : part[one.id] === "nothing searched" ? `${one.state}, nothing searched` : stateText(one);
         return [
-          time(one.created), gone ? el("td", { className: "data" }, el("span", { className: "mono" }, one.target ? targetName(one.target) : one.id)) : dataCell(one.id, one.target),
+          gone ? el("td", { className: "data" }, one.target ? searchName(one) : el("span", { className: "mono" }, one.id)) : searchCell(one), time(one.created),
           ...(shared ? [one.owner ?? ""] : []),
           el("td", { className: "time" }, one.from ? `${day(one.from)} to ${day(one.to)}` : ""), ...(filtered ? [(one.filters ?? []).map(filterText).join("; ")] : []),
-          num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", { className: gone ? "r-bad" : STATES[one.state] ?? "" }, state),
+          num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", { className: gone ? "r-bad" : stateClass(one) }, state),
           el("td", { className: "tools" }, remove),
         ];
       }))] : []));

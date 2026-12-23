@@ -101,6 +101,19 @@ pub fn read_again(db: &Transaction, _: &Path) -> Result<()> {
     Ok(())
 }
 
+/// For `store::STEPS`: what the lists need to tell searches without a name apart, and to
+/// say what the analyst left out. Every file is read again.
+pub fn add_left_out(db: &Transaction, _: &Path) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE past_search ADD COLUMN first_ioc TEXT;
+         -- As in the report: tiers, as JSON, if nothing else is missing
+         ALTER TABLE past_search ADD COLUMN left_out TEXT;
+         ALTER TABLE past_ioc ADD COLUMN left_out TEXT;
+         UPDATE past_search SET modified = -1;",
+    )?;
+    Ok(())
+}
+
 // Reading a results file
 
 /// What became of one index, for one group of IOCs
@@ -356,16 +369,17 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
         .prepare_cached(
             "INSERT INTO past_search (id, size, modified, asked, created, owner, target, start, end, filters, fields,
               search_message, state, message, coverage, no_data_before, ioc_count, matches, groups, work, sources,
-              checked, matching_events, runs)
+              checked, matching_events, runs, first_ioc, left_out)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-              ?22, ?23, ?24)
+              ?22, ?23, ?24, ?25, ?26)
              ON CONFLICT (id) DO UPDATE SET size = excluded.size, modified = excluded.modified, asked = excluded.asked,
               owner = excluded.owner, target = excluded.target, start = excluded.start, end = excluded.end,
               filters = excluded.filters, fields = excluded.fields, search_message = excluded.search_message,
               state = excluded.state, message = excluded.message, coverage = excluded.coverage,
               no_data_before = excluded.no_data_before, ioc_count = excluded.ioc_count, matches = excluded.matches,
               groups = excluded.groups, work = excluded.work, sources = excluded.sources,
-              checked = excluded.checked, matching_events = excluded.matching_events, runs = excluded.runs
+              checked = excluded.checked, matching_events = excluded.matching_events, runs = excluded.runs,
+              first_ioc = excluded.first_ioc, left_out = excluded.left_out
              RETURNING number",
         )?
         .query_row(
@@ -393,7 +407,9 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
                 sources,
                 checked.iter().filter(|checked| **checked).count() as i64,
                 events,
-                past.runs.as_ref().map(serde_json::to_string).transpose()?
+                past.runs.as_ref().map(serde_json::to_string).transpose()?,
+                scope.iocs.first().map(|ioc| &ioc.value),
+                report.get("left_out").map(Value::to_string)
             ],
             |row| row.get(0),
         )?;
@@ -401,8 +417,8 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
     let mut add = db.prepare_cached(
         "INSERT OR REPLACE INTO past_ioc
          (value, created, search, part, comment, looked, result, coverage, events, first_match, last_match, reasons,
-          checked)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+          checked, left_out)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     for (i, ioc) in scope.iocs.iter().enumerate() {
         let part = past.groups.binary_search(&ioc.group).ok().context("an IOC without a group")?;
@@ -435,7 +451,8 @@ fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
             text("first_match"),
             text("last_match"),
             result.and_then(|result| result.get("reasons")).map(Value::to_string),
-            checked.get(i).is_some_and(|checked| *checked)
+            checked.get(i).is_some_and(|checked| *checked),
+            result.and_then(|result| result.get("left_out")).map(Value::to_string)
         ])?;
     }
     Ok(())
@@ -802,8 +819,9 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
     };
     let mut find = db.prepare_cached(
         "SELECT v.kind, v.value AS ioc, p.part, p.comment, p.looked, p.result, p.coverage, p.events, p.first_match,
-          p.last_match, p.reasons, s.id, s.owner, s.target, s.start, s.end, s.filters, s.fields, s.search_message,
-          s.state, s.coverage AS whole_coverage, s.no_data_before, s.groups, s.sources
+          p.last_match, p.reasons, p.left_out, s.id, s.owner, s.target, s.start, s.end, s.filters, s.fields, s.search_message,
+          s.state, s.coverage AS whole_coverage, s.no_data_before, s.groups, s.sources, s.first_ioc,
+          (SELECT name FROM search_name WHERE search = s.id) AS name
          FROM past_ioc p JOIN past_search s ON s.number = p.search JOIN past_value v ON v.number = p.value
          WHERE p.value = ?1 AND p.created = ?2 AND p.search = ?3",
     )?;
@@ -819,6 +837,7 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
             state: row.get("state")?,
             open: json!({
                 "ioc": text("ioc")?, "ioc_type": text("kind")?, "relation": relation.name(), "comment": text("comment")?.unwrap_or_default(),
+                "name": text("name")?, "first_ioc": text("first_ioc")?,
                 "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
                 "filters": parse(row, "filters")?, "fields": parse(row, "fields")?,
                 "ioc_fields": group["fields"], "automatic_fields": group["automatic_fields"],
@@ -829,7 +848,7 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
                 "events_minimum": result.as_deref() == Some("match") && coverage.as_deref() != Some("complete"),
                 "result": result, "coverage": coverage, "events": row.get::<_, Option<i64>>("events")?,
                 "first_match": text("first_match")?, "last_match": text("last_match")?,
-                "reasons": parse(row, "reasons")?, "no_data_before": text("no_data_before")?
+                "reasons": parse(row, "reasons")?, "left_out": parse(row, "left_out")?, "no_data_before": text("no_data_before")?
             }),
         })
     })?)
@@ -926,6 +945,9 @@ pub struct Brief {
     pub id: String,
     pub owner: Option<String>,
     created: i64,
+    name: Option<String>,
+    first_ioc: Option<String>,
+    left_out: Value,
     target: String,
     range: (i64, i64),
     filters: Value,
@@ -939,6 +961,7 @@ impl Brief {
         json!({
             "id": self.id, "created": (self.created > 0).then(|| iso(self.created)),
             "owner": self.owner.as_deref().and_then(api::owner_name), "yours": analyst.owns(&self.owner),
+            "name": self.name, "first_ioc": self.first_ioc, "left_out": self.left_out,
             "target": self.target, "from": iso(self.range.0), "to": iso(self.range.1), "filters": self.filters,
             "ioc_count": self.ioc_count, "coverage": self.coverage,
             "state": live.get(&self.id).map_or(self.state.as_str(), |state| state.name())
@@ -946,10 +969,15 @@ impl Brief {
     }
 }
 
+fn json_in(text: Option<String>) -> Value {
+    text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
 /// None if there is no such search.
 pub fn brief(db: &Connection, id: &str) -> Result<Option<Brief>> {
     let mut find = db.prepare_cached(
-        "SELECT owner, created, target, start, end, filters, ioc_count, state, coverage FROM past_search WHERE id = ?1",
+        "SELECT owner, created, target, start, end, filters, ioc_count, state, coverage, first_ioc, left_out,
+          (SELECT name FROM search_name WHERE search = id) FROM past_search WHERE id = ?1",
     )?;
     let brief = find.query_row([id], |row| {
         let filters: String = row.get(5)?;
@@ -963,6 +991,9 @@ pub fn brief(db: &Connection, id: &str) -> Result<Option<Brief>> {
             ioc_count: row.get(6)?,
             state: row.get(7)?,
             coverage: row.get(8)?,
+            first_ioc: row.get(9)?,
+            left_out: json_in(row.get(10)?),
+            name: row.get(11)?,
         })
     });
     Ok(brief.optional()?)
@@ -978,7 +1009,7 @@ const MANY: i64 = 5_000;
 pub struct Listing {
     /// In an IOC or its comment
     pub ioc: Option<String>,
-    /// There, or in the data, the analyst's name, the state or a filter
+    /// There, or in the name, the data, the analyst's name, the state or a filter
     pub find: Option<String>,
     /// Only those of these owners. None within is someone without sign-in.
     pub owners: Option<Vec<Option<String>>>,
@@ -1054,7 +1085,9 @@ pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) ->
         }
         if !find.is_empty() {
             wanted += &format!(
-                " AND (instr(lower(s.target), ?5) OR instr(lower(substr(s.owner, instr(s.owner, '/') + 1)), ?5)
+                " AND (instr(lower(s.target), ?5)
+                 OR EXISTS (SELECT 1 FROM search_name n WHERE n.search = s.id AND instr(lower(n.name), ?5))
+                 OR instr(lower(substr(s.owner, instr(s.owner, '/') + 1)), ?5)
                  OR instr(coalesce((SELECT value FROM json_each(?7) WHERE key = s.id), s.state), ?5)
                  OR EXISTS (SELECT 1 FROM json_each(s.filters) f
                   WHERE instr(lower(f.value ->> 'field'), ?5) OR instr(lower(f.value ->> 'values'), ?5))
@@ -1070,7 +1103,7 @@ pub fn list(store: &Store, listing: &Listing, live: &Live, analyst: &Analyst) ->
         }
         // The last condition is always true, but SQLite wants every parameter used
         let mut query = db.prepare_cached(&format!(
-            "SELECT s.* FROM past_search s WHERE (s.created, s.number) < (?1, ?2){wanted}
+            "SELECT s.*, (SELECT name FROM search_name WHERE search = s.id) AS name FROM past_search s WHERE (s.created, s.number) < (?1, ?2){wanted}
               AND coalesce(?4, ?5, ?6, ?7, ?8) IS NOT NULL
              ORDER BY s.created DESC, s.number DESC LIMIT ?3"
         ))?;
@@ -1105,6 +1138,7 @@ impl Listed {
             "id": text("id")?, "created": (created > 0).then(|| iso(created)),
             "state": text("state")?, "coverage": text("coverage")?, "message": text("message")?,
             "owner": owner.as_deref().and_then(api::owner_name),
+            "name": text("name")?, "first_ioc": text("first_ioc")?, "left_out": json_in(text("left_out")?),
             "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
             "search_message": row.get::<_, bool>("search_message")?,
             "filters": parse("filters")?, "fields": parse("fields")?,

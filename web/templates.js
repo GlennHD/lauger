@@ -133,7 +133,7 @@ function drawTemplateChoices() {
     el("div", { className: "template-choices" }, shown.map(choice)),
     shown.length < fitting.length && el("button", { type: "button", className: "quiet", onclick: () => { allTemplates = true; drawTargets(); } }, `Show all ${count(fitting.length)} templates`),
   ].filter(Boolean) : targetsLoaded ? [el("div", { className: "notice" },
-    el("p", {}, "There are no templates yet. A template is one kind of log, such as Firewall or DNS, so that nobody has to pick indices."),
+    el("p", {}, "No templates yet. Make one for each kind of log, such as Firewall or DNS."),
     el("p", { className: "buttons" }, el("button", { type: "button", onclick: add }, icon("bookmark-plus"), "New template")))] : []));
   if (focused) $("template-choices").querySelector(`[data-template="${focused}"]`)?.focus();
 }
@@ -143,8 +143,8 @@ function templateNotes() {
   const parts = usedTemplates();
   const notes = [];
   if (changedSince) {
-    const button = el("button", { type: "button", className: "link", onclick: () => act(button, () => useTemplatesNow(changedSince)) }, `Use ${changedSince.from.length > 1 ? "them" : "it"} as now`);
-    notes.push(el("p", { className: "hint" }, `This is the data from then. ${changedSince.from.map(({ name }) => name).join(", ")} may have changed since. `, button));
+    const button = el("button", { type: "button", className: "link", onclick: () => act(button, () => useTemplatesNow(changedSince)) }, "Use the current version");
+    notes.push(el("p", { className: "hint" }, `${changedSince.from.map(({ name }) => name).join(", ")} may have changed since. `, button));
   }
   const out = parts.find(leavesOut);
   if (parts.length + (picked.size ? 1 : 0) > 1 && (out || [...picked].some((name) => name.startsWith("-")))) {
@@ -153,8 +153,8 @@ function templateNotes() {
   const { fields } = wholeChoice();
   const back = parts.flatMap((part) => Object.keys(CLASSES).flatMap((name) => part.fields[name].leave_out.filter((field) => !fields[name].leave_out.includes(field) && !rules[name].add.includes(field)).map((field) => [name, field])));
   if (back.length) {
-    const [it, those] = new Set(back.map(([, field]) => field)).size > 1 ? ["them", "these"] : ["it", "this"];
-    notes.push(el("p", { className: "hint" }, `Also searched: ${unique(back.map(([, field]) => field)).join(", ")}. A template leaves ${those} out, but the other data may need ${it}. `,
+    const it = new Set(back.map(([, field]) => field)).size > 1 ? "them" : "it";
+    notes.push(el("p", { className: "hint" }, `Also searched: ${unique(back.map(([, field]) => field)).join(", ")}. One template leaves ${it} out, but not all. `,
       el("button", { type: "button", className: "link", onclick: () => {
         for (const [name, field] of back) rules[name].leave_out = unique([...rules[name].leave_out, field]);
         drawTargets();
@@ -462,12 +462,12 @@ async function openTemplates() {
   const kinds = templates.length ? [] : suggestions();
   $("templates").replaceChildren(
     el("div", { className: "head" },
-      el("div", {}, el("h1", {}, "Templates"), el("p", { className: "sub" }, `${templates.length ? "" : "There are none yet. "}One for each kind of log: the data it is in, and the fields that hold IPs, domains and hashes.`)),
+      el("div", {}, el("h1", {}, "Templates"), el("p", { className: "sub" }, "One for each kind of log: its data, and the fields to search.")),
       el("div", { className: "buttons" }, el("button", { type: "button", className: templates.length ? "" : "primary", onclick: () => { templateDraft = null; location.hash = "#/template/new"; } }, icon("bookmark-plus"), "New template"))),
     ...(templates.length ? [el("div", { className: "tools-row" }, findTemplate), list] : []),
     ...(kinds.length ? [
       el("h2", {}, "Start with your data"),
-      el("p", { className: "sub" }, "These are suggestions from the names of the data that you can read. You see what each one covers before you save it."),
+      el("p", { className: "sub" }, "Suggested from the names of your data."),
       el("div", { className: "suggestions" }, kinds.map(suggestionCard)),
     ] : []));
   draw();
@@ -521,7 +521,7 @@ async function showTemplate(id) {
     }
   } }, icon("trash-2"), user ? "Delete for everyone" : "Delete");
   const askToDelete = () => openDialog(`Delete ${one.name}?`,
-    el("p", {}, `${one.searches ? `It was used in ${plural(one.searches, "search", "searches")}. Those stay as they are, because each has its own copy.` : "No search has used it."} This can't be undone.`),
+    el("p", {}, `${one.searches ? "Searches made with it stay as they are. " : ""}This can't be undone.`),
     problem, el("p", { className: "buttons" }, remove));
   const people = [
     one.owner && `Belongs to ${one.yours ? "you" : one.owner}.`,
@@ -563,7 +563,7 @@ async function editTemplate(id) {
   const fields = structuredClone(start.fields);
   const chosen = new Set(splitNames(start.target));
   const name = el("input", { type: "text", id: "template-name", maxLength: 80, value: start.name, placeholder: "Firewall", autocomplete: "off", required: true });
-  const description = el("input", { type: "text", id: "template-description", maxLength: 300, value: start.description, placeholder: "What it is for, and what to know about it", autocomplete: "off" });
+  const description = el("input", { type: "text", id: "template-description", maxLength: 300, value: start.description, placeholder: "What it is for", autocomplete: "off" });
   const problem = el("div", { role: "alert" });
 
   // The data and its fields are looked up again a moment after each change
@@ -633,7 +633,7 @@ async function editTemplate(id) {
         data.node, editor.node),
       el("div", { className: "wide" }, problem),
       el("p", { className: "actions" }, save, el("a", { href: old ? `#/template/${id}` : draft?.forSearch ? "#/" : "#/templates", className: "button" }, "Cancel"),
-        user && !old && el("span", { className: "hint" }, "Everyone who signs in can use it. Only you and admins can change it."))));
+        user && !old && el("span", { className: "hint" }, "Everyone can use it. Only you and admins can change it."))));
   drawTitle();
   if (matchMedia("(hover: hover)").matches) name.focus({ preventScroll: true });
   look().catch(showError);
@@ -665,5 +665,5 @@ function dataPicker(chosen, changed) {
   find.addEventListener("input", draw);
   find.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); finish(); } });
   draw();
-  return { node: el("div", { className: "raw picker" }, find, list, el("p", { className: "hint" }, "A pattern such as logs-* also finds data that is added later. To leave some out, type it with a minus: -logs-old-*")), draw, finish };
+  return { node: el("div", { className: "raw picker" }, find, list, el("p", { className: "hint" }, "logs-* also finds data that is added later. -logs-old-* leaves data out.")), draw, finish };
 }

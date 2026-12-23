@@ -35,13 +35,13 @@ function expiryNotices({ id, report, expiry }) {
   if (removed) {
     out.push(el("div", { className: "notice" },
       el("p", {}, el("strong", {}, `${plural(removed, "saved event")} expired and ${removed === 1 ? "was" : "were"} removed${report.events_removed_at ? ` by ${day(report.events_removed_at)}` : ""}. `),
-        `${removed === 1 ? "It" : "They"} did match. The results, counts and coverage are from when the data was searched, and have not changed.`),
-      el("p", {}, "To see such events, look in Kibana, or use Search again, With changes.")));
+        "Results and counts have not changed."),
+      el("p", {}, "To see them, look in Kibana, or use Search again, With changes.")));
   }
   if (expiry) {
     out.push(el("div", { className: "notice" },
-      el("p", {}, expiry.in_open_investigation ? "This search is in an open investigation, so its saved events are not removed."
-        : [el("strong", {}, `Saved events are removed on ${day(expiry.removal)}. `), "Results, counts and coverage stay."]),
+      el("p", {}, expiry.in_open_investigation ? "Saved events are kept while an investigation with this search is open."
+        : [el("strong", {}, `Saved events are removed on ${day(expiry.removal)}. `), "Results and counts stay."]),
       ...(expiry.in_open_investigation && !expiry.kept ? [] : keptNodes(`searches/${id}`, "this search", expiry.kept, refresh))));
   }
   return out;
@@ -72,7 +72,7 @@ async function drawExpiry(part, days = null) {
     ...last.problems.slice(0, 5).map((problem) => el("p", {}, problem)));
   part.replaceChildren(...[
     el("h2", {}, "Expiry of saved events"),
-    el("p", { className: "sub" }, "Results files hold copies of the events that matched. After a limit, lauger can remove these copies. What was searched, which IOCs matched, how often and when all stay. Nothing in Elasticsearch changes."),
+    el("p", { className: "sub" }, "Removes lauger's copies of matching events. Results and counts stay, and nothing in Elasticsearch changes."),
     problems,
     el("p", {}, el("strong", {}, state.days ? `Events are removed ${plural(state.days, "day")} after lauger read them` : "Events are never removed"),
       state.days ? `${Date.parse(state.starts) > Date.now() ? `, starting on ${utc(state.starts)} UTC` : ""}. ` : ". ",
@@ -118,8 +118,8 @@ function expiryPreview(preview, state, days, again) {
       kept > 0 && `${plural(kept, "other is", "others are")} kept, or in an open investigation.`),
     el("p", {}, "Removed events can't be brought back. ", Date.parse(preview.first_removal) - Date.now() > 3_600_000 && `Until ${day(preview.first_removal)} nothing is removed, so that analysts can keep what they need.`),
     oldest.length > 0 && el("details", {}, el("summary", {}, searches > oldest.length ? `The oldest ${oldest.length}` : "Which searches"),
-      table(["Made (UTC)", "Analyst", "Data", num("Events", "th"), num("Size", "th")], oldest.map((one) => [
-        time(one.created), one.owner ?? "", dataCell(one.id, one.target),
+      table(["Name", "Made (UTC)", "Analyst", num("Events", "th"), num("Size", "th")], oldest.map((one) => [
+        searchCell(one), time(one.created), one.owner ?? "",
         num(one.events === null ? "hidden" : count(one.events)), num(one.bytes === null ? "" : size(one.bytes))]))),
     problem, el("p", { className: "buttons" }, state.days === days ? el("span", { className: "hint" }, "This is the limit now.") : set))];
 }

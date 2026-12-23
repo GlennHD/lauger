@@ -207,8 +207,9 @@ lauger can write in Slack, Mattermost or another chat that takes `{"text": "..."
 Allow the chat's site with `--webhook-site https://chat.example.com`. An admin then sets the address of an incoming
 webhook on the **Admin** page.
 
-A message has the name of the data, the state and a link. It never says whether something matched, because the
-channel may have readers without access. If the names of data streams are secret too, don't use this. The
+A message has the name of the search, who ran it, how it ended and a link. Without a name, it has the data instead. It
+never says whether something matched, because the channel may have readers without access. If names of searches or
+data streams are secret too, don't use this. The
 webhook's address is a secret as well, and is in `lauger.db` and in backups, not encrypted.
 
 ### Expiry

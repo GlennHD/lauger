@@ -55,7 +55,7 @@ fn count(n: u64, one: &str, many: &str) -> String {
 /// page has the same in `WHY`.
 fn reason(name: &str) -> &str {
     match name {
-        "not asked" => "no search looked for it in some of the data",
+        "not asked" => "some data was not searched for it",
         "other times" => "some times were not searched for it",
         "filters" => "some data was only searched with filters",
         "fields" => "some data was only searched in fewer fields",
@@ -364,7 +364,7 @@ pub fn html(investigation: &Value, report: &Value) -> String {
     let part = |id: &Value| list(&report["searches"]).find(|search| search["id"] == *id).map(|search| &search["part"]);
     table(
         &mut out,
-        &["Made", "Analyst", "Data", "From", "To", "Filters", "IOCs", "State"],
+        &["Name", "Made", "Analyst", "Data", "From", "To", "Filters", "IOCs", "State"],
         list(&investigation["searches"]).map(|search| {
             let state = match part(&search["id"]).and_then(Value::as_str) {
                 Some("hidden") => format!("{}, results hidden", text(&search["state"])),
@@ -372,7 +372,9 @@ pub fn html(investigation: &Value, report: &Value) -> String {
                 _ => text(&search["state"]),
             };
             let filters: Vec<String> = list(&search["filters"]).map(filter).collect();
+            let name = if search["name"].is_string() { text(&search["name"]) } else { "Untitled".into() };
             vec![
+                name,
                 time(&search["created"]),
                 text(&search["owner"]),
                 text(&search["target"]).replace(',', ", "),

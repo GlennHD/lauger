@@ -22,12 +22,17 @@ minimum, shown with a plus sign, such as `4+`.
 | partial | Something in scope was not searched. |
 | unmapped | The index has none of the fields that hold this type of IOC, or lacks a field that a filter needs. This makes a result partial only if it is true of every index searched. |
 
+If all that is missing is a tier that the analyst left out by choice, the page names it instead of
+saying partial: "no match, frozen not searched" for an IOC, and "complete, without frozen" for the
+search. The API still says `partial`, with the tiers in `left_out`.
+
 ## Who searches
 
 | Term | Meaning |
 |---|---|
 | analyst | Whoever is signed in. A script's API key counts as an analyst of its own. |
 | owner * | The analyst who made a search. |
+| name * | What the owner calls a search, or "Untitled". Names need not be unique. |
 | script * | A program that sends an API key with each request instead of signing in. |
 
 ## State of a search

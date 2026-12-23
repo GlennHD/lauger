@@ -326,6 +326,8 @@ struct Stored {
     owner: Option<String>,
     created: i64,
     target: String,
+    name: Option<String>,
+    first_ioc: Option<String>,
     sources: Option<i64>,
     /// None if the file is damaged
     runs: Option<Vec<Run>>,
@@ -346,7 +348,8 @@ fn find_stored(one: bool) -> String {
           UNION ALL SELECT id, until FROM kept WHERE kind = 'search'
           UNION ALL SELECT x.search, k.until FROM kept k
            JOIN investigation_search x ON x.investigation = CAST(k.id AS INTEGER) WHERE k.kind = 'investigation')
-         SELECT s.id, s.owner, s.created, s.target, s.sources, s.runs, e.upto, h.until
+         SELECT s.id, s.owner, s.created, s.target, s.sources, s.runs, e.upto, h.until,
+          (SELECT name FROM search_name WHERE search = s.id), s.first_ioc
          FROM past_search s LEFT JOIN expired e ON e.search = s.id
           LEFT JOIN (SELECT search, max(until) AS until FROM held GROUP BY search) h ON h.search = s.id
          WHERE {which} ORDER BY s.created, s.id"
@@ -366,6 +369,8 @@ fn stored(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Stored>> {
             runs: runs.and_then(|runs| serde_json::from_str(&runs).ok()),
             upto: row.get::<_, Option<i64>>(6)?.unwrap_or(i64::MIN),
             until: row.get(7)?,
+            name: row.get(8)?,
+            first_ioc: row.get(9)?,
         })
     };
     find.query_map(params![id, AFTER_CLOSING], read)?.collect()
@@ -626,6 +631,7 @@ impl Preview {
                 shown.push(json!({
                     "id": search.id, "created": (search.created > 0).then(|| iso(search.created)),
                     "owner": search.owner.as_deref().and_then(api::owner_name), "target": search.target,
+                    "name": search.name, "first_ioc": search.first_ioc,
                     "events": sum.map(|sum| sum.0), "bytes": sum.map(|sum| sum.1)
                 }));
             }

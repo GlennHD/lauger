@@ -137,18 +137,37 @@ const actionsHead = () => el("th", {}, el("span", { className: "unseen" }, "Acti
 /// What a page or table says when it has nothing to show
 const empty = (...text) => el("p", { className: "sub" }, ...text);
 
-/// What to call a search: by its templates, or by its data
-function searchName({ target, templates: from = [] }) {
-  return from.length ? from.map(({ name }) => name).join(", ") : targetName(target);
+/// What to call a search. Many have no name, so `searchHint` tells those apart.
+const searchName = ({ name }) => name || "Untitled";
+const searchData = ({ target, templates: from = [] }) => (from.length ? from.map(({ name }) => name).join(", ") : target ? targetName(target) : "");
+function searchHint({ name, first_ioc, ioc_count = 1 }) {
+  if (name || !first_ioc) return "";
+  const ioc = bare(first_ioc);
+  return `${ioc.length > 32 ? `${ioc.slice(0, 24)}…` : ioc}${ioc_count > 1 ? ` and ${count(ioc_count - 1)} more` : ""}`;
+}
+/// The same as one text
+const searchLabel = (one) => [searchName(one), searchHint(one)].filter(Boolean).join(", ");
+
+/// How a search ended. What the analyst left out by choice is no fault.
+const without = (tiers) => new Intl.ListFormat("en").format(tiers);
+const stateText = ({ state, left_out }) => (state === "partial" && left_out ? `complete, without ${without(left_out)}` : state);
+const stateClass = ({ state, left_out }) => ({ failed: "r-bad", partial: left_out ? "" : "r-partial" }[state] ?? "");
+/// What the server calls "partial" for one IOC, in words
+function resultText({ result, left_out }) {
+  if (result !== "partial") return result;
+  return left_out ? `no match, ${without(left_out)} not searched` : "partial";
 }
 
-/// The data of a search in a table, linked to the search. Hover shows all of it.
-function dataCell(id, target, from = []) {
-  const names = target.split(",");
-  const more = names.length > 1 ? ` and ${count(names.length - 1)} more` : "";
-  return el("td", { className: "data" }, el("a", { href: `#/search/${id}`, data: { tip: names.length > 1 || from.length ? names.join("\n") : "" } },
-    from.length > 0 && el("span", { className: "from" }, icon("bookmark"), from.map(({ name }) => name).join(", ")),
-    el("span", { className: from.length ? "mono less" : "mono" }, names[0], more)));
+/// A search in a table: its name with a link, and below it what tells it apart
+function searchCell(one) {
+  const names = one.target.split(",");
+  const from = one.templates ?? [];
+  const hint = searchHint(one);
+  return el("td", { className: "data" },
+    el("a", { href: `#/search/${one.id}`, className: one.name ? "" : "untitled" }, searchName(one)),
+    el("span", { className: "less", data: { tip: names.length > 1 || from.length ? names.join("\n") : "" } },
+      hint && `${hint} in `,
+      from.length ? searchData(one) : el("span", { className: "mono" }, names[0], names.length > 1 && ` and ${count(names.length - 1)} more`)));
 }
 
 /// A search can cover hundreds of data streams, so name only the first few.
@@ -193,7 +212,7 @@ const formData = () => JSON.stringify([[...picked], [...used]]);
 function isWriting() {
   for (const field of writing) if (!field.isConnected || !field.value) writing.delete(field);
   const [, page = "", id, edit] = location.hash.split("/");
-  return $("dialog").open || writing.size > 0 || !iocRecords().every(isBlank) || searchFilters.length > 0
+  return $("dialog").open || writing.size > 0 || !iocRecords().every(isBlank) || $("search-name").value.trim() !== "" || searchFilters.length > 0
     || (page === "" && formData() !== startData) || (page === "template" && (id === "new" || Boolean(edit)));
 }
 
@@ -214,8 +233,23 @@ function loadNewPage() {
   return true;
 }
 
+/// An error in plain words, and Elasticsearch's own message if it is one of those
+function plainError(message) {
+  const [, status, reason] = message.match(/Elasticsearch returned (\d+): (.*)/s) ?? [];
+  if (!status) return [upper(message.replace(/\.$/, "")), null];
+  const [, index] = reason.match(/no such index \[([^\]]+)\]/) ?? [];
+  const short = index ? `${index} does not exist`
+    : { 401: "Elasticsearch did not accept the sign-in", 403: "No access to this data", 404: "The data does not exist", 429: "Elasticsearch was too busy" }[status]
+      ?? (Number(status) >= 500 ? "Elasticsearch was not available" : "Elasticsearch refused the request");
+  return [short, message];
+}
+const errorNodes = (message) => {
+  const [short, detail] = plainError(message);
+  return [el("p", {}, el("strong", {}, `${short}.`)), detail && el("details", {}, el("summary", {}, "Elasticsearch's message"), el("p", { className: "mono" }, detail))].filter(Boolean);
+};
+
 function showError(error) {
-  $("error").textContent = error ? error.message : "";
+  $("error").replaceChildren(...(!error ? [] : plainError(error.message)[1] ? errorNodes(error.message) : [error.message]));
   $("error").hidden = !error;
 }
 
@@ -403,7 +437,7 @@ function drawTargets() {
   const missing = notListed(all);
   $("not-listed").hidden = !missing.length;
   $("not-listed").textContent = missing.length
-    ? `Not found: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}. It may be gone, or you may not have access. A name that does not exist stops the search.` : "";
+    ? `Not found: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}. Remove what does not exist, or the search fails.` : "";
   // A single template as it is needs no other one
   $("save-template").hidden = !all.length || (used.size === 1 && !picked.size && !rulesText(rules));
   if (!all.length) changedSince = null;
@@ -572,10 +606,10 @@ function drawRow(row, line, reason, earlier) {
   ioc.ariaInvalid = String(Boolean(reason));
   ioc.dataset.tip = line?.ioc.length > 40 ? line.ioc : "";
   row.querySelector(".note").textContent =
-    reason ?? (earlier ? `Same as row ${earlier}. Searched once, with the fields and comments of both.`
+    reason ?? (earlier ? `Same as row ${earlier}. Searched once.`
       : line?.common ? commonText(line.common)
       : line && findsMore(line) ? "Not exact: registered domain fields also find subdomains."
-      : line && isUnmapped(line) ? "The chosen data has no fields for this, so it can't be searched."
+      : line && isUnmapped(line) ? "This data has no fields for it."
       : line && $("message").checked && !inText(line) ? `Not searched in raw message text${bareType(line) === "domain" ? ". Choose Exact for that" : ""}.` : "");
   row.classList.toggle("unmapped", Boolean(line && (line.common || findsMore(line) || isUnmapped(line))));
   cell(row, "type").options[0].textContent = line ? `${TYPES[bareType(line)]} (auto)` : "Auto";
@@ -772,7 +806,7 @@ async function loadFields() {
     drawFields();
   } catch (error) {
     if (known.key === key) known = NOTHING_KNOWN; // try again next time
-    drawFields("The fields of this data could not be looked up. They are looked up again before searching.");
+    drawFields("The fields could not be looked up. lauger tries again when it searches.");
     throw error;
   }
 }
@@ -809,7 +843,7 @@ function drawFields(problem) {
   });
   const own = rulesText(rules);
   $("fields").replaceChildren(...(known.fields ? lines
-    : [el("p", { className: "hint" }, problem ?? (picked.size || used.size ? "Looking up the fields." : "Choose data first. lauger then finds its IP, domain and hash fields."))]),
+    : [el("p", { className: "hint" }, problem ?? (picked.size || used.size ? "Looking up the fields." : "Choose data first."))]),
   own && el("p", { className: "hint" }, `Changed for this search. ${own}`));
   drawOptions();
 }
@@ -861,7 +895,7 @@ function openRules() {
     done.disabled = false;
   });
   openDialog("Fields to search",
-    el("p", { className: "sub" }, "lauger finds these in each index. Your changes count for all the data of this search."),
+    el("p", { className: "sub" }, "For this search only."),
     editor.node, problem,
     el("p", { className: "buttons" }, done, iconButton("rotate-ccw", "Back to what lauger finds", () => { Object.assign(draft, noRules()); look(); })));
   $("dialog").classList.add("wide");
@@ -914,7 +948,7 @@ function openFields(row) {
   });
   draw();
   openDialog(`Fields to search for ${bare(ioc)}`,
-    el("p", { className: "sub" }, "Only for this IOC. To change what counts as an IP, domain or hash field for the whole search, use Fields in the search form. Fewer fields can miss events."),
+    el("p", { className: "sub" }, "For this IOC only."),
     list,
     el("p", { className: "row" }, add, iconButton("plus", "Add this field", addField)),
     el("label", { className: "check" }, all, el("span", {}, `Use for every ${type} in the table`)),
@@ -1040,6 +1074,7 @@ function searchAgain(moreFilters = []) {
     match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "",
   })));
   iocsChanged();
+  $("search-name").value = search.name ?? "";
   $("pasted").textContent = "";
   // The form may not have been open yet
   const choose = () => { chooseAs(search); drawTargets(); };
@@ -1079,7 +1114,7 @@ async function createSearch() {
   }
   if (!picked.size && !used.size) throw new Error(templates.length ? "Choose at least one template, or show the data streams and indices." : "Choose some data: make a template, or show the data streams and indices.");
   const search = await api("searches", {
-    target: [...picked].join(","), templates: usedTemplates().map(({ id, version }) => ({ id, version })), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
+    name: $("search-name").value, target: [...picked].join(","), templates: usedTemplates().map(({ id, version }) => ({ id, version })), iocs: iocRecords().filter((row) => !isBlank(row)), filters: searchFilters,
     fields: rules, search_message: $("message").checked, ...readRange(),
   }).catch(async (error) => {
     // A template may have changed or gone since. Show it as it is now.
@@ -1090,6 +1125,7 @@ async function createSearch() {
   // Yesterday's IOCs and filters must not slip into the next search. The data and the
   // range stay, and "Search again" brings everything back.
   $("iocs").replaceChildren();
+  $("search-name").value = "";
   $("pasted").textContent = pasteHint;
   $("message").checked = false;
   searchFilters.splice(0, Infinity);
@@ -1100,17 +1136,17 @@ async function createSearch() {
 
 // ---- List of searches ----
 
-const findSearch = el("input", { type: "search", placeholder: "Find by IOC, data or analyst", ariaLabel: "Find a search by IOC, data, analyst or state" });
+const findSearch = el("input", { type: "search", placeholder: "Find by name, IOC, data or analyst", ariaLabel: "Find a search by name, IOC, data, analyst or state" });
 const onlyMine = el("input", { type: "checkbox" });
 
 /// The number of IOCs that matched. Never a plain 0 unless everything was searched.
-function matchedCell({ matches, coverage }) {
+function matchedCell({ matches, coverage, left_out }) {
   if (coverage === null) return num("");
   if (matches === null) return num("hidden");
   const more = coverage !== "complete";
   return el("td", {
-    className: matches ? "num r-match" : more ? "num r-partial" : "num",
-    data: more ? { tip: "Not everything was searched, so there may be more" } : {},
+    className: matches ? "num r-match" : more && !left_out ? "num r-partial" : "num",
+    data: more ? { tip: left_out ? `${upper(without(left_out))} not searched` : "Not everything was searched" } : {},
   }, count(matches) + (more ? "+" : ""));
 }
 
@@ -1139,18 +1175,18 @@ async function drawSearches() {
     const shared = Boolean(user) || searches.some((search) => search.owner);
     const filtered = searches.some((search) => search.filters.length);
     const rows = searches.map((search) => [
+      searchCell(search),
       time(search.created),
-      dataCell(search.id, search.target, search.templates),
       ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
       el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
       ...(filtered ? [search.filters.map(filterText).join("; ")] : []),
       num(count(search.ioc_count)),
       matchedCell(search),
-      el("td", { className: STATES[search.state] ?? "" }, search.state),
+      el("td", { className: stateClass(search) }, stateText(search)),
       el("td", { className: "tools" }, canDelete(search) && iconButton("trash-2", "Delete", () => askToDelete(search, start), { label: `Delete the search of ${utc(search.created)}` })),
     ]);
     list.replaceChildren(rows.length
-      ? table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), num("Matched", "th"), "State", actionsHead()], rows)
+      ? table(["Name", "Made (UTC)", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), num("Matched", "th"), "State", actionsHead()], rows)
       : empty("No searches fit this view."));
     more.hidden = !next;
   };
@@ -1173,8 +1209,8 @@ async function drawSearches() {
   const { active, waiting } = page.yours;
   const cut = await interruptedNotice(drawSearches);
   $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
-    ? [empty("No searches yet. Make one to look for IOCs over a long time range."), el("p", {}, el("a", { href: "#/", className: "button primary" }, icon("search"), "New search"))]
-    : [waiting > 0 && el("p", { className: "notice" }, `${count(active - waiting)} of your ${plural(active, "active search", "active searches")} ${active - waiting === 1 ? "is" : "are"} running, and ${count(waiting)} ${waiting === 1 ? "waits" : "wait"} for a turn. They begin by themselves.`),
+    ? [empty("No searches yet."), el("p", {}, el("a", { href: "#/", className: "button primary" }, icon("search"), "New search"))]
+    : [waiting > 0 && el("p", { className: "notice" }, `${count(waiting)} of your ${plural(active, "active search", "active searches")} ${waiting === 1 ? "waits" : "wait"} for a turn.`),
       el("div", { className: "tools-row" }, findSearch, user && el("label", { className: "check" }, onlyMine, "Only mine")),
       list, el("p", {}, more)].filter(Boolean)));
 }
@@ -1200,8 +1236,8 @@ function askToDelete(search, done) {
     }
   } }, icon("trash-2"), "Delete search");
   openDialog("Delete this search?",
-    el("p", {}, el("strong", {}, searchName(search)), `, ${plural(search.ioc_count, "IOC")}, ${day(search.from)} to ${day(search.to)}`),
-    el("p", {}, `${search.state === "ready" ? "It has not been started, so there are no results to lose." : `Its results, saved events and coverage are deleted${user ? " for everyone" : ""}. It no longer counts as an earlier search for its IOCs, or in the metrics.`} The audit log keeps a line about it. This can't be undone.`),
+    el("p", {}, el("strong", {}, searchLabel(search)), `, ${plural(search.ioc_count, "IOC")}, ${day(search.from)} to ${day(search.to)}`),
+    el("p", {}, `${search.state === "ready" ? "It has no results yet." : `Its results are deleted${user ? " for everyone" : ""}, and no longer count in the history of its IOCs or in the metrics.`} This can't be undone.`),
     problem, el("p", { className: "buttons" }, remove, el("button", { type: "button", onclick: () => $("dialog").close() }, "Cancel")));
 }
 
@@ -1220,7 +1256,7 @@ function drawSearch(latest) {
   // Leave the page alone when nothing changed, so it can be read and clicked
   const text = JSON.stringify(latest);
   if (text === drawn) return;
-  const newState = !search || search.id !== latest.id || search.state !== latest.state || !search.plan !== !latest.plan;
+  const newState = !search || search.id !== latest.id || search.state !== latest.state || search.name !== latest.name || !search.plan !== !latest.plan;
   drawn = text;
   if (tipFor) setTimeout(() => { if (tipFor && !tipFor.isConnected) hideTip(); });
   search = latest;
@@ -1251,7 +1287,7 @@ function drawHead() {
   const begun = !["planning", "ready"].includes(search.state);
   const again = el("button", {
     className: ways.includes("rest") ? "primary" : "",
-    data: { tip: ways.length > 1 ? "" : `Opens the search form filled in from this one, to change anything.${begun ? " Reads everything again." : ""}` },
+    data: { tip: ways.length > 1 ? "" : "Opens the form, filled in from this search" },
     onclick: () => (ways.length > 1 ? openAgain(ways) : searchAgain()),
   }, icon(begun ? "repeat" : "pencil"), begun ? "Search again" : "Change search");
   const query = el("button", { type: "button", onclick: () => act(query, openQuery) }, icon("code"), "Show query");
@@ -1264,14 +1300,13 @@ function drawHead() {
   parts.head.replaceChildren(
     el("div", { className: "head" },
       el("div", {},
-        search.templates.length
-          ? el("h1", { className: "from" }, icon("bookmark"), search.templates.flatMap(({ id, version, name }, i) => [i > 0 && ", ",
-            el("a", { href: `#/template/${id}`, data: { tip: `Version ${version} of this template. The search has its own copy, so changing the template does not change it.` } }, name)]))
-          : el("h1", { data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
-        search.templates.length > 0 && el("p", { className: "sub mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
+        el("h1", { className: search.name ? "" : "untitled" }, searchName(search), " ", search.yours !== false && iconButton("pencil", "Rename", () => renameSearch(search))),
+        search.templates.length > 0 && el("p", { className: "sub from" }, icon("bookmark"), search.templates.flatMap(({ id, version, name }, i) => [i > 0 && ", ",
+          el("a", { href: `#/template/${id}`, data: { tip: `Version ${version}. The search keeps its own copy.` } }, name)])),
+        el("p", { className: "sub mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC${search.owner ? `, by ${search.yours ? "you" : search.owner}` : ""}. `,
-          el("strong", { className: STATES[search.state] ?? "" }, `${search.state[0].toUpperCase()}${search.state.slice(1)}`))),
+          el("strong", { className: stateClass(search) }, upper(stateText(search))))),
       el("div", { className: "buttons" },
         ACTIVE.includes(search.state) && (search.yours !== false ? stop
           : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")),
@@ -1280,6 +1315,18 @@ function drawHead() {
         investigationButton(search),
         search.report?.results && link("events.csv", "file-spreadsheet", "Download events (CSV)"),
         more)));
+}
+
+/// Only for people, so it can change at any time.
+function renameSearch({ id, name }) {
+  const input = el("input", { type: "text", maxLength: 100, value: name ?? "", placeholder: "Untitled", autocomplete: "off" });
+  formDialog("Rename this search", "Save", "check", [labelled("Name", input)], async () => {
+    const saved = await api(`searches/${id}/name`, { name: input.value });
+    if (search?.id !== id) return;
+    search.name = saved.name;
+    drawHead();
+    drawTitle();
+  });
 }
 
 /// The ways to search again that work for this search, the one that reads least first:
@@ -1321,11 +1368,11 @@ function openAgain(ways) {
   }) }, icon("search-check"), "Search up to now");
   const change = el("button", { type: "button", onclick: () => { $("dialog").close(); searchAgain(); } }, icon("pencil"), "Fill in the form");
   const way = {
-    rest: () => ["Only the rest", `Goes on with this search, over the same dates. Reads only what is missing${left}.`, startPanel(run)],
+    rest: () => ["Only the rest", `Same dates. Searches only what is missing${left}.`, startPanel(run)],
     now: () => ["Up to now", others
-      ? "Makes a search of your own that goes on from this one, up to now, with your access. Reads only what is new, has changed or was not finished, and keeps the other results."
-      : "Makes a new search for the same IOCs and data, up to now. Reads only what is new, has changed or was not finished, and keeps the other results.", [now]],
-    change: () => ["With changes", "Opens the search form, filled in with the same IOCs, data and dates. Reads everything again.", [change]],
+      ? "A new search of your own, with your access. Skips data that has not changed."
+      : "A new search for the same. Skips data that has not changed.", [now]],
+    change: () => ["With changes", "Opens the form, filled in from this search. Searches everything again.", [change]],
   };
   openDialog("Search again", problem, ...ways.map((name) => {
     const [title, text, content] = way[name]();
@@ -1338,7 +1385,7 @@ async function openQuery() {
   const { request, body } = await api(`searches/${search.id}/query`);
   const text = `${request}\n${JSON.stringify(body, null, 2)}`;
   openDialog("Elasticsearch query",
-    el("p", { className: "sub" }, "This whole search as one request, to paste into Dev Tools in Kibana. lauger runs it in pieces, one index and slice of time at a time, so that nothing times out unnoticed."),
+    el("p", { className: "sub" }, "Paste it into Dev Tools in Kibana. lauger runs it in smaller pieces."),
     codeBlock(text));
 }
 
@@ -1415,7 +1462,7 @@ function drawChoices() {
   const { common = [] } = search;
   if (common.length) {
     parts.choose.append(el("div", { className: "notice warn" },
-      el("p", {}, el("strong", {}, `${plural(common.length, "IOC is", "IOCs are")} very common. `), "That can match a huge number of events. lauger still searches for all IOCs, unless you change the search."),
+      el("p", {}, el("strong", {}, `${plural(common.length, "IOC is", "IOCs are")} very common. `), "Expect many matches."),
       ...common.slice(0, 5).map(({ ioc, common: { value, what } }) => el("p", {}, el("span", { className: "mono" }, bare(ioc)), `: ${what}${bare(ioc) === bare(value) ? "" : ` (${value})`}`)),
       common.length > 5 && el("p", {}, `And ${count(common.length - 5)} more.`)));
   }
@@ -1456,17 +1503,16 @@ function startPanel(run) {
     picture.replaceChildren(core(plan.tiers, ({ tier, bytes }) =>
       [["todo", bytes - leftOn(tier).bytes], [isOut(tier) ? "out" : "", leftOn(tier).bytes]].filter(([, share]) => share || !bytes)));
     warning.textContent = excludedNow.length
-      ? `${sum(excludedNow)} on ${excludedNow.map(({ tier }) => tier).join(", ")} will be excluded. IOCs without matches will show as partial.`
-      : state !== "ready" ? "Everything that is missing will be searched."
-      : !plan.earlier?.indices ? "Everything in scope will be searched."
-      : left.total.indices ? "Everything that is new or has changed will be searched."
-      : "Nothing is left to search. Start it to get the results up to now.";
+      ? `Leaves out ${without(excludedNow.map(({ tier }) => tier))} (${sum(excludedNow)}).`
+      : state !== "ready" || !plan.earlier?.indices ? ""
+      : left.total.indices ? "Only data that is new or has changed."
+      : "Nothing new to search. Start it to get the results up to now.";
     const { frozen_hours: hours } = search;
-    if (hours && choices.frozen && leftOn("frozen").indices) warning.textContent += ` Frozen data is only searched from ${hour(hours.from)} to ${hour(hours.to)} UTC, so that part waits until then.`;
+    if (hours && choices.frozen && leftOn("frozen").indices) warning.textContent += ` Frozen is only searched from ${hour(hours.from)} to ${hour(hours.to)} UTC.`;
     for (const [row, input] of boxes) input.checked = !isOut(row);
     // Without one of the excluded tiers, there would be nothing to do
     const idle = onlyExcluded && ![...excluded].some((tier) => choices[tier]);
-    if (idle) warning.textContent = `Everything else was searched. To search ${[...excluded].join(" and ")} too, tick it.`;
+    if (idle) warning.textContent = `Tick ${without([...excluded])} to search it too.`;
     start.disabled = plan.total.indices === 0 || excludedNow.length === plan.tiers.length || idle;
   };
   // One for each row of tiers. A row can be two of them, such as cold+frozen.
@@ -1490,7 +1536,7 @@ function startPanel(run) {
     const cells = (t) => [count(t.indices), count(t.events), size(t.bytes)].map((text) => num(text));
     const fields = fieldsFound(plan.fields, true);
     out.push(
-      el("h2", {}, "What this search covers"),
+      el("h2", {}, "Coverage"),
       picture,
       plan.earlier?.indices
         ? table(["Tier", num("Indices", "th"), num("Not changed", "th"), num("To search", "th"), num("Events to search", "th"), num("Size to search", "th")],
@@ -1522,18 +1568,16 @@ function fieldsFound(found, before = false) {
     ];
   });
   const suggested = Object.values(found.suggested).flat().map(({ field }) => field);
-  const nothing = found.types.some(({ fields }) => !fields.length);
   const notes = [
-    found.missing.length && el("p", { className: "r-partial" }, `In no index: ${found.missing.join(", ")}. Check the spelling. The search goes on without ${found.missing.length === 1 ? "it" : "them"}.`),
-    found.unread > 0 && el("p", { className: "r-partial" }, `The fields of ${plural(found.unread, "index", "indices")} could not be read yet. They are read again when searching.`),
-    before && suggested.length > 0 && el("p", { className: "sub", data: { tip: suggested.join("\n") } }, `Not searched, but may hold IOCs too: ${suggested.slice(0, 6).join(", ")}${suggested.length > 6 ? ` and ${suggested.length - 6} more` : ""}.`),
+    found.missing.length && el("p", { className: "r-partial" }, `Not in any index: ${found.missing.join(", ")}. Check the spelling.`),
+    found.unread > 0 && el("p", { className: "r-partial" }, `The fields of ${plural(found.unread, "index", "indices")} could not be read yet.`),
+    before && suggested.length > 0 && el("p", { className: "sub", data: { tip: suggested.join("\n") } }, `Not searched, but may hold IOCs: ${suggested.slice(0, 6).join(", ")}${suggested.length > 6 ? ` and ${suggested.length - 6} more` : ""}.`),
   ].filter(Boolean);
   return [
-    before ? el("div", { className: "head" }, el("h2", {}, "Fields it looks in"), iconButton("pencil", "Change fields", () => { searchAgain(); openRules(); }))
-      : el("h2", {}, "Fields it looks in"),
-    table(["IOC type", "Fields", "Data without any"], rows),
-    ...(notes.length || nothing ? [el("div", { className: "field-notes" }, notes,
-      found.types.some((type) => type.indices_without) && el("p", { className: "sub" }, "\"No match\" says nothing about data without any of these fields."))] : []),
+    before ? el("div", { className: "head" }, el("h2", {}, "Fields"), iconButton("pencil", "Change fields", () => { searchAgain(); openRules(); }))
+      : el("h2", {}, "Fields"),
+    table(["IOC type", "Fields", "Missing from"], rows),
+    ...(notes.length ? [el("div", { className: "field-notes" }, notes)] : []),
   ];
 }
 
@@ -1544,18 +1588,24 @@ const REASONS = {
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
   excluded: "excluded by choice", "limited by a role": "a role hides some events or fields",
   unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
-  "older version": "an older version of lauger missed domains logged with a dot at the end",
+  "older version": "an older lauger missed domains with a dot at the end",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
-function resultCell({ result, reasons }) {
-  // Still running, so "partial" is no cause for concern yet
-  if (search.state === "searching" && result === "partial") return el("td", { className: "r-wait" }, result);
+/// Why there may be more for an IOC, or "" if everything was searched
+const whyIncomplete = ({ reasons, left_out }) =>
+  (left_out ? `${without(left_out)} not searched` : (reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; "));
+
+function resultCell(row) {
+  const { result, reasons, left_out } = row;
+  // Still running, so this is no cause for concern yet
+  if (search.state === "searching" && result === "partial") return el("td", { className: "r-wait" }, resultText(row));
+  if (result === "partial" && left_out) return el("td", { className: "r-none" }, resultText(row));
   // Searches from before reasons were saved don't have them
   const wrong = reasons ? reasons.some((reason) => WENT_WRONG.includes(reason)) : search.state === "failed";
   const kind = { match: "r-match", "no match": "r-none" }[result] ?? (wrong ? "r-bad" : "r-partial");
-  const why = (reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; ");
-  return el("td", { className: kind }, result,
+  const why = whyIncomplete(row);
+  return el("td", { className: kind }, resultText(row),
     why && el("span", { className: "why" }, result === "match" ? `There may be more: ${why}` : `${why[0].toUpperCase()}${why.slice(1)}`));
 }
 
@@ -1563,7 +1613,7 @@ function resultCell({ result, reasons }) {
 function comparedWith(earlier) {
   if (!earlier) return [];
   if (earlier.problem) {
-    return [el("div", { className: "notice" }, el("p", {}, `Everything is searched, because the results of the earlier search can't be used: ${earlier.problem}.`))];
+    return [el("div", { className: "notice" }, el("p", {}, `Everything is searched again: ${earlier.problem}.`))];
   }
   const link = ({ search, created }) => el("a", { className: "in-text", href: `#/search/${search}` }, created ? `${utc(created)} UTC` : search);
   const carriedOn = earlier.owner && el("p", {}, el("strong", {}, "Carries on from "), el("a", { className: "in-text", href: `#/search/${search.earlier}` }, `a search by ${earlier.owner}`), ".");
@@ -1571,19 +1621,17 @@ function comparedWith(earlier) {
   const parts = [[earlier.new, "new"], [earlier.changed, "changed, or could have"], [earlier.unfinished, "not finished then"]].filter(([n]) => n);
   const rest = parts.reduce((sum, [n]) => sum + n, 0);
   const details = el("details", { open: earlierOpen, ontoggle: () => { earlierOpen = details.open; } },
-    el("summary", {}, "How lauger knows what has not changed"),
-    el("p", {}, `Elasticsearch numbers every write to an index. Results are used again only if those numbers, the searched fields, the number of events in this range${earlier.owner ? "" : ", and your user name and roles"} are the same as then.${earlier.owner ? ` You can read all of the data that ${earlier.owner} searched, or this would not be possible.` : ""} So an event that arrives late is found, however old it is.`),
-    el("p", {}, "Two changes can go unnoticed: another script in a runtime field, and a role that now shows other events, but as many. To read everything again, use Search again, With changes."));
+    el("summary", {}, "How this is checked"),
+    el("p", {}, `An index is skipped only if nothing was written to it since, and its fields${earlier.owner ? "" : ", your user name and your roles"} are the same. Events that arrive late are found.`),
+    el("p", {}, "Two changes can go unnoticed: a new script in a runtime field, and a role that shows other events, but as many. Search again, With changes, reads everything."));
   return [el("div", { className: "notice" },
     carriedOn,
     el("p", {}, el("strong", {}, `${count(earlier.indices)} of ${plural(earlier.indices + rest, "index", "indices")} not searched again. `),
-      ...(earlier.indices ? ["They have not changed, so their results come from the search of ", ...from, ". "] : []),
+      ...(earlier.indices ? ["Not changed since the search of ", ...from, ". "] : []),
       parts.length ? `The rest (${count(rest)}): ${parts.map(([n, what]) => `${count(n)} ${what}`).join("; ")}.` : ""),
-    earlier.gone > 0 && el("p", {}, `${plural(earlier.gone, "index", "indices")} of the earlier search ${earlier.gone === 1 ? "has" : "have"} no data in this range any more. This search says nothing about ${earlier.gone === 1 ? "it" : "them"}, but the earlier one still does.`),
+    earlier.gone > 0 && el("p", {}, `${plural(earlier.gone, "index", "indices")} of the earlier search ${earlier.gone === 1 ? "has" : "have"} no data in this range any more, and ${earlier.gone === 1 ? "is" : "are"} not covered here.`),
     details)];
 }
-
-const STATES = { failed: "r-bad", partial: "r-partial" };
 
 function drawReport() {
   const { plan, report, state, message } = search;
@@ -1595,41 +1643,41 @@ function drawReport() {
 
   if (search.filters.length) {
     add(el("div", { className: "notice" },
-      el("p", {}, el("strong", {}, "Only some events are searched. "), "Results say nothing about events that don't pass these filters:"),
+      el("p", {}, "Only events that pass these filters:"),
       el("p", { className: "filters" }, search.filters.map((filter) =>
         el("span", { className: "pill" }, el("span", {}, filterText(filter)))))));
   }
 
   const { stopped_by, low_priority, yours, can_start } = search;
   if (report?.outdated) {
-    add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, "An older version of lauger ran this search. "), `It missed domains that are logged with a dot at the end. ${search.can_read ? "Use Search again to look for them." : ""}`)));
+    add(el("div", { className: "notice warn" }, el("p", {}, `An older lauger ran this search, and missed domains with a dot at the end. ${search.can_read ? "Use Search again to find them." : ""}`)));
   } else if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
-    add(el("div", { className: "notice" }, el("p", {}, `You made this search under an old user name, so it can't go on with your access now. To search the rest, use Search again.`)));
+    add(el("div", { className: "notice" }, el("p", {}, "Made under your old user name. Use Search again for the rest.")));
   }
   if (stopped_by) {
     add(el("div", { className: "notice warn" }, el("p", {}, el("strong", {}, `Stopped by ${stopped_by.by}, an admin, on ${utc(stopped_by.time)} UTC. `), stopped_by.reason),
-      can_start && el("p", {}, "What was found so far is kept. To go on with the rest, use Search again.")));
+      can_start && el("p", {}, "Use Search again for the rest.")));
   }
   if (low_priority && state !== "complete") {
     add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Low priority, set by ${low_priority.by}, an admin. `), low_priority.reason),
-      el("p", {}, "Other searches go first, so this one takes longer.")));
+      el("p", {}, "Other searches go first.")));
   }
   if (search.rests_until != null) {
-    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Waiting until ${hour(search.rests_until)} UTC. `), "Only frozen data is left, and an admin set hours for that. The search goes on by itself, and you can close this page.")));
+    add(el("div", { className: "notice" }, el("p", {}, el("strong", {}, `Waiting until ${hour(search.rests_until)} UTC. `), "Only frozen data is left. The search goes on by itself.")));
   }
   add(...expiryNotices(search));
   const noData = plan?.total.indices === 0;
-  if (message && !(noData && state === "ready")) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, el("p", {}, message)));
+  if (message && !(noData && state === "ready")) add(el("div", { className: `notice ${state === "failed" ? "bad" : "warn"}` }, errorNodes(message)));
   if (plan?.failed_indices) {
     add(el("div", { className: "notice bad" },
-      el("p", {}, `${plural(plan.failed_indices, "index", "indices")} could not be looked up, so ${plan.failed_indices === 1 ? "it" : "they"} will be reported as not searched.`)));
+      el("p", {}, `${plural(plan.failed_indices, "index", "indices")} could not be looked up, so ${plan.failed_indices === 1 ? "it is" : "they are"} not searched.`)));
   }
   if (state === "planning") add(el("p", {}, "Looking up indices, tiers and sizes."), el("progress"));
   if (noData) {
-    add(el("div", { className: "notice warn" }, el("p", {}, "No data in this time range, so there is nothing to search.")));
+    add(el("div", { className: "notice warn" }, el("p", {}, "No data in this time range.")));
   } else if (noDataBefore) {
     add(el("div", { className: "notice warn" },
-      el("p", {}, `No data before ${utc(noDataBefore)} UTC. This search says nothing about earlier times.`)));
+      el("p", {}, `No data before ${utc(noDataBefore).slice(0, 16)} UTC.`)));
   }
   add(...comparedWith(report?.earlier ?? plan?.earlier));
   parts.notes.replaceChildren(...out.splice(0));
@@ -1637,7 +1685,7 @@ function drawReport() {
     if (state === "searching") {
       const { done, total } = report.progress;
       add(el("progress", { max: total || 1, value: done }),
-        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page; the search carries on.`));
+        el("p", { className: "sub" }, `${count(done)} of ${plural(total, "index", "indices")} done. You can close this page.`));
     }
     if (["stopped", "failed"].includes(state)) {
       const { done, total } = report.progress;
@@ -1645,7 +1693,7 @@ function drawReport() {
         : `${count(done)} of ${plural(total, "index", "indices")} done before it stopped.`));
     }
     if (report.results) add(...results(report));
-    else add(el("div", { className: "notice" }, el("p", {}, "Your Elasticsearch access does not cover this search's data, so its results are hidden. You can still run it with your own access: use Search again.")));
+    else add(el("div", { className: "notice" }, el("p", {}, "You have no access to this data, so the results are hidden. Use Search again to search with your own access.")));
     add(...coverage(report));
   }
   parts.report.replaceChildren(...out);
@@ -1684,10 +1732,12 @@ const CLASS_WORDS = { ip: "IP", domain: "domain", hash: "hash" };
 function results(report) {
   // Searches from before these existed don't have them
   const all = report.results.map((row) => ({ comment: "", fields: [], automatic_fields: true, matched_fields: {}, indices_without_fields: 0, ...row }));
-  const tally = Object.keys(ORDER).map((name) => [name, all.filter((row) => row.result === name).length]).filter(([, n]) => n);
+  // By what is shown, because the server says "partial" for several of these
+  const texts = unique([...all].sort((a, b) => ORDER[a.result] - ORDER[b.result]).map(resultText));
+  const tally = texts.map((name) => [name, all.filter((row) => resultText(row) === name).length]);
   if (!tally.some(([name]) => name === view.result)) view.result = null;
   const text = find.value.trim().toLowerCase();
-  const rows = all.filter((row) => (!view.result || row.result === view.result)
+  const rows = all.filter((row) => (!view.result || resultText(row) === view.result)
     && [row.ioc, row.comment, TYPES[row.ioc_type], ...row.fields, ...Object.keys(row.matched_fields)].some((value) => value.toLowerCase().includes(text)));
   const key = COLUMNS.find(([name]) => name === view.sort)[2];
   rows.sort((a, b) => {
@@ -1735,8 +1785,8 @@ function results(report) {
 }
 
 function coverage(report) {
-  const out = [el("h2", {}, `Coverage: ${report.coverage}`)];
-  if (report.problem && search.state !== "searching") out.push(el("p", {}, `${report.problem[0].toUpperCase()}${report.problem.slice(1)}.`));
+  const out = [el("h2", {}, `Coverage: ${stateText({ state: report.coverage, left_out: report.left_out })}`)];
+  if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${report.problem[0].toUpperCase()}${report.problem.slice(1)}.`));
   if (report.tiers.length) {
     const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
     const tiers = report.tiers.map((t) => ({
@@ -1758,7 +1808,7 @@ function coverage(report) {
       el("summary", {}, "Fields searched"), fieldsFound(report.fields).slice(1));
     out.push(details);
   }
-  if (search.owner) out.push(el("p", { className: "sub" }, `Covers only the data that ${search.owner} can read in Elasticsearch.`));
+  if (search.owner) out.push(el("p", { className: "sub" }, `Only data that ${search.owner} can read.`));
   if (!search.search_message) out.push(el("p", { className: "sub" }, "Raw message text was not searched."));
   else {
     const domains = search.iocs.filter((ioc) => ioc.ioc_type === "domain+subdomains").length;
@@ -1890,10 +1940,10 @@ function openEvents(row) {
         parts.events.replaceChildren();
         [...parts.report.querySelectorAll("button")].find((button) => button.dataset.ioc === (row?.ioc ?? "all events"))?.focus();
       }))),
-    open && el("p", { className: "sub" }, "Not everything has been searched, so a gap in the chart does not mean that nothing happened."),
+    open && el("p", { className: "sub" }, "Not everything was searched, so there may be more."),
     !row && el("p", { className: "sub" }, "An event that matches several IOCs is listed once for each."),
-    capped && el("p", { className: "sub" }, `${count(sum("events_saved") + removed)} of ${count(sum("events"))} matching events were saved. The chart, the filters and this list cover only those.`),
-    removed > 0 && el("p", { className: "r-partial" }, `${plural(removed, "event")} expired and ${removed === 1 ? "is" : "are"} not in the chart or this list, so a gap does not mean that nothing happened.`),
+    capped && el("p", { className: "sub" }, `${count(sum("events_saved") + removed)} of ${count(sum("events"))} matching events were saved, and only those are shown.`),
+    removed > 0 && el("p", { className: "r-partial" }, `${plural(removed, "event")} expired and ${removed === 1 ? "is" : "are"} not shown.`),
     bar, chart,
     el("div", { className: "scroll" }, el("table", { className: "events" }, el("thead", {}, headings), list)),
     el("p", {}, more)));

@@ -97,8 +97,8 @@ function drawLoad() {
           await refreshAdmin();
         }), { data: { key: `priority ${id}` } });
     return [
+      searchCell(search),
       search.yours ? "You" : search.owner ?? "",
-      dataCell(id, search.target),
       el("td", {}, search.rests_until == null ? search.state : `waiting for frozen hours, from ${hour(search.rests_until)} UTC`,
         low && el("span", { className: "why" }, `Low priority, by ${low.by}: ${low.reason}`)),
       num(progress?.total ? `${count(progress.done)} of ${count(progress.total)}` : ""),
@@ -116,7 +116,7 @@ function drawLoad() {
       stat(count(searches.length - waiting), "Searches running", waiting ? `${count(waiting)} waiting for a turn` : "none waiting for a turn")),
     el("h2", {}, "Running and waiting searches"),
     rows.length
-      ? table(["Analyst", "Data", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), actionsHead()], rows)
+      ? table(["Name", "Analyst", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), actionsHead()], rows)
       : empty("Nothing is running."));
   if (focus) [...adminParts.load.querySelectorAll("button")].find((button) => button.dataset.key === focus)?.focus();
 }
@@ -202,7 +202,7 @@ function drawWebhook() {
     el("p", { className: "sub" }, set
       ? `When a search ends, a message goes to ${set.site}. Set by ${set.by} on ${utc(set.time)} UTC.`
       : "Off. lauger can write in a channel of your team's chat when a search ends."),
-    el("p", { className: "sub" }, "Messages have the name of the data, the state and a link. They never say whether something matched, because the channel may have readers without access to the data."),
+    el("p", { className: "sub" }, "Messages say which search it was, who ran it and how it ended. They never say whether something matched."),
     adminParts.last,
     ...(sites.length || set ? [el("form", { className: "limits", onsubmit: (event) => {
       event.preventDefault();

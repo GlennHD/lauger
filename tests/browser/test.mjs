@@ -58,14 +58,15 @@ const showsVersion = (page) => page.locator("#version").getByText(/^lauger (buil
 async function hearAboutIt(page) {
   await page.goto(`${site}/#/searches`);
   const news = page.locator("#news");
-  await news.getByText("Partial", { exact: true }).waitFor({ state: "attached" });
+  await news.getByText("Partial, 1 IOC matched so far").waitFor({ state: "attached" });
   check(/^\(1\) Searches - lauger$/.test(await page.title()), `the title was "${await page.title()}"`);
   await page.getByRole("button", { name: "Notifications, 1 new" }).click();
-  await news.getByText("not everything was searched").waitFor();
+  const item = await news.locator("li").innerText();
+  check(item.includes("Test range") && !item.includes(".ds-logs"), `the notification is "${item}"`);
   await accessible(page, "notifications");
   const read = page.waitForResponse((reply) => reply.url().endsWith("/notifications") && reply.ok());
   await news.getByRole("link").click();
-  await page.waitForFunction(() => document.title.startsWith("Partial: "));
+  await page.waitForFunction(() => document.title.startsWith("Partial: Test range"));
   const { notifications } = await (await read).json();
   check(notifications.length === 1 && notifications[0].read, "the notification was not marked as read");
 }
@@ -225,17 +226,54 @@ async function searchQuickly(page) {
   await page.locator("#picked").getByRole("button", { name: "Remove .ds-logs-*" }).waitFor();
   check(!(await page.locator("#raw").isVisible()), "the data streams and indices are not hidden at first");
   check(await page.evaluate(() => document.activeElement.name === "ioc"), "IOCs can't be pasted right away");
+  check((await page.getByLabel("Name", { exact: true }).inputValue()) === "", "the last search's name is still there");
   await page.keyboard.insertText("203.0.113.9");
   await page.locator("#range").selectOption("90");
   await page.getByRole("button", { name: "Check coverage" }).click();
   const start = page.getByRole("button", { name: "Start search" });
   await start.waitFor();
   check(!(await page.getByLabel("Search frozen").isChecked()), "frozen data is searched without asking");
-  await page.locator("#search .actions", { hasText: "will be excluded" }).waitFor();
+  await page.locator("#search .actions", { hasText: "Leaves out frozen" }).waitFor();
   await start.click();
   await page.locator("#search .sub strong", { hasText: "Partial" }).waitFor();
   const { report } = await (await fetch(`${site}/api/searches/${page.url().split("/").at(-1)}`)).json();
   check(report.results[0].reasons.includes("excluded"), "frozen data was not left out");
+
+  // Without a name it is "Untitled", with the IOC, and it can be named later
+  await page.getByRole("heading", { name: "Untitled" }).waitFor();
+  await page.goto(`${site}/#/searches`);
+  const row = page.locator("#searches tr", { hasText: "Untitled" }).first();
+  check((await row.innerText()).includes("203.0.113.9"), "an untitled search does not show its IOC");
+  await row.getByRole("link").click();
+  await page.getByRole("button", { name: "Rename" }).click();
+  await accessible(page, "renaming a search");
+  await page.locator("dialog").getByLabel("Name").fill("Quick look");
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.getByRole("heading", { name: "Quick look" }).waitFor();
+}
+
+/// Data that was left out by choice is no fault, but it always shows. Anything else is partial.
+async function leavingOutIsClear(page) {
+  const shown = await page.evaluate(() => {
+    const one = { state: "partial", result: "partial", matches: 0, can_read: true };
+    const by_choice = { ...one, left_out: ["frozen"] };
+    return [one, by_choice].flatMap((search) => [stateText(search), resultText(search), newsText({ kind: "partial", search })]);
+  });
+  check(shown.join("; ") === "partial; partial; Partial, no match so far; "
+    + "complete, without frozen; no match, frozen not searched; No match, frozen not searched", `it says ${shown.join("; ")}`);
+}
+
+/// Messages from Elasticsearch in plain words, and never without the original
+async function errorsArePlain(page) {
+  for (const [message, expected, detail] of [
+    ["Elasticsearch returned 404: no such index [lauger]", "lauger does not exist", true],
+    ["Elasticsearch returned 503: no details", "Elasticsearch was not available", true],
+    ["Elasticsearch returned 400: strange", "Elasticsearch refused the request", true],
+    ["the search was too heavy", "The search was too heavy", false],
+  ]) {
+    const [short, original] = await page.evaluate((text) => plainError(text), message);
+    check(short === expected && original === (detail ? message : null), `"${message}" is shown as "${short}", with ${original}`);
+  }
 }
 
 /// Delete the open search from its page, but not one that an investigation needs.
@@ -283,10 +321,10 @@ async function useTemplates(page) {
   const covers = page.locator("#template .coverage table");
 
   await page.goto(`${site}/#/templates`);
-  await page.getByText("There are none yet.").waitFor();
+  await page.getByRole("heading", { name: "Templates", level: 1 }).waitFor();
   await accessible(page, "no templates");
   await page.getByRole("button", { name: "New template" }).click();
-  await page.getByLabel("Name", { exact: true }).fill("Web");
+  await page.locator("#template-name").fill("Web");
   await page.locator("#template-find").fill(".ds-logs-*");
   await page.locator("#template-find").press("Enter");
   // The same table shows the fields and changes them
@@ -363,7 +401,7 @@ async function useTemplates(page) {
   await accessible(page, "new search with a template");
   await page.getByRole("textbox", { name: "IOC" }).first().fill("203.0.113.9");
   await page.getByRole("button", { name: "Check coverage" }).click();
-  await page.locator("#search h1").getByRole("link", { name: "Web" }).waitFor();
+  await page.locator("#search .from").getByRole("link", { name: "Web" }).waitFor();
   await page.getByRole("button", { name: "Start search" }).waitFor();
   const search = page.url();
 
@@ -377,7 +415,7 @@ async function useTemplates(page) {
   };
   await page.reload(); // forget the version that the page had
   await again();
-  await page.getByRole("button", { name: "Use it as now" }).click();
+  await page.getByRole("button", { name: "Use the current version" }).click();
   await isUsed();
   check((await page.evaluate(() => wholeChoice().names.join())) === ".ds-logs-*,more", "the template is not used as it is now");
   await send(`templates/${now.id}/delete`, {});
@@ -385,7 +423,7 @@ async function useTemplates(page) {
   await page.goto(`${site}/#/`);
   await page.locator("#picked").getByRole("button", { name: "Remove more" }).waitFor();
   await again();
-  check((await page.getByRole("button", { name: "Use it as now" }).count()) === 0, "a deleted template is offered");
+  check((await page.getByRole("button", { name: "Use the current version" }).count()) === 0, "a deleted template is offered");
 }
 
 async function run() {
@@ -421,6 +459,7 @@ async function run() {
     await page.locator("#range").selectOption("90");
     await page.getByRole("textbox", { name: "IOC" }).nth(2).fill("8.8.8.8");
     await page.locator("#iocs tr").nth(3).waitFor();
+    await page.getByLabel("Name", { exact: true }).fill("Test range");
     await page.locator("#iocs .note", { hasText: "Very common: Google public DNS" }).waitFor();
     await page.getByText("More options").click();
     await accessible(page, "new search");
@@ -430,6 +469,8 @@ async function run() {
     await page.keyboard.press("Escape");
     await waysAreRight(page);
     await auditLogIsTidy(page);
+    await errorsArePlain(page);
+    await leavingOutIsClear(page);
 
     await page.getByRole("button", { name: "Check coverage" }).click();
     const startButton = page.getByRole("button", { name: "Start search" });
@@ -477,7 +518,7 @@ async function run() {
     const found = Object.fromEntries(newer.report.results.map(({ ioc, result, new_events }) => [ioc, [result, new_events]]));
     check(String(found["198.51.100.3"]) === "match,0", `the planted IP was ${found["198.51.100.3"]} the second time`);
     check(found["203.0.113.9"][0] === "partial", `the other IP was ${found["203.0.113.9"]} the second time`);
-    await page.getByText("How lauger knows what has not changed").click();
+    await page.getByText("How this is checked").click();
     await accessible(page, "results of searching new data");
     await again.click();
     await page.getByRole("button", { name: "Fill in the form" }).click();

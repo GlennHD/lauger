@@ -105,6 +105,12 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   `admin::router`, which refuses others. Being an admin must never replace `check_access`. A
   started search is `waiting` until `admin::begin_waiting` gives it a turn, so call
   that whenever one starts or ends.
+- Searches can have a name (`src/names.rs`), which is only for people: it is in the database, not in the results file,
+  and nothing may depend on it. `searchName` and `searchHint` in `web/app.js` say what to show without one.
+- `search::mark_left_out` tells tiers that were left out by choice (`left_out`) from everything else that is
+  missing. The page then says "no match, frozen not searched", but never a plain "no match". `partial` in the API stays.
+- Text on the page is short: one idea per line, no sentence that repeats what is shown. `plainError` in
+  `web/app.js` puts Elasticsearch's errors in plain words and keeps the original one click away.
 - User names change, and admins can link old ones to new ones (`src/links.rs`). Ask
   `Analyst::owns` whether a search is theirs, `Analyst::trusts` whether they may start it,
   and `Analyst::can_read` whether they may see results. Never compare owners directly.

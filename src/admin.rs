@@ -276,6 +276,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
     let active: Vec<Value> = active
         .map(|(id, entry)| {
             let mut record = entry.summary(id, &caller);
+            record["first_ioc"] = Value::Null; // what they search for is not needed here
             record["progress"] = entry.progress();
             record["load"] = json!(entry.watch.as_ref().map(|watch| watch.load()).unwrap_or_else(Load::default));
             record

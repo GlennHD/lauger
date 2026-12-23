@@ -10,17 +10,19 @@ access. You see only results from data that you can read.
 
 ![The search page, with IOCs in the table and data chosen](images/search.png)
 
-1. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP
+1. **Give it a name,** if you like. Otherwise it is "Untitled", and you can rename it later.
+2. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP
    ranges, domains, MD5, SHA-1 and SHA-256. `bad[.]example` works too. lauger fills
    in the type and how it is matched, and you can change both.
-2. **Choose the time range.**
-3. **Choose the data.** Tick one or more [templates](#templates), such as Firewall and DNS. To pick single data
+3. **Choose the time range.**
+4. **Choose the data.** Tick one or more [templates](#templates), such as Firewall and DNS. To pick single data
    streams and indices, select **Show data streams and indices**. The data of your last search is already chosen.
-4. **Select Check coverage.** It shows what would be searched: how much data, on which tiers, and in which fields. This
+5. **Select Check coverage.** It shows what would be searched: how much data, on which tiers, and in which fields. This
    reads no events.
-5. **Select Start search.**
+6. **Select Start search.**
 
-Frozen data is slow and heavy, so it is left out unless you tick it. Without it, IOCs that had no match show as partial.
+Frozen data is slow and heavy, so it is left out unless you tick it. IOCs without a match
+then say "no match, frozen not searched".
 
 You can close the tab, because searches run on the server. The bell tells you when one ends,
 needs a choice or finds its first match.
@@ -69,6 +71,7 @@ hashes. Everyone can use every template. Only whoever made it and admins can cha
 |---|---|
 | **match** | At least one event matched. With a plus sign, such as `4+`, there may be more, because not everything was searched. |
 | **no match** | No events matched, and everything in scope was searched. |
+| **no match, frozen not searched** | No events matched in everything that was searched, but you left frozen data out. The IOC could be in there. |
 | **partial** | No events have matched so far, but not everything in scope was searched. The IOC could still be there. |
 
 Below the results, **Coverage** says what was searched. Whatever was not is listed with the index, the

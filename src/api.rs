@@ -33,7 +33,7 @@ use crate::templates;
 use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
-use crate::{deletion, monitor, restart};
+use crate::{deletion, monitor, names, restart};
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -125,6 +125,7 @@ pub struct Entry {
     /// The admin who stopped it last. Its owner can start it again.
     pub stopped_by: Option<Notice>,
     pub low_priority: Option<Notice>,
+    pub name: Option<String>,
     /// What it was made from
     templates: Vec<templates::Used>,
 }
@@ -336,6 +337,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(templates::router(server.clone()))
         .merge(expiry::router(server.clone()))
         .merge(deletion::router(server.clone()))
+        .merge(names::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
@@ -446,6 +448,7 @@ impl Server {
         let mut entry = blocking(move || load(&path).context("could not read this search")).await?;
         (entry.stopped_by, entry.low_priority) = self.notices(id).map_err(broken)?;
         entry.templates = templates::used_by(&self.store, id)?;
+        entry.name = self.store.read(|db| names::read(db, id))?;
         let mut searches = self.searches();
         if !self.path(id).exists() {
             return Err(gone()); // while it was read
@@ -702,6 +705,10 @@ impl Server {
         Ok((shown.collect(), list.next.clone()))
     }
 
+    fn file_name(&self, id: &str) -> Reply<String> {
+        Ok(names::file_name(self.store.read(|db| names::read(db, id))?.as_deref(), id))
+    }
+
     fn plan_record(&self, ready: &Ready) -> Value {
         let rows = &ready.plan.rows;
         let mut plan = plan::summary(&ready.plan);
@@ -918,6 +925,7 @@ pub fn read_end(path: &Path) -> Result<(Scope, State, Option<String>, Value)> {
     let mut report =
         if finished { last["report"].clone() } else { search::cut_off_report(&scope, search::read_results(path)?.1) };
     search::mark_outdated(&mut report);
+    search::mark_left_out(&mut report); // files from before this was noted don't say
     let state = match last["type"].as_str() {
         Some("report") => state_of(&report),
         Some("failed") => State::Failed,
@@ -955,6 +963,7 @@ impl Entry {
             stopped_by: None,
             low_priority: None,
             templates: Vec::new(),
+            name: None,
         }
     }
 
@@ -1025,6 +1034,11 @@ impl Entry {
         self.watch.as_ref()?.rests_until()
     }
 
+    /// One part of the report
+    pub fn report_part(&self, part: &str) -> Value {
+        self.report.lock().unwrap_or_else(PoisonError::into_inner)[part].clone()
+    }
+
     pub fn progress(&self) -> Value {
         self.report.lock().unwrap_or_else(PoisonError::into_inner)["progress"].clone()
     }
@@ -1072,6 +1086,8 @@ impl Entry {
             "message": self.message.as_ref().filter(|_| can_read),
             "stopped_by": self.stopped_by.as_ref().filter(|_| self.state == State::Stopped),
             "low_priority": self.low_priority, "rests_until": self.rests_until(),
+            "name": self.name, "first_ioc": self.scope.iocs.first().map(|ioc| &ioc.value),
+            "left_out": report["left_out"],
             "target": self.scope.target, "templates": self.templates,
             "from": iso(self.scope.start.millis()), "to": iso(self.scope.end.millis()),
             "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
@@ -1374,6 +1390,9 @@ async fn ioc_history(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct NewSearch {
+    /// What people call it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     /// Can be empty with templates
     #[serde(default)]
     target: String,
@@ -1394,6 +1413,12 @@ struct NewSearch {
     /// Start it as soon as it is planned, unless there is something to choose first
     #[serde(default)]
     start: bool,
+}
+
+/// What the database says about a search, because its results file doesn't
+struct Labels {
+    name: Option<String>,
+    templates: Vec<templates::Used>,
 }
 
 impl NewSearch {
@@ -1430,6 +1455,7 @@ async fn create(
     }
     server.check_new_work()?;
     let (start, end) = new.range().map_err(|error| bad(format!("{error:#}")))?;
+    let name = names::clean(new.name.as_deref().unwrap_or_default()).map_err(bad)?;
     let checked = new.iocs.check();
     let rejected = rejected_records(&checked);
     if !rejected.is_empty() {
@@ -1453,7 +1479,7 @@ async fn create(
         earlier: None,
         owner: caller.owner.clone(),
     };
-    server.make(&caller, scope, templates, repeat, new.start).await
+    server.make(&caller, scope, Labels { name, templates }, repeat, new.start).await
 }
 
 impl Server {
@@ -1463,11 +1489,11 @@ impl Server {
         self: &Arc<Self>,
         caller: &Caller,
         scope: Scope,
-        templates: Vec<templates::Used>,
+        labels: Labels,
         repeat: Option<Repeat>,
         at_once: bool,
     ) -> Reply<(StatusCode, Json<Value>)> {
-        match self.make_once(caller, scope, templates, repeat, at_once)? {
+        match self.make_once(caller, scope, labels, repeat, at_once)? {
             (_, Some(record)) => Ok((StatusCode::CREATED, Json(record))),
             (id, None) => Ok((StatusCode::OK, self.show(&id, caller).await?)),
         }
@@ -1484,7 +1510,7 @@ impl Server {
         self: &Arc<Self>,
         caller: &Caller,
         scope: Scope,
-        templates: Vec<templates::Used>,
+        labels: Labels,
         repeat: Option<Repeat>,
         at_once: bool,
     ) -> Reply<(String, Option<Value>)> {
@@ -1513,7 +1539,8 @@ impl Server {
         search::create_results(&path, &scope).map_err(|error| {
             failure(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the search: {error:#}"))
         })?;
-        let entry = Entry { templates, ..Entry::new(scope) };
+        let Labels { name, templates } = labels;
+        let entry = Entry { name, templates, ..Entry::new(scope) };
         let mut details = entry.audit_details(&id);
         let Scope { target, start, end, iocs, filters, search_message, earlier, .. } = &entry.scope;
         // The results file has the IOCs and filters
@@ -1529,7 +1556,13 @@ impl Server {
         if !entry.templates.is_empty() {
             details["search"]["templates"] = entry.templates.iter().map(|used| json!(used.id)).collect();
         }
-        let save_used = |db: &rusqlite::Transaction| templates::save_used(db, &id, &caller.owner, &entry.templates);
+        if let Some(name) = &entry.name {
+            details["search"]["name"] = json!(name);
+        }
+        let save_used = |db: &rusqlite::Transaction| {
+            names::save(db, &id, entry.name.as_deref())?;
+            templates::save_used(db, &id, &caller.owner, &entry.templates)
+        };
         // A search that is not in the index would be missing from the list
         let saved = history::save(&self.store, &id, &path)
             .map_err(|error| broken(error.context("could not save the search")))
@@ -1545,8 +1578,11 @@ impl Server {
             if let Err(error) = history::forget(&self.store, &HashSet::from([id.as_str()])) {
                 eprintln!("Could not forget {id}, which was not made: {error:#}");
             }
-            if let Err(error) = self.store.write(|db| templates::forget_used(db, &id)) {
-                eprintln!("Could not forget the templates of {id}, which was not made: {error}");
+            if let Err(error) = self.store.write(|db| {
+                names::save(db, &id, None)?;
+                templates::forget_used(db, &id)
+            }) {
+                eprintln!("Could not forget the name and templates of {id}, which was not made: {error}");
             }
             return Err(refused);
         }
@@ -1601,15 +1637,16 @@ async fn again(
         }
         // It runs with the access of whoever asks, so it can't stay under an old name
         let scope = Scope { owner: caller.owner.clone(), ..entry.scope.follow(&id, Time::now()) };
-        Ok((scope, entry.templates.clone(), caller.trusts(&entry.scope.owner)))
+        let labels = Labels { name: entry.name.clone(), templates: entry.templates.clone() };
+        Ok((scope, labels, caller.trusts(&entry.scope.owner)))
     };
     server.open_search(&id).await?;
-    let (scope, templates, trusted) = find()?;
+    let (scope, labels, trusted) = find()?;
     if !trusted {
         // Its results go into the new search
         server.check_access(&id, &caller, Action::TakeOver).await?;
     }
-    server.make(&caller, scope, templates, repeat, false).await
+    server.make(&caller, scope, labels, repeat, false).await
 }
 
 #[derive(Deserialize)]
@@ -1948,7 +1985,7 @@ async fn events_csv(
         let comments = entry.scope.iocs.iter().map(|ioc| (ioc.value.clone(), ioc.comment.clone())).collect();
         (comments, entry.removed_lines(wanted.ioc.as_deref()))
     };
-    Ok(download(&format!("{id}.csv"), "text/csv; charset=utf-8", move |send| {
+    Ok(download(&format!("{}.csv", server.file_name(&id)?), "text/csv; charset=utf-8", move |send| {
         let mut text = String::from("timestamp,ioc,ioc_type,comment,matched_fields,index,id,event\r\n");
         // An empty file would look as if nothing had matched
         removed.iter().for_each(|line| text.push_str(&csv_line(line)));
@@ -2016,7 +2053,7 @@ async fn results_file(
     let path = find_file(&server, &id, &caller, Action::ExportFile)
         .await?
         .ok_or_else(|| failure(StatusCode::CONFLICT, "the search has not searched anything yet"))?;
-    Ok(download(&format!("{id}.ndjson"), "application/x-ndjson", move |send| {
+    Ok(download(&format!("{}.ndjson", server.file_name(&id)?), "application/x-ndjson", move |send| {
         let mut file = File::open(path)?;
         loop {
             let mut chunk = vec![0; CHUNK];
@@ -2406,7 +2443,10 @@ pub mod tests {
         // As after a crash: the files of a server whose search was still running
         let again = test.restarted(Access::local(elastic_that_sticks(Arc::default()).await)).await;
         let listed = again.get("interrupted").await["searches"].clone();
-        assert_eq!(listed, json!([{ "id": cut.trim_start_matches("searches/"), "target": "logs" }]));
+        assert_eq!(
+            listed,
+            json!([{ "id": cut.trim_start_matches("searches/"), "target": "logs", "name": null, "first_ioc": "198.51.100.1" }])
+        );
         assert_eq!(again.post("interrupted", json!({ "action": "resume" })).await.0, 200);
         // With the choice about frozen data that was made before
         again.wait(&cut, "complete").await;
@@ -3706,7 +3746,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 63] = [
+    const AUDITED: [(&str, &str); 64] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3739,6 +3779,7 @@ pub mod tests {
         ("POST /api/searches/{id}/start", "start-search"),
         ("POST /api/searches/{id}/again", "create-search"),
         ("POST /api/searches/{id}/stop", "stop-search"),
+        ("POST /api/searches/{id}/name", "name-search"),
         ("POST /api/searches/{id}/delete", "delete-search"),
         // Only once there are results
         ("GET /api/searches/{id}", "open-results"),
@@ -3856,7 +3897,7 @@ pub mod tests {
         }
 
         /// Wait without opening the results, which would be written down
-        async fn wait_quietly(&self, state: &str) {
+        pub async fn wait_quietly(&self, state: &str) {
             for _ in 0..500 {
                 if self.get("searches").await["searches"][0]["state"] == state {
                     return;
@@ -4084,6 +4125,11 @@ pub mod tests {
         called.insert("POST /api/searches/{id}/again");
 
         // ann's own, which the admin stopped
+        for (who, status) in [(&bob, 403), (&ann, 200)] {
+            assert_eq!(who.post(&format!("{own}/name"), json!({ "name": "Beacons" })).await.0, status);
+        }
+        assert_eq!(test.new_actions(&mut seen), ["bob name-search failure", "ann name-search success"]);
+        called.insert("POST /api/searches/{id}/name");
         for (who, status) in [(&bob, 403), (&ann, 200)] {
             assert_eq!(who.post(&format!("{own}/delete"), json!({})).await.0, status);
         }

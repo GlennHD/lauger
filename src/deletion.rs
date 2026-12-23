@@ -25,7 +25,8 @@ pub fn router(server: Arc<Server>) -> Router {
 
 /// The tables with something about a search, other than what `history` made of its file.
 /// Investigations and what is kept are not here, because they prevent this.
-const TABLES: [&str; 6] = ["notification", "follower", "admin_notice", "template_use", "expired", "repeat"];
+const TABLES: [&str; 7] =
+    ["notification", "follower", "admin_notice", "template_use", "expired", "repeat", "search_name"];
 
 async fn delete(
     Shared(server): Shared<Arc<Server>>,

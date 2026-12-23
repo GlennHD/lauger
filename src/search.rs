@@ -661,6 +661,34 @@ pub fn mark_outdated(report: &mut Value) {
     }
 }
 
+/// Note which tiers the analyst left out, where that is all that is missing. An analyst's own
+/// choice is no fault, so it must be told apart from the other reasons for "partial".
+///
+/// Each result gets `left_out` if everything else was searched for it, and the report
+/// if that is true of every result.
+pub fn mark_left_out(report: &mut Value) {
+    let tiers = report["tiers"].as_array().cloned().unwrap_or_default();
+    let count = |tier: &Value, field: &str| tier[field].as_u64().unwrap_or(0);
+    let left_out: Vec<&str> =
+        tiers.iter().filter(|tier| count(tier, "excluded") > 0).filter_map(|tier| tier["tier"].as_str()).collect();
+    let searched: u64 = tiers.iter().map(|tier| count(tier, "searched") + count(tier, "partial")).sum();
+    let undated = report["undated_events"] != 0;
+    let Some(results) = report.get_mut("results").and_then(Value::as_array_mut) else { return };
+    let mut only_that = !left_out.is_empty() && !undated;
+    for result in results.iter_mut().filter(|result| result["coverage"] != "complete") {
+        // If none of the searched data has the fields, nothing was searched for this IOC
+        let without = result["indices_without_fields"].as_u64().unwrap_or(0);
+        if !left_out.is_empty() && result["reasons"] == json!([Why::Excluded.name()]) && without < searched {
+            result["left_out"] = json!(left_out);
+        } else {
+            only_that = false;
+        }
+    }
+    if only_that && report["coverage"] != "complete" {
+        report["left_out"] = json!(left_out);
+    }
+}
+
 fn journal_sources(journal: &Journal) -> BTreeSet<String> {
     // Events are saved before the record that says their index was searched. If lauger
     // was cut off in between, only the plan says where they came from.
@@ -843,7 +871,7 @@ fn report<W>(
         .iter()
         .map(|(fields, indices)| json!({ "fields": fields, "indices": indices }))
         .collect();
-    json!({
+    let mut report = json!({
         "coverage": if problem.is_none() { "complete" } else { "partial" },
         "problem": problem,
         "progress": { "done": results.done.len(), "total": total },
@@ -862,7 +890,11 @@ fn report<W>(
         "unconfirmed_sources": data.unconfirmed,
         "events_removed_at": results.removed_at.map(iso),
         "undated_events": finished.and_then(|undated| undated.as_ref().ok())
-    })
+    });
+    if finished.is_some() {
+        mark_left_out(&mut report);
+    }
+    report
 }
 
 fn result_record<W>(

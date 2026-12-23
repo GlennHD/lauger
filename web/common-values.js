@@ -3,7 +3,7 @@
 "use strict";
 
 const commonText = ({ value, what }) =>
-  `Very common: ${what} (${value}). It can match a huge number of events. It is still searched, unless you remove it.`;
+  `Very common: ${what} (${value}). Expect many matches.`;
 
 function drawCommonValues() {
   const list = adminState.common_values;
@@ -27,7 +27,7 @@ function drawCommonValues() {
   const top = adminParts.common.querySelector(".preview")?.scrollTop ?? 0;
   adminParts.common.replaceChildren(
     el("h2", {}, "Very common values"),
-    el("p", { className: "sub" }, "Analysts get a warning before they search for an IOC that would find one of these. It is still searched and reported like any other. Add your own domain and public addresses."),
+    el("p", { className: "sub" }, "Analysts get a warning for IOCs that would find one of these. Add your own domain and public addresses."),
     el("form", { className: "audit-filters", onsubmit: async (event) => {
       event.preventDefault();
       save.disabled = true;
