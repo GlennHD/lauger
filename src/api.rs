@@ -11,6 +11,7 @@ use crate::admin::{self, Notice};
 use crate::affected;
 use crate::audit::{Action, Audit, Outcome};
 use crate::auth::{self, Access, Analyst, Caller, Credentials, Data, Web};
+use crate::checklists;
 use crate::columns;
 use crate::combined;
 use crate::common_values;
@@ -369,6 +370,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(preferences::router(server.clone()))
         .merge(reminders::router(server.clone()))
         .merge(steps::router(server.clone()))
+        .merge(checklists::router(server.clone()))
         .merge(related::router(server.clone()))
         .merge(lists::router(server.clone()))
         .merge(restart::router(server.clone()))
@@ -3869,7 +3871,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 100] = [
+    const AUDITED: [(&str, &str); 106] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3889,6 +3891,12 @@ pub mod tests {
         ("POST /api/import", ""),
         ("GET /api/templates", ""),
         ("GET /api/templates/{id}", ""),
+        ("GET /api/checklists", ""),
+        ("POST /api/checklists", "change-checklist"),
+        ("POST /api/checklists/{id}", "change-checklist"),
+        ("POST /api/checklists/{id}/delete", "change-checklist"),
+        ("POST /api/investigations/{id}/checklist", "change-investigation"),
+        ("POST /api/investigations/{id}/marks/several", "change-investigation"),
         ("GET /api/ioc-lists", ""),
         ("GET /api/ioc-lists/{id}", ""),
         ("POST /api/ioc-lists", "change-ioc-list"),
@@ -4205,8 +4213,17 @@ pub mod tests {
             ("POST /api/investigations/{id}/steps", json!({ "text": "say 198.51.100.1" })),
             ("POST /api/investigations/{id}/steps/{step}", json!({ "version": 1, "text": "say it", "done": true })),
             ("GET /api/investigations/{id}/related", Value::Null),
+            ("POST /api/checklists", json!({ "name": "Phishing", "steps": ["say why"] })),
+            ("GET /api/checklists", Value::Null),
+            ("POST /api/investigations/{id}/checklist", json!({ "checklist": 1 })),
+            ("POST /api/checklists/{id}", json!({ "name": "Phishing", "steps": ["say more"], "version": 1 })),
+            ("POST /api/checklists/{id}/delete", json!({})),
             ("GET /api/investigations/{id}/report", Value::Null),
             ("POST /api/investigations/{id}/marks", mark),
+            (
+                "POST /api/investigations/{id}/marks/several",
+                json!({ "iocs": [{ "ioc": "198.51.100.1", "ioc_type": "ip", "replaces": 1 }], "mark": null }),
+            ),
             ("GET /api/investigations/{id}/report.html", Value::Null),
             ("GET /api/investigations/{id}/report.csv", Value::Null),
             ("POST /api/searches/{id}/keep", json!({ "until": null })),

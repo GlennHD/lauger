@@ -460,7 +460,9 @@ function drawInvReport() {
   const unfinished = [...partial, ...until];
   const again = open && unfinished.length > 0 && el("button", { type: "button", onclick: () => searchFor(unfinished), data: { tip: "Those that were not searched for everywhere" } },
     icon("repeat"), `Search again for ${plural(unfinished.length, "IOC")}`);
-  out.push(el("div", { className: "tools-row" }, el("div", { className: "segments" }, pick(null, `All ${report.results.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))), findIoc, again));
+  const unmarked = open ? rows.filter((row) => row.result === "match" && !row.mark?.mark) : [];
+  const several = unmarked.length > 1 && el("button", { type: "button", onclick: () => assess(unmarked) }, icon("flag"), `Assess ${count(unmarked.length)} matches`);
+  out.push(el("div", { className: "tools-row" }, el("div", { className: "segments" }, pick(null, `All ${report.results.length}`), tally.map(([name, n]) => pick(name, `${n} ${name}`))), findIoc, several, again));
   out.push(rows.length ? table(
     ["Result", "IOC", "Type", ...(matches ? ["Assessment", num("Events", "th"), "Matches (UTC)", "Found by"] : []), num("Indices searched", "th"), actionsHead()],
     rows.map((row) => invRow(row, matches, open))) : empty("No results fit this view."));
@@ -491,29 +493,38 @@ function invRow(row, matches, open) {
       el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, joined([person(one.owner), clock(one.created).slice(0, 16)], ", "))))),
     ] : []),
     el("td", { className: "num", data: { tip: unmapped ? `${plural(unmapped, "index has", "indices have")} no fields for it` : "" } }, total ? `${count(searched)} of ${count(total - unmapped)}` : ""),
-    el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess(row), { label: `Say what the match of ${row.ioc} is` }),
+    el("td", { className: "tools" }, open && row.result === "match" && iconButton("flag", "Say what this match is", () => assess([row]), { label: `Say what the match of ${row.ioc} is` }),
       el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history"))),
   ];
 }
 
-/// Say whether a match is expected or suspicious.
-function assess(row) {
+/// Say whether matches are expected or suspicious. Several get the same reason.
+function assess(rows) {
+  const [row] = rows;
   let replaces = row.mark?.id ?? null;
+  const boxes = rows.map(({ ioc }) => el("input", { type: "checkbox", checked: true, value: ioc }));
   const now = row.mark?.mark || "suspicious";
   const options = [["suspicious", "Suspicious"], ["expected", "Expected"], ["", "Not assessed"]];
   const radios = options.map(([value, label]) => el("label", { className: "check" }, el("input", { type: "radio", name: "mark", value, checked: value === now }), label));
   const reason = el("input", { type: "text", maxLength: 1000, value: row.mark?.reason ?? "", autocomplete: "off" });
-  formDialog(`Match of ${row.ioc}`, "Save", "check", [
+  formDialog(rows.length > 1 ? `Assess ${count(rows.length)} matches` : `Match of ${row.ioc}`, "Save", "check", [
+    rows.length > 1 && el("div", { className: "choices", role: "group", ariaLabel: "Matches" }, rows.map(({ ioc, comment }, i) =>
+      el("label", { className: "check" }, boxes[i], el("span", {}, el("span", { className: "mono" }, bare(ioc)), comment && el("span", { className: "why" }, comment))))),
     el("div", { className: "ways", role: "radiogroup", ariaLabel: "What this match is" }, radios), labelled("Reason", reason),
     el("p", { className: "hint" }, "Only those with access to the match see this."),
-  ], async () => {
+  ].filter(Boolean), async () => {
     const mark = $("dialog").querySelector("[name=mark]:checked").value;
-    await api(`investigations/${inv.id}/marks`, { ioc: row.ioc, ioc_type: row.ioc_type, mark: mark || null, reason: reason.value, replaces });
+    if (rows.length > 1) {
+      const chosen = rows.filter((_, i) => boxes[i].checked);
+      if (!chosen.length) throw new Error("choose at least one match");
+      const iocs = chosen.map((one) => ({ ioc: one.ioc, ioc_type: one.ioc_type, replaces: one.mark?.id ?? null }));
+      await api(`investigations/${inv.id}/marks/several`, { iocs, mark: mark || null, reason: reason.value });
+    } else await api(`investigations/${inv.id}/marks`, { ioc: row.ioc, ioc_type: row.ioc_type, mark: mark || null, reason: reason.value, replaces });
     await refreshInvestigation();
-  }, (current) => {
+  }, rows.length === 1 && ((current) => {
     replaces = current.id;
     return [el("p", {}, el("strong", {}, person(current.by) || "Someone", " was faster: "), `${current.mark || "not assessed"}. ${current.reason}`)];
-  });
+  }));
 }
 
 /// Which data was not searched, for groups of IOCs that miss the same
@@ -591,9 +602,9 @@ async function openVersions(note) {
 }
 
 function drawChanges() {
-  const words = ({ created, added = [], removed = [], changed, note, step, how, status, owner, people }) => [
+  const words = ({ created, added = [], removed = [], changed, note, step, checklist, steps, how, status, owner, people }) => [
     created && "opened the investigation",
-    added.length && `added ${plural(added.length, "search", "searches")}`, removed.length && `took out ${plural(removed.length, "search", "searches")}`,
+    checklist && `added ${plural(steps, "step")} of the checklist “${checklist}”`, added.length && `added ${plural(added.length, "search", "searches")}`, removed.length && `took out ${plural(removed.length, "search", "searches")}`,
     note && `${how} a note`,
     step && ({ added: `added the step “${step}”`, done: `did “${step}”`, removed: `removed the step “${step}”` }[how] ?? `${how === "changed" ? "changed" : "opened"} the step “${step}”${how === "changed" ? "" : " again"}`),
     ...Object.entries(changed ?? {}).map(([name, before]) => ({

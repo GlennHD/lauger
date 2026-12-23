@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_TEXT: usize = 300;
-const MAX_STEPS: usize = 200;
+pub const MAX_TEXT: usize = 300;
+pub const MAX_STEPS: usize = 200;
 /// How many the home page shows
 const SHOWN: usize = 8;
 

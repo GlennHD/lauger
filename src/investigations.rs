@@ -98,6 +98,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/investigations/{id}/notes", post(add_note))
         .route("/api/investigations/{id}/notes/{note}", get(show_note).post(change_note))
         .route("/api/investigations/{id}/marks", post(mark))
+        .route("/api/investigations/{id}/marks/several", post(mark_several))
         .route("/api/investigations/{id}/report", get(show_report))
         .route("/api/investigations/{id}/affected", get(show_affected))
         .route("/api/investigations/{id}/report.html", get(export_html))
@@ -696,8 +697,23 @@ fn marks(db: &Connection, id: i64) -> rusqlite::Result<HashMap<(String, String),
     marks.collect()
 }
 
-/// A mark says that there was a match. So only those who can see the match can set or
-/// see it, and it is not in the list of changes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeveralMarks {
+    iocs: Vec<Marked>,
+    mark: Option<Mark>,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marked {
+    ioc: String,
+    ioc_type: String,
+    replaces: Option<i64>,
+}
+
 async fn mark(
     Shared(server): Shared<Arc<Server>>,
     Extension(caller): Extension<Caller>,
@@ -705,33 +721,67 @@ async fn mark(
     body: Result<Json<NewMark>, JsonRejection>,
 ) -> Reply<Json<Value>> {
     let Json(NewMark { ioc, ioc_type, mark, reason, replaces }) = body?;
-    let reason = line("the reason", &reason, MAX_REASON)?;
+    save_marks(&server, &caller, id, vec![Marked { ioc, ioc_type, replaces }], mark, &reason).await
+}
+
+/// The same for several IOCs: all of them, or none if someone changed one in the meantime
+async fn mark_several(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    UrlPath(id): UrlPath<i64>,
+    body: Result<Json<SeveralMarks>, JsonRejection>,
+) -> Reply<Json<Value>> {
+    let Json(SeveralMarks { iocs, mark, reason }) = body?;
+    if iocs.is_empty() {
+        return Err(bad("choose at least one match"));
+    }
+    save_marks(&server, &caller, id, iocs, mark, &reason).await
+}
+
+/// A mark says that there was a match. So only those who can see the match can set or
+/// see it, and it is not in the list of changes.
+async fn save_marks(
+    server: &Arc<Server>,
+    caller: &Caller,
+    id: i64,
+    iocs: Vec<Marked>,
+    mark: Option<Mark>,
+    reason: &str,
+) -> Reply<Json<Value>> {
+    let reason = line("the reason", reason, MAX_REASON)?;
     if mark.is_some() && reason.is_empty() {
         return Err(bad("give a reason, for those who read this later"));
     }
-    let kind = Kind::from_name(&ioc_type).ok_or_else(|| bad("no such type of IOC"))?;
-    let combined = put_together(&server, &caller, id).await?;
-    if combined.row(kind, &ioc).is_none_or(|row| row.result != "match") {
-        return Err(failure(StatusCode::FORBIDDEN, "you can only mark an IOC with a match that you can see"));
+    let combined = put_together(server, caller, id).await?;
+    let mut wanted = Vec::new();
+    for Marked { ioc, ioc_type, replaces } in iocs {
+        let kind = Kind::from_name(&ioc_type).ok_or_else(|| bad("no such type of IOC"))?;
+        if combined.row(kind, &ioc).is_none_or(|row| row.result != "match") {
+            return Err(failure(StatusCode::FORBIDDEN, "you can only mark an IOC with a match that you can see"));
+        }
+        wanted.push((kind.name(), ioc, replaces));
     }
     let (this, who) = (server.clone(), caller.clone());
     let saved = blocking(move || {
         Ok(this.store.write(|db| {
             check_open(db, id)?;
-            let latest = marks(db, id)?.remove(&(kind.name().into(), ioc.clone()));
-            if latest.as_ref().and_then(|latest| latest["id"].as_i64()) != replaces {
-                return Err(conflict(latest.unwrap_or_default()));
-            }
+            let mut latest = marks(db, id)?;
             let name = match mark {
                 Some(Mark::Expected) => "expected",
                 Some(Mark::Suspicious) => "suspicious",
                 None => "",
             };
-            db.execute(
-                "INSERT INTO investigation_mark (investigation, kind, value, mark, reason, author, time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, kind.name(), ioc, name, reason, who.owner, now()],
-            )?;
+            for (kind, ioc, replaces) in wanted {
+                let latest = latest.remove(&(kind.into(), ioc.clone()));
+                if latest.as_ref().and_then(|latest| latest["id"].as_i64()) != replaces {
+                    return Err(conflict(latest.unwrap_or_default()));
+                }
+                db.execute(
+                    "INSERT INTO investigation_mark (investigation, kind, value, mark, reason, author, time)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, kind, ioc, name, reason, who.owner, now()],
+                )?;
+            }
             // Its time of change stays the same, because everyone sees that
             this.record(
                 &who,
@@ -741,7 +791,7 @@ async fn mark(
         }))
     });
     saved.await??;
-    report_reply(&server, &caller, id, Action::OpenReport).await.map(|(report, _)| Json(report))
+    report_reply(server, caller, id, Action::OpenReport).await.map(|(report, _)| Json(report))
 }
 
 // Finding investigations
@@ -1066,6 +1116,21 @@ mod tests {
         assert_eq!((status, &reply["current"]["by"]), (409, &json!("ann")));
         let id = marked["results"][0]["mark"]["id"].clone();
         assert_eq!(bob.post("investigations/1/marks", mark("suspicious", id)).await.0, 200);
+        // Several at once are all or nothing
+        let several = |iocs: Value| json!({ "iocs": iocs, "mark": "suspicious", "reason": "all <scanner>" });
+        let newest = ann.get("investigations/1/report").await["results"][0]["mark"]["id"].clone();
+        let one = |ioc: &str, replaces: &Value| json!({ "ioc": ioc, "ioc_type": "ip", "replaces": replaces });
+        let path = "investigations/1/marks/several";
+        assert_eq!(bob.post(path, several(json!([]))).await.0, 400);
+        assert_eq!(bob.post(path, several(json!([one(FOUND, &Value::Null)]))).await.0, 409);
+        assert_eq!(
+            bob.post(path, several(json!([one(FOUND, &newest), one("192.0.2.200", &Value::Null)]))).await.0,
+            403
+        );
+        assert_eq!(eve.post(path, several(json!([one(FOUND, &newest)]))).await.0, 403);
+        assert_eq!(ann.get("investigations/1/report").await["results"][0]["mark"]["id"], newest);
+        let (status, marked) = bob.post(path, several(json!([one(FOUND, &newest)]))).await;
+        assert_eq!((status, &marked["results"][0]["mark"]["reason"]), (200, &json!("all <scanner>")));
         let mut clean = mark("expected", Value::Null);
         clean["ioc"] = json!(CLEAN);
         assert_eq!(ann.post("investigations/1/marks", clean).await.0, 403);

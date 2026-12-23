@@ -93,6 +93,7 @@ out without searching, which is not a gap.
 | Term | Meaning |
 |---|---|
 | next step * | Something still to do in an investigation, for one person or for nobody yet. |
+| checklist * | Steps that the team takes every time. Adding one to an investigation copies its steps. |
 | investigation * | Searches about one incident, with notes, people and one report. |
 | lead * | Who is responsible for an investigation. Handing over makes someone else the lead. |
 | combined scope * | The data, times and fields that any search in an investigation covered. |

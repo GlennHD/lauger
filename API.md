@@ -432,7 +432,7 @@ the `current` template, and nothing is saved.
 Lists that the team saves, for everyone to use. Only the owner and admins can change or delete one. Not part of `/api/v1/`.
 A search keeps its own copy of its IOCs.
 
-- `GET /api/ioc-lists`: `{"lists": [{"id": 1, "version": 2, "name": "Phishing in May", "owner": "native1/bob", "count": 40,
+- `GET /api/ioc-lists`: `{"lists": [{"id": 1, "version": 2, "name": "Phishing in May", "owner": "bob", "count": 40,
   "changed": "...", "can_change": true}]}`.
 - `GET /api/ioc-lists/{id}`: the same for one, with its `iocs` as rows that `POST /api/searches` takes.
 - `POST /api/ioc-lists` takes a `name`, and `iocs` as in a [new search](#post-apisearches), up to 10,000. It replies 201, or
@@ -1149,10 +1149,16 @@ see.
 - `POST /api/investigations/{id}/steps` adds something to do: `{"text": "...", "person": "<person>"}`. `person` is optional.
 - `POST /api/investigations/{id}/steps/{step}` replaces it: `{"version": 1, "text": "...", "person": null, "done": true}`. An
   empty text removes the step.
+- `GET /api/checklists` has the checklists of the team: `{"checklists": [{"id": 1, "version": 2, "name": "Phishing", "owner":
+  "bob", "steps": ["..."], "changed": "...", "can_change": true}]}`. `POST` adds one: `{"name": "...", "steps": ["..."]}`, with up to
+  50 steps. `POST /api/checklists/{id}` replaces one and also takes its `version`, and `/delete` below that takes `{}`. Only the owner and admins can do that.
+- `POST /api/investigations/{id}/checklist` adds the steps of one that aren't there yet: `{"checklist": 1}`.
 - `POST /api/investigations/{id}/marks` says what a match is: `{"ioc": "...", "ioc_type":
   "ip", "mark": "expected", "reason": "...", "replaces": null}`. `mark` is `expected`,
   `suspicious` or null, and `replaces` is the `id` of the mark you saw, if any. It needs
   access to the match, and replies with the report.
+- `POST /api/investigations/{id}/marks/several` does it for several, or for none if one can't be saved: `{"iocs": [{"ioc":
+  "...", "ioc_type": "ip", "replaces": null}], "mark": "expected", "reason": "..."}`.
 
 `version` is the one you started from. If someone was faster, the reply is 409 with
 `current`, and nothing is saved. Send yours again with the version in there to replace it.

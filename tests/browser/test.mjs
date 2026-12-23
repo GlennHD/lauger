@@ -231,6 +231,45 @@ async function investigate(page, id) {
   await page.getByText("Same IOCs in Same <b>campaign</b> (2).").waitFor();
   await accessible(page, "investigation");
 
+  // A checklist adds its steps once
+  await page.getByRole("button", { name: "Checklists" }).click();
+  await page.getByRole("button", { name: "New checklist" }).click();
+  await page.locator("dialog").getByLabel("Name", { exact: true }).fill("Phish <b>");
+  await page.locator("dialog").getByLabel("Steps").fill("Get the mail\n\nBlock the <i>sender</i>");
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  for (const time of ["first", "second"]) {
+    if (time === "second") await page.getByRole("button", { name: "Checklists" }).click();
+    await page.getByRole("button", { name: "Add the steps of Phish <b>" }).waitFor();
+    if (time === "second") await accessible(page, "checklists");
+    await page.getByRole("button", { name: "Add the steps of Phish <b>" }).click();
+    await page.locator(".step-list li", { hasText: "Block the <i>sender</i>" }).waitFor();
+  }
+  check((await page.locator(".step-list li").count()) === 2, "a checklist added its steps twice");
+  for (const text of ["Get the mail", "Block the <i>sender</i>"]) {
+    await page.getByRole("button", { name: `Change step: ${text}` }).click();
+    await page.getByLabel("Step", { exact: true }).fill("");
+    await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+    await page.locator(".step-list li", { hasText: text }).waitFor({ state: "detached" });
+  }
+
+  // Several matches get one assessment, without the ones that were unchecked
+  await page.evaluate(() => {
+    const [one] = invReport.results.filter(({ result }) => result === "match");
+    invReport.results.push({ ...one, ioc: "192.0.2.1", mark: null }, { ...one, ioc: "192.0.2.2", mark: null });
+    drawInvReport();
+  });
+  await page.getByRole("button", { name: "Assess 2 matches" }).click();
+  await page.locator("dialog").getByRole("checkbox", { name: "192.0.2.2" }).uncheck();
+  await page.getByRole("textbox", { name: "Reason", exact: true }).fill("Our scanner");
+  await accessible(page, "assessing several matches");
+  let marked;
+  await page.route(/\/marks\/several$/, (route) => { marked = route.request().postDataJSON(); return route.fulfill({ json: {} }); });
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.locator("dialog").waitFor({ state: "hidden" });
+  check(JSON.stringify(marked) === '{"iocs":[{"ioc":"192.0.2.1","ioc_type":"ip","replaces":null}],"mark":"suspicious","reason":"Our scanner"}', `assessed ${JSON.stringify(marked)}`);
+  await page.unroute(/\/marks\/several$/);
+  await page.reload();
+
   // Steps: someone else's change is shown, and what is done folds away
   await page.getByLabel("New step").fill("Ask <b>IT</b> for the disk");
   await page.getByRole("button", { name: "Add step" }).click();
