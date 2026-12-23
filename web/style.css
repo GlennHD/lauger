@@ -600,6 +600,7 @@ main > .title h1 { margin: 0; }
 
 /* Quick find */
 .menu .keys { margin-left: auto; padding-left: 16px; color: var(--dim); font-size: 13px; }
+#dialog .tools-row input { flex: 1 1 220px; width: auto; }
 #dialog > input[type=search] { width: 100%; max-width: none; }
 .quick-found { min-height: min(330px, 50vh); }
 .quick { max-height: min(420px, 55vh); margin: 0; padding: 0; overflow-y: auto; list-style: none; }
@@ -624,6 +625,11 @@ main > .title h1 { margin: 0; }
 .order li > .hint { margin: 0; text-align: right; }
 .order .axis { margin: 4px 118px 0 232px; }
 @media (max-width: 760px) { .order li { grid-template-columns: minmax(0, 110px) minmax(0, 1fr) 80px; gap: 8px; } .order .axis { margin: 4px 94px 0 118px; } }
+
+.order .steps { display: flex; align-items: flex-end; height: 26px; margin-right: 6px; border-bottom: 1px solid var(--line); }
+.order .steps span { flex: 1 1 0; display: flex; align-items: flex-end; height: 100%; }
+.order .steps span:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.order .steps i { position: static; width: calc(100% - 1px); height: 0; min-width: 0; background: var(--accent); border: 0; border-radius: 1px 1px 0 0; }
 
 /* The message from the admins */
 .message:not([hidden]) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

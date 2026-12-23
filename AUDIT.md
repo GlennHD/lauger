@@ -66,6 +66,7 @@ never deletes it.
 | `ask-for-update` | An admin chose to update, with the version that ran then. If there is a newer one, `start-server` follows with its version |
 | `change-picture` | Someone saved or removed their profile picture, or an admin removed it, with whose it is |
 | `change-profile` | Someone changed what their profile says about them |
+| `change-ioc-list` | A list of IOCs was saved, changed or deleted, with its name and how many IOCs it has |
 | `change-message` | An admin changed or removed the message for everyone, with its text |
 | `change-kibana` | An admin set or removed the address of Kibana, with the address |
 | `create-investigation` | An investigation was opened, with the searches put in it |

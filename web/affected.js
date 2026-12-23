@@ -8,7 +8,7 @@ const FEW_AFFECTED = 10;
 /// A part of the page that asks for `path` whenever `key` changes, so not each time the page is
 /// drawn. `open` shows the events of a row, where the page can do that.
 function affectedPart(open = null) {
-  const node = el("section");
+  const node = el("div");
   let known = null; // the key that it was asked for
   let found = null;
   let kind = null;
@@ -27,6 +27,7 @@ function affectedPart(open = null) {
   };
   const draw = () => {
     if (!found.total && !found.nameless) return node.replaceChildren();
+    const times = matchesOverTime(found);
     const kinds = Object.keys(AFFECTED_KINDS).filter((name) => found.affected.some((row) => row.kind === name));
     if (!kinds.includes(kind)) kind = null;
     const fits = found.affected.filter((row) => !kind || row.kind === kind);
@@ -39,7 +40,7 @@ function affectedPart(open = null) {
       found.nameless > 0 && `${plural(found.nameless, "event names", "events name")} none of these.`,
       cut && `The first ${count(found.affected.length)} of ${count(found.total)}.`,
     ].filter(Boolean);
-    node.replaceChildren(...[
+    node.replaceChildren(...times, el("section", {}, ...[
       el("h2", {}, "Computers and users"),
       notes.length > 0 && el("p", { className: "sub" }, notes.join(" ")),
       fits.length > 0 && el("div", { className: "tools-row" },
@@ -54,7 +55,7 @@ function affectedPart(open = null) {
         ...(open ? [el("td", { className: "tools" }, iconButton("list", "Show its events", () => open(row), { label: `Show events of ${row.name}` }))] : []),
       ])),
       fits.length > FEW_AFFECTED && el("p", {}, el("button", { type: "button", className: "more", onclick: () => { all = !all; draw(); } }, all ? "Show fewer" : `Show all ${count(fits.length)}`)),
-    ].filter(Boolean));
+    ].filter(Boolean)));
   };
   return { show, found: () => found, forget: () => { known = found = kind = null; all = false; node.replaceChildren(); } };
 }

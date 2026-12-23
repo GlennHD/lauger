@@ -13,7 +13,7 @@
 
 use crate::time::Time;
 use crate::{
-    admin, common_values, expiry, history, investigations, links, metrics, names, notify, preferences, profiles,
+    admin, common_values, expiry, history, investigations, links, lists, metrics, names, notify, preferences, profiles,
     reminders, repeats, steps, team_links, templates,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -64,6 +64,7 @@ const STEPS: &[(&str, Change)] = &[
     ("reminders", reminders::make_table),
     ("next steps", steps::make_table),
     ("profiles", profiles::add_details),
+    ("IOC lists", lists::make_table),
 ];
 
 pub struct Store {

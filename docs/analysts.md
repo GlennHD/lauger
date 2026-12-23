@@ -60,6 +60,8 @@ Good to know:
 - **Under each IOC** you see whether anyone searched for it before, and what that covered.
 - **A warning** means that an IOC is in nearly every log, such as `8.8.8.8`. Remove it, or
   search for it like any other.
+- **Lists** has IOCs that the team saved. Add one to the table, or save the table as a list. Only its owner and admins can
+  replace or delete a list.
 - **Import file** takes MISP exports (JSON or CSV), STIX 2 bundles and CSV files, up to 10 MB and 10,000
   IOCs. Revoked, expired and similar IOCs are listed but not selected, and so are
   URLs, because only their host can be searched. What can't be searched is listed with the reason.
@@ -133,6 +135,9 @@ searched.
 
 Open the events of an IOC to see them over time, and to filter by their values. You can download events as CSV. The menu
 (**More**) has the search as one Elasticsearch request for Kibana, and its results file.
+
+**Matches over time** shows how often each IOC matched. One that keeps coming back at the same pace can be a beacon. Like the
+part below it, it only knows events that lauger saved, and says when there may be more.
 
 **Computers and users** lists who is in the matching events: names, users, and the address on the other side of the IOC. Those
 with the most IOCs come first. It only knows events that lauger saved, and says when there may be more. The copy button
