@@ -52,6 +52,9 @@ Paste IOCs on the home page, or select **Searches**, **New search**.
 Frozen data is slow and heavy, so it is left out unless you tick it. The search is still **Completed**, and
 the squares next to it show which tiers were searched: hot, warm, cold and frozen, from left to right.
 
+The page says about how long is left, going by the latest indices. Colder data is slower, so that
+is not counted until a few of its indices are done.
+
 You can close the tab, because searches run on the server. The bell tells you when one ends,
 needs a choice or finds its first match.
 

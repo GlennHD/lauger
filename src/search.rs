@@ -14,6 +14,7 @@ use crate::filter::Filter;
 use crate::ioc::{self, BELOW, DOT, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, OnlyFor, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
+use crate::pace::Pace;
 use crate::plan::{self, Limits, Plan, Row};
 use crate::quiet::Quiet;
 use crate::remote;
@@ -323,6 +324,7 @@ struct Search<'a, W> {
     progress: Option<Progress>,
     /// When the last report was shared, and how long that took
     published: Mutex<Option<(Instant, Duration)>>,
+    pace: Mutex<Pace>,
     /// The latest results were not shared, because it was too soon
     unshared: AtomicBool,
     results: Mutex<Results<W>>,
@@ -551,6 +553,8 @@ pub async fn search(
     search.progress = progress;
     search.excluded = exclude.to_vec();
     search.total = plan.rows.len() - excluded.len();
+    let pace = search.pace.get_mut().expect("a search panicked");
+    first.iter().chain(&last).for_each(|row| pace.plan(&row.actual, row.events));
     search.tiers = plan.rows.iter().map(|row| (original_name(&row.name).to_string(), row.actual.clone())).collect();
     // Indices finished earlier may have been deleted since
     let tiers = &search.tiers;
@@ -1281,6 +1285,7 @@ impl<'a, W: Write> Search<'a, W> {
             data: Data::default(),
             progress: None,
             published: Mutex::default(),
+            pace: Mutex::default(),
             unshared: AtomicBool::new(false),
             results: Mutex::new(results),
         }
@@ -1299,7 +1304,10 @@ impl<'a, W: Write> Search<'a, W> {
         }
         self.unshared.store(false, Ordering::Relaxed);
         let start = Instant::now();
-        let report = report(self.iocs, results, self.total, &self.tiers, &self.data, &self.survey, None);
+        let mut report = report(self.iocs, results, self.total, &self.tiers, &self.data, &self.survey, None);
+        if let Some(ends) = self.pace.lock().expect("a search panicked").record(self.parallel) {
+            report["progress"]["ends"] = ends;
+        }
         *progress.lock().expect("a report panicked") = report;
         *published = Some((Instant::now(), start.elapsed()));
     }
@@ -1333,7 +1341,13 @@ impl<'a, W: Write> Search<'a, W> {
             .map(|rows| self.with_fields(rows))
             .buffered(1)
             .flat_map(stream::iter)
-            .map(|(row, caps)| async move { self.search_index(&row, caps, false).await })
+            .map(|(row, caps)| async move {
+                let start = Instant::now();
+                self.search_index(&row, caps, false).await?;
+                self.pace.lock().expect("a search panicked").searched(&row.actual, row.events, start.elapsed());
+                self.unshared.store(true, Ordering::Relaxed);
+                anyhow::Ok(())
+            })
             .buffer_unordered(self.parallel)
             .try_collect::<Vec<()>>()
             .await?;
@@ -3242,6 +3256,26 @@ mod tests {
             never = search.publish_late() => match never {},
             () = tokio::time::sleep(Duration::from_secs(20)) => panic!("never shared"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_search_says_when_it_ends() {
+        let elastic =
+            fake(|path, body| (200, if path.contains("_field_caps") { ip_caps() } else { search_reply(body, HOUR) }))
+                .await;
+        let options = options();
+        let scope = scope(&ioc::parse_list(TWO_IPS).unwrap());
+        let mut search = Search::new(&elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        let progress = Progress::default();
+        search.progress = Some(progress.clone());
+        // Two on hot are not searched here, and one on frozen
+        (0..5).for_each(|_| search.pace.get_mut().unwrap().plan("hot", 100));
+        search.pace.get_mut().unwrap().plan("frozen", 100);
+        search.search_all(vec![row("day"), row("day"), row("day")]).await.unwrap();
+        search.publish(&search.results.lock().unwrap(), true);
+        let ends = progress.lock().unwrap()["progress"]["ends"].clone();
+        assert_eq!(ends["without"], json!(["frozen"]));
+        assert!(Time::parse(ends["time"].as_str().unwrap()).is_ok(), "{ends}");
     }
 
     #[tokio::test]

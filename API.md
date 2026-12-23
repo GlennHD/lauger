@@ -932,7 +932,8 @@ Poll this while the search is `planning` or `searching`.
 - `report` is null until the first search, and `coverage` repeats the one in it.
 - `report.progress`: indices done, and how many there are to search. After a server
   restart, `total` includes excluded ones. It is null for older files that did not
-  record it.
+  record it. While searching, it can have `ends`: the `time` when it will probably end, `without` these tiers,
+  for which that isn't known yet. It goes by how long the latest indices took, so treat it as a rough guess.
 - `result` is `match`, `no match` or `partial`. While a search is unfinished, an IOC
   without matches is always `partial`, never `no match`.
 - `events_minimum`: the count is a minimum, because not everything was searched.
