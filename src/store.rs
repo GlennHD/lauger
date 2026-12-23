@@ -14,7 +14,7 @@
 use crate::time::Time;
 use crate::{
     admin, checklists, common_values, expiry, history, investigations, links, lists, metrics, names, notify,
-    preferences, profiles, reminders, repeats, steps, team_links, templates,
+    preferences, profiles, reminders, repeats, steps, team_links, templates, timeline,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -67,6 +67,7 @@ const STEPS: &[(&str, Change)] = &[
     ("IOC lists", lists::make_table),
     ("checklists", checklists::make_table),
     ("time range of new searches", preferences::add_days),
+    ("timelines", timeline::make_table),
 ];
 
 pub struct Store {

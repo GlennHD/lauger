@@ -290,6 +290,30 @@ async function investigate(page, id) {
   await page.getByText("1 done").waitFor();
   await accessible(page, "investigation with a step that is done");
 
+  // The timeline is in order, and someone else's change is shown
+  for (const [time, text] of [["2026-07-02T10:00:05", "pc-1 calls <b>out</b>"], ["2026-07-01T08:00", "The mail arrives"]]) {
+    await page.getByRole("button", { name: "Add to the timeline" }).click();
+    await page.locator("dialog").getByLabel("Time").fill(time);
+    await page.locator("dialog").getByLabel("What happened").fill(text);
+    await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+    await page.locator("#investigation td.entry", { hasText: text }).waitFor();
+  }
+  const told = (await page.locator("#investigation td.entry").allInnerTexts()).join();
+  check(told === "The mail arrives,pc-1 calls <b>out</b>", `the timeline is ${told}`);
+  await page.getByRole("button", { name: "Change entry: pc-1" }).click();
+  await page.locator("dialog").getByLabel("What happened").fill("pc-1 calls home");
+  const { timeline } = await (await fetch(investigation)).json();
+  check(timeline[1].time.startsWith("2026-07-02T10:00:05"), `the entry is at ${timeline[1].time}`);
+  await fetch(`${investigation}/timeline/${timeline[1].id}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: 1, time: timeline[1].time, text: "Theirs" }),
+  });
+  await page.locator("dialog").getByRole("button", { name: "Save" }).click();
+  await page.locator("dialog").getByText("Theirs").last().waitFor();
+  await accessible(page, "timeline changed by two people");
+  await page.getByRole("button", { name: "Save mine anyway" }).click();
+  await page.locator("#investigation td.entry", { hasText: "pc-1 calls home" }).waitFor();
+  await accessible(page, "investigation with a timeline");
+
   // As if only newer events were not searched for one of them
   await page.route(/investigations\/\d+\/report$/, async (route) => {
     const reply = await route.fetch();
@@ -384,7 +408,7 @@ async function openMenu(page) {
   await kibana.waitFor();
   check((await kibana.getAttribute("rel")).includes("noopener"), "a link of the team can control lauger's tab");
   const shown = (await menu.innerText()).split("\n").map((line) => line.trim()).filter(Boolean).join();
-  check(shown === "Find,Ctrl+K,Preferences,Kibana,lauger on GitHub,About lauger", `the menu has ${shown}`);
+  check(shown === "Find,Ctrl+K,Preferences,Times in UTC,Kibana,lauger on GitHub,About lauger", `the menu has ${shown}`);
   await accessible(page, "menu");
   await page.keyboard.press("Escape");
   await menu.waitFor({ state: "hidden" });
@@ -501,6 +525,8 @@ async function choosePreferences(page) {
   check(range === "45d,90,30d", `new searches begin with ${range}`);
   const summer = await page.evaluate(() => { setZone("America/Chicago"); return [fromInput("2026-07-01T07:00"), fromInput("2026-12-01T07:00")].map((time) => new Date(time).toISOString().slice(11, 16)).join(); });
   check(summer === "12:00,13:00", `7:00 in Chicago is ${summer}`);
+  const short = await page.evaluate(() => ["America/New_York", "America/Chicago", "America/Phoenix", "Europe/London", null].map((name) => { setZone(name); return zoneName(); }).join());
+  check(short === "ET,CT,MST,London,UTC", `the zones are called ${short}`);
   const odd = await page.evaluate(() => { setZone("Mars/Olympus"); return zoneName(); });
   check(odd === "UTC", `an unknown time zone is shown as ${odd}`);
   await page.evaluate(() => api("preferences", { time_zone: null, kibana_space: null, days: null }));

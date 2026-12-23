@@ -459,6 +459,13 @@ pub fn html(investigation: &Value, report: &Value) -> String {
         }),
     );
 
+    let entries: Vec<&Value> = list(&investigation["timeline"]).collect();
+    if !entries.is_empty() {
+        out.push_str("<h2>What happened</h2>");
+        let row = |entry: &&Value| vec![time(&entry["time"]), text(&entry["text"]), text(&entry["author"])];
+        table(&mut out, &["Time (UTC)", "What happened", "Written by"], entries.iter().map(row));
+    }
+
     let steps: Vec<&Value> = list(&investigation["steps"]).collect();
     if !steps.is_empty() {
         out.push_str("<h2>Next steps</h2>");

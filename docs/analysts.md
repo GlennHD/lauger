@@ -14,7 +14,7 @@ your name to edit your profile: a picture, your role, how to reach you and your 
 
 **Find,** in the same menu or with Ctrl+K (⌘K on a Mac), looks for a search, IOC, investigation, person, template or page.
 
-**Preferences,** in the same menu, sets the time zone that the page shows, the space that **Open in Kibana** goes to,
+**Preferences,** in the same menu, sets the time zone that the page shows, such as Central (CT) or any other, the space that **Open in Kibana** goes to,
 and how many days back a new search begins with.
 The name of the zone is next to the times, and hovering shows UTC as well. Times are in UTC until you choose, and stay so in files,
 summaries for a ticket, days to filter by and frozen hours.
@@ -247,6 +247,8 @@ To delete several, tick them, or tick the box in the heading and choose **Select
   Point at one to see which. Very common values don't count.
 - **Next steps** say what is still to do and who does it. Yours are on your home page too. The button
   next to **Add step** has the checklists of the team, such as what to do about phishing. Only the owner of one and admins can change it.
+- **What happened** is the timeline of the incident, in your words. To add an event with its time, open it on the page of its
+  search and use the clock. Everyone can read it, like notes, and it is in the report.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.
 - **Download the report** as a web page to read or print, or as CSV.
