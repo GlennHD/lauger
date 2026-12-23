@@ -84,18 +84,21 @@ const defanged = ({ ioc, ioc_type }) => (/^(ip|cidr|domain)/.test(ioc_type) ? ba
 /// The open search as text. It says the same as the page: what is missing is never left out.
 function summaryText() {
   const { report } = search;
+  // Text has no `tierMarks`, so the tiers are in words, and "no match" points at them
+  const tiers = searchedTiers({ tiers: tiersOf(report), left_out: report.left_out });
+  const inWords = (row) => resultText(row) + (row.left_out && row.result !== "match" ? " in the tiers that were searched" : "");
+  const events = (row) => (row.events_minimum ? row.events > 0 && `at least ${plural(row.events, "event")}` : plural(row.events, "event"));
   const lines = [
     `${searchName(search)}: ${stateMark(search).textContent}`,
     `${location.origin}/#/search/${search.id}`,
     "",
     `Data: ${targetName(search.target)}`,
     `Range: ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC`,
+    ...(report.left_out ? [`Tiers searched: ${listed(tiers) || "none in full"}`, `Not searched, by choice: ${listed(report.left_out)}`] : []),
     ...(search.filters.length ? [`Filters: ${search.filters.map(filterText).join("; ")}`] : []),
     ...(report.problem ? [`Not complete: ${report.problem}`] : []),
   ];
-  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[resultText(a)] - ORDER[resultText(b)]),
-    // Text has no squares for the tiers, so it has to say which were left out
-    (row) => resultText(row) + (row.result !== "match" && row.left_out ? `, ${listed(row.left_out)} not searched` : ""));
+  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[resultText(a)] - ORDER[resultText(b)]), inWords);
   for (const [result, rows] of groups) {
     lines.push("", `${upper(result)} (${count(rows.length)})`);
     for (const row of rows.slice(0, 50)) {
@@ -103,8 +106,8 @@ function summaryText() {
       const times = row.first_match && `${utc(row.first_match).slice(0, 16)} to ${utc(row.last_match).slice(0, 16)} UTC`;
       lines.push(`- ${[
         `${defanged(row)}${row.comment ? ` (${row.comment})` : ""}`,
-        row.result === "match" && `${count(row.events)}${row.events_minimum ? "+" : ""} ${row.events === 1 && !row.events_minimum ? "event" : "events"}`,
-        times, row.result === "match" && row.left_out && `there may be more: ${listed(row.left_out)} not searched`, why && (row.result === "match" ? `there may be more: ${why}` : why),
+        row.result === "match" && events(row),
+        times, !row.left_out && why && (row.result === "match" ? `there may be more: ${why}` : why),
       ].filter(Boolean).join(", ")}`);
     }
     if (rows.length > 50) lines.push(`- and ${count(rows.length - 50)} more`);

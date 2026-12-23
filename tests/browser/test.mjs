@@ -506,6 +506,24 @@ async function leavingOutIsClear(page) {
   // Some frozen data was searched before the rest was left out
   check(shown.join("; ") === "partial; partial; Partial, No match so far; "
     + "completed; no match; Completed, No match, searched hot and cold; Searched: hot, cold\nLeft out by choice: cold+frozen", `it says ${shown.join("; ")}`);
+  // As text for a ticket there are no squares for the tiers, so they are in words
+  const ticket = await page.evaluate(() => {
+    const row = { ioc: "bad.example", ioc_type: "domain", events: 0, reasons: ["excluded"], left_out: ["cold+frozen"] };
+    const tier = (name) => ({ tier: name, searched: 1, partial: 0 });
+    const report = { results: [{ ...row, result: "partial" }, { ...row, ioc: "found.example", result: "match", events_minimum: true }],
+      tiers: [tier("hot"), { ...tier("cold+frozen"), searched: 0 }], left_out: ["cold+frozen"] };
+    const before = search;
+    search = { id: "1", name: "Test", target: "logs-*", from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z", filters: [], state: "partial", left_out: report.left_out, report };
+    try {
+      return summaryText();
+    } finally {
+      search = before;
+    }
+  });
+  for (const line of ["Test: Completed\n", "Tiers searched: hot\nNot searched, by choice: cold+frozen\n", "Match (1)\n- found[.]example", "No match in the tiers that were searched (1)\n- bad[.]example"]) {
+    check(ticket.includes(line), `the summary does not say "${line}":\n${ticket}`);
+  }
+  check(!ticket.includes("+ event"), `the summary has a count with a plus:\n${ticket}`);
 }
 
 /// Messages from Elasticsearch in plain words, and never without the original
