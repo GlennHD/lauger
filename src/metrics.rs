@@ -5,13 +5,14 @@
 //! are added up from the index of those files (`src/history.rs`), without searching.
 //! Whatever an older file doesn't say is left out, never guessed.
 
+use crate::api::{Reply, bad};
 use crate::plan::Row;
 use crate::time::Time;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What one search has done, over all of its runs. Work that is done again after
 /// resuming counts once, because everything here goes by index and time.
@@ -165,20 +166,78 @@ pub fn created(id: &str) -> Option<Time> {
     Time::parse(&format!("{year}-{month}-{day}T{hour}:{minute}:{second}Z")).ok()
 }
 
-/// One bar in the charts
+/// What a page of metrics is asked for
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Period {
+    /// How many days back. Without it, all of them.
+    days: Option<u32>,
+}
+
+impl Period {
+    pub fn days(self) -> Reply<Option<u32>> {
+        if self.days.is_some_and(|days| !(1..=36_500).contains(&days)) {
+            return Err(bad("days must be from 1 to 36500"));
+        }
+        Ok(self.days)
+    }
+}
+
+/// One bar in the charts, or what one analyst did. It never says what was found, because
+/// everyone sees it.
 #[derive(Default, Serialize)]
-struct Step {
-    searches: u64,
-    events: u64,
-    iocs: u64,
-    queries_avoided: u64,
+pub struct Step {
+    pub searches: u64,
+    pub events: u64,
+    pub iocs: u64,
+    pub queries_avoided: u64,
+}
+
+impl Step {
+    fn add(&mut self, other: &Step) {
+        self.searches += other.searches;
+        self.events += other.events;
+        self.iocs += other.iocs;
+        self.queries_avoided += other.queries_avoided;
+    }
+}
+
+/// How wide the bars are, for days from the first to the last
+pub fn unit(first: Date, last: Date) -> &'static str {
+    match (last - first).get_days() {
+        ..=31 => "day",
+        32..=370 => "week",
+        _ => "month",
+    }
+}
+
+/// The first day of the bar that a day is in
+pub fn bar_of(unit: &str, day: Date) -> Date {
+    match unit {
+        "day" => day,
+        "week" => day.saturating_sub(i64::from(day.weekday().to_monday_zero_offset()).days()),
+        _ => day.first_of_month(),
+    }
+}
+
+/// Every bar, so that those where nothing happened are there too
+pub fn bars(unit: &str, first: Date, last: Date) -> Vec<Date> {
+    let next = |day: &Date| {
+        Some(match unit {
+            "day" => day.saturating_add(1.day()),
+            "week" => day.saturating_add(7.days()),
+            _ => day.saturating_add(1.month()),
+        })
+    };
+    std::iter::successors(Some(bar_of(unit, first)), next).take_while(|day| *day <= last).collect()
 }
 
 pub struct Totals {
     today: Date,
     first: Option<Date>,
     searches: u64,
-    analysts: HashSet<String>,
+    /// What each of them did
+    analysts: BTreeMap<String, Step>,
     iocs: u64,
     tiers: BTreeMap<String, Sum>,
     timeouts: u64,
@@ -207,7 +266,7 @@ impl Totals {
             today,
             first: days.map(|days| today.saturating_sub((i64::from(days.max(1)) - 1).days())),
             searches: 0,
-            analysts: HashSet::new(),
+            analysts: BTreeMap::new(),
             iocs: 0,
             tiers: BTreeMap::new(),
             timeouts: 0,
@@ -236,7 +295,6 @@ impl Totals {
         let number = |value: &Value| value.as_u64().unwrap_or(0);
         let list = |value: &'_ Value| value.as_array().cloned().unwrap_or_default();
         let mut step = Step { searches: 1, iocs, ..Default::default() };
-        self.analysts.extend(owner.map(String::from));
 
         if work.is_null() {
             self.too_old += 1;
@@ -259,6 +317,9 @@ impl Totals {
         }
         self.hidden += u64::from(!can_read);
 
+        if let Some(owner) = owner {
+            self.analysts.entry(owner.into()).or_default().add(&step);
+        }
         self.searches += 1;
         self.iocs += step.iocs;
         self.queries += step.queries_avoided;
@@ -266,11 +327,12 @@ impl Totals {
             self.undated += 1;
             return;
         };
-        let day = self.days.entry(created).or_default();
-        day.searches += step.searches;
-        day.events += step.events;
-        day.iocs += step.iocs;
-        day.queries_avoided += step.queries_avoided;
+        self.days.entry(created).or_default().add(&step);
+    }
+
+    /// What each analyst did, by owner
+    pub fn by_analyst(self) -> BTreeMap<String, Step> {
+        self.analysts
     }
 
     pub fn record(mut self, setting: &Setting, different: &Different) -> Value {
@@ -306,32 +368,11 @@ impl Totals {
         let Some(first) = self.first.or(self.days.keys().next().copied()) else {
             return ("day", Vec::new());
         };
-        let unit = match (self.today - first).get_days() {
-            ..=31 => "day",
-            32..=370 => "week",
-            _ => "month",
-        };
-        let start = |day: Date| match unit {
-            "day" => day,
-            "week" => day.saturating_sub(i64::from(day.weekday().to_monday_zero_offset()).days()),
-            _ => day.first_of_month(),
-        };
-        let mut steps: BTreeMap<Date, Step> = BTreeMap::new();
-        let mut next = start(first);
-        while next <= self.today {
-            steps.insert(next, Step::default());
-            next = match unit {
-                "day" => next.saturating_add(1.day()),
-                "week" => next.saturating_add(7.days()),
-                _ => next.saturating_add(1.month()),
-            };
-        }
-        for (day, from) in std::mem::take(&mut self.days) {
-            let step = steps.entry(start(day)).or_default();
-            step.searches += from.searches;
-            step.events += from.events;
-            step.iocs += from.iocs;
-            step.queries_avoided += from.queries_avoided;
+        let unit = unit(first, self.today);
+        let mut steps: BTreeMap<Date, Step> =
+            bars(unit, first, self.today).into_iter().map(|bar| (bar, Step::default())).collect();
+        for (day, step) in std::mem::take(&mut self.days) {
+            steps.entry(bar_of(unit, day)).or_default().add(&step);
         }
         let record = |(from, step): (Date, Step)| {
             let mut record = json!(step);

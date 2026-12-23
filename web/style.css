@@ -360,6 +360,12 @@ th button.icon-only.funnel.on { color: var(--accent); }
 .chart { padding: 16px 18px 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .chart h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .chart .axis { margin-bottom: 8px; }
+.metrics-choices { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.segments { align-items: center; }
+.segments [aria-current=page] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 600; }
+.uses { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.uses > span { color: var(--dim); white-space: nowrap; }
+.uses b { color: var(--text); font-weight: 600; }
 .counting { margin-top: 28px; }
 .counting li { max-width: 90ch; margin-bottom: 4px; }
 details[open] > summary { margin-bottom: 10px; }

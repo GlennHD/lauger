@@ -14,6 +14,7 @@ use crate::history;
 use crate::journal::iso;
 use crate::links::{self, Link};
 use crate::names::is_unfit;
+use crate::people;
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::team_links;
@@ -206,6 +207,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/common-values/remove", post(common_values::remove))
         .route("/api/admin/team-links", post(team_links::add))
         .route("/api/admin/team-links/remove", post(team_links::remove))
+        .route("/api/admin/metrics/people", post(people::change))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
@@ -255,6 +257,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
         Some("audit") => Action::OpenAudit,
+        Some("people") => Action::ChangeSetting,
         Some("expiry") => Action::ChangeExpiry,
         _ => Action::ChangeLimits,
     };
