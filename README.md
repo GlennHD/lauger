@@ -1,13 +1,13 @@
 # Test coverage: 81.3%
 
-`cargo test` and the browser test run 12,562 of 15,455 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 12,571 of 15,469 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `4162087`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `d05f3d1`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -27,7 +27,7 @@ Measured for `4162087`. GitHub Actions writes this branch after each change to t
 | `src/expiry.rs` | 80.4% | 483 of 601 |
 | `src/names.rs` | 81.0% | 51 of 63 |
 | `src/unseen.rs` | 81.0% | 102 of 126 |
-| `src/people.rs` | 83.2% | 168 of 202 |
+| `src/people.rs` | 81.9% | 177 of 216 |
 | `src/plan.rs` | 84.4% | 303 of 359 |
 | `src/search.rs` | 84.7% | 1,413 of 1,669 |
 | `src/sso.rs` | 89.2% | 91 of 102 |

@@ -7,5 +7,5 @@
 @media (prefers-reduced-motion: reduce) { .line, .last { animation: none; } }
 </style>
 <g font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12"><path d="M50 150.0H740" stroke="#303a42"/><text x="42" y="154.0" text-anchor="end" fill="#93a1aa">75%</text><path d="M50 87.5H740" stroke="#303a42"/><text x="42" y="91.5" text-anchor="end" fill="#93a1aa">85%</text><path d="M50 25.0H740" stroke="#303a42"/><text x="42" y="29.0" text-anchor="end" fill="#93a1aa">95%</text><text x="50" y="174" fill="#93a1aa">2026-12-23</text><text x="740" y="174" text-anchor="end" fill="#93a1aa">2026-12-23</text>
-<polyline class="line" pathLength="1" points="50.0,32.7 112.7,32.8 175.5,32.8 238.2,32.6 300.9,32.8 363.6,32.8 426.4,32.8 489.1,32.6 551.8,32.2 614.5,96.1 677.3,110.1 740.0,110.8" fill="none" stroke="#56bccb" stroke-width="2.5" stroke-linejoin="round"/><circle class="last" cx="740.0" cy="110.8" r="4" fill="#56bccb"/></g>
+<polyline class="line" pathLength="1" points="50.0,32.7 107.5,32.8 165.0,32.8 222.5,32.6 280.0,32.8 337.5,32.8 395.0,32.8 452.5,32.6 510.0,32.2 567.5,96.1 625.0,110.1 682.5,110.8 740.0,110.8" fill="none" stroke="#56bccb" stroke-width="2.5" stroke-linejoin="round"/><circle class="last" cx="740.0" cy="110.8" r="4" fill="#56bccb"/></g>
 </svg>
