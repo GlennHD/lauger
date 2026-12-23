@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      LLVM_COV: '0.9.4'
+      COVERAGE_TOOL: '0.9.4'
     outputs:
       coverage: ${{ steps.coverage.outputs.summary }}
     steps:
@@ -51,10 +51,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-llvm-cov
-          key: cargo-llvm-cov-${{ env.LLVM_COV }}
+          key: cargo-llvm-cov-${{ env.COVERAGE_TOOL }}
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt,llvm-tools
       - if: steps.llvm-cov.outputs.cache-hit != 'true'
-        run: cargo install cargo-llvm-cov --version "$LLVM_COV" --locked
+        run: cargo install cargo-llvm-cov --version "$COVERAGE_TOOL" --locked
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # Both tests also count which lines they run, in the same build
