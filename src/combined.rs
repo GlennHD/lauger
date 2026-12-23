@@ -10,6 +10,7 @@
 //! in doubt it claims less: two searches only add up to complete if their files prove
 //! it for each index.
 
+use crate::affected::all_saved;
 use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
 use crate::fields::{AUTOMATIC, Class};
@@ -85,6 +86,11 @@ impl Evidence {
 
     pub fn can_read(&self, analyst: &Analyst) -> bool {
         analyst.can_read(&self.scope.owner, &self.data)
+    }
+
+    /// Whether every matching event is still in its file
+    pub fn has_all_events(&self) -> bool {
+        self.removed.0 == 0 && all_saved(&self.results)
     }
 
     fn has_results(&self) -> bool {

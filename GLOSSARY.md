@@ -95,6 +95,7 @@ out without searching, which is not a gap.
 | no match until * | In the report of an investigation: the same, but only for events up to that time. Not all of the later ones were searched. Always say it with the time. |
 | hidden * | A search in it whose results you may not see. It makes every IOC without a match partial for you. |
 | expected, suspicious * | What an analyst says a match is, with a reason. |
+| computers and users * | Who is in the matching events that lauger saved, also in a single search. An address is the one on the other side of the IOC. |
 | closed * | Ended, with a conclusion. Nothing in it can change until it is opened again. |
 
 ## Metrics

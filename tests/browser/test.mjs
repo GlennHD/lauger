@@ -121,6 +121,37 @@ async function hearAboutIt(page) {
   check(notifications.length === 1 && notifications[0].read, "the notification was not marked as read");
 }
 
+/// Who is in the matching events, and the results as text for a ticket. Both say what is missing.
+async function whoWasAffected(page) {
+  const heading = page.getByRole("heading", { name: "Computers and users" });
+  await heading.waitFor();
+  const reply = { affected: [
+    { kind: "computer", field: "host.name", name: "pc-<b>1</b>", iocs: ["198.51.100.3"], events: 4, first: "2026-07-01T10:00:00Z", last: "2026-07-02T10:00:00Z" },
+    { kind: "user", field: "user.name", name: "ann", iocs: ["198.51.100.3"], events: 3, first: null, last: null },
+  ], total: 2, nameless: 0, complete: false };
+  await page.route(/\/affected$/, (route) => route.fulfill({ json: reply }));
+  await page.reload();
+  const part = page.locator("#search section", { has: heading });
+  await part.getByText("There may be more").waitFor();
+  await part.getByRole("button", { name: "1 user" }).click();
+  check((await part.locator("tbody tr").count()) === 1, "computers are shown among the users");
+  await accessible(page, "computers and users");
+  await part.getByRole("button", { name: "Show events of ann" }).click();
+  await page.locator(".pill", { hasText: "user.name is ann" }).waitFor();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("button", { name: "Summary for a ticket" }).click();
+  const text = await page.locator("dialog pre").innerText();
+  for (const line of ["Test range: Partial", "Match (1)\n- 198[.]51[.]100[.]3, ", "Partial (2)\n", "- 203[.]0[.]113[.]9, ", "(there may be more)\n- pc-<b>1</b> (computer): 1 IOC, 4 events"]) {
+    check(text.includes(line), `the summary does not say "${line}":\n${text}`);
+  }
+  check(!/no match/i.test(text), "the summary claims no match for data not searched");
+  await accessible(page, "summary for a ticket");
+  await page.keyboard.press("Escape");
+  await page.unroute(/\/affected$/);
+  await page.reload();
+  await heading.waitFor();
+}
+
 /// Put the search in an investigation, and work on that together with a colleague.
 async function investigate(page, id) {
   await page.getByRole("button", { name: "Add to an investigation" }).click();
@@ -475,6 +506,24 @@ async function leavingOutIsClear(page) {
   // Some frozen data was searched before the rest was left out
   check(shown.join("; ") === "partial; partial; Partial, No match so far; "
     + "completed; no match; Completed, No match, searched hot and cold; Searched: hot, cold\nLeft out by choice: cold+frozen", `it says ${shown.join("; ")}`);
+  // As text for a ticket there are no squares for the tiers, so they are in words
+  const ticket = await page.evaluate(() => {
+    const row = { ioc: "bad.example", ioc_type: "domain", events: 0, reasons: ["excluded"], left_out: ["cold+frozen"] };
+    const tier = (name) => ({ tier: name, searched: 1, partial: 0 });
+    const report = { results: [{ ...row, result: "partial" }, { ...row, ioc: "found.example", result: "match", events_minimum: true }],
+      tiers: [tier("hot"), { ...tier("cold+frozen"), searched: 0 }], left_out: ["cold+frozen"] };
+    const before = search;
+    search = { id: "1", name: "Test", target: "logs-*", from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z", filters: [], state: "partial", left_out: report.left_out, report };
+    try {
+      return summaryText();
+    } finally {
+      search = before;
+    }
+  });
+  for (const line of ["Test: Completed\n", "Tiers searched: hot\nNot searched, by choice: cold+frozen\n", "Match (1)\n- found[.]example", "No match in the tiers that were searched (1)\n- bad[.]example"]) {
+    check(ticket.includes(line), `the summary does not say "${line}":\n${ticket}`);
+  }
+  check(!ticket.includes("+ event"), `the summary has a count with a plus:\n${ticket}`);
 }
 
 /// Messages from Elasticsearch in plain words, and never without the original
@@ -792,7 +841,7 @@ async function meetPeople(browser, cluster) {
   await accessible(admin, "admin page of a team");
   await ann.evaluate(() => lookAround());
   await ann.waitForFunction(() => !document.querySelector("#user-button img"));
-  await ann.evaluate(() => signOut());
+  await ann.evaluate(() => { signOut(); }); // without waiting, because it loads the page again
   await ann.getByRole("heading", { name: "Sign in" }).waitFor();
   await admin.evaluate(() => lookAround());
   await admin.locator("#around").waitFor({ state: "hidden" });
@@ -873,6 +922,7 @@ async function run() {
     check(result["8.8.8.8"] === "partial", `the very common IP was ${result["8.8.8.8"]}, not searched like the others`);
     await accessible(page, "results");
 
+    await whoWasAffected(page);
     await openInKibana(page, id);
     await investigate(page, id);
     await visitHome(page);
