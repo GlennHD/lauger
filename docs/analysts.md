@@ -9,7 +9,10 @@ access. You see only results from data that you can read.
 **The home page** shows running and recent searches, what was found lately and open investigations, yours or your
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
-![The home page: what is known about three pasted IOCs, searches, matches and investigations](images/home.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/home-dark.webp">
+  <img src="images/home-light.webp" alt="The home page: what is known about three pasted IOCs, searches, matches and investigations">
+</picture>
 
 ## Search
 
@@ -138,6 +141,13 @@ choose **Search again**, then **Up to now**. That makes a search of your own.
 
 **To find a search,** use the funnels in the headings of the list, or select a heading to sort. They look at all searches,
 not only the ones shown. The address keeps your filters, so you can bookmark the list or send a colleague the link.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/searches-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/searches-still-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="images/searches-dark.webp">
+  <img src="images/searches-light.webp" alt="Recording: the list of searches is filtered by name, and the three that are left are selected and deleted together.">
+</picture>
 
 **To delete a search of your own,** use the bin in the list of searches, or its menu. Its results, saved events and coverage are
 gone for everyone, and it no longer counts as an earlier search for its IOCs or in the metrics. The audit log keeps a line about it.

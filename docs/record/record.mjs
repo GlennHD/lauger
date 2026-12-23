@@ -149,7 +149,7 @@ function still(png, name) {
 
 async function newPage(browser, name, phone) {
   const viewport = phone ? { width: 390, height: 720 } : { width: 1240, height: 780 };
-  const context = await browser.newContext({ viewport, deviceScaleFactor: phone ? 2 : 1.4, locale: "en-GB" });
+  const context = await browser.newContext({ viewport, deviceScaleFactor: phone ? 2 : 1.4, locale: "en-GB", bypassCSP: true });
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   await context.request.post(`${site}/api/sign-in`, { data: { username: name, password: "made-up" }, headers: { origin: site } });
@@ -186,17 +186,21 @@ const paste = (page, lines) => page.evaluate((text) => {
 /// From a list of IOCs to a complete answer
 async function search(page, name, phone) {
   const film = new Film(page, name, phone);
-  await page.locator("#nav").getByRole("link", { name: "New search" }).click();
-  const ioc = page.getByRole("textbox", { name: "IOC", exact: true });
-  await ioc.first().waitFor();
-  await page.locator("#template-choices").getByText("Firewall").waitFor();
+  await page.goto(`${site}/#/`);
+  await page.reload();
+  await page.locator("#home").getByText("Phishing: login.bad.example").first().waitFor();
   if (!phone) await film.pointer(film.x, film.y);
-  await film.shot(900);
+  await film.shot(1500);
+  await film.click(page.locator("#look-up-iocs"), 200);
+  await page.keyboard.insertText(IOCS.join("\n"));
+  await page.locator("#look-up-past li").nth(1).waitFor();
+  await film.shot(2000);
+  await film.click(page.getByRole("button", { name: "Search for these" }), 100);
+  await page.locator("#template-choices").getByText("Firewall").waitFor();
+  await page.locator("#iocs").getByText(/^Match/).first().waitFor();
+  await film.shot(700);
   await film.click(page.locator("#search-name"), 150);
   await film.type("Phishing kit");
-  await film.click(ioc.first(), 150);
-  await paste(page, IOCS);
-  await film.shot(1100);
   await film.scroll(page.locator("#data-label"), "center");
   for (const template of ["Firewall", "DNS", "Proxy"]) {
     const box = page.locator("#template-choices").getByRole("checkbox", { name: template });
@@ -278,18 +282,8 @@ async function searches(page, colleague) {
   film.save();
 }
 
-/// Pictures that don't move
-async function stills(page) {
-  const shoot = async (name, height) => {
-    await page.setViewportSize({ width: 1320, height });
-    await page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
-    for (const theme of themes) {
-      await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
-      const png = join(work, `${name}-${theme}.png`);
-      await page.screenshot({ path: png });
-      still(png, `${name}-${theme}`);
-    }
-  };
+/// Searches and an investigation that were there before
+async function prepare(page) {
   const none = { add: [], leave_out: [] };
   const { templates } = await (await page.context().request.get(`${site}/api/templates`)).json();
   const ids = (...names) => templates.filter(({ name }) => names.includes(name)).map(({ id }) => ({ id }));
@@ -304,20 +298,36 @@ async function stills(page) {
     return id;
   };
   const first = await make("Phishing kit", "192.0.2.77,ip,server from the report\nlogin.bad.example,domain,fake sign-in page\n203.0.113.250", "90d", ids("Firewall", "DNS", "Proxy"));
-  await page.locator("#search").getByRole("heading", { name: "Coverage: complete" }).waitFor();
-  await shoot("results", 860);
   const second = await make("Its server, 180 days", "192.0.2.77", "180d", ids("Firewall"));
 
   const { id } = await api(page, "investigations", {
     title: "Phishing: login.bad.example", summary: "A user reported a mail with a link to a fake sign-in page.", tags: ["phishing"], searches: [first, second],
   });
   await api(page, `investigations/${id}/notes`, { text: "Two offices looked the name up. Waiting for the mail logs." });
+  return { first, investigation: id, template: ids("Firewall")[0].id };
+}
+
+/// Pictures that don't move
+async function stills(page, made) {
+  const shoot = async (name, height) => {
+    await page.setViewportSize({ width: 1320, height });
+    await page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
+    for (const theme of themes) {
+      await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+      const png = join(work, `${name}-${theme}.png`);
+      await page.screenshot({ path: png });
+      still(png, `${name}-${theme}`);
+    }
+  };
+  await page.goto(`${site}/#/search/${made.first}`);
+  await page.locator("#search").getByRole("heading", { name: "Coverage: complete" }).waitFor();
+  await shoot("results", 860);
   await page.goto(`${site}/#/investigations`);
-  await page.goto(`${site}/#/investigation/${id}`);
+  await page.goto(`${site}/#/investigation/${made.investigation}`);
   await page.locator("#investigation table").first().getByText("203.0.113.250").waitFor();
   await shoot("investigation", 1000);
 
-  await page.goto(`${site}/#/template/${ids("Firewall")[0].id}`);
+  await page.goto(`${site}/#/template/${made.template}`);
   await page.getByRole("link", { name: "Edit" }).click();
   await page.locator("#template .coverage table").getByText("client_ip").first().waitFor();
   await shoot("template", 640);
@@ -329,6 +339,12 @@ async function stills(page) {
   for (const name of ["Firewall", "DNS"]) await page.locator("#template-choices").getByRole("checkbox", { name }).check();
   await page.locator("#iocs").getByText(/^Match/).first().waitFor();
   await shoot("new-search", 880);
+
+  await page.goto(`${site}/#/`);
+  await page.locator("#look-up-iocs").fill("192.0.2.77\nlogin.bad.example\n198.51.100.0/24");
+  await page.locator("#look-up-past li").nth(1).waitFor();
+  await page.locator("#home").getByText("Phishing: login.bad.example").first().waitFor();
+  await shoot("home", 860);
 }
 
 async function main() {
@@ -358,13 +374,14 @@ async function main() {
     const maya = await newPage(browser, "maya", false);
     await makeTemplates(maya);
     await maya.reload();
-    const sam = await newPage(browser, "sam", true);
+    const made = await prepare(await newPage(browser, "maya", false));
+    if (wanted("stills")) await stills(await newPage(browser, "maya", false), made);
+    const phone = await newPage(browser, "maya", true);
     await Promise.all([
       wanted("search") && search(maya, "search", false),
-      wanted("search-phone") && search(sam, "search-phone", true),
+      wanted("search-phone") && search(phone, "search-phone", true),
     ]);
-    if (wanted("searches")) await searches(maya, sam);
-    if (wanted("stills")) await stills(await newPage(browser, "maya", false));
+    if (wanted("searches")) await searches(maya, await newPage(browser, "sam", false));
   } finally {
     await browser.close();
   }

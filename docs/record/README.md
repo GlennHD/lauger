@@ -10,8 +10,8 @@ cd tests/browser && npm ci && npx playwright install chromium && cd ../..
 node docs/record/record.mjs
 ```
 
-It takes about 2 minutes. To make only some of them, name them: `drawings`, `terminal`, `search`,
-`search-phone` or `stills`.
+It takes about 3 minutes. To make only some of them, name them: `drawings`, `terminal`, `search`,
+`search-phone`, `searches` or `stills`.
 
 - **Recordings** (`.webp`) are screenshots of each step, so they stay sharp. Each has a `-still` version for people
   who asked their computer for less motion.

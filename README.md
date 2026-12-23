@@ -29,7 +29,7 @@ of by hand. Here it is one IOC list and one range. lauger only reads, and does n
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/search-phone-dark.webp">
   <source media="(max-width: 600px)" srcset="docs/images/search-phone-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.webp">
-  <img src="docs/images/search-light.webp" alt="Recording: IOCs are pasted, three kinds of logs chosen and coverage checked. The search then goes through 6 months of logs, and ends with two matches, one IOC without a match, and complete coverage.">
+  <img src="docs/images/search-light.webp" alt="Recording: IOCs are looked up on the home page, three kinds of logs chosen and coverage checked. The search then goes through 6 months of logs, and ends with two matches, one IOC without a match, and complete coverage.">
 </picture>
 
 ## Why you can trust a "no match"
