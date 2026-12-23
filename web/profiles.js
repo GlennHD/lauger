@@ -1,0 +1,235 @@
+// Who is who: names with a picture, who is around now, and one's own picture. Uses the
+// helpers in app.js, once both have loaded.
+"use strict";
+
+const LOOK_EVERY = 60_000;
+let people = new Map(); // by "<realm>/<user name>"
+let peopleByName = new Map(); // also by old names. Null for a name that several people have.
+let me = null; // stays null on a server without sign-in
+let aroundTimer;
+let aroundNumber = 0; // only the newest request counts
+let didSomething = Date.now();
+
+for (const what of ["pointermove", "pointerdown", "keydown", "wheel", "touchmove"]) {
+  document.addEventListener(what, () => { didSomething = Date.now(); }, { passive: true, capture: true });
+}
+
+/// Someone by id, or by name if only one person has it. Two realms can have the same
+/// name, and then showing one of their pictures could be wrong.
+const personOf = (name, id) => people.get(id) ?? peopleByName.get(name) ?? null;
+
+// ---- Drawing people ----
+
+/// The first letters of up to two parts of a name, such as GB for glenn.brown
+function initials(name) {
+  const parts = name.split("@")[0].split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return (parts.length > 1 ? [parts[0], parts.at(-1)] : parts).map((part) => [...part][0].toUpperCase()).join("") || "?";
+}
+const TONES = 6;
+const toneOf = (name) => [...name].reduce((sum, letter) => (sum * 31 + letter.codePointAt(0)) % 9973, 7) % TONES;
+const isKey = (name) => /^API key |\(API key .*\)$/.test(name);
+
+/// A picture, or else initials. It says nothing to screen readers, so the name must be next to it.
+function face(name, id) {
+  // A name can have the realm behind it, which must not change how someone looks
+  const plain = id && !id.startsWith("_es_api_key/") ? id.slice(id.indexOf("/") + 1) : name;
+  const node = el("span", { className: `face tone-${toneOf(plain)}`, data: { name: plain, ...(id && { id }) } });
+  node.setAttribute("aria-hidden", "true");
+  // Not as text, or it would be copied and searched along with the name
+  if (isKey(plain)) node.append(icon("key-round")); else node.dataset.initials = initials(plain);
+  drawFace(node);
+  return node;
+}
+
+function drawFace(node) {
+  const one = personOf(node.dataset.name, node.dataset.id);
+  node.classList.toggle("around", one?.around === true && one.id !== me);
+  const src = one?.picture ? `/api/people/pictures/${one.picture}` : null;
+  const now = node.querySelector("img");
+  if ((now?.getAttribute("src") ?? null) === src) return;
+  now?.remove();
+  if (src) node.append(el("img", { src, alt: "", onerror: ({ target }) => target.remove() }));
+}
+
+/// Someone's name with their picture: use it wherever a person is named. Pass the id,
+/// "<realm>/<user name>", if it is known. Empty if there is no name, as without sign-in.
+const person = (name, id) => (name ? el("span", { className: "person" }, face(name, id), el("span", {}, name)) : "");
+
+/// Several, with commas
+const personList = (some) => some.flatMap(({ name, id }, i) => [i > 0 && ", ", person(name, id)]);
+
+/// For a filter in a table, where "me" stands for whoever is signed in
+const personOption = (value, text) => person(text, value === "me" ? me : value.includes("/") ? value : undefined);
+
+/// Parts of a line with something between them. Leaves out the empty ones.
+const joined = (parts, between = " · ") => parts.filter(Boolean).flatMap((part, i) => [i > 0 && between, part]);
+
+// ---- Who is around ----
+
+const isAround = ({ id, around }) => around && id !== me;
+
+function learnPeople(reply) {
+  me = reply.me;
+  people = new Map(reply.people.map((one) => [one.id, one]));
+  peopleByName = new Map();
+  for (const one of reply.people) for (const name of one.names) peopleByName.set(name, peopleByName.has(name) ? null : one);
+  document.querySelectorAll(".face:not([data-chosen])").forEach(drawFace);
+  document.querySelectorAll(".here").forEach(drawHere);
+  drawAround();
+}
+
+const others = () => [...people.values()].filter(isAround).sort((a, b) => a.name.localeCompare(b.name));
+
+/// The search or investigation that someone has open, as a link
+function placeLink({ at }) {
+  const href = at.search ? `#/search/${at.search}` : `#/investigation/${at.investigation}`;
+  return el("span", { className: "hint" }, at.search ? "Has a search open: " : "Has an investigation open: ",
+    el("a", { href, onclick: () => $("around-list").hidePopover() }, at.search ? searchLabel(at) : at.name));
+}
+
+const SHOWN_FACES = 3;
+let aroundDrawn = "";
+
+/// The faces at the top of every page. Without anyone else around, there is nothing to see.
+function drawAround() {
+  const all = others();
+  // Leave the list alone when nothing changed, so that it can be read and clicked
+  const now = JSON.stringify(all);
+  if (now === aroundDrawn) return;
+  aroundDrawn = now;
+  $("around").hidden = !all.length;
+  if (!all.length && $("around-list").matches(":popover-open")) $("around-list").hidePopover();
+  const more = all.length - SHOWN_FACES;
+  $("around-button").replaceChildren(...all.slice(0, SHOWN_FACES).map(({ name, id }) => face(name, id)), more > 0 ? el("span", { className: "more-faces" }, `+${count(more)}`) : "");
+  $("around-button").ariaLabel = `Around now: ${count(all.length)}`;
+  $("around-button").dataset.tip = `${all.slice(0, 10).map(({ name }) => name).join(", ")}${all.length > 10 ? ` and ${count(all.length - 10)} more` : ""}`;
+  $("around-list").replaceChildren(el("h2", {}, "Around now"),
+    el("ul", {}, all.map((one) => el("li", {}, el("p", { className: "strong" }, person(one.name, one.id)), one.at && el("p", {}, placeLink(one))))));
+}
+
+/// Who else has the same search or investigation open, for its page
+function hereToo() {
+  const node = el("p", { className: "here sub" });
+  drawHere(node);
+  return node;
+}
+
+function drawHere(node) {
+  const [, page, id] = addressParts();
+  const here = others().filter(({ at }) => at && id && String(at[page]) === id);
+  const key = here.map((one) => one.id).join();
+  if (node.dataset.key === key) return;
+  node.dataset.key = key;
+  node.replaceChildren(...(here.length ? [...personList(here).filter(Boolean), here.length > 1 ? " have this open too" : " has this open too"] : []));
+}
+
+/// Say what is open here, and hear who else is around, now and then again and again.
+async function lookAround() {
+  clearTimeout(aroundTimer);
+  const mine = ++aroundNumber;
+  const [, page, id] = addressParts();
+  const at = { search: { search: id }, investigation: { investigation: Number(id) } }[page] ?? null;
+  try {
+    if (!document.hidden) {
+      const active = Date.now() - didSomething < LOOK_EVERY;
+      const reply = await api("people/around", { active, at: id ? at : null }, { "X-Lauger-By-Itself": "1" });
+      if (mine !== aroundNumber) return;
+      learnPeople(reply);
+    }
+  } catch {
+    // Only extra, so the page goes on without it
+  }
+  if (mine === aroundNumber) aroundTimer = setTimeout(lookAround, LOOK_EVERY);
+}
+
+/// Nobody is signed in.
+function stopLooking() {
+  clearTimeout(aroundTimer);
+  aroundNumber += 1;
+  people = new Map();
+  peopleByName = new Map();
+  drawAround();
+  $("around-list").replaceChildren();
+}
+
+document.addEventListener("visibilitychange", () => { if (!document.hidden && user) lookAround(); });
+
+// ---- One's own picture ----
+
+const PICTURE_SIDE = 256;
+
+/// The middle of a picture as a small JPEG, in a data: address. So the file itself, and
+/// what a phone writes in it, never leaves this computer. The server checks it again.
+async function smallPicture(file) {
+  let picture;
+  try {
+    picture = await createImageBitmap(file);
+  } catch {
+    throw new Error("This browser can't read that picture. Try a JPEG or PNG file");
+  }
+  const side = Math.min(picture.width, picture.height);
+  const canvas = el("canvas", { width: PICTURE_SIDE, height: PICTURE_SIDE });
+  const draw = canvas.getContext("2d");
+  draw.fillStyle = "#fff";
+  draw.fillRect(0, 0, PICTURE_SIDE, PICTURE_SIDE);
+  draw.imageSmoothingQuality = "high";
+  draw.drawImage(picture, (picture.width - side) / 2, (picture.height - side) / 2, side, side, 0, 0, PICTURE_SIDE, PICTURE_SIDE);
+  picture.close();
+  return canvas.toDataURL("image/jpeg", 0.92);
+}
+
+function changePicture() {
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const status = el("p", { className: "unseen", role: "status" });
+  const preview = face(user, me);
+  preview.classList.add("large");
+  let chosen = null;
+  const work = async (button, what) => {
+    button.disabled = true;
+    problem.hidden = true;
+    try {
+      await what();
+    } catch (error) {
+      problem.textContent = `${upper(error.message)}.`;
+      problem.hidden = false;
+    }
+    button.disabled = false;
+  };
+  const send = async (picture) => {
+    await api("people/picture", { picture });
+    learnPeople(await api("people"));
+    $("dialog").close();
+  };
+  const file = el("input", { type: "file", accept: "image/*", hidden: true, onchange: () => work(choose, async () => {
+    if (!file.files[0]) return;
+    const small = await smallPicture(file.files[0]);
+    file.value = "";
+    chosen = small.split(",")[1];
+    preview.querySelector("img")?.remove();
+    preview.dataset.chosen = "";
+    preview.append(el("img", { src: small, alt: "" }));
+    status.textContent = "Picture chosen. Save it to use it.";
+    choose.className = "";
+    save.hidden = false;
+    save.focus();
+  }) });
+  const choose = el("button", { type: "button", className: "primary", onclick: () => file.click() }, icon("camera"), "Choose a picture");
+  const save = el("button", { type: "button", className: "primary", hidden: true, onclick: () => work(save, () => send(chosen)) }, icon("check"), "Save");
+  const remove = people.get(me)?.picture && el("button", { type: "button", onclick: () => work(remove, () => send(null)) }, icon("trash-2"), "Remove");
+  openDialog("Profile picture", el("div", { className: "own-picture" }, preview, el("div", {}, person(user, me).lastChild,
+    el("p", { className: "sub" }, "Everyone who uses lauger here sees it. The middle of the picture is used."))),
+  file, status, problem, el("p", { className: "buttons" }, save, choose, remove));
+}
+
+/// For admins: who has a picture, to remove one that doesn't belong here
+async function drawPictures(node) {
+  learnPeople(await api("people"));
+  const rows = [...people.values()].filter(({ picture }) => picture).map(({ id, name }) => {
+    const remove = iconButton("trash-2", "Remove the picture", () => act(remove, async () => {
+      await api("admin/people/remove-picture", { id });
+      await drawPictures(node);
+    }), { label: `Remove the picture of ${name}` });
+    return [person(name, id), mono(id), el("td", { className: "tools" }, remove)];
+  });
+  node.replaceChildren(...(rows.length ? [el("h2", {}, "Profile pictures"), table(["Name", "Realm and user name", actionsHead()], rows)] : []));
+}

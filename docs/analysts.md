@@ -10,7 +10,8 @@ access. You see only results from data that you can read.
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
 **The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. You also
-sign out there, and **About lauger** says which build runs.
+choose a **Profile picture** there, which your team sees next to your name, and sign out. Without a picture, it has your
+initials. **About lauger** says which build runs.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">
@@ -154,6 +155,10 @@ admin can stop it.
 
 To hear when a colleague's search ends, open it and select **Tell me when this search ends**. To take over from them,
 choose **Search again**, then **Up to now**. That makes a search of your own.
+
+**To see who is around,** look at the faces at the top, and select them for the search or investigation that each person has
+open. The page of a search or investigation names who else has it open. Everyone who did something in the last 5 minutes
+counts, and an open tab alone does not.
 
 **To find a search,** use the funnels in the headings of the list, or select a heading to sort. They look at all searches,
 not only the ones shown. The address keeps your filters, so you can bookmark the list or send a colleague the link.

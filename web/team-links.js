@@ -34,7 +34,7 @@ function drawTeamLinks() {
       await api("admin/team-links/remove", { name: link.name });
       await refreshAdmin();
     }), { label: `Remove ${link.name} from the menu` });
-    return [link.name, mono(link.address), `${link.by} on ${day(link.time)}`, el("td", { className: "tools" }, change, remove)];
+    return [link.name, mono(link.address), el("span", {}, person(link.by), ` on ${day(link.time)}`), el("td", { className: "tools" }, change, remove)];
   });
   adminParts.links.replaceChildren(
     el("h2", {}, "Links in the menu"),

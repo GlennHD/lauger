@@ -9,4 +9,6 @@ dark. It needs Node.js, and no Elasticsearch.
     npx playwright install chromium    # once
     npm test
 
+`node test.mjs people` runs only the part with several people signed in.
+
 Set `BROWSER_CHANNEL=chrome` to use an installed Chrome instead.

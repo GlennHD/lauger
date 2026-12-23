@@ -17,9 +17,9 @@ Without `--sign-in`, everyone uses the key in `.env` and none of this is needed.
 With it, everything except these requests replies 401 until the analyst has
 signed in.
 
-- `GET /api/session` replies `{"sign_in": true, "user": "bob", "admin": false, "sso": [{"name":
+- `GET /api/session` replies `{"sign_in": true, "user": "bob", "id": "native1/bob", "admin": false, "sso": [{"name":
   "lauger-saml", "label": "Company account"}], "version": "build-57"}`. `sign_in` says
-  whether the server uses sign-in. `user` and `version` are null if nobody is signed in.
+  whether the server uses sign-in. `user`, `id` and `version` are null if nobody is signed in.
   `sso` lists the realms for single sign-on.
 - `POST /api/sign-in` takes `{"username": "...", "password": "..."}` or
   `{"api_key": "..."}` (encoded, or as `id:key`). It replies like `session` and sets
@@ -224,6 +224,7 @@ matches or events that they have no access to.
   and puts a link in everyone's menu, or changes the address of the one with this name. It
   must start with https:// or http:// and have no user name or password. `GET /api/admin`
   lists them as `team_links`, with `by` and `time`.
+- `POST /api/admin/people/remove-picture` takes `{"id": "native1/bob"}`.
 - `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
 - `POST /api/admin/kibana` takes `{"address": "https://kibana.corp.example/s/soc"}`, or null for no
   links to Kibana. Of a longer address, only what comes before `/app/` is kept. `GET /api/admin` has
@@ -317,6 +318,30 @@ page sends it when it asks for notifications, so that a forgotten tab is still s
 - `?team=false` limits `searches` and `investigations` to your own, and `?team=true` shows everyone's. Without it you get
   your own, or everyone's if you have made no search yet. `team` says which.
 - `made` is false if you have made no search yet. `templates` counts everyone's.
+
+## People
+
+`GET /api/people` replies with everyone who has used lauger, for their pictures and for who is around:
+
+```json
+{ "me": "native1/ann", "people": [
+  { "id": "native1/bob", "name": "bob", "names": ["bob"], "picture": "5f0c...", "around": true,
+    "at": { "search": "20261222T031500123Z", "name": "Beacons", "first_ioc": "192.0.2.77", "ioc_count": 3 } }
+] }
+```
+
+- `names` also has the names that an admin linked to this one. Two people can have the same name in different realms.
+- `around` means that they did something in the last 5 minutes. An open tab is not enough, and scripts don't count.
+- `at` is the search or investigation (`{"investigation": 3, "name": "..."}`) that they have open, or null.
+- Without sign-in there is nobody: `me` is null and `people` is empty.
+
+The other requests:
+
+- `POST /api/people/around` takes `{"active": true, "at": {"search": "..."}}`, which the page sends every minute, and
+  replies like `GET /api/people`. `active` is false if the person did nothing in that minute.
+- `POST /api/people/picture` takes `{"picture": "<a JPEG or PNG file in base64>"}` of up to 2048 by 2048 pixels, or null to
+  remove your own. lauger saves a new picture of 256 by 256 pixels, and never the file itself.
+- `GET /api/people/pictures/{name}` replies with a picture, as a JPEG. A new picture has a new name.
 
 ## GET /api/targets
 

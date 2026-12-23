@@ -16,6 +16,7 @@ use crate::kibana;
 use crate::links::{self, Link};
 use crate::names::is_unfit;
 use crate::people;
+use crate::profiles;
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::team_links;
@@ -212,6 +213,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/team-links/remove", post(team_links::remove))
         .route("/api/admin/updates", post(updates::change))
         .route("/api/admin/updates/now", post(updates::ask))
+        .route("/api/admin/people/remove-picture", post(profiles::remove_picture))
         .route("/api/admin/metrics/people", post(people::change))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
@@ -258,6 +260,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         _ if request.uri().path().starts_with("/api/admin/team-links") => Action::ChangeTeamLinks,
         Some("updates") => Action::ChangeUpdates,
         Some("now") => Action::AskForUpdate,
+        _ if request.uri().path().starts_with("/api/admin/people") => Action::ChangePicture,
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
         Some("webhook") => Action::ChangeWebhook,

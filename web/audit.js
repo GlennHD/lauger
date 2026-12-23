@@ -26,6 +26,7 @@ const ACTIONS = {
   "change-team-links": "Changed the links in the menu",
   "change-updates": "Changed when updates are installed",
   "ask-for-update": "Chose to update now",
+  "change-picture": "Changed a profile picture",
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",
   "change-limits": "Changed the limits",
@@ -92,11 +93,11 @@ function auditAbout({ details }, short) {
   const { search, investigation, ...others } = details;
   const rest = investigation ? { ...others, ...investigation, id: undefined } : others;
   const { id, owner, target, from, to, ...more } = search ?? {};
-  const about = [id && owner && `made by ${short(owner)}`, from && to && `${day(from)} to ${day(to)}`, detailText({ ...more, ...rest })].filter(Boolean).join(", ");
+  const about = joined([id && owner && el("span", {}, "made by ", person(short(owner), owner)), from && to && `${day(from)} to ${day(to)}`, detailText({ ...more, ...rest })], ", ");
   return el("td", {},
     investigation && el("a", { className: "in-text", href: `#/investigation/${encodeURIComponent(investigation.id)}` }, `Investigation ${investigation.id}`),
     id && el("a", { className: "in-text", href: `#/search/${encodeURIComponent(id)}` }, target ? targetName(target) : `Search ${id}`),
-    about && el("span", { className: id || investigation ? "why wide-why" : "" }, about));
+    about.length > 0 && el("span", { className: id || investigation ? "why wide-why" : "" }, about));
 }
 
 async function drawAudit() {
@@ -114,7 +115,7 @@ async function drawAudit() {
     columns: [
       { name: "time", label: "Time (UTC)", filters: [dayFilter(null, "to", "Time")], cell: ({ time: when }) => time(when) },
       // Each look is a line in the log, so this one waits until the name is complete
-      { name: "user", label: "Who", filters: [textFilter("user", "Who", { whole: true })], cell: ({ user: id }) => el("td", { data: { tip: id ?? "" } }, id ? short(id) : "") },
+      { name: "user", label: "Who", filters: [textFilter("user", "Who", { whole: true })], cell: ({ user: id }) => el("td", { data: { tip: id ?? "" } }, id ? person(short(id), id) : "") },
       { name: "action", label: "What", filters: [
         listFilter("outcome", "Outcome", async () => [["success", "Allowed"], ["failure", "Refused"]]),
         listFilter("action", "What", async () => Object.entries(ACTIONS)),
@@ -145,7 +146,7 @@ async function drawAudit() {
     el("h1", {}, "Audit log"),
     el("p", { className: "sub" }, only
       ? el("span", {}, "Who did what with ", el("a", { className: "in-text", href: `#/search/${encodeURIComponent(only)}` }, "one search"), ". ", el("a", { className: "in-text", href: "#/admin/audit" }, "Show the whole log"))
-      : "Who did what, newest first. That you looked here is written down too."),
+      : "Who did what, newest first. Looking here is written down too."),
     notes, el("div", { className: "audit-list" }, list.node), end, el("p", {}, more));
   await load(null);
 }

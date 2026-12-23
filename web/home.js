@@ -125,14 +125,13 @@ function homeSearch(search, whose = true) {
       el("a", { href: `#/search/${search.id}`, className: search.name ? "" : "untitled" }, searchName(search)),
       el("span", { className: newsColor({ kind: state, search }) }, homeState(search))),
     state === "searching" && progress?.total > 0 && el("progress", { max: progress.total, value: progress.done, ariaLabel: `Progress of ${searchLabel(search)}` }),
-    el("p", { className: "hint" }, [whose && user && (search.yours ? "You" : search.owner), hint,
-      search.created && el("span", { data: { tip: `${utc(search.created)} UTC` } }, ago(search.created))]
-      .filter(Boolean).flatMap((part, i) => [i > 0 && " · ", part])));
+    el("p", { className: "hint" }, joined([whose && person(search.owner), hint,
+      search.created && el("span", { data: { tip: `${utc(search.created)} UTC` } }, ago(search.created))])));
 }
 
 const homeInvestigation = ({ id, title, owner, search_count: searches, updated }) => el("li", {},
   el("p", { className: "line" }, el("a", { href: `#/investigation/${id}` }, title)),
-  el("p", { className: "hint" }, [owner?.name !== user && owner?.name, plural(searches, "search", "searches"), `changed ${ago(updated)}`].filter(Boolean).join(" · ")));
+  el("p", { className: "hint" }, joined([owner && person(owner.name, owner.id), plural(searches, "search", "searches"), `changed ${ago(updated)}`])));
 
 const homeList = (title, all, href, rows) => el("section", {},
   el("div", { className: "head" }, el("h2", {}, title), el("a", { href }, all)), el("ul", { className: "rows" }, rows));
