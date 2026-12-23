@@ -270,7 +270,11 @@ function plainError(message) {
   const [, status, reason] = message.match(/Elasticsearch returned (\d+): (.*)/s) ?? [];
   if (!status) return [upper(message.replace(/\.$/, "")), null];
   const [, index] = reason.match(/no such index \[([^\]]+)\]/) ?? [];
+  const [, unknown] = reason.match(/no such remote cluster: \[([^\]]+)\]/) ?? [];
+  const [, down] = reason.match(/Unable to connect to \[([^\]]+)\]/) ?? [];
   const short = index ? `${index} does not exist`
+    : unknown ? `There is no cluster called ${unknown}`
+    : down ? `The cluster ${down} can't be reached`
     : { 401: "Elasticsearch did not accept the sign-in", 403: "No access to this data", 404: "The data does not exist", 429: "Elasticsearch was too busy" }[status]
       ?? (Number(status) >= 500 ? "Elasticsearch was not available" : "Elasticsearch refused the request");
   return [short, message];
@@ -521,7 +525,7 @@ function drawRaw(all) {
 const MAX_CHIPS = 8;
 let allChips = false;
 
-const wildcard = (pattern) => new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+const wildcard = (pattern) => new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^:]*")}$`);
 
 /// Finds the pattern in a list of names that includes a name, if there is one.
 function coveredBy(names) {
@@ -1453,11 +1457,13 @@ function startPanel(run) {
   const leftOn = (name) => left.tiers.find(({ tier }) => tier === name) ?? { indices: 0, events: 0, bytes: 0 };
   const draw = () => {
     const excludedNow = left.tiers.filter(({ tier }) => isOut(tier));
-    const sum = (tiers) => size(tiers.reduce((total, { bytes }) => total + bytes, 0));
-    picture.replaceChildren(core(plan.tiers, ({ tier, bytes }) =>
-      [["todo", bytes - leftOn(tier).bytes], [isOut(tier) ? "out" : "", leftOn(tier).bytes]].filter(([, share]) => share || !bytes)));
+    const add = (tiers, name) => tiers.reduce((total, tier) => total + (tier[name] ?? 0), 0);
+    const sum = (tiers) => sizeOf({ bytes: add(tiers, "bytes"), unsized_indices: add(tiers, "unsized_indices") });
+    const share = shareOf(plan);
+    picture.replaceChildren(core(plan.tiers.map((tier) => ({ ...tier, bytes: share(tier) })), ({ tier, bytes }) =>
+      [["todo", bytes - share(leftOn(tier))], [isOut(tier) ? "out" : "", share(leftOn(tier))]].filter(([, share]) => share || !bytes)));
     warning.textContent = excludedNow.length
-      ? `Leaves out ${listed(excludedNow.map(({ tier }) => tier))} (${sum(excludedNow)}).`
+      ? `Leaves out ${listed(excludedNow.map(({ tier }) => tier))}${sum(excludedNow) === "unknown" ? "" : ` (${sum(excludedNow)})`}.`
       : state !== "ready" || !plan.earlier?.indices ? ""
       : left.total.indices ? "Only data that is new or has changed."
       : "Nothing new to search. Start it to get the results up to now.";
@@ -1487,7 +1493,7 @@ function startPanel(run) {
   if (state !== "ready") {
     out.push(el("div", { className: "notice buttons" }, planTiers().map((tier) => box(tier, el("span", {}, `Search ${tier}`))), start), warning);
   } else {
-    const cells = (t) => [count(t.indices), count(t.events), size(t.bytes)].map((text) => num(text));
+    const cells = (t) => [count(t.indices), count(t.events), sizeOf(t)].map((text) => num(text));
     const fields = fieldsFound(plan.fields, true);
     out.push(
       el("h2", {}, "Coverage"),
@@ -1498,12 +1504,33 @@ function startPanel(run) {
             [name, num(count(all.indices)), num(count(all.indices - t.indices)), ...cells(t)]))
         : table(["Tier", num("Indices", "th"), num("Events in range", "th"), num("Size", "th")],
           [...plan.tiers.map((t) => [box(t.tier, tierName(t.tier)), ...cells(t)]), ["Total", ...cells(total)]]),
+      ...quietData(plan.quiet),
       ...fields,
       el("div", { className: "actions" }, start, warning));
   }
   draw();
   return out;
 }
+
+/// How wide a tier is in the picture: its size, or its events if some sizes are not known
+const shareOf = (plan) => (plan.total.unsized_indices ? ({ events }) => events : ({ bytes }) => bytes);
+
+/// The size of a tier. Another cluster doesn't say how large its indices are.
+function sizeOf({ bytes, unsized_indices: unknown }) {
+  if (!unknown) return size(bytes);
+  return bytes ? `over ${size(bytes)}` : "unknown";
+}
+
+/// Data without any events in part of the range, which no search can say anything about
+function quietData(quiet, was = null) {
+  if (!quiet?.count) return [];
+  const details = el("details", { open: was?.open ?? false }, el("summary", {}, `No events for part of the range: ${count(quiet.with_holes)} of ${plural(quiet.data, "source", "sources")}`),
+    table(["Data", "No events from (UTC)", "To (UTC)"], quiet.holes.map(({ data, from, to }) => [mono(data), minute(from), minute(to)])),
+    quiet.holes.length < quiet.count && el("p", { className: "sub" }, `The longest ${count(quiet.holes.length)} of ${count(quiet.count)}.`));
+  if (was) details.ontoggle = () => { was.open = details.open; };
+  return [details];
+}
+const quietShown = { open: false };
 
 /// Which fields were found for each type of IOC, and in how much of the data
 function fieldsFound(found, before = false) {
@@ -1746,7 +1773,7 @@ function coverage(report) {
   const out = [el("h2", {}, `Coverage: ${report.left_out ? listed(searchedTiers({ ...report, tiers: tiersOf(report) })) || "partial" : report.coverage}`)];
   if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${upper(report.problem)}.`));
   if (report.tiers.length) {
-    const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
+    const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, shareOf(search.plan)(t)]));
     const tiers = report.tiers.map((t) => ({
       ...t, bytes: search.plan ? bytes[t.tier] ?? 0 : t.indices, left: Math.max(0, t.indices - t.searched - t.partial - t.excluded),
     }));
@@ -1755,6 +1782,7 @@ function coverage(report) {
       table(["Tier", num("Indices", "th"), num("Searched", "th"), num("Partial", "th"), num("Excluded", "th"), num("Not reached", "th")],
         tiers.map((t) => [tierName(t.tier), ...[t.indices, t.searched, t.partial, t.excluded, t.left].map((n) => num(count(n)))])));
   }
+  out.push(...quietData(report.quiet, quietShown));
   // One line for all the types that are missing from the same number of indices
   const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
   for (const [indices, group] of missing) {
@@ -1993,7 +2021,7 @@ function route() {
   } else if (page === "search") {
     search = null;
     drawn = "";
-    gapsOpen = fieldsOpen = earlierOpen = false;
+    gapsOpen = fieldsOpen = earlierOpen = quietShown.open = false;
     view.result = null;
     find.value = "";
     searchAffected.forget();

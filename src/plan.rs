@@ -1,5 +1,7 @@
 //! The `plan` command: which indices a search would cover, and where they live.
 
+use crate::quiet::Quiet;
+use crate::remote;
 use crate::request::{self, Slice, is_timeout};
 use crate::reuse::Version;
 use crate::time::{Time, last_days};
@@ -25,8 +27,9 @@ pub struct Row {
     pub last: Time,
     pub events: u64,
     pub shards: usize,
-    /// Size of the primary shards, including data kept only in a snapshot
-    pub bytes: u64,
+    /// Size of the primary shards, including data kept only in a snapshot. None on
+    /// another cluster, which doesn't say.
+    pub bytes: Option<u64>,
     /// All of its documents, also those outside the range. None if not known.
     pub docs: Option<u64>,
     /// None if Elasticsearch didn't say enough
@@ -37,7 +40,7 @@ impl Row {
     /// Its share of the size, going by the number of events in the range
     pub fn bytes_in_range(&self) -> Option<u64> {
         let docs = self.docs.filter(|docs| *docs > 0 && *docs >= self.events)?;
-        Some((u128::from(self.bytes) * u128::from(self.events) / u128::from(docs)) as u64)
+        Some((u128::from(self.bytes?) * u128::from(self.events) / u128::from(docs)) as u64)
     }
 
     /// Cheaper tiers sort first.
@@ -72,7 +75,8 @@ impl Empty {
 }
 
 fn is_on(name: &str, actual: &str, tier: &str) -> bool {
-    actual.split(['+', '/']).any(|actual| actual == tier) || (tier == "frozen" && name.starts_with("partial-"))
+    actual.split(['+', '/']).any(|actual| actual == tier)
+        || (tier == "frozen" && remote::split(name).1.starts_with("partial-"))
 }
 
 /// How hard to lean on the cluster
@@ -92,6 +96,8 @@ struct Events {
     count: u64,
     first: i64,
     last: i64,
+    /// Primary shards that were counted
+    shards: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +123,7 @@ pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) ->
     let plan = fetch(elastic, target, start, end, limits).await?;
     println!("Plan for {target}, {} to {}\n", show(start), show(end));
     print(&plan);
+    Quiet::find(&plan, start, end).print();
     ensure!(plan.failed.is_empty(), "{} indices could not be looked up", plan.failed.len());
     Ok(())
 }
@@ -129,12 +136,24 @@ pub struct Settings {
     all: Value,
 }
 
+impl Settings {
+    /// Another cluster doesn't say. 0 shards, because counting them takes a search.
+    pub fn unknown() -> Self {
+        Self { shards: 0, tier_preference: None, all: Value::Null }
+    }
+}
+
 /// List the indices in the target now.
 pub async fn list(elastic: &Elastic, target: &str) -> Result<BTreeMap<String, Settings>> {
     // Elasticsearch follows aliases here and replies with current index names,
     // so restored- and partial- indices are found under their old names.
     let mut all = BTreeMap::new();
     for target in split_target(target) {
+        let (elsewhere, here) = remote::parts(&target);
+        if let Some(target) = elsewhere {
+            all.extend(remote::list(elastic, &target).await?);
+        }
+        let Some(target) = here else { continue };
         let path = format!(
             "{target}/_settings/index.number_of_shards,index.routing.allocation.include._tier_preference,\
              index.uuid,index.creation_date,index.store.snapshot.snapshot_uuid\
@@ -172,12 +191,20 @@ pub async fn check_patterns(elastic: &Elastic, target: &str, limits: &Limits) ->
     if wanted.len() == 1 {
         return Ok(());
     }
-    let patterns: Vec<String> = wanted.into_iter().filter(|name| name.contains('*')).map(String::from).collect();
+    // Only what leaves out a whole cluster counts here, or one that is down would be asked too
+    let out: String = target
+        .split(',')
+        .filter(|name| name.starts_with('-') && name.ends_with(":*"))
+        .fold(String::new(), |all, name| format!("{all},{name}"));
+    let patterns = wanted.into_iter().filter(|name| name.contains('*'));
+    let patterns: Vec<String> =
+        patterns.map(|name| if remote::is_remote(name) { format!("{name}{out}") } else { name.into() }).collect();
     let mut checks = stream::iter(patterns)
         .map(|pattern| async move { Ok::<_, Error>((list(elastic, &pattern).await?.is_empty(), pattern)) })
         .buffer_unordered(limits.parallel);
     while let Some(check) = checks.next().await {
         let (is_empty, pattern) = check?;
+        let pattern = pattern.split(',').next().unwrap_or_default();
         ensure!(!is_empty, "no indices match {pattern}: check the name and your access to it, or leave it out");
     }
     Ok(())
@@ -233,7 +260,10 @@ pub async fn fetch(elastic: &Elastic, target: &str, start: Time, end: Time, limi
 
         let total = pending.len();
         let mut done = 0;
-        let mut replies = stream::iter(request::groups(pending))
+        let (elsewhere, here): (Vec<String>, Vec<String>) =
+            pending.into_iter().partition(|name| remote::is_remote(name));
+        let groups = request::groups(here).into_iter().chain(request::groups(elsewhere));
+        let mut replies = stream::iter(groups)
             .map(|names| look_up(elastic, &listed, names, whole, limits.timeout))
             .buffer_unordered(limits.parallel);
         while let Some(part) = replies.next().await {
@@ -301,6 +331,9 @@ async fn look_up_group(
     whole: Slice,
     timeout: u64,
 ) -> Result<Vec<Result<Planned>>> {
+    if names.iter().any(|name| remote::is_remote(name)) {
+        return look_up_elsewhere(elastic, names, whole, timeout).await;
+    }
     let target = names.join(",");
     let shards = elastic.get(&format!("{target}/_search_shards")).await?;
     // This comes before counting. An event that arrives between the two then looks
@@ -322,6 +355,36 @@ async fn look_up_group(
             build(name, &listed[name], tiers, &stats["indices"][name], events?)
         })
         .collect())
+}
+
+/// The same for indices on other clusters, which say less
+async fn look_up_elsewhere(
+    elastic: &Elastic,
+    names: &[String],
+    whole: Slice,
+    timeout: u64,
+) -> Result<Vec<Result<Planned>>> {
+    let tiers = remote::tiers(elastic, names).await?;
+    let events = count_events(elastic, names, whole, timeout).await?;
+    let one = |(name, events): (&String, Result<Option<Events>>)| {
+        let (name, tier) = (name.clone(), tiers.get(name).copied().unwrap_or("unknown"));
+        Ok(match events? {
+            None => Planned::Empty(Empty { name, actual: tier.into() }),
+            Some(events) => Planned::Row(Row {
+                name,
+                requested: tier.into(),
+                actual: tier.into(),
+                first: date(events.first)?,
+                last: date(events.last)?,
+                events: events.count,
+                shards: events.shards,
+                bytes: None,
+                docs: None,
+                version: None,
+            }),
+        })
+    };
+    Ok(names.iter().zip(events).map(one).collect())
 }
 
 /// Count each index's events and find the first and last, without reading any
@@ -362,6 +425,7 @@ async fn count_events(
 fn read_events(count: &Value, times: &Value, whole: Slice) -> Result<Option<Events>> {
     request::check_complete(count)?;
     request::check_complete(times)?;
+    let shards = count["_shards"]["total"].as_u64().unwrap_or(0) as usize;
     let count = count["hits"]["total"]["value"].as_u64().context("no total in search reply")?;
     if count == 0 {
         return Ok(None);
@@ -369,7 +433,7 @@ fn read_events(count: &Value, times: &Value, whole: Slice) -> Result<Option<Even
     let first = request::millis(&times["aggregations"]["first"])?.max(whole.from);
     let last = request::millis(&times["aggregations"]["last"])?.min(whole.to - 1);
     ensure!(first <= last, "its first and last event don't fit its event count");
-    Ok(Some(Events { count, first, last }))
+    Ok(Some(Events { count, first, last, shards }))
 }
 
 /// Combine what is known about an index, refusing if any of it was not searched.
@@ -394,7 +458,7 @@ fn build(name: &str, settings: &Settings, tiers: &[String], stats: &Value, event
         last: date(events.last)?,
         events: events.count,
         shards,
-        bytes: data_size(stats).with_context(|| format!("no data size for {name}"))?,
+        bytes: Some(data_size(stats).with_context(|| format!("no data size for {name}"))?),
         docs: stats["primaries"]["docs"]["count"].as_u64(),
         version: Version::read(&settings.all, stats, shards),
     }))
@@ -441,6 +505,15 @@ pub fn show_size(bytes: u64) -> String {
     format!("{size:.1} TB")
 }
 
+/// The same for a sum in which some sizes are missing
+pub fn show_sizes(bytes: u64, unknown: usize) -> String {
+    match (bytes, unknown) {
+        (bytes, 0) => show_size(bytes),
+        (0, _) => "unknown".into(),
+        (bytes, _) => format!("over {}", show_size(bytes)),
+    }
+}
+
 /// "data_cold,data_warm" becomes "cold,warm": first choice, then fallbacks.
 fn requested_tier(preference: Option<&str>) -> String {
     match preference {
@@ -483,6 +556,8 @@ struct Total {
     shards: usize,
     events: u64,
     bytes: u64,
+    /// Indices whose size is not known
+    unsized_indices: usize,
 }
 
 impl Total {
@@ -490,12 +565,14 @@ impl Total {
         self.indices += 1;
         self.shards += row.shards;
         self.events += row.events;
-        self.bytes += row.bytes;
+        self.bytes += row.bytes.unwrap_or(0);
+        self.unsized_indices += usize::from(row.bytes.is_none());
     }
 
     fn record(&self) -> Value {
         json!({
-            "indices": self.indices, "shards": self.shards, "events": self.events, "bytes": self.bytes
+            "indices": self.indices, "shards": self.shards, "events": self.events, "bytes": self.bytes,
+            "unsized_indices": self.unsized_indices
         })
     }
 
@@ -505,7 +582,7 @@ impl Total {
             self.indices,
             self.shards,
             self.events,
-            show_size(self.bytes)
+            show_sizes(self.bytes, self.unsized_indices)
         );
     }
 }
@@ -524,7 +601,7 @@ fn print(plan: &Plan) {
             show(row.last),
             row.events,
             row.shards,
-            show_size(row.bytes),
+            row.bytes.map_or("unknown".into(), show_size),
             row.name
         );
     }
@@ -649,7 +726,7 @@ mod tests {
         // Only part of the index is in the range, so its start is the start of the range
         assert_eq!(
             read_events(&result(), &result(), range).unwrap(),
-            Some(Events { count: 200, first: FIRST + 5, last: LAST })
+            Some(Events { count: 200, first: FIRST + 5, last: LAST, shards: 1 })
         );
         let mut empty = result();
         empty["hits"]["total"]["value"] = json!(0);
@@ -708,7 +785,7 @@ mod tests {
                 (row.name.as_str(), row.actual.as_str(), row.requested.as_str()),
                 (name.as_str(), tier, "warm,hot")
             );
-            assert_eq!((row.events, row.bytes, row.first.millis()), (200, 2048, FIRST));
+            assert_eq!((row.events, row.bytes, row.first.millis()), (200, Some(2048), FIRST));
         }
     }
 

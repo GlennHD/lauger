@@ -526,11 +526,24 @@ async function leavingOutIsClear(page) {
   check(!ticket.includes("+ event"), `the summary has a count with a plus:\n${ticket}`);
 }
 
+/// Data without events for part of the range, and sizes that another cluster doesn't tell
+async function whatIsMissingShows(page) {
+  const shown = await page.evaluate(() => {
+    const hole = { data: "east:logs-*", from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z" };
+    const [details] = quietData({ data: 4, with_holes: 2, count: 3, holes: [hole] });
+    const sizes = [{ bytes: 1024 }, { bytes: 1024, unsized_indices: 2 }, { bytes: 0, unsized_indices: 2 }].map(sizeOf);
+    const covers = wildcard("logs-*").test("east:logs-1") || !wildcard("*:logs-*").test("east:logs-1");
+    return [details.firstChild.textContent, details.lastChild.textContent, ...sizes, quietData({ count: 0 }).length, covers];
+  });
+  check(shown.join("; ") === "No events for part of the range: 2 of 4 sources; The longest 1 of 3.; 1.0 KB; over 1.0 KB; unknown; 0; false", `it says ${shown.join("; ")}`);
+}
+
 /// Messages from Elasticsearch in plain words, and never without the original
 async function errorsArePlain(page) {
   for (const [message, expected, detail] of [
     ["Elasticsearch returned 404: no such index [lauger]", "lauger does not exist", true],
     ["Elasticsearch returned 503: no details", "Elasticsearch was not available", true],
+    ["Elasticsearch returned 503: cluster east: Unable to connect to [east]", "The cluster east can't be reached", true],
     ["Elasticsearch returned 400: strange", "Elasticsearch refused the request", true],
     ["the search was too heavy", "The search was too heavy", false],
   ]) {
@@ -897,6 +910,7 @@ async function run() {
     await auditLogIsTidy(page);
     await errorsArePlain(page);
     await leavingOutIsClear(page);
+    await whatIsMissingShows(page);
 
     await page.getByRole("button", { name: "Check coverage" }).click();
     const startButton = page.getByRole("button", { name: "Start search" });

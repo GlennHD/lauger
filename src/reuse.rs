@@ -35,6 +35,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -256,7 +257,7 @@ impl Earlier {
 
     /// Why this index has to be searched, or None if its results can be used again
     fn why_search(&self, row: &Row, mark: Option<&Mark>, limited: bool) -> Option<Why> {
-        let name = original_name(&row.name);
+        let name = &*original_name(&row.name);
         let Some(past) = self.indices.get(name) else {
             return Some(Why::New);
         };
@@ -320,10 +321,10 @@ impl Reuse {
             Err(error) => return Self { problem: Some(format!("{error:#}")), ..Self::default() },
         };
         let mut reuse = Self::default();
-        let mut now: BTreeSet<&str> = plan.failed.iter().map(|index| original_name(&index.name)).collect();
+        let mut now: BTreeSet<Cow<str>> = plan.failed.iter().map(|index| original_name(&index.name)).collect();
         for row in &plan.rows {
-            let name = original_name(&row.name);
-            now.insert(name);
+            let name = &*original_name(&row.name);
+            now.insert(original_name(&row.name));
             if journal.reused.contains_key(name) {
                 continue;
             }
@@ -394,7 +395,7 @@ impl Reuse {
     /// Must events without an `@timestamp` be looked for in this index?
     pub fn check_undated(&self, name: &str, journal: &Journal) -> bool {
         let none = self.earlier.as_ref().is_some_and(|earlier| earlier.none_undated);
-        !none || !journal.reused.contains_key(original_name(name))
+        !none || !journal.reused.contains_key(&*original_name(name))
     }
 
     /// How many matching events of each IOC the earlier search didn't have. An index

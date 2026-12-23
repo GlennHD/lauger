@@ -345,11 +345,19 @@ The other requests:
   remove your own. lauger saves a new picture of 256 by 256 pixels, and never the file itself.
 - `GET /api/people/pictures/{name}` replies with a picture, as a JPEG. A new picture has a new name.
 
+## GET and POST /api/preferences
+
+What each analyst chose for themselves: `{"time_zone": "America/Chicago", "kibana_space": "soc", "team_space": "security"}`.
+`time_zone` is null for UTC, or `computer` for the one of the browser. `kibana_space` is the space that
+**Open in Kibana** uses, or null for the one of the team, which is `team_space` and null without a Kibana address.
+POST takes the first two. The API always replies with times in UTC.
+
 ## GET /api/targets
 
 What there is to search. `patterns` group standalone indices whose names differ
 only by a date or number. Data streams whose names start with a dot belong to
-Elastic itself and are left out, but can still be typed as a target.
+Elastic itself and are left out, but can still be typed as a target. Data on other clusters
+has the name of the cluster in front, such as `east:logs-*`. A cluster that doesn't answer in time is left out here.
 
 ```json
 {
@@ -777,8 +785,9 @@ Poll this while the search is `planning` or `searching`.
   "matches": 1,
   "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["*"], "automatic_fields": true, "comment": "" }],
   "plan": {
-    "tiers": [{ "tier": "frozen", "indices": 90, "shards": 90, "events": 18000, "bytes": 5242880 }],
-    "total": { "indices": 180, "shards": 180, "events": 36000, "bytes": 10485760 },
+    "tiers": [{ "tier": "frozen", "indices": 90, "shards": 90, "events": 18000, "bytes": 5242880, "unsized_indices": 0 }],
+    "total": { "indices": 180, "shards": 180, "events": 36000, "bytes": 10485760, "unsized_indices": 0 },
+    "quiet": { "data": 1, "with_holes": 0, "holes": [], "count": 0 },
     "empty_indices": 0,
     "failed_indices": 0,
     "first_event": "2026-06-26T00:00:00+00:00",
@@ -815,6 +824,7 @@ Poll this while the search is `planning` or `searching`.
     ],
     "tiers": [{ "tier": "frozen", "indices": 90, "searched": 0, "partial": 0, "excluded": 0 }],
     "no_data_before": null,
+    "quiet": { "...": "as in the plan" },
     "not_searched": [
       {
         "index": "lauger-fakedata-2026.07.01", "reason": "timed out", "detail": "the search timed out",
@@ -848,6 +858,10 @@ Poll this while the search is `planning` or `searching`.
 - `plan.no_data_before`: set if the data starts more than a day after `from`. The
   search says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.
+- `plan.quiet`: data streams and groups of indices (`data` of them) without events for more than a day:
+  the longest 200 `holes` of `count`, in `with_holes` of them. A hint only, from the first and last event of each
+  index. `report.quiet` is the same, kept after a server restart.
+- `unsized_indices`: indices on other clusters, which don't say how large they are. `bytes` leaves them out.
 - `plan.needs_choice`: tiers that `start` needs a choice for.
 - `plan.fields`: the fields found for each type of IOC, and in how many indices.
   `without` names the data streams and indices that have none, up to 20 of

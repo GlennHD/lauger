@@ -15,6 +15,8 @@ use crate::ioc::{self, BELOW, DOT, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
 use crate::plan::{self, Limits, Plan, Row};
+use crate::quiet::Quiet;
+use crate::remote;
 use crate::request::{self, ShardsFailed, Slice, halve, is_timeout, millis, range};
 use crate::reuse::{self, Mark, Reuse, SEARCHES_LIKE, missed_by};
 use crate::time::{Time, last_days};
@@ -25,6 +27,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fs::File;
@@ -270,6 +273,8 @@ pub struct Results<W> {
     undated: Option<Undated>,
     /// When the data starts, if that is well after the start of the range
     no_data_before: Option<Time>,
+    /// Holes in the data itself
+    quiet: Option<Quiet>,
     out: W,
     /// Original names of the indices gone through so far
     done: BTreeSet<String>,
@@ -378,7 +383,7 @@ pub async fn prepare(
     // Neighbours by name are often from one source, with the same fields. That
     // keeps the replies small.
     let mut names: Vec<String> = plan.rows.iter().map(|row| row.name.clone()).collect();
-    names.sort_by(|a, b| original_name(a).cmp(original_name(b)));
+    names.sort_by(|a, b| original_name(a).cmp(&original_name(b)));
     let survey = fields::survey(elastic, &scope, names, limits.parallel, source_name).await;
     let access = reuse::access(elastic).await;
     let mark = |row: &Row| {
@@ -388,7 +393,11 @@ pub async fn prepare(
     // What was searched with less access is not searched again when this one is resumed
     let mut limited = journal.limited.clone();
     let indices = plan.rows.iter().map(|row| &row.name).chain(plan.empty.iter().map(|index| &index.name));
-    limited.extend(auth::limited(elastic, &scope.target, indices.map(String::as_str)).await?);
+    let (elsewhere, here): (Vec<&String>, Vec<&String>) = indices.partition(|name| remote::is_remote(name));
+    limited.extend(auth::limited(elastic, &scope.target, here.into_iter().map(String::as_str)).await?);
+    let elsewhere = elsewhere.into_iter().cloned().collect();
+    let hidden = remote::hidden(elastic, elsewhere, &Lookup::new(&scope).names, limits.parallel).await;
+    limited.extend(hidden.iter().map(|name| original_name(name).into_owned()));
     let marks: BTreeMap<String, Mark> = plan.rows.iter().filter_map(mark).collect();
     let reuse = match (&scope.earlier, earlier) {
         (Some(name), Some(path)) => {
@@ -416,7 +425,7 @@ impl Ready {
     pub fn left(&self) -> Vec<Row> {
         let done = &self.journal.done;
         let reused = |name: &str| self.reuse.as_ref().is_some_and(|reuse| reuse.indices.contains(name));
-        let left = |row: &&Row| !done.contains_key(original_name(&row.name)) && !reused(original_name(&row.name));
+        let left = |row: &&Row| !done.contains_key(&*original_name(&row.name)) && !reused(&original_name(&row.name));
         let mut rows: Vec<Row> = self.plan.rows.iter().filter(left).cloned().collect();
         rows.sort_by_key(Row::cost);
         rows
@@ -457,7 +466,7 @@ pub async fn search(
     let mut file = open_results(path, &scope, &journal)?;
     let gone = save_plan(&mut file, &scope, &journal, &plan, &marks, &unconfirmed, &limited)?;
     for row in &plan.rows {
-        journal.work.plan(original_name(&row.name), Size::of(row));
+        journal.work.plan(&original_name(&row.name), Size::of(row));
     }
     if let Some(copy) = reuse.take() {
         (file, journal, reuse) = tokio::task::spawn_blocking(move || {
@@ -496,6 +505,7 @@ pub async fn search(
     let tiers = &search.tiers;
     search.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
     search.results.get_mut().expect("a search panicked").no_data_before = no_data_before(&plan.rows, scope.start);
+    search.results.get_mut().expect("a search panicked").quiet = Some(Quiet::find(&plan, scope.start, scope.end));
     search.results.get_mut().expect("a search panicked").reuse = reuse;
     search.exclude(&excluded);
     let groups = groups_of(&scope.iocs);
@@ -525,7 +535,7 @@ pub async fn search(
 /// Where a role hides something. Indices that seem empty only count if nothing else
 /// of the same data stream does, because most really have no events in the range.
 fn limited_slices<'a>(plan: &'a Plan, limited: &BTreeSet<String>, all: Slice) -> Vec<(&'a str, Slice)> {
-    let is_limited = |name: &str| limited.contains(original_name(name));
+    let is_limited = |name: &str| limited.contains(&*original_name(name));
     let rows = plan.rows.iter().filter(|row| is_limited(&row.name));
     let mut slices: Vec<(&str, Slice)> = rows.map(|row| (row.name.as_str(), whole(row))).collect();
     let known: BTreeSet<String> = slices.iter().map(|(name, _)| source_name(name)).collect();
@@ -550,9 +560,11 @@ fn save_plan(
     limited: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Slice>> {
     let scope_slice = Slice { from: scope.start.millis(), to: scope.end.millis() + 1 };
-    let mut now: BTreeMap<&str, Slice> = plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
+    let mut now: BTreeMap<Cow<str>, Slice> =
+        plan.rows.iter().map(|row| (original_name(&row.name), whole(row))).collect();
     now.extend(plan.failed.iter().map(|index| (original_name(&index.name), scope_slice)));
-    let sizes: BTreeMap<&str, Size> = plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
+    let sizes: BTreeMap<Cow<str>, Size> =
+        plan.rows.iter().map(|row| (original_name(&row.name), Size::of(row))).collect();
     let indices: Vec<Value> = now
         .iter()
         .map(|(index, slice)| {
@@ -562,7 +574,7 @@ fn save_plan(
                 record["events"] = json!(events);
                 record["bytes"] = json!(bytes);
             }
-            if let Some(mark) = marks.get(*index) {
+            if let Some(mark) = marks.get(&**index) {
                 record["mark"] = json!(mark);
             }
             record
@@ -577,7 +589,7 @@ fn save_plan(
         })
     )?;
 
-    let empty: BTreeSet<&str> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
+    let empty: BTreeSet<Cow<str>> = plan.empty.iter().map(|index| original_name(&index.name)).collect();
     let mut gone = journal.planned.clone();
     gone.retain(|index, _| {
         let index = index.as_str();
@@ -729,7 +741,8 @@ fn plan_sources(plan: &Plan) -> BTreeSet<String> {
 /// The name that access to an index is granted by: its data stream, if it is
 /// part of one. Those are named ".ds-<data stream>-<yyyy.MM.dd>-<number>".
 pub fn source_name(index: &str) -> String {
-    let index = original_name(index);
+    let (cluster, index) = remote::split(index);
+    let index = local_name(index);
     let stream = || {
         let (rest, number) = index.strip_prefix(".ds-")?.rsplit_once('-')?;
         let (stream, date) = rest.rsplit_once('-')?;
@@ -737,7 +750,7 @@ pub fn source_name(index: &str) -> String {
         let is_date = date.len() == 10 && date.split('.').count() == 3 && date.split('.').all(is_number);
         (is_date && is_number(number) && !stream.is_empty()).then(|| stream.to_string())
     };
-    stream().unwrap_or_else(|| index.to_string())
+    format!("{cluster}{}", stream().unwrap_or_else(|| index.to_string()))
 }
 
 pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
@@ -761,6 +774,7 @@ pub async fn run(elastic: &Elastic, options: &Options) -> Result<()> {
     }
     plan::print_totals(plan);
     print_data_start(&plan.rows, scope.start);
+    Quiet::find(plan, scope.start, scope.end).print();
     ready.survey.print();
     let not_in_text = if scope.search_message { not_in_text(&scope.iocs) } else { None };
     if let Some(kinds) = &not_in_text {
@@ -856,13 +870,13 @@ fn report<W>(
         record
     });
 
-    let mut excluded: BTreeSet<&str> = BTreeSet::new();
-    let mut partial: BTreeSet<&str> = BTreeSet::new();
+    let mut excluded: BTreeSet<Cow<str>> = BTreeSet::new();
+    let mut partial: BTreeSet<Cow<str>> = BTreeSet::new();
     for gap in &results.gaps {
         let group = if gap.why == Why::Excluded { &mut excluded } else { &mut partial };
         group.insert(original_name(&gap.index));
     }
-    let waiting: BTreeSet<&str> = results.failed_pieces.iter().map(|piece| original_name(&piece.index)).collect();
+    let waiting: BTreeSet<Cow<str>> = results.failed_pieces.iter().map(|piece| original_name(&piece.index)).collect();
     let mut by_tier: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
     for (index, tier) in tiers {
         let counts = by_tier.entry(tier).or_default();
@@ -876,10 +890,10 @@ fn report<W>(
         }
     }
     let searched: BTreeSet<&str> = (results.done.iter().map(String::as_str))
-        .filter(|index| ![&excluded, &partial, &waiting].iter().any(|others| others.contains(index)))
+        .filter(|index| ![&excluded, &partial, &waiting].iter().any(|others| others.contains(*index)))
         .collect();
     let groups = groups_of(iocs);
-    let nothing_to_search: BTreeSet<&str> = (results.unmapped.iter())
+    let nothing_to_search: BTreeSet<Cow<str>> = (results.unmapped.iter())
         .filter(|(_, absent)| groups.iter().all(|group| absent.contains(group)))
         .map(|(index, _)| original_name(index))
         .collect();
@@ -902,12 +916,13 @@ fn report<W>(
         "results": found,
         "tiers": tiers,
         "no_data_before": results.no_data_before.map(|time| iso(time.millis())),
+        "quiet": results.quiet.as_ref().map(Quiet::record),
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
         "fields": survey,
         "earlier": earlier,
-        "work": results.work.record(&searched, &nothing_to_search),
+        "work": results.work.record(&searched, &nothing_to_search.iter().map(|index| &**index).collect()),
         "searches_like": results.like,
         // Who may see the results depends on these
         "sources": data.names,
@@ -1051,12 +1066,13 @@ fn confirm_tiers(heavy: &[Row], options: &Options) -> Result<bool> {
     if heavy.is_empty() {
         return Ok(true);
     }
-    let bytes = heavy.iter().map(|row| row.bytes).sum();
+    let bytes = heavy.iter().filter_map(|row| row.bytes).sum();
+    let unknown = heavy.iter().filter(|row| row.bytes.is_none()).count();
     println!(
         "\nThis includes {} {} indices holding {}. Searching them can be slow and heavy.",
         heavy.len(),
         options.confirm.join("/"),
-        plan::show_size(bytes)
+        plan::show_sizes(bytes, unknown)
     );
     if options.yes || options.no {
         return Ok(options.yes);
@@ -1100,6 +1116,7 @@ impl<W> Results<W> {
             late_events: String::new(),
             undated: Some(BTreeMap::new()),
             no_data_before: None,
+            quiet: None,
             out,
             done,
             matches,
@@ -1463,6 +1480,7 @@ impl<'a, W: Write> Search<'a, W> {
     /// ILM may move an index to a tier that the analyst said no to. Its new name
     /// shows it.
     fn moved_to_excluded(&self, index: &str) -> Option<&str> {
+        let index = remote::split(index).1;
         let tier = if index.starts_with("partial-") {
             "frozen"
         } else if index.starts_with("restored-") {
@@ -1490,7 +1508,7 @@ impl<'a, W: Write> Search<'a, W> {
         let (index, Slice { from, to }) = (original_name(&piece.index), piece.slice);
         let record = json!({ "type": "cut", "index": index, "from": iso(from), "to": iso(to), "timed_out": timed_out });
         let mut results = self.results.lock().expect("a search panicked");
-        results.work.cut(index, from, to, timed_out);
+        results.work.cut(&index, from, to, timed_out);
         writeln!(results.out, "{record}").context("could not save results")
     }
 
@@ -1883,7 +1901,8 @@ impl<'a, W: Write> Search<'a, W> {
             .iter()
             .find(|(name, _)| name.as_str() != old && original_name(name) == original_name(old))
             .with_context(|| format!("{old} is gone"))?;
-        Ok((name.clone(), index.shards))
+        let shards = if remote::is_remote(name) { remote::shards(self.elastic, name).await? } else { index.shards };
+        Ok((name.clone(), shards))
     }
 
     /// Count matches that no date range can cover, because they have no date.
@@ -1891,8 +1910,11 @@ impl<'a, W: Write> Search<'a, W> {
     /// events without a date, so their indices need no check. That saves a search
     /// of every index in most large clusters.
     async fn count_undated(&self, planned: &BTreeSet<String>) -> Result<Undated> {
-        let mut wanted: BTreeSet<&str> =
-            planned.iter().map(|name| original_name(name)).filter(|name| !name.starts_with(".ds-")).collect();
+        let mut wanted: BTreeSet<Cow<str>> = planned
+            .iter()
+            .map(|name| original_name(name))
+            .filter(|name| !remote::split(name).1.starts_with(".ds-"))
+            .collect();
         let mut counts = BTreeMap::new();
         for _ in 0..=MAX_RENAMES {
             if wanted.is_empty() {
@@ -1902,10 +1924,10 @@ impl<'a, W: Write> Search<'a, W> {
             let listed = plan::list(self.elastic, self.target).await?;
             let names: Vec<String> = listed
                 .keys()
-                .filter(|name| wanted.contains(original_name(name)) && self.moved_to_excluded(name).is_none())
+                .filter(|name| wanted.contains(&original_name(name)) && self.moved_to_excluded(name).is_none())
                 .cloned()
                 .collect();
-            let current: BTreeSet<&str> = names.iter().map(|name| original_name(name)).collect();
+            let current: BTreeSet<Cow<str>> = names.iter().map(|name| original_name(name)).collect();
             ensure!(current == wanted, "{} indices are gone", wanted.difference(&current).count());
 
             let checks = stream::iter(request::groups(names.clone()))
@@ -2220,7 +2242,16 @@ fn whole(row: &Row) -> Slice {
 
 /// What an index was called before ILM moved it. ILM adds a prefix when it
 /// makes an index cold or frozen, and when it shrinks one ("shrink-x1y2-").
-pub fn original_name(index: &str) -> &str {
+/// Without what ILM adds to the name, on this cluster or another
+pub fn original_name(index: &str) -> Cow<'_, str> {
+    match remote::split(index) {
+        ("", name) => local_name(name).into(),
+        (_, name) if local_name(name) == name => index.into(),
+        (cluster, name) => format!("{cluster}{}", local_name(name)).into(),
+    }
+}
+
+fn local_name(index: &str) -> &str {
     let index = index.strip_prefix("partial-").unwrap_or(index);
     let index = index.strip_prefix("restored-").unwrap_or(index);
     match index.strip_prefix("shrink-").and_then(|rest| rest.split_at_checked(4)) {
@@ -2431,7 +2462,7 @@ mod tests {
             last: time(4 * HOUR - 1),
             events: 100,
             shards: 1,
-            bytes: 1,
+            bytes: Some(1),
             docs: None,
             version: None,
         }

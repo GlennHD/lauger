@@ -31,8 +31,11 @@ mod notify;
 mod page;
 mod people;
 mod plan;
+mod preferences;
 mod profiles;
 mod queue;
+mod quiet;
+mod remote;
 mod repeats;
 mod report;
 mod request;
@@ -319,10 +322,15 @@ fn parse_days(text: &str) -> Result<i64, String> {
 /// which Elasticsearch API gets called.
 fn parse_target(text: &str) -> Result<String, String> {
     // With "..", the request would go to another path
-    if text.split(',').any(|part| part.is_empty() || part.starts_with('_') || part == "." || part == "..") {
+    let is_bad = |name: &str| name.is_empty() || name.starts_with('_') || name == "." || name == "..";
+    // Another cluster can come first, as in "east:logs-*"
+    if text.split(',').any(|part| part.splitn(2, ':').any(is_bad)) {
         return Err("use a data stream or index pattern".into());
     }
-    match text.chars().find(|c| c.is_whitespace() || "/\\?#%:<>|\"".contains(*c)) {
+    if text.split(',').any(|part| part.matches(':').count() > 1) {
+        return Err("use one \":\", between a cluster and an index pattern".into());
+    }
+    match text.chars().find(|c| c.is_whitespace() || "/\\?#%<>|\"".contains(*c)) {
         Some(c) => Err(format!("{c:?} is not allowed in an index pattern")),
         None => Ok(text.to_string()),
     }
@@ -453,11 +461,14 @@ impl Elastic {
         self.send_while(request, target.contains("partial-"), |error| is_busy(error) && !is_too_heavy(error)).await
     }
 
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(self.client.post(format!("{}/{path}", self.url)).json(body), false).await
+    }
+
     /// The fields of some indices, from their mappings. The names go in the body,
     /// because there can be too many for an address.
     async fn field_caps(&self, target: &str, options: &str, body: &Value) -> Result<Value> {
-        let url = format!("{}/{target}/_field_caps?{options}", self.url);
-        self.send(self.client.post(url).json(body), false).await
+        self.post(&format!("{target}/_field_caps?{options}"), body).await
     }
 
     /// Many small searches in one request, each with its own index and reply.
@@ -477,7 +488,7 @@ impl Elastic {
         Ok(replies
             .into_iter()
             .map(|reply| match reply["status"].as_u64() {
-                Some(200) => Ok(reply),
+                Some(200) => remote::skipped(&reply["_clusters"]).map_or(Ok(reply), Err),
                 status => Err(HttpError::new(status.unwrap_or_default() as u16, &reply).into()),
             })
             .collect())
@@ -576,9 +587,11 @@ impl Elastic {
 
     async fn exchange<T: DeserializeOwned>(&self, request: RequestBuilder, auth: &str) -> Result<T> {
         // without_url keeps the cluster address out of error messages
-        let response = request
-            .header("Authorization", auth)
-            .send()
+        let request = request.header("Authorization", auth).build()?;
+        let elsewhere = request.url().path().contains(':');
+        let response = self
+            .client
+            .execute(request)
             .await
             .map_err(|e| e.without_url())
             .context("request to Elasticsearch failed")?;
@@ -592,8 +605,19 @@ impl Elastic {
             let body = serde_json::from_slice(&body).unwrap_or_default();
             return Err(HttpError::new(status.as_u16(), &body).into());
         }
+        // A search can hold many events, so read all of it only once
+        if elsewhere && let Some(error) = remote::skipped(&serde_json::from_slice::<Clusters>(&body)?._clusters) {
+            return Err(error);
+        }
         serde_json::from_slice(&body).context("unreadable reply from Elasticsearch")
     }
+}
+
+/// The part of a reply that says which clusters answered
+#[derive(serde::Deserialize)]
+struct Clusters {
+    #[serde(default)]
+    _clusters: Value,
 }
 
 fn is_unauthorized(error: &anyhow::Error) -> bool {
@@ -837,10 +861,12 @@ mod tests {
 
     #[test]
     fn targets_that_change_the_url_are_rejected() {
-        for bad in
-            ["", "_all", "a/_doc", "a?x=1", "a#b", "a%2Fb", "other:logs-*", "a b", "..", ".", "a,..", "a,", "a,_all"]
-        {
+        for bad in [
+            "", "_all", "a/_doc", "a?x=1", "a#b", "a%2Fb", "a:b:c", "a::b", ":a", "a:", "a:_all", "a:..", "a b", "..",
+            ".", "a,..", "a,", "a,_all",
+        ] {
             assert!(parse_target(bad).is_err(), "{bad:?} should be rejected");
         }
+        assert!(parse_target("logs-*,other:logs-*,-other:logs-old").is_ok());
     }
 }

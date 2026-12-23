@@ -7,6 +7,7 @@
 use crate::Elastic;
 use crate::fields::{Field, How};
 use crate::ioc::Kind;
+use crate::remote;
 use crate::request::{self, Slice, range};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -99,7 +100,9 @@ async fn ignored(
 
     // `_ignored` has the real name of a field, and a search may use an alias
     let mut stored = BTreeMap::new();
-    for names in request::groups(used.iter().map(|field| field.name.clone())) {
+    let here =
+        if remote::is_remote(index) { Vec::new() } else { used.iter().map(|field| field.name.clone()).collect() };
+    for names in request::groups(here) {
         let path = format!("{index}/_mapping/field/{}?include_defaults=true", names.join(","));
         let reply = elastic.get(&path).await?;
         for one in reply.as_object().into_iter().flat_map(|indices| indices.values()) {
@@ -111,7 +114,20 @@ async fn ignored(
             }
         }
     }
+    // Another cluster doesn't say which fields are aliases, only what fields there are
+    let mut behind_aliases = BTreeSet::new();
+    let mut aliases = Vec::new();
+    if remote::is_remote(index) {
+        let names: Vec<String> = used.iter().map(|field| field.name.clone()).collect();
+        let real = remote::exist(elastic, &[index.to_string()], &names).await?.remove(index).unwrap_or_default();
+        aliases.extend(names.iter().filter(|name| !real.contains(*name)).cloned());
+        behind_aliases.extend(real.into_iter().filter(|name| !names.contains(name)));
+    }
     let mut found = Vec::new();
+    for (_, events) in counts.iter().filter(|(ignored, _)| behind_aliases.contains(**ignored)) {
+        let one = |field: &String| Unseen::Ignored { field: field.clone(), events: *events, above: None };
+        found.extend(aliases.iter().map(one));
+    }
     if list["sum_other_doc_count"] != json!(0) {
         found.push(Unseen::TooMany);
     }

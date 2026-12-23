@@ -48,6 +48,10 @@ Data streams, such as `logs-*`, need only their own name. Standalone indices, su
 when they reach cold or frozen, and access goes by name. Without the `restored-` and `partial-` names, lauger
 reports the renamed ones as not searched.
 
+To search [other clusters](analysts.md#other-clusters) too, analysts need `read`, `read_cross_cluster` and
+`view_index_metadata` for the data there. With certificates between the clusters, roles with the same names on the other
+cluster decide that. With API keys between them, `remote_indices` in the role here does.
+
 Users without any role in Elasticsearch can't sign in. Elasticsearch itself must use HTTPS, or lauger refuses to turn
 sign-in on, except when both are on one computer.
 

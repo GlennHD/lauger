@@ -174,7 +174,6 @@ If that fails, see [When something breaks](docs/server.md#when-something-breaks)
   distinct host name in an index, even for a short range. If one pass takes longer than
   `--timeout`, that index is reported as timed out. A higher `--timeout`, or
   matching only the exact name, helps.
-- **No remote clusters.** Targets such as `other:logs-*` are refused.
 - **No email addresses, file names or URL paths** as IOCs. For a URL, lauger searches for the host.
 - **Saved events are capped** at 10,000 per IOC. Counts still include them all.
 - **Results files hold real log data,** and are not encrypted. Protect them like the logs.

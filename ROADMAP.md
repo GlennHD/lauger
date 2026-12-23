@@ -58,8 +58,8 @@ saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
   [the options](#options-for-scheduled-searches).
 - **Results of an earlier search for other IOCs.** Searching again needs the same IOCs. With
   one more in the list, only that one would have to be searched in old data.
-- **Other clusters** (`other:logs-*`). Coverage must also count a cluster that did not
-  answer. Elasticsearch can leave one out without an error.
+- **Matches on other clusters for the team.** Only whoever searched [another cluster](docs/analysts.md#other-clusters)
+  sees its matches, because nothing here says what a colleague can read there. Asking the other cluster directly could.
 - **Whose key it is:** in lists, a search made by a script has the owner "API key" and the key's
   id. The audit log also has its user and name.
 - **Accessibility:** beyond the automated check, try each new page with only a
@@ -77,7 +77,6 @@ Each has a default, so nothing waits for an answer.
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
 | Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search up to now** |
 | Whether searches are announced in a channel, and where (`--webhook-site`) | Team lead | Only in the page |
-| Whether other clusters must be searched | Team lead | No |
 
 ### Options for scheduled searches
 

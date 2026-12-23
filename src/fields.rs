@@ -8,6 +8,7 @@
 use crate::filter::{Filter, Operator};
 use crate::ioc::{Group, Kind};
 use crate::journal::Scope;
+use crate::remote;
 use crate::request::{self, is_timeout};
 use crate::reuse::hash;
 use crate::search::original_name;
@@ -375,7 +376,7 @@ pub struct Lookup {
     filters: Vec<Filter>,
     search_message: bool,
     /// Names and patterns to ask for
-    names: Vec<String>,
+    pub names: Vec<String>,
     /// How many of them to ask for at once
     at_once: AtomicUsize,
 }
@@ -439,7 +440,10 @@ impl Lookup {
         let ignored = json!({ "fields": ["_ignored"] });
         replies.push(elastic.field_caps(indices, &format!("{options}&include_empty_fields=false"), &ignored).await?);
         let parts = "*.mappings.runtime.*.type,*.mappings.dynamic,*.mappings.**.dynamic,*.mappings.**.enabled";
-        let mut mappings: Value = elastic.get(&format!("{indices}/_mapping?filter_path={parts}")).await?;
+        let mut mappings = match remote::parts(indices).1 {
+            Some(here) => elastic.get(&format!("{here}/_mapping?filter_path={parts}")).await?,
+            None => Value::Null,
+        };
         let mut replies = replies.iter().map(split);
         let mut all = replies.next().unwrap_or_default();
         for mut reply in replies {
@@ -453,6 +457,10 @@ impl Lookup {
                 }
                 true
             });
+        }
+        // Another cluster doesn't show its mappings, so look at some events to be sure
+        for (_, caps) in all.iter_mut().filter(|(name, _)| remote::is_remote(name)) {
+            caps["hides_fields"] = json!(true);
         }
         for (name, mapping) in mappings.as_object_mut().into_iter().flatten() {
             // ILM can rename an index between two requests
@@ -618,7 +626,7 @@ fn nested_path(caps: &Value, name: &str) -> Option<String> {
 
 /// Split a reply about many indices into one for each, as if it had been asked
 /// for on its own.
-fn split(reply: &Value) -> HashMap<String, Value> {
+pub fn split(reply: &Value) -> HashMap<String, Value> {
     let list = |names: &Value| -> Option<BTreeSet<String>> {
         names.as_array().map(|names| names.iter().filter_map(|name| name.as_str().map(String::from)).collect())
     };
