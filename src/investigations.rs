@@ -21,6 +21,7 @@ use crate::names::is_unfit;
 use crate::report;
 use crate::steps;
 use crate::time::Time;
+use crate::timeline;
 use anyhow::Result;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, State as Shared};
@@ -256,6 +257,7 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
     }
     record["searches"] = json!(searches);
     record["steps"] = json!(steps::of(db, id)?);
+    record["timeline"] = json!(timeline::of(db, id)?);
     record["notes"] = json!(notes(db, id)?);
     record["expiry"] = expiry::of_investigation(db, id).map_err(broken)?;
     let mut find = db.prepare_cached(

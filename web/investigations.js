@@ -216,6 +216,7 @@ function investigationButton({ id }) {
   const show = async () => {
     const { investigations: found } = await api(`investigations?search=${encodeURIComponent(id)}`);
     if (search?.id !== id) return;
+    openWith = { search: id, investigations: found.filter(({ status }) => status === "open") };
     parts.part.replaceChildren(...(found.length ? [el("p", { className: "sub" }, `In ${plural(found.length, "investigation")}: `,
       found.flatMap((one, i) => [i > 0 && ", ", el("a", { href: `#/investigation/${one.id}` }, one.title)]))] : []));
   };
@@ -317,7 +318,7 @@ async function openInvestigation() {
   invFilter.result = null;
   findIoc.value = "";
   invAffected.forget();
-  invParts = Object.fromEntries(["head", "related", "steps", "newStep", "report", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
+  invParts = Object.fromEntries(["head", "related", "steps", "newStep", "report", "timeline", "searches", "notes", "write", "changes"].map((name) => [name, el("div")]));
   invParts.newStep.append(newStepForm());
   invParts.newStep.hidden = true;
   const text = el("textarea", { rows: 3, id: "new-note" });
@@ -366,6 +367,7 @@ function drawInvestigation() {
   drawRelated();
   drawSteps();
   drawInvReport();
+  drawEntries();
   drawInvSearches();
   drawNotes();
   drawChanges();
@@ -602,10 +604,11 @@ async function openVersions(note) {
 }
 
 function drawChanges() {
-  const words = ({ created, added = [], removed = [], changed, note, step, checklist, steps, how, status, owner, people }) => [
+  const words = ({ created, added = [], removed = [], changed, note, step, timeline, checklist, steps, how, status, owner, people }) => [
     created && "opened the investigation",
     checklist && `added ${plural(steps, "step")} of the checklist “${checklist}”`, added.length && `added ${plural(added.length, "search", "searches")}`, removed.length && `took out ${plural(removed.length, "search", "searches")}`,
     note && `${how} a note`,
+    timeline && `${how} “${timeline}” ${{ added: "to", removed: "from" }[how] ?? "in"} the timeline`,
     step && ({ added: `added the step “${step}”`, done: `did “${step}”`, removed: `removed the step “${step}”` }[how] ?? `${how === "changed" ? "changed" : "opened"} the step “${step}”${how === "changed" ? "" : " again"}`),
     ...Object.entries(changed ?? {}).map(([name, before]) => ({
       status: status === "closed" ? "closed it" : "opened it again", owner: `made ${owner?.name} the lead${before ? ` instead of ${before}` : ""}`,

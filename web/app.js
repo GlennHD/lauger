@@ -1924,7 +1924,7 @@ function openEvents(row, filters = []) {
       const shown = open.ariaExpanded === "true";
       open.ariaExpanded = String(!shown);
       if (shown) line.nextElementSibling.remove();
-      else line.after(el("tr", { className: "detail" }, el("td", { colSpan: line.cells.length }, el("p", { className: "sub" }, `Index ${index} `, search.kibana && host && !Number.isNaN(Date.parse(stamp)) && aroundButton(host[0], host[1], new Date(stamp).toISOString(), "this event")), details(event))));
+      else line.after(el("tr", { className: "detail" }, el("td", { colSpan: line.cells.length }, el("p", { className: "sub" }, `Index ${index} `, entryButton(ioc, found), " ", search.kibana && host && !Number.isNaN(Date.parse(stamp)) && aroundButton(host[0], host[1], new Date(stamp).toISOString(), "this event")), details(event))));
     });
     return line;
   };

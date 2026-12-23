@@ -58,6 +58,7 @@ mod store;
 mod team_links;
 mod templates;
 mod time;
+mod timeline;
 mod unseen;
 mod updates;
 mod webhook;

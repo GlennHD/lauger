@@ -1143,7 +1143,7 @@ see.
   Replies 201 with the investigation.
 - `GET /api/investigations/{id}` has everything but results: `version`, `title`,
   `summary`, `link`, `status`, `conclusion`, `owner` (the lead), `people`, `tags`,
-  `searches`, `steps`, `notes`, `changes` and `known_people`.
+  `searches`, `steps`, `timeline`, `notes`, `changes` and `known_people`.
 - `POST /api/investigations/{id}` changes the parts it names: `{"version": 3, "title":
   "...", "summary": "...", "link": "...", "tags": [...], "owner": "<person>", "people":
   ["<person>"], "status": "closed", "conclusion": "..."}`. Closing needs a conclusion. A
@@ -1155,6 +1155,8 @@ see.
 - `POST /api/investigations/{id}/steps` adds something to do: `{"text": "...", "person": "<person>"}`. `person` is optional.
 - `POST /api/investigations/{id}/steps/{step}` replaces it: `{"version": 1, "text": "...", "person": null, "done": true}`. An
   empty text removes the step.
+- `POST /api/investigations/{id}/timeline` adds something that happened: `{"time": "2026-07-01T10:00:00Z", "text": "..."}`.
+- `POST /api/investigations/{id}/timeline/{entry}` replaces it: `{"version": 1, "time": "...", "text": "..."}`. An empty text removes it.
 - `GET /api/checklists` has the checklists of the team: `{"checklists": [{"id": 1, "version": 2, "name": "Phishing", "owner":
   "bob", "steps": ["..."], "changed": "...", "can_change": true}]}`. `POST` adds one: `{"name": "...", "steps": ["..."]}`, with up to
   50 steps. `POST /api/checklists/{id}` replaces one and also takes its `version`, and `/delete` below that takes `{}`. Only the owner and admins can do that.

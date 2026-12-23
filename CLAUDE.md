@@ -256,6 +256,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Checklists (`src/checklists.rs`, `web/checklists.js`) are copied into an investigation as next steps.
 - Next steps (`src/steps.rs`, `web/steps.js`) belong to an investigation and go through `change_one`, like notes. Someone's own
   are on their home page.
+- The timeline of an investigation (`src/timeline.rs`, `web/timeline.js`) has only times and text that someone wrote, never an event,
+  because everyone can read it.
 - People (`src/profiles.rs`, `web/profiles.js`): wherever the page names someone, use `person(name, id)`, which adds their
   picture, and never "you". A picture is an untrusted file, so only what `redraw` made of it is saved. Being around counts
   what someone did, not an open tab, and what they have open stays in memory.

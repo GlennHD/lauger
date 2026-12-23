@@ -13,7 +13,7 @@ const formatIn = (name) => new Intl.DateTimeFormat("sv-SE", { timeZone: name, da
 function setZone(name) {
   try {
     const known = name === "computer" ? Intl.DateTimeFormat().resolvedOptions().timeZone : name;
-    zone = known && !/^(Etc\/)?(UTC|GMT)$/.test(known) ? { name: known, format: formatIn(known) } : null;
+    zone = known && !/^(Etc\/)?(UTC|GMT)$/.test(known) ? { name: known, short: shortZone(known) ?? cityOf(known), format: formatIn(known) } : null;
   } catch {
     zone = null; // a zone that this browser doesn't know
   }
@@ -21,7 +21,13 @@ function setZone(name) {
 
 /// "America/New_York" is shown as "New York". This must be next to every time on the page.
 const cityOf = (name) => name.split("/").at(-1).replaceAll("_", " ");
-const zoneName = () => (zone ? cityOf(zone.name) : "UTC");
+/// "CT" for Chicago, as people there write it. Null where English has no such short name.
+function shortZone(name) {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: name, timeZoneName: "shortGeneric" }).formatToParts(new Date());
+  const short = parts.find(({ type }) => type === "timeZoneName").value;
+  return /^[A-Z]{2,4}$/.test(short) && short !== "GMT" ? short : null;
+}
+const zoneName = () => (zone ? zone.short : "UTC");
 
 /// A time in the chosen zone, such as "2026-12-23 14:20:05"
 const clock = (text) => (zone ? zone.format.format(new Date(text)) : utc(text));
@@ -42,6 +48,11 @@ function fromInput(text) {
 
 // ---- Choosing ----
 
+const COMMON_ZONES = [
+  ["America/New_York", "Eastern (ET)"], ["America/Chicago", "Central (CT)"], ["America/Denver", "Mountain (MT)"], ["America/Phoenix", "Arizona (MST)"],
+  ["America/Los_Angeles", "Pacific (PT)"], ["America/Anchorage", "Alaska (AKT)"], ["Pacific/Honolulu", "Hawaii (HST)"],
+  ["Europe/London", "United Kingdom"], ["Europe/Berlin", "Central Europe"], ["Asia/Kolkata", "India"], ["Asia/Tokyo", "Japan"], ["Australia/Sydney", "Sydney"],
+];
 const USUAL_DAYS = 30;
 
 /// What the form for a new search begins with
@@ -60,6 +71,7 @@ async function loadPreferences() {
   } catch {
     setZone(null); // the page works without
   }
+  $("menu-zone").textContent = `Times in ${zoneName()}`;
   drawRange();
 }
 
@@ -68,10 +80,14 @@ async function openPreferences() {
   const now = await api("preferences");
   const own = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const option = (value, text) => el("option", { value, selected: (now.time_zone ?? "") === value }, text);
-  const names = Intl.supportedValuesOf("timeZone").filter((name) => name !== "UTC");
-  if (now.time_zone && now.time_zone !== "computer" && !names.includes(now.time_zone)) names.push(now.time_zone);
+  const names = Intl.supportedValuesOf("timeZone").filter((name) => name !== "UTC" && !COMMON_ZONES.some(([common]) => common === name));
+  if (now.time_zone && now.time_zone !== "computer" && !names.includes(now.time_zone) && !COMMON_ZONES.some(([common]) => common === now.time_zone)) names.push(now.time_zone);
   const zones = el("select", { id: "time-zone", onchange: () => drawNow() },
-    option("", "UTC"), option("computer", `This computer's: ${cityOf(own)}`), names.map((name) => option(name, name.replaceAll("_", " "))));
+    option("", "UTC"), option("computer", `This computer's: ${cityOf(own)}`),
+    el("optgroup", { label: "Common" }, COMMON_ZONES.map(([name, text]) => option(name, text))),
+    // By city, so that typing one finds it
+    el("optgroup", { label: "All, by city" }, names.map((name) => [name, `${cityOf(name)}, ${name.split("/").slice(0, -1).join(", ").replaceAll("_", " ")}`])
+      .sort(([, a], [, b]) => a.localeCompare(b)).map(([name, text]) => option(name, text))));
   const example = el("p", { className: "hint" });
   const drawNow = () => {
     const name = zones.value === "computer" ? own : zones.value;

@@ -45,6 +45,7 @@ use crate::store::{self, Store};
 use crate::team_links;
 use crate::templates::{self, Chosen};
 use crate::time::{Time, last_days};
+use crate::timeline;
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
 use crate::{deletion, home, monitor, names, restart};
@@ -370,6 +371,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(preferences::router(server.clone()))
         .merge(reminders::router(server.clone()))
         .merge(steps::router(server.clone()))
+        .merge(timeline::router(server.clone()))
         .merge(checklists::router(server.clone()))
         .merge(related::router(server.clone()))
         .merge(lists::router(server.clone()))
@@ -3872,7 +3874,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 109] = [
+    const AUDITED: [(&str, &str); 111] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3957,6 +3959,8 @@ pub mod tests {
         ("POST /api/investigations/{id}/marks", "change-investigation"),
         ("POST /api/investigations/{id}/steps", "change-investigation"),
         ("POST /api/investigations/{id}/steps/{step}", "change-investigation"),
+        ("POST /api/investigations/{id}/timeline", "change-investigation"),
+        ("POST /api/investigations/{id}/timeline/{entry}", "change-investigation"),
         ("GET /api/investigations/{id}/report", "open-report"),
         ("GET /api/investigations/{id}/report.html", "export-report"),
         ("GET /api/investigations/{id}/report.csv", "export-report"),
@@ -4216,6 +4220,11 @@ pub mod tests {
             ("POST /api/investigations/{id}/notes/{note}", json!({ "version": 1, "text": "say it" })),
             ("POST /api/investigations/{id}/steps", json!({ "text": "say 198.51.100.1" })),
             ("POST /api/investigations/{id}/steps/{step}", json!({ "version": 1, "text": "say it", "done": true })),
+            ("POST /api/investigations/{id}/timeline", json!({ "time": "2026-07-01T00:00:00Z", "text": "say when" })),
+            (
+                "POST /api/investigations/{id}/timeline/{entry}",
+                json!({ "version": 1, "time": "2026-07-01T00:00:00Z", "text": "say who" }),
+            ),
             ("GET /api/investigations/{id}/related", Value::Null),
             ("POST /api/checklists", json!({ "name": "Phishing", "steps": ["say why"] })),
             ("GET /api/checklists", Value::Null),
@@ -4243,6 +4252,7 @@ pub mod tests {
             let path = path
                 .replace("{note}", "1")
                 .replace("{step}", "1")
+                .replace("{entry}", "1")
                 .replace("{id}", if path.starts_with("searches") { id } else { "1" });
             if method == "GET" {
                 assert_eq!(ann.status(&path).await, 200, "{request}");
