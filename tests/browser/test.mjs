@@ -296,6 +296,39 @@ async function openInKibana(page, id) {
   await page.reload();
 }
 
+/// The metrics by person sort, filter and open to all. This server has no sign-in, so its
+/// reply is made up here.
+async function metricsByPerson(page) {
+  const one = (id, name, days, used, more = {}) =>
+    ({ id, name, script: false, you: false, last_active: `2026-12-${10 + days}T09:00:00.000+00:00`, active_days: days, used, searches: 0, iocs: 0, events: 0, ...more });
+  const people = [one("native1/ann", "ann", 9, { searches: 9, results: 4 }, { searches: 12, iocs: 40, events: 36000 }), one("native1/bob", "bob", 3, { results: 3 }),
+    one("saml1/bob", "bob", 5, { investigations: 2 }), one("_es_api_key/ab12", "ann (API key nightly)", 12, { searches: 12 }, { script: true })];
+  let access = "admins";
+  await page.route(/\/api\/metrics\/people/, (route) => route.fulfill({ json: { access, everyone: true, from: "2026-11-24", active_since: "2026-12-01", people, unit: "day", steps: [{ from: "2026-12-01", people: 0 }, { from: "2026-12-02", people: 3 }] } }));
+  await page.route(/\/api\/admin\/metrics\/people/, (route) => { ({ access } = route.request().postDataJSON()); return route.fulfill({ json: { access } }); });
+  await page.goto(`${site}/#/metrics`);
+  await page.getByRole("heading", { name: "Metrics", level: 1 }).waitFor();
+  check(!(await page.getByRole("link", { name: "People" }).count()), "without sign-in there are metrics by person");
+  await page.evaluate(() => { user = "ann"; admin = true; location.hash = "#/metrics/people?sort=days"; });
+  await page.getByRole("heading", { name: "Everyone" }).waitFor();
+  const names = async () => (await page.locator("#metrics tbody tr td:first-child").allTextContents()).join();
+  check((await names()) === "bob (native1),bob (saml1),ann,ann (API key nightly)", `people are sorted as ${await names()}`);
+  check((await page.locator(".stat-value").last().textContent()) === "3", "a script counts as a person");
+  check((await page.locator("#metrics tbody a").getAttribute("href")).includes("analyst=native1%2Fann&made_from=2026-11-24"), "the link does not lead to ann's searches");
+  await accessible(page, "metrics by person");
+  await page.getByRole("button", { name: "Filter by used for, in days" }).click();
+  await page.getByRole("checkbox", { name: "Results" }).check();
+  await page.keyboard.press("Escape");
+  check((await names()) === "bob (native1),ann", `those who opened results are ${await names()}`);
+  const all = page.getByRole("group", { name: "Who sees everyone" }).getByRole("button", { name: "Everyone" });
+  await all.click();
+  await page.locator('#metrics [aria-label="Who sees everyone"] [aria-pressed=true]', { hasText: "Everyone" }).waitFor();
+  await page.unroute(/\/api\/metrics\/people/);
+  await page.unroute(/\/api\/admin\/metrics\/people/);
+  await page.goto(`${site}/#/searches`);
+  await page.reload();
+}
+
 /// Each state offers only ways to search again that the server accepts in it.
 async function waysAreRight(page) {
   const all = { can_start: true, can_read: true, report: null };
@@ -723,6 +756,7 @@ async function run() {
     await filterAndDeleteSeveral(page);
     await useTemplates(page);
     await openMenu(page);
+    await metricsByPerson(page);
     await updateUnderneath(page);
 
     for (const [name, hash, heading] of [

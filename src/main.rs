@@ -28,6 +28,7 @@ mod monitor;
 mod names;
 mod notify;
 mod page;
+mod people;
 mod plan;
 mod queue;
 mod repeats;

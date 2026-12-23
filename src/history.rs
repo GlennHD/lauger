@@ -1210,6 +1210,51 @@ pub fn sources_to_check(store: &Store, totals: &metrics::Totals, analyst: &Analy
     })
 }
 
+/// Add every search that has searched something. `can_read` gets its number, owner and
+/// data, and says whether what it found counts.
+fn add_searches(
+    db: &Connection,
+    totals: &mut metrics::Totals,
+    links: &Links,
+    mut can_read: impl FnMut(i64, &Option<String>, Option<i64>) -> bool,
+) -> Result<()> {
+    let mut find = db.prepare(
+        "SELECT number, created, owner, sources, filters <> '[]' AS filtered, work, checked, matches, matching_events
+         FROM past_search WHERE created >= ?1 AND coverage IS NOT NULL",
+    )?;
+    let mut rows = find.query([first_moment(totals)])?;
+    while let Some(row) = rows.next()? {
+        let created: i64 = row.get("created")?;
+        let owner: Option<String> = row.get("owner")?;
+        let can_read = can_read(row.get("number")?, &owner, row.get("sources")?);
+        // One person counts once, whatever their names were
+        let owner = owner.map(|owner| links.now(&owner));
+        let work: Value = serde_json::from_str(&row.get::<_, String>("work")?)?;
+        let count = |name: &str| row.get::<_, Option<i64>>(name).map(|count| count.unwrap_or(0) as u64);
+        totals.add(metrics::Past {
+            created: Time::from_millis(created).filter(|_| created > 0).map(|time| time.date()),
+            owner: owner.as_deref(),
+            filtered: row.get("filtered")?,
+            work: &work,
+            iocs: count("checked")?,
+            matches: count("matches")?,
+            events: count("matching_events")?,
+            can_read,
+        });
+    }
+    Ok(())
+}
+
+/// What each analyst searched, without anything about what that found
+pub fn by_analyst(
+    store: &Store,
+    mut totals: metrics::Totals,
+    links: &Links,
+) -> Result<BTreeMap<String, metrics::Step>> {
+    store.read(|db| add_searches(db, &mut totals, links, |_, _, _| false))?;
+    Ok(totals.by_analyst())
+}
+
 /// Add every search that has searched something to the totals. What was found counts
 /// only where `Analyst::learn` has shown that they can read it.
 pub fn add_up(
@@ -1222,33 +1267,13 @@ pub fn add_up(
     let first = first_moment(totals);
     store.read(|db| {
         let mut readable: HashSet<i64> = HashSet::new();
-        let mut find = db.prepare(
-            "SELECT number, created, owner, sources, filters <> '[]' AS filtered, work, checked, matches, matching_events
-             FROM past_search WHERE created >= ?1 AND coverage IS NOT NULL",
-        )?;
-        let mut rows = find.query([first])?;
-        while let Some(row) = rows.next()? {
-            let created: i64 = row.get("created")?;
-            let owner: Option<String> = row.get("owner")?;
-            let can_read = sources.can_read(analyst, &owner, row.get("sources")?);
+        add_searches(db, totals, links, |number, owner, data| {
+            let can_read = sources.can_read(analyst, owner, data);
             if can_read {
-                readable.insert(row.get("number")?);
+                readable.insert(number);
             }
-            // One person counts once, whatever their names were
-            let owner = owner.map(|owner| links.now(&owner));
-            let work: Value = serde_json::from_str(&row.get::<_, String>("work")?)?;
-            let count = |name: &str| row.get::<_, Option<i64>>(name).map(|count| count.unwrap_or(0) as u64);
-            totals.add(metrics::Past {
-                created: Time::from_millis(created).filter(|_| created > 0).map(|time| time.date()),
-                owner: owner.as_deref(),
-                filtered: row.get("filtered")?,
-                work: &work,
-                iocs: count("checked")?,
-                matches: count("matches")?,
-                events: count("matching_events")?,
-                can_read,
-            });
-        }
+            can_read
+        })?;
         let iocs: i64 = db.query_row(
             "SELECT count(*) FROM past_value v
              WHERE EXISTS (SELECT 1 FROM past_ioc p WHERE p.value = v.number AND p.created >= ?1 AND p.checked = 1)",
