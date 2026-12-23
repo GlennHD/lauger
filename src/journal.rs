@@ -174,6 +174,7 @@ impl Scope {
 pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
     let mut line = Vec::new();
     let mut position = file.read_until(b'\n', &mut line)? as u64;
+    ensure!(line.ends_with(b"\n"), "the file has no complete first line");
     let header = serde_json::from_slice(&line).context("the file has no complete first line")?;
     let scope = Scope::read(&header)?;
     let mut journal = Journal { length: position, ..Journal::new(&scope) };
@@ -189,7 +190,9 @@ pub fn read(mut file: impl BufRead) -> Result<(Scope, Journal)> {
         if let Some(position) = broken {
             bail!("the file is damaged at byte {position}");
         }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+        // Even if only the end of its line is missing, the next record must not follow on it
+        let record = serde_json::from_slice::<Value>(&line).ok().filter(|_| line.ends_with(b"\n"));
+        let Some(record) = record else {
             broken = Some(position);
             continue;
         };
@@ -424,6 +427,20 @@ mod tests {
                     fields: BTreeMap::from([("a_ip".into(), 1)])
                 }]
             );
+        }
+    }
+
+    #[test]
+    fn a_file_can_be_cut_off_anywhere() {
+        let whole = format!("{}\n{{\"type\":\"event\"}}\n{}\n", scope().record(), searched());
+        let first = whole.find('\n').unwrap() + 1;
+        for cut in 0..=whole.len() {
+            let Ok((_, journal)) = read(&whole.as_bytes()[..cut]) else {
+                assert!(cut < first, "cut at {cut}");
+                continue;
+            };
+            // The next record is written here, so it must be the start of a line
+            assert!(whole[..journal.length as usize].ends_with('\n'), "cut at {cut}");
         }
     }
 
