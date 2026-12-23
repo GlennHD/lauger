@@ -7,7 +7,7 @@
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `7730ae4`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `16d2d9c`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
