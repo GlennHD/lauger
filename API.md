@@ -228,6 +228,8 @@ matches or events that they have no access to.
   until it is null. `GET /api/admin` and `GET /api/notifications` have it as `message`.
 - `GET /api/admin` has the state of the server as `health`: the `requests` and which `failed` `since` it started, whether
   `elasticsearch` answered the last one, the `disk` (`free`, `size` in bytes, `low` if no search may start), and what is `saved`.
+- `GET /api/admin/clusters` replies with `asked` and the other `clusters` that Elasticsearch knows, each with its `name`, whether it
+  is `connected` now, its `version` and an `error`, which are null if there is none.
 - `POST /api/admin/people/remove-picture` takes `{"id": "native1/bob"}`.
 - `POST /api/admin/team-links/remove` takes `{"name": "Kibana"}`.
 - `POST /api/admin/kibana` takes `{"address": "https://kibana.corp.example/s/soc"}`, or null for no
@@ -359,10 +361,11 @@ The other requests:
 
 ## GET and POST /api/preferences
 
-What each analyst chose for themselves: `{"time_zone": "America/Chicago", "kibana_space": "soc", "team_space": "security"}`.
+What each analyst chose for themselves: `{"time_zone": "America/Chicago", "kibana_space": "soc", "days": 90, "team_space": "security"}`.
 `time_zone` is null for UTC, or `computer` for the one of the browser. `kibana_space` is the space that
 **Open in Kibana** uses, or null for the one of the team, which is `team_space` and null without a Kibana address.
-POST takes the first two. The API always replies with times in UTC.
+`days` is how far
+back a new search on the page goes, or null for 30. Searches made with the API say it themselves. POST takes the first three. The API always replies with times in UTC.
 
 ## POST /api/searches/{id}/reminder
 

@@ -3871,7 +3871,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 106] = [
+    const AUDITED: [(&str, &str); 107] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3968,6 +3968,7 @@ pub mod tests {
         ("POST /api/admin/people/remove-picture", "change-picture"),
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
+        ("GET /api/admin/clusters", ""),
         ("GET /api/admin/audit", "open-audit-log"),
         // Which searches are past a limit. How much they hold needs access to their data
         ("GET /api/admin/expiry", ""),
@@ -4265,6 +4266,7 @@ pub mod tests {
         test.new_actions(&mut seen);
         for (request, body) in [
             ("GET /api/admin", Value::Null),
+            ("GET /api/admin/clusters", Value::Null),
             ("GET /api/admin/expiry", Value::Null),
             ("POST /api/admin/expiry", json!({ "days": 90, "seen": 0 })),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),

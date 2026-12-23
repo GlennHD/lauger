@@ -406,6 +406,11 @@ impl World {
                 .collect();
             return (200, json!({ "indices": closed }));
         }
+        if path.ends_with("/_resolve/cluster") {
+            let names = self.indices.iter().map(|index| remote::split(&index.original).0.trim_end_matches(':'));
+            let state = |name: &str| (name.to_string(), json!({ "connected": true, "version": { "number": "9.5.5" } }));
+            return (200, names.filter(|name| !name.is_empty()).map(state).collect());
+        }
         if api == "_resolve" {
             let streams: BTreeSet<String> = self.indices.iter().filter_map(|index| self.stream(index)).collect();
             let streams: Vec<Value> = streams.iter().map(|name| json!({ "name": name })).collect();

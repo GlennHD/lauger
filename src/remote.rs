@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 const SUGGEST_TIMEOUT: Duration = Duration::from_secs(3);
+const STATES_TIMEOUT: Duration = Duration::from_secs(10);
 const TIERS: [&str; 5] = ["hot", "warm", "cold", "frozen", "content"];
 
 /// "east:logs-1" becomes "east:" and "logs-1". The first part is empty for this cluster.
@@ -114,6 +115,21 @@ pub async fn suggestions(elastic: &Elastic) -> Vec<(&'static str, Vec<Value>)> {
         (name, all)
     };
     vec![list("indices"), list("data_streams")]
+}
+
+/// Each other cluster that this one knows, and whether it can be reached now. This needs no
+/// privileges, and reads nothing there.
+pub async fn states(elastic: &Elastic) -> Result<Vec<Value>> {
+    let ask = elastic.get_once("_resolve/cluster?timeout=5s");
+    let reply = tokio::time::timeout(STATES_TIMEOUT, ask).await.context("no answer in time")??;
+    let clusters = reply.as_object().context("not a list of clusters")?;
+    let state = |(name, cluster): (&String, &Value)| {
+        json!({
+            "name": name, "connected": cluster["connected"] == json!(true),
+            "version": cluster["version"]["number"], "error": cluster["error"]
+        })
+    };
+    Ok(clusters.iter().map(state).collect())
 }
 
 fn strings(list: &Value) -> impl Iterator<Item = String> {
@@ -254,6 +270,32 @@ mod tests {
             let error = skipped(&reply(1, kind)).unwrap();
             assert_eq!(error.to_string(), format!("Elasticsearch returned {status}: cluster east: why"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_cluster_only_counts_as_connected_if_it_says_so() {
+        let elastic = crate::fake::fake(|path, _| match path {
+            "/_resolve/cluster?timeout=5s" => {
+                let east = json!({ "connected": true, "version": { "number": "9.5.5" } });
+                let west = json!({ "connected": true, "error": "no access" });
+                (200, json!({ "east": east, "gone": { "connected": false }, "odd": {}, "west": west }))
+            }
+            _ => (404, Value::Null),
+        });
+        let states = states(&elastic.await).await.unwrap();
+        let shown: Vec<_> =
+            states.iter().map(|one| (one["name"].as_str().unwrap(), one["connected"] == true, &one["error"])).collect();
+        let nothing = Value::Null;
+        let expected = [
+            ("east", true, &nothing),
+            ("gone", false, &nothing),
+            ("odd", false, &nothing),
+            ("west", true, &json!("no access")),
+        ];
+        assert_eq!(shown, expected);
+        assert_eq!(states[0]["version"], "9.5.5");
+        let refuses = crate::fake::fake(|_, _| (403, Value::Null)).await;
+        assert!(super::states(&refuses).await.is_err());
     }
 
     #[test]
