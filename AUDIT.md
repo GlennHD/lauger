@@ -70,6 +70,7 @@ never deletes it.
 | `keep-events` | Someone chose to keep the saved events of a search or investigation longer, with the date and reason, or ended that |
 | `remove-events` | The saved events of a search expired. Written before they are removed, by lauger itself, and also if the search had none: otherwise the log would say which searches had matches |
 | `open-audit-log` | An admin read this log, with what they looked for |
+| `open-people-metrics` | Someone was shown the metrics of their colleagues by person, with the period |
 | `start-server` | lauger started |
 
 `event.outcome` is `failure` if lauger refused it, for example because the person has no
@@ -87,7 +88,7 @@ key and address, and once an hour for each address with refused ones. Its `user.
 A page that stays open asks again every few seconds. So `open-results`, `open-history`
 and `open-events` are written once an hour for each person, address and search,
 `open-investigation` and `open-report` once an hour for each investigation and set of
-searches, and `open-audit-log` once an hour for each filter. Every export is written.
+searches, `open-people-metrics` once an hour for each period, and `open-audit-log` once an hour for each filter. Every export is written.
 
 One entry, on several lines here:
 
@@ -128,7 +129,7 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
   than the list of searches.
 - **Who is around, and what they have open.** That is only in memory. The time when each person was last active is in the
   database.
-- **The lists of searches and investigations, metrics, templates and queries.** They show no events, though
+- **The lists of searches and investigations, metrics of the team, templates and queries.** They show no events, though
   the list says how many IOCs matched, to those with access.
 - **Searches from the command line.**
 - **Who it was, without `--sign-in`.** Everyone is the same then, so there is no `user`.

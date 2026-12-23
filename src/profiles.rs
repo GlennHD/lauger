@@ -12,7 +12,6 @@ use crate::api::{self, Reply, Server, bad, blocking, broken, failure, owner_name
 use crate::audit::Action;
 use crate::auth::{BY_ITSELF, Caller};
 use crate::investigations::known_people;
-use crate::journal::iso;
 use crate::store::Store;
 use crate::time::Time;
 use crate::{history, keys};
@@ -240,7 +239,8 @@ pub fn router(server: Arc<Server>) -> Router {
         .with_state(server)
 }
 
-/// Everyone who has used lauger, under the name they have now
+/// Everyone who has used lauger, under the name they have now. When someone was last active is not for
+/// everyone: `people` decides who sees that.
 fn everyone(server: &Server, caller: &Caller) -> Reply<Vec<Value>> {
     let around = places(server, caller)?;
     let activity = activity(server)?;
@@ -261,7 +261,7 @@ fn everyone(server: &Server, caller: &Caller) -> Reply<Vec<Value>> {
         let activity = activity.get(&id).copied().unwrap_or_default();
         json!({
             "id": id, "name": owner_name(&id), "names": names, "picture": pictures.get(&id).cloned().flatten(),
-            "around": activity.around, "last_active": activity.last_active.map(iso), "at": around.get(&id)
+            "around": activity.around, "at": around.get(&id)
         })
     });
     Ok(people.collect())

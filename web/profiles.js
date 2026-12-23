@@ -94,7 +94,7 @@ let aroundDrawn = "";
 function drawAround() {
   const all = others();
   // Leave the list alone when nothing changed, so that it can be read and clicked
-  const now = JSON.stringify(all.map(({ last_active, ...one }) => one));
+  const now = JSON.stringify(all);
   if (now === aroundDrawn) return;
   aroundDrawn = now;
   $("around").hidden = !all.length;
