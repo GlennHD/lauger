@@ -1,0 +1,94 @@
+// What each person chose for themselves: the time zone in which the page shows times, and the
+// Kibana space of "Open in Kibana". Uses the helpers in app.js, once both have loaded.
+"use strict";
+
+// ---- Times ----
+
+// Null shows UTC, which is what the server, the API and downloaded files always use
+let zone = null;
+
+const formatIn = (name) => new Intl.DateTimeFormat("sv-SE", { timeZone: name, dateStyle: "short", timeStyle: "medium" });
+
+/// `name` is a time zone, "computer" for that of the browser, or null for UTC.
+function setZone(name) {
+  try {
+    const known = name === "computer" ? Intl.DateTimeFormat().resolvedOptions().timeZone : name;
+    zone = known && !/^(Etc\/)?(UTC|GMT)$/.test(known) ? { name: known, format: formatIn(known) } : null;
+  } catch {
+    zone = null; // a zone that this browser doesn't know
+  }
+}
+
+/// "America/New_York" is shown as "New York". This must be next to every time on the page.
+const cityOf = (name) => name.split("/").at(-1).replaceAll("_", " ");
+const zoneName = () => (zone ? cityOf(zone.name) : "UTC");
+
+/// A time in the chosen zone, such as "2026-12-23 14:20:05"
+const clock = (text) => (zone ? zone.format.format(new Date(text)) : utc(text));
+const day = (text) => clock(text).slice(0, 10);
+const bothClocks = (text) => (zone ? `${clock(text)} ${zoneName()}\n${utc(text)} UTC` : `${utc(text)} UTC`);
+
+/// For headings of columns with times
+const zoned = (heading) => (typeof heading === "string" ? heading.replace("(UTC)", `(${zoneName()})`) : heading);
+
+/// For fields where someone types a time
+const toInput = (time) => clock(time).slice(0, 16).replace(" ", "T");
+function fromInput(text) {
+  const wanted = Date.parse(`${text}Z`);
+  const ahead = (time) => Date.parse(`${clock(time).replace(" ", "T")}Z`) - Math.floor(time / 1000) * 1000;
+  // The second try is for hours close to where the clocks change
+  return isNaN(wanted) ? wanted : wanted - ahead(wanted - ahead(wanted));
+}
+
+// ---- Choosing ----
+
+async function loadPreferences() {
+  try {
+    setZone((await api("preferences")).time_zone);
+  } catch {
+    setZone(null); // the page works without
+  }
+  drawRange();
+}
+
+async function openPreferences() {
+  const writes = isWriting(); // before the dialog counts as writing too
+  const now = await api("preferences");
+  const own = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const option = (value, text) => el("option", { value, selected: (now.time_zone ?? "") === value }, text);
+  const names = Intl.supportedValuesOf("timeZone").filter((name) => name !== "UTC");
+  if (now.time_zone && now.time_zone !== "computer" && !names.includes(now.time_zone)) names.push(now.time_zone);
+  const zones = el("select", { id: "time-zone", onchange: () => drawNow() },
+    option("", "UTC"), option("computer", `This computer's: ${cityOf(own)}`), names.map((name) => option(name, name.replaceAll("_", " "))));
+  const example = el("p", { className: "hint" });
+  const drawNow = () => {
+    const name = zones.value === "computer" ? own : zones.value;
+    example.textContent = `Now it is ${name ? formatIn(name).format(new Date()).slice(0, 16) : utc(Date.now()).slice(0, 16)}. Files and summaries for a ticket stay in UTC.`;
+  };
+  drawNow();
+  const space = now.team_space !== null && el("input", { id: "kibana-space", value: now.kibana_space ?? "", placeholder: now.team_space, autocomplete: "off", spellcheck: false, maxLength: 64 });
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const save = el("button", { className: "primary" }, icon("check"), "Save");
+  const field = (input, label, hint) => el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: input.id }, label)), input, hint);
+  openDialog("Preferences", el("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const saved = await api("preferences", { time_zone: zones.value || null, kibana_space: space ? space.value.trim() || null : now.kibana_space });
+      const times = ["from", "to"].map((id) => [$(id), fromInput($(id).value)]);
+      setZone(saved.time_zone);
+      for (const [input, time] of times) if (!isNaN(time)) input.value = toInput(time);
+      drawRange();
+      $("dialog").close();
+      // Draws everything again. What someone is writing stays, and new times come with the next page.
+      if (!writes) location.reload();
+    } catch (error) {
+      problem.textContent = `${upper(error.message)}.`;
+      problem.hidden = false;
+      save.disabled = false;
+    }
+  } },
+  field(zones, "Time zone", example),
+  space && field(space, "Kibana space", el("p", { className: "hint" }, "For Open in Kibana. It is the name after /s/ in Kibana's address. Empty uses the team's.")),
+  problem, el("p", { className: "buttons" }, save)));
+}

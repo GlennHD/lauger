@@ -206,6 +206,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Messages to a channel (`src/webhook.rs`) never say whether something matched. Their address
   is a secret: never put it, or an error that can hold it, in a reply, the audit log or the
   output. They only go to a site from `--webhook-site`, without following redirects.
+- Times on the page go through `clock`, `day` or `minute` with `zoneName()` next to them, or `zoned` for the heading of a
+  column (`web/preferences.js`). `utc` and `utcDay` are for what must be in UTC whoever looks. The server only knows UTC.
 - An investigation (`src/investigations.rs`, `web/investigations.js`) only stores what people
   write, and which searches are in it. `src/combined.rs` works out what these covered
   together, from their results files, each time. An IOC is only "no match" if they

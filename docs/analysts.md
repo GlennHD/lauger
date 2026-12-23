@@ -12,6 +12,12 @@ team's. Paste IOCs there to see who searched for them before, and select **Searc
 **The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. Select
 your name to add or remove a picture, which your team sees next to it. Without one, you have your initials. **About lauger** says which build runs.
 
+**Find,** in the same menu or with Ctrl+K (⌘K on a Mac), looks for a search, IOC, investigation, template or page.
+
+**Preferences,** in the same menu, sets the time zone that the page shows, and the space that **Open in Kibana** goes to.
+The name of the zone is next to the times, and hovering shows UTC as well. Times are in UTC until you choose, and stay so in files,
+summaries for a ticket, days to filter by and frozen hours.
+
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">
   <source media="(prefers-reduced-motion: reduce)" srcset="images/home-still-light.webp">

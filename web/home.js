@@ -112,7 +112,7 @@ function homeSearch(search, whose = true) {
       el("span", { className: foundColor(search) }, foundText(search))),
     state === "searching" && progress?.total > 0 && el("progress", { max: progress.total, value: progress.done, ariaLabel: `Progress of ${searchLabel(search)}` }),
     el("div", { className: "line" }, el("p", { className: "hint" }, joined([whose && person(search.owner), hint,
-      search.created && el("span", { data: { tip: `${utc(search.created)} UTC` } }, ago(search.created))])),
+      search.created && el("span", { data: { tip: `${clock(search.created)} ${zoneName()}` } }, ago(search.created))])),
     el("p", { className: "how" }, search.tiers?.length > 0 && tierMarks(search), stateMark(search))));
 }
 

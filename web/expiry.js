@@ -5,7 +5,7 @@
 /// Keep the events of one search, or of all in an investigation, until a date.
 function askToKeep(path, what, kept, after) {
   const date = (days) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
-  const until = el("input", { type: "date", required: true, min: date(1), max: date(365), value: kept ? day(kept.until) : date(90) });
+  const until = el("input", { type: "date", required: true, min: date(1), max: date(365), value: kept ? utcDay(kept.until) : date(90) });
   const reason = el("input", { type: "text", maxLength: 300, required: true, autocomplete: "off", value: kept?.reason ?? "" });
   formDialog(`Keep the events of ${what}`, "Keep them", "archive", [
     labelled("Until", until, "Up to 12 months. You can do this again later"),
@@ -23,7 +23,7 @@ function keptNodes(path, what, kept, after) {
     await after();
   }) }, "Don't keep them longer");
   return [
-    kept && el("p", {}, `Kept until ${day(kept.until)}`, ...(kept.by ? [" by ", person(kept.by)] : []), `: ${kept.reason}`),
+    kept && el("p", {}, `Kept until ${utcDay(kept.until)}`, ...(kept.by ? [" by ", person(kept.by)] : []), `: ${kept.reason}`),
     el("p", { className: "buttons" }, el("button", { type: "button", onclick: () => askToKeep(path, what, kept, after) }, icon("archive"), kept ? "Change until when" : "Keep them longer"), kept && end),
   ].filter(Boolean);
 }
@@ -34,14 +34,14 @@ function expiryNotices({ id, report, expiry }) {
   const removed = (report?.results ?? []).reduce((sum, row) => sum + (row.events_removed ?? 0), 0);
   if (removed) {
     out.push(el("div", { className: "notice" },
-      el("p", {}, el("strong", {}, `${plural(removed, "saved event")} expired and ${removed === 1 ? "was" : "were"} removed${report.events_removed_at ? ` by ${day(report.events_removed_at)}` : ""}. `),
+      el("p", {}, el("strong", {}, `${plural(removed, "saved event")} expired and ${removed === 1 ? "was" : "were"} removed${report.events_removed_at ? ` by ${utcDay(report.events_removed_at)}` : ""}. `),
         "Results and counts have not changed."),
       el("p", {}, "To see them, look in Kibana, or use Search again, With changes.")));
   }
   if (expiry) {
     out.push(el("div", { className: "notice" },
       el("p", {}, expiry.in_open_investigation ? "Saved events are kept while an investigation with this search is open."
-        : [el("strong", {}, `Saved events are removed on ${day(expiry.removal)}. `), "Results and counts stay."]),
+        : [el("strong", {}, `Saved events are removed on ${utcDay(expiry.removal)}. `), "Results and counts stay."]),
       ...(expiry.in_open_investigation && !expiry.kept ? [] : keptNodes(`searches/${id}`, "this search", expiry.kept, refresh))));
   }
   return out;
@@ -68,15 +68,15 @@ async function drawExpiry(part, days = null) {
     await again();
   }) }, "Never remove events");
   const problems = last?.problem_count > 0 && el("div", { className: "notice bad" },
-    el("p", {}, el("strong", {}, `The events of ${plural(last.problem_count, "search", "searches")} could not be removed. `), `Last tried on ${utc(last.time)} UTC, and again every hour.`),
+    el("p", {}, el("strong", {}, `The events of ${plural(last.problem_count, "search", "searches")} could not be removed. `), `Last tried on ${clock(last.time)} ${zoneName()}, and again every hour.`),
     ...last.problems.slice(0, 5).map((problem) => el("p", {}, problem)));
   part.replaceChildren(...[
     el("h2", {}, "Expiry of saved events"),
     el("p", { className: "sub" }, "Removes lauger's copies of matching events. Results and counts stay, and nothing in Elasticsearch changes."),
     problems,
     el("p", {}, el("strong", {}, state.days ? `Events are removed ${plural(state.days, "day")} after lauger read them` : "Events are never removed"),
-      state.days ? `${Date.parse(state.starts) > Date.now() ? `, starting on ${utc(state.starts)} UTC` : ""}. ` : ". ",
-      state.set_at && el("span", { className: "hint" }, `Set by ${state.set_by} on ${utc(state.set_at)} UTC`)),
+      state.days ? `${Date.parse(state.starts) > Date.now() ? `, starting on ${clock(state.starts)} ${zoneName()}` : ""}. ` : ". ",
+      state.set_at && el("span", { className: "hint" }, `Set by ${state.set_by} on ${clock(state.set_at)} ${zoneName()}`)),
     el("form", { onsubmit: (event) => {
       event.preventDefault();
       act(look, () => drawExpiry(part, Number(input.value)));
@@ -112,11 +112,11 @@ function expiryPreview(preview, state, days, again) {
     }
   } }, icon("check"), `Remove events after ${plural(days, "day")}`);
   return [el("div", { className: `notice ${searches ? "warn" : ""}` },
-    el("p", {}, el("strong", {}, searches ? `${plural(searches, "search is", "searches are")} past this limit on ${day(preview.first_removal)}. ` : `Nothing is past this limit on ${day(preview.first_removal)}. `),
+    el("p", {}, el("strong", {}, searches ? `${plural(searches, "search is", "searches are")} past this limit on ${utcDay(preview.first_removal)}. ` : `Nothing is past this limit on ${utcDay(preview.first_removal)}. `),
       searches - hidden > 0 && `This would remove ${plural(events, "event")} (${size(bytes)})${hidden ? " of those whose data you can read" : ""}. `,
       hidden > 0 && `You have no access to the data of ${hidden === searches ? "these" : count(hidden)}, so lauger can't tell you whether they have events. Those would be removed too. `,
       kept > 0 && `${plural(kept, "other is", "others are")} kept, or in an open investigation.`),
-    el("p", {}, "Removed events can't be brought back. ", Date.parse(preview.first_removal) - Date.now() > 3_600_000 && `Until ${day(preview.first_removal)} nothing is removed, so that analysts can keep what they need.`),
+    el("p", {}, "Removed events can't be brought back. ", Date.parse(preview.first_removal) - Date.now() > 3_600_000 && `Until ${utcDay(preview.first_removal)} nothing is removed, so that analysts can keep what they need.`),
     oldest.length > 0 && el("details", {}, el("summary", {}, searches > oldest.length ? `The oldest ${oldest.length}` : "Which searches"),
       table(["Name", "Made (UTC)", "Analyst", num("Events", "th"), num("Size", "th")], oldest.map((one) => [
         searchCell(one), time(one.created), person(one.owner),
