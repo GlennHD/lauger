@@ -21,6 +21,7 @@ mod investigations;
 mod ioc;
 mod journal;
 mod keys;
+mod kibana;
 mod links;
 mod metrics;
 mod monitor;

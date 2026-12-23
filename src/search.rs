@@ -2126,9 +2126,27 @@ fn any_ioc(range: &[Value], batch: &[(usize, Value)]) -> Value {
     all_of(range, any_of(batch))
 }
 
+/// The fields that were searched for these IOCs, all indices together. `survey` is the record
+/// of the fields found, or null before that.
+pub fn fields_of(scope: &Scope, survey: &Value, group: &Group) -> Vec<Field> {
+    let mut fields = fields::from_record(survey, group);
+    if fields.is_empty() {
+        let how = if matches!(group.kind, Kind::Ip | Kind::Cidr) { How::Ip } else { How::Keyword };
+        let mut names: BTreeSet<&str> = group.fields.iter().map(String::as_str).collect();
+        if names.remove(AUTOMATIC) {
+            names.extend(group.kind.fields());
+        }
+        let names = names.into_iter().filter(|name| !name.contains('*'));
+        fields = names.map(|name| Field { name: name.into(), how, nested: None }).collect();
+    }
+    if scope.search_message && group.kind.in_text() {
+        fields.push(Field { name: "message".into(), how: How::Text, nested: None });
+    }
+    fields
+}
+
 /// Everything a search looks for as a single search, to run in Kibana or to check
 /// what lauger does. A search runs it in pieces, with the fields each index has.
-/// `survey` is the record of the fields found, or null before that.
 pub fn whole_query(scope: &Scope, survey: &Value) -> Value {
     let mut known: BTreeMap<&Group, Vec<Field>> = BTreeMap::new();
     let batch: Vec<(usize, Value)> = scope
@@ -2137,22 +2155,7 @@ pub fn whole_query(scope: &Scope, survey: &Value) -> Value {
         .enumerate()
         .filter_map(|(i, ioc)| {
             let group = &ioc.group;
-            let fields = known.entry(group).or_insert_with(|| {
-                let mut fields = fields::from_record(survey, group);
-                if fields.is_empty() {
-                    let how = if matches!(group.kind, Kind::Ip | Kind::Cidr) { How::Ip } else { How::Keyword };
-                    let mut names: BTreeSet<&str> = group.fields.iter().map(String::as_str).collect();
-                    if names.remove(AUTOMATIC) {
-                        names.extend(group.kind.fields());
-                    }
-                    let names = names.into_iter().filter(|name| !name.contains('*'));
-                    fields = names.map(|name| Field { name: name.into(), how, nested: None }).collect();
-                }
-                if scope.search_message && group.kind.in_text() {
-                    fields.push(Field { name: "message".into(), how: How::Text, nested: None });
-                }
-                fields
-            });
+            let fields = known.entry(group).or_insert_with(|| fields_of(scope, survey, group));
             Some((i, ioc.query(fields)?))
         })
         .collect();

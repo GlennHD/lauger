@@ -1694,6 +1694,7 @@ function results(report) {
       const line = cells(row);
       return [...shown.map(([name]) => line[name]),
         el("td", { className: "tools" }, row.events_saved > 0 && iconButton("list", "Show matching events", () => openEvents(row), { data: { ioc: row.ioc }, label: `Show events matching ${row.ioc}` }),
+          search.kibana && row.first_match && kibanaButton(row),
           el("a", { href: historyLink(row), className: "button icon-only", ariaLabel: `Every search for ${row.ioc}`, data: { tip: "Every search for this IOC" } }, icon("history")))];
     })) : empty("No results fit this view."),
   ];
