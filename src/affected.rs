@@ -4,7 +4,7 @@
 //! It reads saved events only and asks Elasticsearch nothing. lauger doesn't save every
 //! event, and some expire, so each reply says whether some are missing.
 
-use crate::api::{Reply, Server, Wanted, blocking, event_time, find_file, read_events};
+use crate::api::{Reply, Server, Wanted, blocking, event_time, find_file, read_events, step};
 use crate::audit::Action;
 use crate::auth::Caller;
 use crate::filter::collect;
@@ -16,13 +16,15 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
 /// The page and the report don't need more. The reply says how many there are.
 const MOST: usize = 1000;
+/// IOCs with their events over time
+const MOST_TIMES: usize = 100;
 
 /// What to look for, with the fields that have it. The first field that is there counts.
 const KINDS: [(&str, &[&str]); 3] = [
@@ -42,8 +44,51 @@ struct Seen {
     with: BTreeSet<String>,
 }
 
+/// When the saved events of each IOC happened, in steps of the same length
+struct Times {
+    /// In whole steps since 1970
+    first: i64,
+    step: i64,
+    steps: usize,
+    /// By IOC and its type: events in each step, and those without a usable time
+    rows: BTreeMap<(String, String), (Vec<u64>, u64)>,
+}
+
+impl Times {
+    fn new(from: i64, to: i64) -> Self {
+        let step = step(to - from);
+        let first = from.div_euclid(step);
+        let steps = ((to - 1).div_euclid(step) - first + 1).max(1) as usize;
+        Self { first, step, steps, rows: BTreeMap::new() }
+    }
+
+    fn add(&mut self, ioc: &str, ioc_type: &str, time: Option<i64>) {
+        let (counts, unplaced) =
+            self.rows.entry((ioc.into(), ioc_type.into())).or_insert_with(|| (vec![0; self.steps], 0));
+        let place = time.and_then(|time| usize::try_from(time.div_euclid(self.step) - self.first).ok());
+        match place.and_then(|place| counts.get_mut(place)) {
+            Some(count) => *count += 1,
+            None => *unplaced += 1,
+        }
+    }
+
+    fn record(&self) -> Value {
+        let row = |((ioc, ioc_type), (counts, unplaced)): (&(String, String), &(Vec<u64>, u64))| json!({ "ioc": ioc, "ioc_type": ioc_type, "counts": counts, "unplaced": unplaced });
+        // Those that kept coming back first, because that can be a beacon
+        let mut rows: Vec<_> = self.rows.iter().collect();
+        rows.sort_by_key(|(_, (counts, _))| {
+            std::cmp::Reverse((counts.iter().filter(|&&n| n > 0).count(), counts.iter().sum::<u64>()))
+        });
+        json!({
+            "from": iso(self.first * self.step), "step_ms": self.step,
+            "iocs": rows.into_iter().take(MOST_TIMES).map(row).collect::<Vec<_>>(), "total": self.rows.len()
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Affected {
+    times: Option<Times>,
     /// By kind, field and name
     rows: HashMap<(&'static str, &'static str, String), Seen>,
     /// Events that were counted, for each name. Several IOCs and searches can find the same one.
@@ -59,6 +104,11 @@ fn hash(value: impl Hash) -> u64 {
 }
 
 impl Affected {
+    /// Also count when the events between these times happened
+    fn with_times(from: i64, to: i64) -> Self {
+        Self { times: Some(Times::new(from, to)), ..Self::default() }
+    }
+
     /// `record` is a saved event, as in a results file.
     fn add(&mut self, record: &Value) {
         let text = |name: &str| record[name].as_str().unwrap_or_default();
@@ -67,6 +117,9 @@ impl Affected {
         let ioc = text("ioc");
         let matched = |field: &str| record["fields"].as_array().is_some_and(|all| all.iter().any(|one| one == field));
         let time = event_time(&record["event"]["@timestamp"]);
+        if let Some(times) = &mut self.times {
+            times.add(ioc, text("ioc_type"), time);
+        }
         let mut computers = Vec::new();
         let mut named = false;
         for (kind, fields) in KINDS {
@@ -152,9 +205,13 @@ impl Affected {
                 "first": seen.first.map(iso), "last": seen.last.map(iso)
             })
         });
-        json!({
+        let mut record = json!({
             "affected": rows.collect::<Vec<_>>(), "total": total, "nameless": self.nameless.len(), "complete": complete
-        })
+        });
+        if let Some(times) = self.times {
+            record["over_time"] = times.record();
+        }
+        record
     }
 }
 
@@ -173,14 +230,15 @@ async fn show(
     UrlPath(id): UrlPath<String>,
 ) -> Reply<Json<Value>> {
     let path = find_file(&server, &id, &caller, Action::OpenEvents).await?;
-    let complete = {
+    let (complete, from, to) = {
         let mut searches = server.searches();
         let entry = server.find(&mut searches, &id)?;
-        entry.report_part("coverage") == "complete"
-            && entry.report_part("results").as_array().is_some_and(|results| all_saved(results))
+        let complete = entry.report_part("coverage") == "complete"
+            && entry.report_part("results").as_array().is_some_and(|results| all_saved(results));
+        (complete, entry.scope.start.millis(), entry.scope.end.millis())
     };
     let made = blocking(move || {
-        let mut affected = Affected::default();
+        let mut affected = Affected::with_times(from, to);
         if let Some(path) = path {
             affected.read(&path, &HashSet::new())?;
         }
@@ -237,6 +295,36 @@ mod tests {
             affected.add(&event(ioc, field, "1", both.clone()));
             assert_eq!(rows(affected), [format!("address {expected} 1 1")], "{ioc} in {field}");
         }
+    }
+
+    #[test]
+    fn iocs_that_kept_coming_back_are_first() {
+        const DAY: i64 = 86_400_000;
+        let mut affected = Affected::with_times(0, 30 * DAY);
+        let add = |affected: &mut Affected, ioc: &str, time: Value| {
+            affected.add(&event(ioc, "x", &format!("{ioc} {time}"), json!({ "@timestamp": time })));
+        };
+        for minute in 0..20 {
+            add(&mut affected, "once", json!(minute * 60_000));
+        }
+        (0..30).for_each(|day| add(&mut affected, "beacon", json!(day * DAY)));
+        add(&mut affected, "odd", json!("yesterday"));
+        add(&mut affected, "odd", json!(-DAY));
+        let found = affected.record(true)["over_time"].take();
+        assert_eq!((&found["from"], &found["step_ms"]), (&json!("1970-01-01T00:00:00+00:00"), &json!(DAY / 2)));
+        let row = |i: usize| {
+            let counts: Vec<u64> = serde_json::from_value(found["iocs"][i]["counts"].clone()).unwrap();
+            let ioc = found["iocs"][i]["ioc"].as_str().unwrap().to_string();
+            (ioc, counts.len(), counts.iter().filter(|&&n| n > 0).count(), counts.iter().sum::<u64>())
+        };
+        let expected = [("beacon", 60, 30, 30), ("once", 60, 1, 20), ("odd", 60, 0, 0)];
+        assert_eq!([row(0), row(1), row(2)], expected.map(|(ioc, a, b, c)| (ioc.to_string(), a, b, c)));
+        assert_eq!(found["iocs"][2]["unplaced"], 2);
+        assert_eq!(rows_over_time(Affected::default()), Value::Null);
+    }
+
+    fn rows_over_time(affected: Affected) -> Value {
+        affected.record(true)["over_time"].take()
     }
 
     #[test]

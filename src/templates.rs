@@ -94,8 +94,9 @@ pub struct Editor<'a> {
 }
 
 impl Editor<'_> {
-    fn may_change(&self, template: &Template) -> bool {
-        self.is_admin || template.owner.as_deref().map(|name| self.links.now(name)) == *self.owner
+    /// Whether they may change what belongs to this owner
+    pub fn owns(&self, owner: &Option<String>) -> bool {
+        self.is_admin || owner.as_deref().map(|name| self.links.now(name)) == *self.owner
     }
 }
 
@@ -318,7 +319,7 @@ pub fn delete(db: &Transaction, id: i64, editor: &Editor) -> Result<Template, Re
 
 fn find_own<'a>(list: &'a [Template], id: i64, editor: &Editor) -> Result<&'a Template, Refusal> {
     let template = list.iter().find(|template| template.id == id).ok_or(Refusal::NotFound)?;
-    if editor.may_change(template) { Ok(template) } else { Err(Refusal::NotYours) }
+    if editor.owns(&template.owner) { Ok(template) } else { Err(Refusal::NotYours) }
 }
 
 // Searching with templates

@@ -52,7 +52,7 @@ saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
 - **URLs as IOCs.** Now only the host in one is searched for.
 - **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The guide for analysts lists these as
   not found.
-- **Shared IOC lists** with versions, so that a search says which one it used.
+- **Which list a search used.** Lists of IOCs only fill in the form, and a search doesn't say where its IOCs are from.
 - **Scheduled searches.** These need credentials that work while nobody is signed in. See
   [the options](#options-for-scheduled-searches).
 - **Results of an earlier search for other IOCs.** Searching again needs the same IOCs. With

@@ -430,6 +430,7 @@ mod tests {
             "change-setting",
             "change-picture",
             "change-profile",
+            "change-ioc-list",
             "keep-events",
             "remove-events",
             "open-people-metrics",

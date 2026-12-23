@@ -128,9 +128,14 @@ async function whoWasAffected(page) {
   const reply = { affected: [
     { kind: "computer", field: "host.name", name: "pc-<b>1</b>", iocs: ["198.51.100.3"], events: 4, first: "2026-07-01T10:00:00Z", last: "2026-07-02T10:00:00Z" },
     { kind: "user", field: "user.name", name: "ann", iocs: ["198.51.100.3"], events: 3, first: null, last: null },
-  ], total: 2, nameless: 0, complete: false };
+  ], total: 2, nameless: 0, complete: false, over_time: { from: "2026-07-01T00:00:00Z", step_ms: 86_400_000, total: 2, iocs: [
+    { ioc: "198.51.100.3", ioc_type: "ip", counts: [3, 0, 1], unplaced: 1 }, { ioc: "203.0.113.9", ioc_type: "ip", counts: [0, 1, 0], unplaced: 0 }] } };
   await page.route(/\/affected$/, (route) => route.fulfill({ json: reply }));
   await page.reload();
+  const times = page.locator("#search .over-time");
+  await times.getByText("Saved events in steps of a day. There may be more").waitFor();
+  check((await times.locator("li").count()) === 1, "an IOC with one event is shown over time");
+  await times.getByRole("img", { name: "4 saved events, in 2 of 3 steps. 1 more without a usable time" }).waitFor();
   const part = page.locator("#search section", { has: heading });
   await part.getByText("There may be more").waitFor();
   await part.getByRole("button", { name: "1 user" }).click();
@@ -150,6 +155,31 @@ async function whoWasAffected(page) {
   await page.unroute(/\/affected$/);
   await page.reload();
   await heading.waitFor();
+}
+
+/// Save the table as a list, and fill the table from it again.
+async function useLists(page) {
+  const rows = () => page.evaluate(() => JSON.stringify(iocRecords()));
+  const before = await rows();
+  const open = page.getByRole("button", { name: "Lists", exact: true });
+  await open.click();
+  await page.getByLabel("Name of the list").fill("Phish <b>");
+  await page.getByRole("button", { name: "Save as a list" }).click();
+  await page.getByText("Saved as the list Phish <b>.").waitFor();
+  await page.getByRole("button", { name: "Clear the table" }).click();
+  await open.click();
+  await page.getByRole("button", { name: "Add Phish <b>" }).click();
+  await page.getByText("Added 3 rows from the list Phish <b>.").waitFor();
+  await page.locator("#iocs .note", { hasText: "Very common: Google public DNS" }).waitFor();
+  const plain = (text) => JSON.parse(text).map(({ ioc, comment }) => `${ioc} ${comment}`).sort().join();
+  check(plain(await rows()) === plain(before), `the list came back as ${await rows()}`);
+  await open.click();
+  await page.getByText("Its 3 IOCs will be replaced.").waitFor();
+  await accessible(page, "lists of IOCs");
+  await page.getByRole("button", { name: "Delete Phish <b>" }).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByText("Everyone can use the lists.").waitFor();
+  await page.keyboard.press("Escape");
 }
 
 /// Put the search in an investigation, and work on that together with a colleague.
@@ -1121,6 +1151,7 @@ async function run() {
     await errorsArePlain(page);
     await leavingOutIsClear(page);
     await whatIsMissingShows(page);
+    await useLists(page);
 
     await page.getByRole("button", { name: "Check coverage" }).click();
     const startButton = page.getByRole("button", { name: "Start search" });

@@ -23,6 +23,7 @@ use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::kibana;
 use crate::links::Links;
+use crate::lists;
 use crate::metrics::{self, Period, Setting, Totals};
 use crate::notify;
 use crate::page;
@@ -74,7 +75,7 @@ const PLAN_LIFETIME: Duration = Duration::from_secs(600);
 /// Where to look for the report at the end of a results file
 const MAX_REPORT: u64 = 16 * 1024 * 1024;
 /// Room for a table of every IOC in an imported file, with comments
-const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
+pub const MAX_IOC_BODY: usize = 8 * 1024 * 1024;
 /// Bytes sent at a time in a download
 const CHUNK: usize = 64 * 1024;
 pub const NO_ACCESS: &str = "you need read access in Elasticsearch to all the data this search covers";
@@ -367,6 +368,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(preferences::router(server.clone()))
         .merge(reminders::router(server.clone()))
         .merge(steps::router(server.clone()))
+        .merge(lists::router(server.clone()))
         .merge(restart::router(server.clone()))
         .merge(crate::import::router())
         // Runs after `require`, which says who it is
@@ -1330,13 +1332,13 @@ pub fn pattern(name: &str) -> String {
 /// An IOC list, as text with one IOC per line or as rows of a table
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
-enum List {
+pub enum List {
     Text(String),
     Rows(Vec<ioc::Row>),
 }
 
 impl List {
-    fn check(self) -> Vec<ioc::Checked> {
+    pub fn check(self) -> Vec<ioc::Checked> {
         match self {
             List::Text(text) => ioc::check(&ioc::read_text(&text)),
             List::Rows(rows) => ioc::check(&rows),
@@ -1371,7 +1373,7 @@ async fn check_iocs(
     Ok(Json(json!({ "iocs": ioc_records(&iocs), "lines": lines, "rejected": rejected })))
 }
 
-fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
+pub fn rejected_records(checked: &[ioc::Checked]) -> Vec<Value> {
     checked
         .iter()
         .filter_map(|row| {
@@ -2000,7 +2002,7 @@ async fn timeline(
 }
 
 /// A round length of time that cuts a range into few enough steps
-fn step(length: i64) -> i64 {
+pub fn step(length: i64) -> i64 {
     const MINUTE: i64 = 60_000;
     let round = [1, 5, 15, 60, 180, 720, 1_440].map(|minutes| minutes * MINUTE);
     let day = 1_440 * MINUTE;
@@ -3860,7 +3862,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 93] = [
+    const AUDITED: [(&str, &str); 98] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3880,6 +3882,11 @@ pub mod tests {
         ("POST /api/import", ""),
         ("GET /api/templates", ""),
         ("GET /api/templates/{id}", ""),
+        ("GET /api/ioc-lists", ""),
+        ("GET /api/ioc-lists/{id}", ""),
+        ("POST /api/ioc-lists", "change-ioc-list"),
+        ("POST /api/ioc-lists/{id}", "change-ioc-list"),
+        ("POST /api/ioc-lists/{id}/delete", "change-ioc-list"),
         ("POST /api/templates", "create-template"),
         // Names of data and fields, like `fields`
         ("POST /api/templates/check", ""),
@@ -4146,6 +4153,11 @@ pub mod tests {
             ("POST /api/import", json!({ "text": "ioc\n198.51.100.1\n" })),
             ("GET /api/metrics", Value::Null),
             ("POST /api/metrics", json!({ "minutes_per_query": 3 })),
+            ("POST /api/ioc-lists", json!({ "name": "C2", "iocs": "198.51.100.1" })),
+            ("GET /api/ioc-lists", Value::Null),
+            ("GET /api/ioc-lists/{id}", Value::Null),
+            ("POST /api/ioc-lists/{id}", json!({ "name": "C2", "iocs": "198.51.100.2", "version": 1 })),
+            ("POST /api/ioc-lists/{id}/delete", json!({})),
             ("POST /api/templates", template.clone()),
             ("GET /api/templates", Value::Null),
             ("GET /api/templates/{id}", Value::Null),

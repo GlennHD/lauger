@@ -427,6 +427,20 @@ the `current` template, and nothing is saved.
 
 `POST /api/templates/{id}/delete` takes `{}`. Searches that used it stay as they are.
 
+### Lists of IOCs
+
+Lists that the team saves, for everyone to use. Only the owner and admins can change or delete one. Not part of `/api/v1/`.
+A search keeps its own copy of its IOCs.
+
+- `GET /api/ioc-lists`: `{"lists": [{"id": 1, "version": 2, "name": "Phishing in May", "owner": "native1/bob", "count": 40,
+  "changed": "...", "can_change": true}]}`.
+- `GET /api/ioc-lists/{id}`: the same for one, with its `iocs` as rows that `POST /api/searches` takes.
+- `POST /api/ioc-lists` takes a `name`, and `iocs` as in a [new search](#post-apisearches), up to 10,000. It replies 201, or
+  409 if the name is taken.
+- `POST /api/ioc-lists/{id}` replaces one. It also takes the `version` that the change is based on. If someone else
+  changed it since, the reply is 409 with the `current` one, and nothing is saved.
+- `POST /api/ioc-lists/{id}/delete` takes `{}`.
+
 ### What a template covers
 
 `POST /api/templates/check` takes `{"target": "...", "fields": {...}}`, saved or not. It reads the
@@ -1077,7 +1091,9 @@ The computers, users and addresses in its saved events, those with the most IOCs
 only seen with one address has it in `address`, without a line of its own. `nameless` events have none of them. If
 `complete` is false, some matching events were not searched for, not saved, or have expired.
 `GET /api/investigations/{id}/affected` does the same for all searches in an investigation that you may see,
-without matches that someone called expected. Their number is in `expected`. Not part of `/api/v1/`.
+without matches that someone called expected. Their number is in `expected`. A search also has
+`"over_time": {"from": "...", "step_ms": 86400000, "iocs": [{"ioc": "192.0.2.77", "ioc_type": "ip", "counts": [0, 4],
+"unplaced": 0}], "total": 1}`, with the saved events of at most 100 IOCs in at most about 60 steps. Those in the most steps come first. Not part of `/api/v1/`.
 
 ## GET /api/searches/{id}/query
 

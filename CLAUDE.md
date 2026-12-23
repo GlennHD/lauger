@@ -247,6 +247,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
   has every state in it.
+- Lists of IOCs (`src/lists.rs`, `web/lists.js`) only fill in the form. A search has its own copy, so nothing may look its
+  IOCs up in a list later.
 - Next steps (`src/steps.rs`, `web/steps.js`) belong to an investigation and go through `change_one`, like notes. Someone's own
   are on their home page.
 - People (`src/profiles.rs`, `web/profiles.js`): wherever the page names someone, use `person(name, id)`, which adds their

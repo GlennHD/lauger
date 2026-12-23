@@ -1,4 +1,5 @@
-// When each IOC of an investigation matched, one below the other, to see what came first.
+// When each IOC matched, one below the other: from first to last in an investigation, and how
+// often in a search.
 // Uses the helpers in app.js, once both have loaded.
 "use strict";
 
@@ -29,5 +30,40 @@ function orderOfMatches(results) {
   const list = el("ol", {}, first.map(line));
   return [el("section", { className: "order" }, el("h2", {}, "Order of matches"),
     el("p", { className: "sub" }, "From the first to the last match of each IOC."), list,
+    el("p", { className: "axis" }, el("span", {}, `${clock(start).slice(0, 16)} ${zoneName()}`), el("span", {}, `${clock(end).slice(0, 16)} ${zoneName()}`)), all)];
+}
+
+const stepText = (ms) => {
+  const [n, unit] = ms >= 86_400_000 ? [ms / 86_400_000, "day"] : ms >= 3_600_000 ? [ms / 3_600_000, "hour"] : [ms / 60_000, "minute"];
+  return n === 1 ? `a${unit === "hour" ? "n" : ""} ${unit}` : `${n} ${unit}s`;
+};
+
+/// How many events each IOC of a search has, in steps of time. One that keeps coming back can be
+/// a beacon. IOCs with one event are left out, because the results have its time.
+function matchesOverTime({ over_time: times, complete }) {
+  if (!times) return [];
+  const sum = (counts) => counts.reduce((total, n) => total + n, 0);
+  const rows = times.iocs.filter(({ counts }) => sum(counts) > 1);
+  if (!rows.length) return [];
+  const start = Date.parse(times.from);
+  const at = (i) => clock(start + i * times.step_ms).slice(0, 16);
+  const line = ({ ioc, counts, unplaced }) => {
+    const most = Math.max(...counts);
+    const active = counts.filter(Boolean).length;
+    const said = `${plural(sum(counts), "saved event")}, in ${count(active)} of ${plural(counts.length, "step")}${unplaced ? `. ${count(unplaced)} more without a usable time` : ""}`;
+    return el("li", {}, el("span", { className: "mono", data: { tip: bare(ioc) } }, bare(ioc)),
+      el("span", { className: "steps", role: "img", ariaLabel: said }, counts.map((n, i) => {
+        const bar = el("i");
+        if (n) bar.style.height = `${Math.max(20, (n / most) * 100)}%`;
+        return el("span", { data: { tip: `${at(i)} to ${at(i + 1)} ${zoneName()}\n${plural(n, "event")}` } }, bar);
+      })),
+      el("span", { className: "hint", data: { tip: said } }, plural(sum(counts), "event")));
+  };
+  const [first, rest] = [rows.slice(0, ORDER_SHOWN), rows.slice(ORDER_SHOWN)];
+  const all = rest.length > 0 && el("button", { type: "button", onclick: () => { list.append(...rest.map(line)); all.remove(); } }, icon("chevrons-down"), `Show ${plural(rest.length, "more IOC")}`);
+  const list = el("ol", {}, first.map(line));
+  const end = start + rows[0].counts.length * times.step_ms;
+  return [el("section", { className: "order over-time" }, el("h2", {}, "Matches over time"),
+    el("p", { className: "sub" }, `Saved events in steps of ${stepText(times.step_ms)}.${complete ? "" : " There may be more."}`), list,
     el("p", { className: "axis" }, el("span", {}, `${clock(start).slice(0, 16)} ${zoneName()}`), el("span", {}, `${clock(end).slice(0, 16)} ${zoneName()}`)), all)];
 }
