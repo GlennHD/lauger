@@ -38,6 +38,7 @@ never deletes it.
 |---|---|
 | `sign-in` | Someone signed in, or was refused |
 | `sign-out` | Someone signed out |
+| `end-sessions` | An admin ended the sessions of `person`, with the reason |
 | `use-api-key` | A script sent an API key with a request, or one was refused |
 | `create-search` | A search was made, with its data, templates, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out. A new search that starts by itself has this right after `create-search` |

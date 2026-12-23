@@ -28,6 +28,7 @@ const ACTIONS = {
   "change-updates": "Changed when updates are installed",
   "check-for-updates": "Checked for updates",
   "ask-for-update": "Chose to update now",
+  "end-sessions": "Signed someone out",
   "change-picture": "Changed a profile picture",
   "change-checklist": "Changed a checklist",
   "change-ioc-list": "Changed a list of IOCs",

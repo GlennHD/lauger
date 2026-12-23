@@ -384,6 +384,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .layer(middleware::map_response(page::name_page))
         .layer(Extension(audit))
         .layer(Extension(around))
+        .layer(Extension(access.clone()))
         .layer(middleware::from_fn_with_state(access, auth::guard))
         // For load balancers, which ask without the right host name
         .merge(checks)
@@ -3871,7 +3872,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 107] = [
+    const AUDITED: [(&str, &str); 109] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3966,6 +3967,8 @@ pub mod tests {
         ("POST /api/people/picture", "change-picture"),
         ("POST /api/people/profile", "change-profile"),
         ("POST /api/admin/people/remove-picture", "change-picture"),
+        ("GET /api/admin/sign-ins", ""),
+        ("POST /api/admin/sign-ins/end", "end-sessions"),
         // The list of searches again, and how busy they are
         ("GET /api/admin", ""),
         ("GET /api/admin/clusters", ""),
@@ -4283,6 +4286,7 @@ pub mod tests {
             ("POST /api/admin/updates", json!({ "automatic": false, "hours": null })),
             ("POST /api/admin/updates/check", json!({})),
             ("POST /api/admin/updates/now", json!({})),
+            ("GET /api/admin/sign-ins", Value::Null),
             ("POST /api/admin/people/remove-picture", json!({ "id": "native1/ann" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),
@@ -4418,6 +4422,11 @@ pub mod tests {
         assert_eq!(bob.post("sign-out", json!({})).await.0, 200);
         assert_eq!(test.new_actions(&mut seen), ["bob sign-out success"]);
         called.insert("POST /api/sign-out");
+        let whose = json!({ "id": "native1/ann", "reason": "lost laptop" });
+        assert_eq!(ann.post("admin/sign-ins/end", whose.clone()).await.0, 403);
+        assert_eq!(eve.post("admin/sign-ins/end", whose).await.0, 200);
+        assert_eq!(test.new_actions(&mut seen), ["ann end-sessions failure", "eve end-sessions success"]);
+        called.insert("POST /api/admin/sign-ins/end");
         assert_eq!(called, AUDITED.iter().map(|(request, _)| *request).collect(), "{missing}");
 
         // Everything has an address, and nothing secret or from an event is there

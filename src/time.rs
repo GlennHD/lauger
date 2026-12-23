@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime, Time as Clock};
 use jiff::fmt::temporal::Pieces;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// 0000-01-01 and the end of 9999-12-31
@@ -53,6 +53,11 @@ impl Time {
 
     pub fn minus_days(self, days: i64) -> Self {
         self.plus_days(-days)
+    }
+
+    /// Such a time ago
+    pub fn ago(time: Duration) -> Self {
+        Self::now().plus(-i64::try_from(time.as_millis()).unwrap_or(i64::MAX))
     }
 
     /// See jiff's `fmt::strtime` for what `format` can hold.

@@ -37,6 +37,8 @@ pub enum Action {
     StartServer,
     SignIn,
     SignOut,
+    /// By an admin, for someone else
+    EndSessions,
     /// By a script, which sends its key with each request instead of signing in
     UseKey,
     CreateSearch,
@@ -94,6 +96,7 @@ impl Action {
             Action::StartServer => ("start-server", "process", "start"),
             Action::SignIn => ("sign-in", "authentication", "start"),
             Action::SignOut => ("sign-out", "authentication", "end"),
+            Action::EndSessions => ("end-sessions", "authentication", "end"),
             Action::UseKey => ("use-api-key", "authentication", "start"),
             Action::CreateSearch => ("create-search", "database", "info"),
             Action::StartSearch => ("start-search", "database", "access"),

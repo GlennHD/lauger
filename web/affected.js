@@ -7,7 +7,8 @@ const FEW_AFFECTED = 10;
 
 /// A part of the page that asks for `path` whenever `key` changes, so not each time the page is
 /// drawn. `open` shows the events of a row, where the page can do that.
-function affectedPart(open = null) {
+/// `searchFor` begins a search for some addresses.
+function affectedPart(searchFor, open = null) {
   const node = el("div");
   let known = null; // the key that it was asked for
   let found = null;
@@ -33,6 +34,8 @@ function affectedPart(open = null) {
     const fits = found.affected.filter((row) => !kind || row.kind === kind);
     const shown = all ? fits : fits.slice(0, FEW_AFFECTED);
     const pick = (name, label) => el("button", { type: "button", ariaPressed: String(kind === name), onclick: () => { kind = name; all = false; draw(); } }, label);
+    const addresses = fits.filter((row) => row.kind === "address").map(({ name }) => ({ ioc: name, type: "ip" }));
+    const also = iconButton("search", `New search for ${plural(addresses.length, "address", "addresses")}`, () => act(also, async () => searchFor(addresses)));
     const cut = found.total > found.affected.length;
     const notes = [
       !found.complete && "There may be more: not every matching event was searched for or saved.",
@@ -46,7 +49,8 @@ function affectedPart(open = null) {
       fits.length > 0 && el("div", { className: "tools-row" },
         kinds.length > 1 && el("div", { className: "segments" }, pick(null, `All ${count(found.affected.length)}`),
           kinds.map((name) => pick(name, plural(found.affected.filter((row) => row.kind === name).length, name, AFFECTED_KINDS[name][1])))),
-        copyButton("Copy these names", () => fits.map(({ name }) => name).join("\n"))),
+        copyButton("Copy these names", () => fits.map(({ name }) => name).join("\n")),
+        addresses.length > 0 && also),
       fits.length > 0 && table(["Name", "Type", "IOCs", num("Events", "th"), "First match (UTC)", "Last match (UTC)", ...(open ? [actionsHead()] : [])], shown.map((row) => [
         el("td", {}, el("span", { className: "mono" }, row.name), row.address && el("span", { className: "hint mono" }, ` ${row.address}`)), AFFECTED_KINDS[row.kind][0],
         el("td", { data: { tip: row.iocs.length > 3 ? row.iocs.slice(0, 40).join("\n") : "" } }, el("span", { className: "mono" }, row.iocs.slice(0, 3).map(bare).join(", ")),
@@ -75,8 +79,46 @@ function copyButton(tip, text) {
   return button;
 }
 
-const searchAffected = affectedPart(({ field, name }) => openEvents(null, [{ field, operator: "is", values: [name] }]));
-const invAffected = affectedPart();
+const searchAffected = affectedPart(searchForValues, ({ field, name }) => openEvents(null, [{ field, operator: "is", values: [name] }]));
+const invAffected = affectedPart((rows) => searchFor(rows.map(({ ioc, type }) => ({ ioc, ioc_type: type, comment: "", fields: ["*"] }))));
+
+// ---- From a value to a new search ----
+
+/// The type that a value of an event has as an IOC, by its field too, or null. An id can look
+/// like a hash, and an address of a network card like IPv6.
+function iocTypeOf(field, value) {
+  const last = field.toLowerCase().split(".").slice(-2).join(".");
+  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)) return "email";
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(value) || (/(^|\.)(ip|address)$/.test(last) && /^[0-9a-f:]*:[0-9a-f:.]+$/i.test(value))) return "ip";
+  if (/hash|md5|sha/.test(last) && /^[0-9a-f]+$/i.test(value)) return { 32: "md5", 40: "sha1", 64: "sha256" }[value.length] ?? null;
+  if (/(domain|question\.name|server_name)$/.test(last) && /^[^\s:/]+\.[^\s:/]+$/.test(value)) return "domain";
+  if (/^(file|process|parent)\.name$/.test(last) && /^[^/\\]+\.\w+$/.test(value)) return "filename";
+  return null;
+}
+
+/// Fill in the form to search for these in the data and time range of the open search. If that
+/// is in one open investigation, the new search goes there too.
+async function searchForValues(rows) {
+  const { investigations } = await api(`investigations?search=${encodeURIComponent(search.id)}`);
+  const open = investigations.filter(({ status }) => status === "open");
+  searchAgain();
+  $("search-name").value = "";
+  $("iocs").replaceChildren(...rows.map(iocRow));
+  searchFilters.splice(0, Infinity);
+  searchFilterBar.draw();
+  drawOptions();
+  iocsChanged();
+  addTo = open.length === 1 ? { id: open[0].id, title: open[0].title } : null;
+  drawAddTo();
+}
+
+/// Next to a value of an event, unless it can't be an IOC or was searched for
+function searchForButton(field, value) {
+  const type = iocTypeOf(field, value);
+  if (!type || search.iocs.some(({ ioc }) => bare(ioc).toLowerCase() === value.toLowerCase())) return null;
+  const button = iconButton("search", "New search for this value", () => act(button, () => searchForValues([{ ioc: value, type }])), { label: `New search for ${value}` });
+  return button;
+}
 
 // ---- A summary to paste into a ticket ----
 

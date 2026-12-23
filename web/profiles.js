@@ -293,6 +293,22 @@ function aboutForm(own) {
 }
 
 /// For admins: who has a picture, to remove one that doesn't belong here
+/// For admins: who has a session, and a way to end it
+async function drawSignedIn(node) {
+  const { people: all } = await api("admin/sign-ins");
+  const rows = all.map(({ id, name, sessions, since, used }) => {
+    const end = iconButton("log-out", "Sign out", () => askReason(`Sign out ${name}`,
+      "This ends all of their sessions. Their searches carry on. They can sign in again unless their account is disabled in Elasticsearch.",
+      "Sign out", "log-out", async (reason) => {
+        await api("admin/sign-ins/end", { id, reason });
+        await drawSignedIn(node);
+      }), { label: `Sign out ${name}` });
+    return [person(name, id), mono(id), num(count(sessions)), minute(since), ago(used), el("td", { className: "tools" }, name !== user && end)];
+  });
+  node.replaceChildren(...(rows.length ? [el("h2", {}, "Signed in"),
+    table(["Name", "Realm and user name", num("Sessions", "th"), "Since (UTC)", "Last active", actionsHead()], rows)] : []));
+}
+
 async function drawPictures(node) {
   learnPeople(await api("people"));
   const rows = [...people.values()].filter(({ picture }) => picture).map(({ id, name }) => {
