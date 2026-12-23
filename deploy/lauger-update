@@ -7,6 +7,9 @@ installs the build. If that does not start, the version before comes back.
 
 It only ever replaces the program /usr/local/bin/lauger, which runs as the user "lauger".
 Nothing that it downloads runs as root, and it never changes itself or the service.
+
+Admins choose on lauger's page when updates happen, and lauger writes that into a file
+(`read_wishes`). Where builds come from is only in /etc/lauger-update, out of its reach.
 """
 
 import argparse
@@ -29,6 +32,7 @@ from pathlib import Path
 
 PROGRAM = Path("/usr/local/bin/lauger")
 DATA = Path("/var/lib/lauger/searches")
+WISHES = DATA / "updates.json"  # also in lauger-update.path
 BACKUPS = Path("/var/backups/lauger")
 WORK = Path("/var/lib/lauger-update")
 STATE = WORK / "state.json"
@@ -45,6 +49,8 @@ STEADY = 30  # and then it must keep running for this long
 MOST_RESTARTS = 3
 KEEP_DAYS = 30
 SPARE = 2 << 30  # bytes that stay free on the disk
+ASKED_LATELY = 60 * 60  # an older "Update now", such as one from a backup, no longer counts
+ANY_TIME = {"automatic": True, "hours": None}  # until an admin chooses something else
 # Without any repository or permission, it can still read public ones
 NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new?name=lauger-updates&expires_in=366"
 
@@ -78,6 +84,50 @@ def save(state, **changes):
     draft.chmod(0o644)  # holds no secrets, so that "status" works for everyone
     draft.rename(STATE)
     sync(WORK)
+
+
+def read_wishes(state):
+    """What admins chose on lauger's page: the settings, and the time of "Update now".
+
+    Whoever takes over lauger can write anything here. So it can only say when to update,
+    never what to install. If anything about it is odd, the settings from before stay.
+    """
+    # Not read as root, because it could be a link to a file that only root may read
+    text = as_lauger("timeout", "5", "head", "-c", "1000", WISHES, check=False)
+    before = state.get("settings") or ANY_TIME, None
+    try:
+        found = json.loads(text)
+        automatic, hours, asked = found["automatic"], found["hours"], found["asked"]
+        if hours is not None:
+            hours = {"from": hours["from"], "to": hours["to"]}
+            if not all(type(hour) is int and 0 <= hour < 24 for hour in hours.values()) or hours["from"] == hours["to"]:
+                return before
+    except (ValueError, LookupError, TypeError, RecursionError):
+        return before
+    if type(automatic) is not bool or not (asked is None or type(asked) is int and 0 <= asked < 1 << 40):
+        return before
+    return {"automatic": automatic, "hours": hours}, asked
+
+
+def is_new(asked, state):
+    """Each "Update now" counts once."""
+    return asked is not None and asked != state.get("asked") and 0 <= time.time() - asked < ASKED_LATELY
+
+
+def why_not_now(state, asked):
+    """Why nothing may be installed now, whether or not someone uses lauger. None if it may."""
+    if state.get("paused"):
+        return "updates are paused on the server"
+    if asked:
+        return None
+    settings = state["settings"]
+    if not settings["automatic"]:
+        return "automatic updates are off"
+    if hours := settings["hours"]:
+        first, end, now = hours["from"], hours["to"], datetime.now(timezone.utc).hour
+        if not (first <= now < end if first < end else now >= first or now < end):
+            return f"updates are only installed from {first:02}:00 to {end:02}:00 UTC"
+    return None
 
 
 def sync(folder):
@@ -171,7 +221,7 @@ def download(name, asset):
 
 
 def run(*command, check=True):
-    done = subprocess.run(command, cwd="/", capture_output=True, text=True)
+    done = subprocess.run(command, cwd="/", capture_output=True, text=True, errors="replace")
     if check and done.returncode:
         raise Problem(f"{' '.join(map(str, command))} failed: {(done.stderr or done.stdout).strip()[-500:]}")
     return done.stdout.strip()
@@ -385,12 +435,14 @@ def check(state, hurry=False):
     if state.get("changing"):
         finish(state)
     tidy(state)
-    if state.get("paused") and not hurry:
-        return
+    settings, asked = read_wishes(state)
+    now = is_new(asked, state)
+    # Saved first, so that a problem can't make one "Update now" count again and again
+    save(state, settings=settings, asked=asked if now else state.get("asked"))
     if unit("ActiveState") == "inactive" and not hurry:
         return say(state, "lauger was stopped by hand, so it is left alone")
     found = newest(state)
-    save(state, checked=time.time())
+    save(state, checked=time.time(), newest=found and found[0])
     if not found:
         return say(state, "GitHub has no build yet")
     name, asset = found
@@ -400,8 +452,10 @@ def check(state, hurry=False):
         return say(state, f"{installed} is the newest")
     if failed.get("name") == name and not hurry:
         return say(state, f"{installed} stays until there is a build after {name}, because {failed['why']}")
+    if not hurry and (reason := why_not_now(state, now)):
+        return say(state, f"{name} waits, because {reason}")
     download(name, asset)
-    install(state, name, hurry)
+    install(state, name, hurry or now)
 
 
 def back(state):
@@ -477,13 +531,24 @@ def ago(seconds):
     return "just now"
 
 
+def when(state):
+    settings = state.get("settings") or ANY_TIME
+    if state.get("paused"):
+        return "PAUSED"
+    if not settings["automatic"]:
+        return "OFF, by an admin on lauger's page"
+    if hours := settings["hours"]:
+        return f"on, from {hours['from']:02}:00 to {hours['to']:02}:00 UTC"
+    return "on"
+
+
 def status(state):
     now = counters()
     running = "does not answer"
     if now:
         running = next((name.split('"')[1] for name in now if name.startswith("lauger_build_info")), "running")
     print(f"lauger:         {running}")
-    print(f"Updates:        {'PAUSED' if state.get('paused') else 'on'}")
+    print(f"Updates:        {when(state)}")
     print(f"Last check:     {ago(time.time() - state['checked']) if state.get('checked') else 'never'}")
     print(f"Last news:      {state.get('news', 'none')}")
     if previous := state.get("previous"):
@@ -523,6 +588,10 @@ def main():
         if command in ("check", "now"):
             try:
                 check(state, hurry=command == "now")
+                # systemd doesn't say if an admin chose something during that
+                settings, asked = read_wishes(state)
+                if command == "check" and (settings != state["settings"] or is_new(asked, state)):
+                    check(state)
             except Problem as problem:
                 save(state, news=f"PROBLEM: {problem}")
                 raise
@@ -533,7 +602,7 @@ def main():
             print("Updates are paused.")
         elif command == "resume":
             save(state, paused=False)
-            print("Updates are on.")
+            print(f"Updates are no longer paused. They are {when(state)}.")
         elif command == "back":
             back(state)
         elif command == "token":

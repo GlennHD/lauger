@@ -143,7 +143,7 @@ function drawFollow() {
 
 const TITLES = {
   "": "Home", new: "New search", searches: "Searches", ioc: "Searches of an IOC", templates: "Templates", template: "Template",
-  investigations: "Investigations", investigation: "Investigation", metrics: "Metrics", admin: "Admin",
+  investigations: "Investigations", investigation: "Investigation", metrics: "Metrics", admin: "Admin", about: "About",
 };
 
 /// The state of the open search comes first, because a tab shows only a few letters.

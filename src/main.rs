@@ -48,6 +48,7 @@ mod team_links;
 mod templates;
 mod time;
 mod unseen;
+mod updates;
 mod webhook;
 
 use crate::fields::{CLASSES, Class, Rules};

@@ -10,7 +10,8 @@ access. You see only results from data that you can read.
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
 **The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. You also
-sign out there, and choose a **Profile picture**, which your team sees next to your name. Without one, it has your initials.
+choose a **Profile picture** there, which your team sees next to your name, and sign out. Without a picture, it has your
+initials. **About lauger** says which build runs.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">
