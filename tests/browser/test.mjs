@@ -789,6 +789,23 @@ async function searchQuickly(page) {
   await page.getByRole("heading", { name: "Quick look" }).waitFor();
 }
 
+/// Shards that failed stand out, with the node they are on. Otherwise it is one line.
+async function shardsAreShown(page) {
+  const [good, bad] = await page.evaluate(() => {
+    const show = (shards) => {
+      const parts = shardsByNode(shards);
+      return { text: parts.map((part) => part.textContent), open: parts.at(-1).open, callout: parts[0].matches(".notice.warn"), red: parts.at(-1).querySelectorAll(".r-bad").length };
+    };
+    const node = (name, shards, failed) => ({ node: name, shards, failed });
+    return [
+      show({ summary: "All 5 shards answered.", failed: 0, replicas: false, nodes: [node("hot-1", 3, 0), node("hot-2", 2, 0)] }),
+      show({ summary: "2 of 5 shards timed out or failed. All of them were on hot-2.", failed: 2, replicas: true, nodes: [node("hot-2", 2, 2), node("hot-1", 3, 0)] }),
+    ];
+  });
+  check(!good.open && !good.callout && good.red === 0 && good.text.length === 1 && good.text[0].startsWith("All 5 shards answered."), `shards that answered: ${JSON.stringify(good)}`);
+  check(bad.open && bad.callout && bad.red === 1 && bad.text[0].endsWith("on hot-2.") && bad.text[1].includes("hot-2202"), `shards that failed: ${JSON.stringify(bad)}`);
+}
+
 /// Data that was left out by choice is no fault, but it always shows. Anything else is partial.
 async function leavingOutIsClear(page) {
   const shown = await page.evaluate(() => {
@@ -1302,6 +1319,7 @@ async function run() {
     await auditLogIsTidy(page);
     await errorsArePlain(page);
     await leavingOutIsClear(page);
+    await shardsAreShown(page);
     await whatIsMissingShows(page);
     await useLists(page);
 

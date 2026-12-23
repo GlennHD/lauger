@@ -1236,6 +1236,7 @@ let search = null;
 let drawn = "";
 let choices = {}; // tier -> true to search it
 let gapsOpen = false;
+let shardsOpen = null; // until someone chooses, only open if a shard failed
 let fieldsOpen = false;
 let earlierOpen = false;
 
@@ -1820,6 +1821,19 @@ function results(report) {
   ];
 }
 
+/// How many shards answered, and on which nodes. Failed ones stand out.
+function shardsByNode({ summary, failed, nodes, replicas }) {
+  const out = failed ? [el("div", { className: "notice warn" }, el("p", {}, summary))] : [];
+  if (!nodes.length) return failed ? out : [el("p", { className: "sub" }, summary)];
+  const details = el("details", { open: shardsOpen ?? failed > 0, ontoggle: () => { shardsOpen = details.open; } },
+    el("summary", {}, failed ? "Shards by node" : summary),
+    table(["Node", num("Shards", "th"), num("Answered", "th"), num("Timed out or failed", "th")], nodes.map((node) =>
+      [mono(node.node), num(count(node.shards)), num(count(node.shards - node.failed)),
+        el("td", { className: node.failed ? "num r-bad" : "num" }, count(node.failed))])),
+    replicas && el("p", { className: "sub" }, "A shard with replicas counts on each node that has a copy."));
+  return [...out, details];
+}
+
 function coverage(report) {
   const out = [el("h2", {}, `Coverage: ${report.left_out ? (listed(searchedTiers({ ...report, tiers: tiersOf(report) })) || "partial") + typesLeftOut(report) : report.coverage}`)];
   if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${upper(report.problem)}.`));
@@ -1833,6 +1847,7 @@ function coverage(report) {
       table(["Tier", num("Indices", "th"), num("Searched", "th"), num("Partial", "th"), num("Excluded", "th"), num("Not reached", "th")],
         tiers.map((t) => [tierName(t.tier), ...[t.indices, t.searched, t.partial, t.excluded, t.left].map((n) => num(count(n)))])));
   }
+  if (report.shards) out.push(...shardsByNode(report.shards));
   out.push(...quietData(report.quiet, quietShown));
   // One line for all the types that are missing from the same number of indices
   const missing = Map.groupBy(report.unmapped ?? [], ({ indices }) => indices);
@@ -1864,7 +1879,8 @@ function coverage(report) {
     const details = el("details", { open: gapsOpen, ontoggle: () => { gapsOpen = details.open; } },
       el("summary", {}, `Not searched: ${plural(report.not_searched_count, "part")}`),
       table(["Reason", "Index", "From (UTC)", "To (UTC)", "IOC types", "Detail"], gaps.map((gap) =>
-        [el("td", { className: WENT_WRONG.includes(gap.reason) ? "r-bad" : "r-partial" }, gap.reason), mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.map((type) => TYPES[type]).join(", "), gap.detail])),
+        [el("td", { className: WENT_WRONG.includes(gap.reason) ? "r-bad" : "r-partial" }, gap.reason), mono(gap.index), time(gap.from), time(gap.to), gap.ioc_types.map((type) => TYPES[type]).join(", "),
+          gap.nodes ? `${gap.detail} (on ${gap.nodes.join(" and ")})` : gap.detail])),
       gaps.length < report.not_searched_count
         && el("p", { className: "sub" }, `Showing the first ${count(gaps.length)}. The results file has all of them.`));
     out.push(details);
@@ -2075,6 +2091,7 @@ function route() {
     search = null;
     drawn = "";
     gapsOpen = fieldsOpen = earlierOpen = quietShown.open = false;
+    shardsOpen = null;
     view.result = null;
     find.value = "";
     searchAffected.forget();

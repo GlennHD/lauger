@@ -14,6 +14,7 @@ use crate::filter::Filter;
 use crate::ioc::{self, BELOW, DOT, Group, Ioc, Kind};
 use crate::journal::{self, Found, Journal, OnlyFor, Scope, Searched, iso};
 use crate::metrics::{Size, Work};
+use crate::nodes::{self, Copies, Shards};
 use crate::pace::Pace;
 use crate::plan::{self, Limits, Plan, Row};
 use crate::quiet::Quiet;
@@ -34,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -234,6 +236,10 @@ struct Gap {
     slice: Slice,
     why: Why,
     detail: String,
+    /// The shards that did not answer. Empty if the index failed before that.
+    shards: Range<usize>,
+    /// The nodes that hold the shard, if there is only one
+    nodes: Vec<String>,
 }
 
 /// What one search slice returned for one IOC
@@ -284,6 +290,8 @@ pub struct Results<W> {
     no_data_before: Option<Time>,
     /// Holes in the data itself
     quiet: Option<Quiet>,
+    /// What the shards said. Empty until the search is finished.
+    shards: Shards,
     out: W,
     /// Original names of the indices gone through so far
     done: BTreeSet<String>,
@@ -312,6 +320,8 @@ struct Search<'a, W> {
     total: usize,
     /// The tier of each index in the plan, by original name
     tiers: BTreeMap<String, String>,
+    /// How many shards each index in the plan has and where, by original name
+    shards: BTreeMap<String, (usize, Copies)>,
     /// Tiers the analyst chose not to search
     excluded: Vec<String>,
     /// How many events one search can cover before it times out, by tier
@@ -556,6 +566,9 @@ pub async fn search(
     let pace = search.pace.get_mut().expect("a search panicked");
     first.iter().chain(&last).for_each(|row| pace.plan(&row.actual, row.events));
     search.tiers = plan.rows.iter().map(|row| (original_name(&row.name).to_string(), row.actual.clone())).collect();
+    let known = plan.rows.iter().map(|row| (&row.name, (row.shards, row.copies.clone())));
+    let failed = plan.failed.iter().filter_map(|index| Some((&index.name, (index.shards?, Copies::new()))));
+    search.shards = known.chain(failed).map(|(name, shards)| (original_name(name).to_string(), shards)).collect();
     // Indices finished earlier may have been deleted since
     let tiers = &search.tiers;
     search.results.get_mut().expect("a search panicked").done.retain(|name| tiers.contains_key(name));
@@ -598,6 +611,63 @@ fn limited_slices<'a>(plan: &'a Plan, limited: &BTreeSet<String>, all: Slice) ->
     let empty = plan.empty.iter().map(|index| index.name.as_str());
     slices.extend(empty.filter(|name| is_limited(name) && !known.contains(&source_name(name))).map(|name| (name, all)));
     slices
+}
+
+/// Count the shards that this search asked, and add their nodes to the gaps. `planned` has how
+/// many each index has and where, by original name.
+async fn count_shards<W>(
+    elastic: &Elastic,
+    planned: &BTreeMap<String, (usize, Copies)>,
+    results: &mut Results<W>,
+) -> Shards {
+    // An earlier search asked these
+    let mut left_out: BTreeSet<Cow<str>> = results.reused.keys().map(|index| index.as_str().into()).collect();
+    let mut failed: BTreeMap<Cow<str>, Vec<Range<usize>>> = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for gap in &results.gaps {
+        let index = original_name(&gap.index);
+        match gap.why {
+            Why::TimedOut | Why::Failed => {
+                if let Some((shards, _)) = planned.get(&*index).filter(|_| !remote::is_remote(&gap.index)) {
+                    names.insert(gap.index.clone(), *shards);
+                }
+                failed.entry(index).or_default().push(gap.shards.clone());
+            }
+            Why::Excluded => drop(left_out.insert(index)),
+            // These answered
+            Why::NotSearchable | Why::Limited => {}
+        }
+    }
+    // The search may have taken hours, and shards move
+    let now: BTreeMap<String, Copies> = (nodes::look_up(elastic, &names).await.into_iter())
+        .map(|(name, copies)| (original_name(&name).into_owned(), copies))
+        .collect();
+    let mut all = Shards::default();
+    for (index, ranges) in &failed {
+        if ranges.iter().any(Range::is_empty) {
+            let nowhere = Copies::new();
+            let planned = planned.get(&**index).map_or(&nowhere, |(_, copies)| copies);
+            all.add_whole(now.get(&**index).unwrap_or(planned), planned);
+        }
+    }
+    for (index, (shards, copies)) in planned {
+        let failed = failed.get(index.as_str()).map_or(&[][..], |ranges| ranges);
+        let is_left_out = left_out.contains(index.as_str()) || !results.done.contains(index);
+        if failed.iter().any(Range::is_empty) || (failed.is_empty() && is_left_out) {
+            continue;
+        }
+        let failed = failed.iter().flat_map(Range::clone).collect();
+        all.add(*shards, now.get(index).unwrap_or(copies), copies, &failed);
+    }
+    for gap in results.gaps.iter_mut().filter(|gap| gap.shards.len() == 1) {
+        let index = original_name(&gap.index);
+        if let Some((_, copies)) = planned.get(&*index) {
+            let shard = gap.shards.start;
+            let now = now.get(&*index).unwrap_or(copies).get(&shard).map_or(&[][..], Vec::as_slice);
+            gap.nodes = nodes::last_known(shard, now, copies).to_vec();
+        }
+    }
+    all
 }
 
 fn is_on_any(row: &Row, tiers: &[String]) -> bool {
@@ -997,6 +1067,7 @@ fn report<W>(
         "not_chosen": results.not_chosen,
         "no_data_before": results.no_data_before.map(|time| iso(time.millis())),
         "quiet": results.quiet.as_ref().map(Quiet::record),
+        "shards": results.shards.record(),
         "not_searched": results.sorted_gaps().take(GAPS_REPORTED).map(Gap::record).collect::<Vec<_>>(),
         "not_searched_count": results.gaps.len(),
         "unmapped": unmapped,
@@ -1210,6 +1281,7 @@ impl<W> Results<W> {
             undated: Some(BTreeMap::new()),
             no_data_before: None,
             quiet: None,
+            shards: Shards::default(),
             out,
             done,
             matches,
@@ -1254,11 +1326,15 @@ impl<W> Results<W> {
 
 impl Gap {
     fn record(&self) -> Value {
-        json!({
+        let mut record = json!({
             "index": self.index, "reason": self.why.name(), "detail": self.detail,
             "ioc_types": type_names(&self.groups),
             "from": iso(self.slice.from), "to": iso(self.slice.to)
-        })
+        });
+        if !self.nodes.is_empty() {
+            record["nodes"] = json!(self.nodes);
+        }
+        record
     }
 }
 
@@ -1278,6 +1354,7 @@ impl<'a, W: Write> Search<'a, W> {
             parallel: limits.parallel,
             total: 0,
             tiers: BTreeMap::new(),
+            shards: BTreeMap::new(),
             excluded: Vec::new(),
             manageable: Mutex::default(),
             most_patterns: AtomicUsize::new(MOST_PATTERNS),
@@ -1416,6 +1493,7 @@ impl<'a, W: Write> Search<'a, W> {
         let undated = self.count_undated(check_undated).await;
         let mut results = self.results.into_inner().expect("a search panicked");
         results.join_gaps();
+        results.shards = count_shards(self.elastic, &self.shards, &mut results).await;
         results.undated = undated.as_ref().ok().cloned();
         let undated = undated.map(|undated| undated.values().sum());
         write!(results.out, "{}", results.late_events)?;
@@ -1729,7 +1807,8 @@ impl<'a, W: Write> Search<'a, W> {
                     Some(shard) => format!("shard {shard}: {error:#}"),
                     None => format!("{error:#}"),
                 };
-                self.add_gap(index, self.groups_in(&piece), *slice, Why::from(&error), detail);
+                let shards = piece.shard.map_or(0..piece.shards, |shard| shard..shard + 1);
+                self.add_shard_gap(index, shards, self.groups_in(&piece), *slice, Why::from(&error), detail);
             }
         }
         Ok(finished)
@@ -1999,8 +2078,20 @@ impl<'a, W: Write> Search<'a, W> {
     }
 
     fn add_gap(&self, index: &str, groups: Vec<Group>, slice: Slice, why: Why, detail: String) {
+        self.add_shard_gap(index, 0..0, groups, slice, why, detail);
+    }
+
+    fn add_shard_gap(
+        &self,
+        index: &str,
+        shards: Range<usize>,
+        groups: Vec<Group>,
+        slice: Slice,
+        why: Why,
+        detail: String,
+    ) {
         let gaps = &mut self.results.lock().expect("a search panicked").gaps;
-        gaps.push(Gap { index: index.to_string(), groups, slice, why, detail });
+        gaps.push(Gap { index: index.to_string(), groups, slice, why, detail, shards, nodes: Vec::new() });
     }
 
     /// ILM adds a prefix when an index becomes cold or frozen. Find the index
@@ -2497,6 +2588,7 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
             Scope::not_chosen_text(&results.not_chosen)
         );
     }
+    results.shards.print();
     if results.gaps.is_empty() {
         return;
     }
@@ -2504,8 +2596,9 @@ fn print<W>(iocs: &[Ioc], results: &Results<W>, finished: bool) {
     let (excluded, problems): (Vec<&Gap>, Vec<&Gap>) = results.gaps.iter().partition(|gap| gap.why == Why::Excluded);
     for gap in problems.iter().take(GAPS_SHOWN) {
         let kinds = type_names(&gap.groups);
+        let nodes = if gap.nodes.is_empty() { String::new() } else { format!(", on {}", gap.nodes.join(" and ")) };
         println!(
-            "  {}: {}, {} to {}, for {} ({})",
+            "  {}: {}{nodes}, {} to {}, for {} ({})",
             gap.why.name(),
             gap.index,
             show(gap.slice.from),
@@ -2588,6 +2681,7 @@ mod tests {
             last: time(4 * HOUR - 1),
             events: 100,
             shards: 1,
+            copies: Copies::new(),
             bytes: Some(1),
             docs: None,
             version: None,
@@ -2783,7 +2877,10 @@ mod tests {
         let iocs = ioc::parse_list(TWO_IPS).unwrap();
         let options = options();
         let scope = scope(&iocs);
-        let search = Search::new(elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        let mut search = Search::new(elastic, &options.limits, &scope, journal(&scope), Vec::new());
+        let nodes = ["hot-1", "hot-1", "hot-2"];
+        let copies = nodes.iter().map(|node| vec![node.to_string()]).enumerate().collect();
+        search.shards = BTreeMap::from([("day".into(), (3, copies))]);
         search.search_all(vec![Row { shards: 3, ..row("day") }]).await.unwrap();
         let (results, _) = search.finish(&BTreeSet::new()).await.unwrap();
         (iocs, results)
@@ -2810,6 +2907,13 @@ mod tests {
         assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::Partial);
         assert_eq!(results.gaps.len(), 1);
         assert!(results.gaps[0].detail.starts_with("shard 2"));
+        assert_eq!(results.gaps[0].record()["nodes"], json!(["hot-2"]));
+        let shards = results.shards.record();
+        assert_eq!(shards["summary"], "1 of 3 shards timed out or failed. It was on hot-2.");
+        assert_eq!(
+            shards["nodes"],
+            json!([{ "node": "hot-2", "shards": 1, "failed": 1 }, { "node": "hot-1", "shards": 2, "failed": 0 }])
+        );
     }
 
     #[tokio::test]
@@ -2834,6 +2938,7 @@ mod tests {
         .await;
         let (iocs, results) = search_three_shards(&elastic).await;
         assert!(results.gaps.is_empty());
+        assert_eq!(results.shards.record()["summary"], "All 3 shards answered.");
         assert_eq!(results.found[0].count, 1);
         assert_eq!(verdict(&iocs[1], &results.found[1], &results, true), Verdict::NoMatch);
     }

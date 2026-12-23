@@ -31,6 +31,7 @@ mod message;
 mod metrics;
 mod monitor;
 mod names;
+mod nodes;
 mod notify;
 mod pace;
 mod page;

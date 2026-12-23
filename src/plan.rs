@@ -1,5 +1,6 @@
 //! The `plan` command: which indices a search would cover, and where they live.
 
+use crate::nodes::{self, Copies};
 use crate::quiet::Quiet;
 use crate::remote;
 use crate::request::{self, Slice, is_timeout};
@@ -27,6 +28,8 @@ pub struct Row {
     pub last: Time,
     pub events: u64,
     pub shards: usize,
+    /// Where they are
+    pub copies: Copies,
     /// Size of the primary shards, including data kept only in a snapshot. None on
     /// another cluster, which doesn't say.
     pub bytes: Option<u64>,
@@ -113,6 +116,8 @@ pub struct Failed {
     pub name: String,
     pub reason: String,
     pub timed_out: bool,
+    /// None if not known
+    pub shards: Option<usize>,
 }
 
 pub async fn run(elastic: &Elastic, target: &str, days: i64, limits: &Limits) -> Result<()> {
@@ -245,6 +250,7 @@ pub async fn fetch(elastic: &Elastic, target: &str, start: Time, end: Time, limi
             plan.failed = failures
                 .into_iter()
                 .map(|(name, (_, error))| Failed {
+                    shards: listed.get(&name).map(|index| index.shards).filter(|shards| *shards > 0),
                     name,
                     timed_out: is_timeout(&error),
                     reason: format!("could not be looked up: {error:#}"),
@@ -346,13 +352,18 @@ async fn look_up_group(
         .await?;
     ensure!(stats["_shards"]["failed"] == json!(0), "some shards did not report their size");
     let tiers = tiers_by_index(&shards)?;
+    let mut copies = nodes::copies(&shards);
     let events = count_events(elastic, names, whole, timeout).await?;
     Ok(names
         .iter()
         .zip(events)
         .map(|(name, events)| {
             let tiers = tiers.get(name).map_or(&[][..], |tiers| tiers);
-            build(name, &listed[name], tiers, &stats["indices"][name], events?)
+            let mut planned = build(name, &listed[name], tiers, &stats["indices"][name], events?)?;
+            if let Planned::Row(row) = &mut planned {
+                row.copies = copies.remove(name).unwrap_or_default();
+            }
+            Ok(planned)
         })
         .collect())
 }
@@ -378,6 +389,7 @@ async fn look_up_elsewhere(
                 last: date(events.last)?,
                 events: events.count,
                 shards: events.shards,
+                copies: Copies::new(),
                 bytes: None,
                 docs: None,
                 version: None,
@@ -458,6 +470,7 @@ fn build(name: &str, settings: &Settings, tiers: &[String], stats: &Value, event
         last: date(events.last)?,
         events: events.count,
         shards,
+        copies: Copies::new(),
         bytes: Some(data_size(stats).with_context(|| format!("no data size for {name}"))?),
         docs: stats["primaries"]["docs"]["count"].as_u64(),
         version: Version::read(&settings.all, stats, shards),

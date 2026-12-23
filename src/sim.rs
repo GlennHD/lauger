@@ -25,6 +25,8 @@ use std::time::Duration;
 
 pub const HOUR: i64 = 3_600_000;
 pub const DAY: i64 = 24 * HOUR;
+/// Nodes in each tier
+const NODES: usize = 3;
 
 #[derive(Clone)]
 pub struct Hit {
@@ -435,7 +437,7 @@ impl World {
                 let one = |&i: &usize| (self.indices[i].name(), json!({ "settings": self.indices[i].settings() }));
                 (200, found.iter().map(one).collect())
             }
-            "_search_shards" => self.search_shards(&found),
+            "_search_shards" => self.search_shards(&found, query),
             "_stats" => {
                 let red = found.iter().filter(|&&i| self.indices[i].is(Trouble::Red)).count();
                 let indices: Map<String, Value> =
@@ -488,25 +490,33 @@ impl World {
         Ok(found.into_iter().collect())
     }
 
-    fn search_shards(&self, found: &[usize]) -> Answer {
+    fn search_shards(&self, found: &[usize], query: &str) -> Answer {
+        let mut found = found.to_vec();
+        if query.contains("ignore_unavailable=true") {
+            found.retain(|&i| !self.indices[i].is(Trouble::Closed));
+        }
+        let node = |tier: &str, n: usize| format!("{tier}-{}", n % NODES + 1);
         let nodes: Value = ["hot", "warm", "cold", "frozen"]
             .iter()
-            .map(|tier| (tier.to_string(), json!({ "roles": [format!("data_{tier}")] })))
+            .flat_map(|tier| (0..NODES).map(move |n| (tier, node(tier, n))))
+            .map(|(tier, name)| (format!("id-{name}"), json!({ "name": name, "roles": [format!("data_{tier}")] })))
             .collect();
+        let names: Value = found.iter().map(|&i| (self.indices[i].name(), json!({}))).collect();
         let mut groups = Vec::new();
-        for index in found.iter().map(|&i| &self.indices[i]) {
+        for (i, index) in found.iter().map(|&i| (i, &self.indices[i])) {
             if index.is(Trouble::Closed) {
                 return error(400, "index_closed_exception", format!("closed [{}]", index.name()));
             }
-            for _ in 0..index.shards {
+            for shard in 0..index.shards {
                 groups.push(if index.is(Trouble::Red) {
                     json!([])
                 } else {
-                    json!([{ "primary": true, "index": index.name(), "node": index.tier }])
+                    let node = format!("id-{}", node(index.tier, i + shard));
+                    json!([{ "primary": true, "index": index.name(), "shard": shard, "node": node }])
                 });
             }
         }
-        (200, json!({ "nodes": nodes, "shards": groups }))
+        (200, json!({ "nodes": nodes, "indices": names, "shards": groups }))
     }
 
     fn field_caps(&self, found: &[usize], query: &str, body: &Value) -> Answer {

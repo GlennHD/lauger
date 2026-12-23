@@ -22,6 +22,7 @@ minimum, which `lauger search` shows with a plus sign, such as `4+`, and the pag
 | partial | Something in scope was not searched. |
 | no events for part of the range | A data stream or group of indices has no events for more than a day. Its data may be gone, or never arrived. This doesn't change any result, because everything there is was searched. |
 | other cluster | One that Elasticsearch searches as `cluster:index`, called "remote cluster" there. |
+| shard timed out or failed | It didn't answer for at least part of the time range, however often lauger asked. Each shard counts once. |
 | unmapped | The index has none of the fields that hold this type of IOC, or lacks a field that a filter needs. This makes a result partial only if it is true of every index searched. |
 
 <picture>
