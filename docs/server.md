@@ -219,6 +219,14 @@ Admins see no more results than before. On the **Admin** page, in the menu at th
 - **Let analysts open a match in Kibana.** Enter the address of Kibana, with the space that analysts use, such as
   `https://kibana.corp.example/s/soc`. lauger never contacts Kibana: it only makes links. Analysts need access to
   Discover in that space, and see there only what their own access allows.
+- **Choose who can see and change what.** On **Team**, each of these is for everyone or for fewer people:
+  - **Matches from other clusters:** only whoever searched (the default), or the whole team. lauger can't check who may read
+    another cluster, so opening this can show people data that Elasticsearch doesn't let them read. For data on this
+    cluster, everyone still needs their own access. Changing it back hides the matches at once.
+  - **Lists of IOCs and checklists:** their owner and admins can change them (the default), or everyone can.
+  - **Timelines of investigations:** for everyone (the default), or only for the lead and the people on the investigation.
+    Then only these people and admins can add someone. Admins see a timeline only after they add themselves, which
+    everyone can see in the changes. Notes and next steps stay open to everyone.
 - **Let saved events expire.** See [below](#expiry).
 - **Link an old user name to a new one,** so that old searches and templates are theirs again. Make sure that both
   are the same person. This gives nobody access to results.

@@ -466,6 +466,10 @@ pub fn html(investigation: &Value, report: &Value) -> String {
         table(&mut out, &["Time (UTC)", "What happened", "Written by"], entries.iter().map(row));
     }
 
+    if investigation["timeline"].is_null() {
+        out.push_str("<h2>What happened</h2><p>Only the people on this investigation can see its timeline.</p>");
+    }
+
     let steps: Vec<&Value> = list(&investigation["steps"]).collect();
     if !steps.is_empty() {
         out.push_str("<h2>Next steps</h2>");

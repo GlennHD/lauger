@@ -14,6 +14,7 @@ use crate::profiles::{self, Around};
 use crate::queue::{Member, Queue};
 use crate::remote;
 use crate::search::{original_name, source_name};
+use crate::sharing::Sharing;
 use crate::sso::{self, Auth, Kind, Realm};
 use crate::time::Time;
 use crate::{Elastic, HttpError};
@@ -287,6 +288,7 @@ pub struct Analyst {
     /// Checked again with the session
     admin: AtomicBool,
     links: Arc<Links>,
+    pub sharing: Arc<Sharing>,
     /// Searches with their access
     pub elastic: Elastic,
     /// The same access, without waiting for running searches
@@ -300,8 +302,8 @@ impl Analyst {
         let checks = unlimited(&elastic);
         let user = owner.as_deref().and_then(|owner| owner.split_once('/')).map_or("", |(_, user)| user).to_string();
         elastic.queue = elastic.queue.join_as(&user);
-        let (links, readable) = Default::default();
-        Self { name, owner, user, admin: admin.into(), links, elastic, checks, readable }
+        let (links, sharing, readable) = Default::default();
+        Self { name, owner, user, admin: admin.into(), links, sharing, elastic, checks, readable }
     }
 
     fn with_user(mut self, user: String) -> Self {
@@ -312,6 +314,11 @@ impl Analyst {
 
     fn with_links(mut self, links: &Arc<Links>) -> Self {
         self.links = links.clone();
+        self
+    }
+
+    fn with_sharing(mut self, sharing: &Arc<Sharing>) -> Self {
+        self.sharing = sharing.clone();
         self
     }
 
@@ -354,7 +361,10 @@ impl Analyst {
         let known = lock(&self.readable);
         let reads = |name: &String| known.get(name).map(|(_, reads)| *reads);
         if !self.trusts(owner) {
-            return !data.names.is_empty() && data.names.iter().all(|name| reads(name) == Some(Reads::Everything));
+            // Nobody can find out what they read on another cluster, so there the admins decide
+            let shared = self.sharing.rules().clusters;
+            let can = |name: &String| reads(name) == Some(Reads::Everything) || (shared && remote::is_remote(name));
+            return !data.names.is_empty() && data.names.iter().all(can);
         }
         !self.needs_check(owner)
             || !data.names.difference(&data.unconfirmed).any(|name| reads(name) == Some(Reads::Nothing))
@@ -429,6 +439,7 @@ pub struct SignIn {
     sso: Option<Sso>,
     admin_role: Option<String>,
     links: Arc<Links>,
+    sharing: Arc<Sharing>,
     /// By the secret in the analyst's cookie
     sessions: Mutex<HashMap<String, Session>>,
     /// Sent with requests, instead of a cookie
@@ -503,6 +514,7 @@ impl Access {
             sso,
             admin_role: None,
             links: Arc::default(),
+            sharing: Arc::default(),
             sessions,
             keys,
             failures,
@@ -522,6 +534,14 @@ impl Access {
         match self {
             Self::SignIn(sign_in) => sign_in.links.clone(),
             Self::Local(_) => Arc::default(), // nobody has a name
+        }
+    }
+
+    /// What admins decided about the work of others, for the server to fill in
+    pub fn sharing(&self) -> Arc<Sharing> {
+        match self {
+            Self::SignIn(sign_in) => sign_in.sharing.clone(),
+            Self::Local(_) => Arc::default(),
         }
     }
 
@@ -665,7 +685,7 @@ impl SignIn {
     fn new_analyst(&self, identity: Identity, auth: Auth) -> Analyst {
         let Identity { name, owner, user, admin } = identity;
         let analyst = Analyst::new(Some(name), Some(owner), admin, self.elastic.with_auth(auth));
-        analyst.with_user(user).with_links(&self.links)
+        analyst.with_user(user).with_links(&self.links).with_sharing(&self.sharing)
     }
 
     /// Ask Elasticsearch who these credentials belong to.
@@ -1587,6 +1607,35 @@ mod tests {
             *lock(&role) = limited;
             assert!(!can_read(&["logs"]).await);
         }
+    }
+
+    #[tokio::test]
+    async fn admins_can_share_matches_on_other_clusters() {
+        let elastic = crate::fake::fake(|path, _| match path.ends_with("_has_privileges") {
+            true => (200, json!({ "index": { "logs": { "read": true }, "hr": { "read": false } } })),
+            false => (200, json!({ "indices": [{ "names": ["logs"] }] })),
+        })
+        .await;
+        let dir = crate::store::TestDir::new("share-clusters");
+        let store = crate::store::Store::open(&dir.0).unwrap();
+        let sharing = Arc::new(Sharing::default());
+        let analyst = Analyst::new(None, Some("native1/ann".into()), false, elastic).with_sharing(&sharing);
+        let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+        analyst.learn(set(&["logs", "hr"])).await;
+        let bob = Some("native1/bob".to_string());
+        let can_read = |names: &[&str]| analyst.can_read(&bob, &Data { names: set(names), ..Data::default() });
+        let share = |clusters: bool| {
+            let rules = json!({ "rules": { "clusters": clusters, "lists": false, "timelines": true } });
+            store.change_setting("sharing", &rules).unwrap();
+            sharing.load(&store).unwrap();
+        };
+        assert!(can_read(&["logs"]) && !can_read(&["east:logs"]) && !can_read(&["logs", "east:logs"]));
+        share(true);
+        assert!(can_read(&["east:logs"]) && can_read(&["logs", "east:logs"]));
+        assert!(!can_read(&["hr", "east:logs"]), "data on this cluster still needs its own access");
+        assert!(!can_read(&[]));
+        share(false);
+        assert!(!can_read(&["east:logs"]), "it can be taken back");
     }
 
     #[tokio::test]

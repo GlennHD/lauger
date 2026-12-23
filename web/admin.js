@@ -38,7 +38,7 @@ const askToStop = ({ id, owner }, after) =>
     });
 
 /// The parts of the page: the address, the name and what is on each
-const ADMIN_TABS = [["", "Status", ["load", "clusters"]], ["limits", "Limits", ["limits"]], ["team", "Team", ["message", "links", "kibana", "common"]],
+const ADMIN_TABS = [["", "Status", ["load", "clusters"]], ["limits", "Limits", ["limits"]], ["team", "Team", ["message", "links", "sharing", "kibana", "common"]],
   ["people", "People", ["signedIn", "names", "pictures"]], ["server", "Server", ["updates", "updateSettings", "webhook", "expiry"]]];
 
 async function openAdmin() {
@@ -79,6 +79,7 @@ async function refreshAdmin(byItself = false) {
     const oldUpdates = adminState && updateChoices(adminState.updates);
     const oldLinks = JSON.stringify(adminState?.team_links);
     const oldMessage = JSON.stringify(adminState?.message);
+    const oldSharing = JSON.stringify(adminState?.sharing);
     const oldKibana = JSON.stringify(adminState?.kibana);
     adminState = latest;
     drawLoad();
@@ -91,6 +92,7 @@ async function refreshAdmin(byItself = false) {
     if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
     if (first || JSON.stringify(latest.common_values) !== oldCommon) drawCommonValues();
     if (first || JSON.stringify(latest.team_links) !== oldLinks) drawTeamLinks();
+    if (first || JSON.stringify(latest.sharing) !== oldSharing) drawSharing();
     if (first || JSON.stringify(latest.kibana) !== oldKibana) drawKibana();
   } catch (error) {
     if (mine !== visit) return;

@@ -71,6 +71,7 @@ never deletes it.
 | `change-checklist` | A checklist was saved, changed or deleted, with its name |
 | `change-message` | An admin changed or removed the message for everyone, with its text |
 | `change-kibana` | An admin set or removed the address of Kibana, with the address |
+| `change-sharing` | An admin changed whether matches on other `clusters`, changing `lists` and checklists, and `timelines` are for everyone |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, step or entry of the timeline, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |

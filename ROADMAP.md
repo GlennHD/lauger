@@ -58,7 +58,8 @@ saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
 - **Results of an earlier search for other IOCs.** Searching again needs the same IOCs. With
   one more in the list, only that one would have to be searched in old data.
 - **Matches on other clusters for the team.** Only whoever searched [another cluster](docs/analysts.md#other-clusters)
-  sees its matches, because nothing here says what a colleague can read there. Asking the other cluster directly could.
+  sees its matches, unless admins open them to everyone, because nothing here says what a colleague can read there. Asking
+  the other cluster directly could.
 - **Whose key it is:** in lists, a search made by a script has the owner "API key" and the key's
   id. The audit log also has its user and name.
 - **Accessibility:** beyond the automated check, try each new page with only a
