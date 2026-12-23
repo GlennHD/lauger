@@ -61,6 +61,8 @@ never deletes it.
 | `change-setting` | A setting for the whole team was changed |
 | `change-common-values` | An admin changed the list of very common values, with the value |
 | `change-team-links` | An admin changed the links in the menu, with the name and address |
+| `change-updates` | An admin chose when new builds of lauger are installed: `automatic` or not, and between which hours |
+| `ask-for-update` | An admin chose **Update now**, with the version that ran then. If there is a newer one, `start-server` follows with its version |
 | `change-picture` | Someone saved or removed their profile picture, or an admin removed it, with whose it is |
 | `change-kibana` | An admin set or removed the address of Kibana, with the address |
 | `create-investigation` | An investigation was opened, with the searches put in it |

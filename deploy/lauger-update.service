@@ -3,6 +3,8 @@
 Description=Update lauger
 After=network-online.target lauger.service
 Wants=network-online.target
+# Or someone who changes settings a few times in a row would stop lauger-update.path for good
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

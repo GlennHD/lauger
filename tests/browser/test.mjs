@@ -242,7 +242,7 @@ async function openMenu(page) {
   await kibana.waitFor();
   check((await kibana.getAttribute("rel")).includes("noopener"), "a link of the team can control lauger's tab");
   const shown = (await menu.innerText()).split("\n").map((line) => line.trim()).filter(Boolean).join();
-  check(shown === "Kibana,lauger on GitHub", `the menu has ${shown}`);
+  check(shown === "Kibana,lauger on GitHub,About lauger", `the menu has ${shown}`);
   await accessible(page, "menu");
   await page.keyboard.press("Escape");
   await menu.waitFor({ state: "hidden" });
@@ -256,6 +256,61 @@ async function openMenu(page) {
   await page.getByRole("heading", { name: "Admin", level: 1 }).waitFor();
   check(!(await menu.isVisible()), "the menu stays open on the next page");
   await page.unroute(/\/api\/team-links$/);
+  await page.goto(`${site}/#/`);
+  await page.reload();
+}
+
+/// The menu leads to a page that says which build runs, and admins choose when to install the next.
+async function aboutAndUpdates(page) {
+  await page.goto(`${site}/#/searches`);
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page.locator("#user-menu").getByRole("link", { name: "About lauger" }).click();
+  await page.locator("#about-version").getByText(/^(Build|Version) \d/).waitFor();
+  check((await page.title()).endsWith("About - lauger"), `the title is ${await page.title()}`);
+  await accessible(page, "about");
+
+  // The server in this test has no updater and no admins, so its answers are made up
+  const updates = { version: "build-57", updater: null, automatic: true, hours: null, set_by: null, set_at: null };
+  const sent = [];
+  await page.route(/\/api\/admin$/, (route) => route.fulfill({ json: {
+    requests: { running: 0, frozen: 0, waiting: 0 }, most: { requests: 8, frozen_requests: 4 }, limits: {}, set_by: null, set_at: null,
+    searches: [], names: [], owners: [], common_values: [], webhook: { sites: [], set: null, last: null }, team_links: [], updates,
+  } }));
+  await page.route(/\/api\/admin\/updates/, (route) => {
+    sent.push([new URL(route.request().url()).pathname, route.request().postDataJSON()]);
+    if (route.request().url().endsWith("/now")) updates.updater.asked = true;
+    else Object.assign(updates, route.request().postDataJSON(), { set_by: "eve", set_at: new Date().toISOString() });
+    return route.fulfill({ json: updates });
+  });
+  await page.evaluate(() => { showUser({ user: "eve", admin: true, version: "build-57" }); location.hash = "#/admin"; });
+  await page.getByText("This server doesn't update itself.").waitFor();
+  check((await page.getByRole("button", { name: "Update now" }).count()) === 0, "an update is offered without an updater");
+  const checked = new Date().toISOString();
+  updates.updater = { news: "build-58 waits, because 1 search is running", checked, newer: "build-58", paused: false, too_old: true, asked: false };
+  await page.getByText("Run the setup again once").waitFor();
+  check((await page.getByLabel("Install new builds by themselves").count()) === 0, "an old updater can be set");
+  updates.updater.too_old = false;
+  await page.getByText("Build 58 is ready").waitFor();
+  await page.getByText("Build 58 waits, because 1 search is running.").waitFor();
+  await page.getByLabel("Only from").selectOption("22");
+  check((await page.getByLabel("until (UTC)").last().inputValue()) === "1", "the hours don't have an end");
+  await page.getByRole("button", { name: "Save", exact: true }).first().click();
+  await page.getByText("Last changed by eve").waitFor();
+  await page.getByLabel("Install new builds by themselves").uncheck();
+  await page.getByRole("button", { name: "Save", exact: true }).first().click();
+  await page.getByText("Automatic updates are off.").waitFor();
+  await accessible(page, "updates");
+  await page.getByRole("button", { name: "Update now" }).click();
+  await accessible(page, "updating now");
+  await page.locator("dialog").getByRole("button", { name: "Update now" }).click();
+  await page.getByText("An update was asked for.").waitFor();
+  const hours = { from: 22, to: 1 };
+  const expected = [["/api/admin/updates", { automatic: true, hours }], ["/api/admin/updates", { automatic: false, hours }], ["/api/admin/updates/now", {}]];
+  check(JSON.stringify(sent) === JSON.stringify(expected), `an admin sent ${JSON.stringify(sent)}`);
+  updates.updater = { ...updates.updater, paused: true };
+  await page.getByText("Updates are paused on the server").waitFor();
+  check((await page.getByRole("button", { name: "Update now" }).count()) === 0, "a pause on the server can be passed by");
+  await page.unrouteAll({ behavior: "wait" });
   await page.goto(`${site}/#/`);
   await page.reload();
 }
@@ -846,6 +901,7 @@ async function run() {
     await filterAndDeleteSeveral(page);
     await useTemplates(page);
     await openMenu(page);
+    await aboutAndUpdates(page);
     await metricsByPerson(page);
     await updateUnderneath(page);
 

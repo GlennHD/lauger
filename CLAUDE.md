@@ -158,7 +158,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - After a push to main passes, `checks.yml` publishes a build, and the hosted VM installs it by
   itself (`deploy/lauger-update`, `deploy/gcp.md`). So whatever reaches main reaches people. The updater needs
   `--version`, `backup`, `/ready` and these counters: `build_info`, `active_searches` and `unused_seconds`. It
-  never updates itself or `lauger.service`, so a build must work with the old ones. `tests/updates/test.py` tries it.
+  never updates itself or `lauger.service`, so a build must work with the old ones, also with no `settings` in its state. `tests/updates/test.py` tries it.
+- Admins choose when updates happen (`src/updates.rs`, `web/updates.js`), never what is installed. lauger writes
+  `updates.json`, and the updater, which is root, trusts nothing in it (`read_wishes`). Never let lauger or the page reach
+  `/etc/lauger-update` or the token. `gcp-setup.sh` keeps options that were added to the service by hand.
 - Results files in `searches/` are the only truth about what was searched and found. A
   finished one ends with a "report" record; one without it was cut off and can be
   resumed. The file exists from the moment a search is made, and a "failed" record
