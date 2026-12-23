@@ -1,13 +1,13 @@
 # Test coverage: 94.2%
 
-`cargo test` and the browser test run 14,687 of 15,590 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,745 of 15,648 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `fddd4a0`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `0dd6f68`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -26,15 +26,15 @@ Measured for `fddd4a0`. GitHub Actions writes this branch after each change to t
 | `src/restart.rs` | 92.9% | 92 of 99 |
 | `src/monitor.rs` | 93.7% | 163 of 174 |
 | `src/unseen.rs` | 94.0% | 109 of 116 |
-| `src/auth.rs` | 94.3% | 726 of 770 |
+| `src/auth.rs` | 94.5% | 756 of 800 |
 | `src/backup.rs` | 94.8% | 164 of 173 |
-| `src/audit.rs` | 95.1% | 234 of 246 |
+| `src/audit.rs` | 95.1% | 235 of 247 |
 | `src/webhook.rs` | 95.8% | 138 of 144 |
 | `src/related.rs` | 96.5% | 55 of 57 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.6% | 1,429 of 1,480 |
+| `src/api.rs` | 96.6% | 1,430 of 1,481 |
 | `src/steps.rs` | 96.7% | 117 of 121 |
-| `src/people.rs` | 96.8% | 183 of 189 |
+| `src/people.rs` | 96.8% | 184 of 190 |
 | `src/common_values.rs` | 97.1% | 102 of 105 |
 | `src/store.rs` | 97.2% | 210 of 216 |
 | `src/investigations.rs` | 97.4% | 745 of 765 |
@@ -46,7 +46,7 @@ Measured for `fddd4a0`. GitHub Actions writes this branch after each change to t
 | `src/templates.rs` | 98.4% | 540 of 549 |
 | `src/updates.rs` | 98.4% | 121 of 123 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
-| `src/admin.rs` | 98.7% | 304 of 308 |
+| `src/admin.rs` | 98.7% | 307 of 311 |
 | `src/checklists.rs` | 98.7% | 157 of 159 |
 | `src/combined.rs` | 98.8% | 425 of 430 |
 | `src/profiles.rs` | 98.9% | 279 of 282 |
@@ -64,5 +64,6 @@ Measured for `fddd4a0`. GitHub Actions writes this branch after each change to t
 | `src/page.rs` | 100.0% | 30 of 30 |
 | `src/preferences.rs` | 100.0% | 62 of 62 |
 | `src/repeats.rs` | 100.0% | 38 of 38 |
+| `src/signed_in.rs` | 100.0% | 19 of 19 |
 | `src/team_links.rs` | 100.0% | 75 of 75 |
-| `src/time.rs` | 100.0% | 63 of 63 |
+| `src/time.rs` | 100.0% | 66 of 66 |
