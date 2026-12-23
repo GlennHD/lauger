@@ -10,7 +10,7 @@ function entryDialog(title, old, more, save, compare) {
   const time = el("input", { type: "datetime-local", step: 1, required: true, value: shown });
   const text = el("input", { type: "text", maxLength: ENTRY_LENGTH, autocomplete: "off", value: old.text, placeholder: "Such as: ann opened the attachment" });
   const at = labelled("Time", time, zoneName());
-  formDialog(title, "Save", "check", [...more, at, labelled("What happened", text), el("p", { className: "hint" }, old.id ? "Empty the text to remove the entry." : "Everyone can read this, like a note.")], () => {
+  formDialog(title, "Save", "check", [...more, at, labelled("What happened", text), el("p", { className: "hint" }, old.id ? "Empty the text to remove the entry." : "Others can read this, like a note.")], () => {
     // Without the milliseconds, it would move when only the text was changed
     const when = time.value === shown ? old.time : fromInput(time.value);
     return save({ time: new Date(when).toISOString(), text: text.value });
@@ -38,6 +38,10 @@ function editEntry(entry) {
 }
 
 function drawEntries() {
+  if (!inv.timeline) {
+    const how = inv.can_change_people ? "Add yourself to see it." : "Ask one of them or an admin to add you.";
+    return invParts.timeline.replaceChildren(el("h2", {}, "What happened"), empty(`Only the people on this investigation can see its timeline. ${how}`));
+  }
   const open = inv.status === "open";
   const add = open && el("button", { type: "button", onclick: newEntry }, icon("plus"), "Add to the timeline");
   invParts.timeline.replaceChildren(...(open || inv.timeline.length ? [

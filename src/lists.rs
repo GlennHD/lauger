@@ -50,13 +50,15 @@ impl Saved {
     fn record(&self, server: &Server, caller: &Caller) -> Value {
         json!({
             "id": self.id, "version": self.version, "name": self.name, "owner": person_name(self.owner.clone()), "count": self.count,
-            "changed": iso(self.changed), "can_change": editor(server, caller).owns(&self.owner)
+            "changed": iso(self.changed), "can_change": may_change(server, caller, &self.owner)
         })
     }
 }
 
-fn editor<'a>(server: &'a Server, caller: &'a Caller) -> Editor<'a> {
-    Editor { owner: &caller.owner, is_admin: caller.is_admin(), links: &server.links }
+/// Also for checklists
+pub fn may_change(server: &Server, caller: &Caller, owner: &Option<String>) -> bool {
+    let editor = Editor { owner: &caller.owner, is_admin: caller.is_admin(), links: &server.links };
+    server.sharing.rules().lists || editor.owns(owner)
 }
 
 fn all(db: &Connection) -> rusqlite::Result<Vec<Saved>> {
@@ -155,7 +157,7 @@ fn change_one(
             Some(id) => Some(before.iter().find(|list| list.id == id).ok_or_else(missing)?),
             None => None,
         };
-        if old.is_some_and(|old| !editor(server, caller).owns(&old.owner)) {
+        if old.is_some_and(|old| !may_change(server, caller, &old.owner)) {
             let details = json!({ "ioc_list": { "id": id, "how": how } });
             server.audit.try_write(&caller.who, Action::ChangeIocList, Outcome::Failure, details);
             return Err(failure(StatusCode::FORBIDDEN, "only its owner and admins can change this list"));

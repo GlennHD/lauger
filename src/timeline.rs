@@ -1,10 +1,11 @@
 //! What happened in an incident, in order: times with a line of text each, written by whoever works
 //! on the investigation. A time can come from an event, but only text that someone wrote is kept,
-//! never the event. So everyone can read it, like the notes.
+//! never the event. So everyone can read it, like the notes, unless the admins decided that
+//! it is only for the people on the investigation (see sharing.rs).
 
 use crate::api::{Reply, Server, bad, failure};
 use crate::auth::Caller;
-use crate::investigations::{self, Did, change_one, check_open, conflict, person_name};
+use crate::investigations::{self, Did, change_one, check_open, conflict, is_on, person_name};
 use crate::journal::iso;
 use crate::time::Time;
 use anyhow::Result;
@@ -49,6 +50,17 @@ fn record(row: &Row) -> rusqlite::Result<Value> {
     }))
 }
 
+pub fn may_read(db: &Connection, investigation: i64, caller: &Caller) -> rusqlite::Result<bool> {
+    Ok(caller.sharing.rules().timelines || is_on(db, investigation, caller)?)
+}
+
+fn check_access(db: &Connection, investigation: i64, caller: &Caller) -> Reply<()> {
+    match may_read(db, investigation, caller)? {
+        true => Ok(()),
+        false => Err(failure(StatusCode::FORBIDDEN, "only the people on this investigation can see its timeline")),
+    }
+}
+
 /// The first one first
 pub fn of(db: &Connection, investigation: i64) -> rusqlite::Result<Vec<Value>> {
     let find = format!("SELECT {COLUMNS} FROM investigation_timeline WHERE investigation = ?1 ORDER BY time, id");
@@ -80,6 +92,7 @@ async fn add(
     }
     let work = move |db: &Transaction, caller: &Caller| {
         check_open(db, id)?;
+        check_access(db, id, caller)?;
         if of(db, id)?.len() >= MAX_ENTRIES {
             return Err(bad(format!("a timeline can have up to {MAX_ENTRIES} entries")));
         }
@@ -110,8 +123,9 @@ async fn change(
 ) -> Reply<Json<Value>> {
     let Json(new) = body?;
     let (time, text) = check(&new.time, &new.text)?;
-    let work = move |db: &Transaction, _: &Caller| {
+    let work = move |db: &Transaction, caller: &Caller| {
         check_open(db, id)?;
+        check_access(db, id, caller)?;
         let find = format!("SELECT {COLUMNS} FROM investigation_timeline WHERE investigation = ?1 AND id = ?2");
         let before = db.query_row(&find, [id, entry], record).optional()?;
         let before = before.ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such entry"))?;

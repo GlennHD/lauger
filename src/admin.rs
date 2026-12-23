@@ -21,6 +21,7 @@ use crate::people;
 use crate::profiles;
 use crate::queue::{Load, Slots};
 use crate::remote;
+use crate::sharing;
 use crate::signed_in;
 use crate::store::Store;
 use crate::team_links;
@@ -215,6 +216,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/common-values/remove", post(common_values::remove))
         .route("/api/admin/message", post(message::change))
         .route("/api/admin/kibana", post(kibana::change))
+        .route("/api/admin/sharing", post(sharing::change))
         .route("/api/admin/team-links", post(team_links::add))
         .route("/api/admin/team-links/remove", post(team_links::remove))
         .route("/api/admin/updates", post(updates::change))
@@ -284,6 +286,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         Some("webhook") => Action::ChangeWebhook,
         Some("message") => Action::ChangeMessage,
         Some("kibana") => Action::ChangeKibana,
+        Some("sharing") => Action::ChangeSharing,
         Some("names") => Action::LinkName,
         Some("remove") => Action::UnlinkName,
         Some("audit") => Action::OpenAudit,
@@ -309,6 +312,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
     let team_links = team_links::all(&server.store).map_err(broken)?;
     let updates = updates::show(&server).map_err(broken)?;
     let kibana = kibana::setting(&server)?;
+    let sharing = sharing::setting(&server.store).map_err(broken)?;
     let owners = known_owners(&server)?;
     let webhook = server.webhook.record(&server.store).map_err(broken)?;
     let message = message::current(&server)?;
@@ -330,7 +334,7 @@ async fn show(Shared(server): Shared<Arc<Server>>, Extension(caller): Extension<
         "most": { "requests": server.limits.parallel, "frozen_requests": server.limits.frozen },
         "limits": setting.limits, "set_by": setting.by, "set_at": setting.time,
         "searches": active, "names": names, "owners": owners, "common_values": common, "webhook": webhook,
-        "team_links": team_links, "kibana": kibana, "updates": updates, "message": message, "health": health
+        "team_links": team_links, "kibana": kibana, "sharing": sharing, "updates": updates, "message": message, "health": health
     })))
 }
 

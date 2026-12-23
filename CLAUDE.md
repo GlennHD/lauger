@@ -64,7 +64,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Data on another cluster (`east:logs-*`, `src/remote.rs`) says less: no settings, mappings or sizes. Elasticsearch leaves out a
   cluster that it can't reach without an error, so every reply goes through `remote::skipped`. Take names apart with
   `remote::split`, and never test them for `.ds-` or `partial-` directly. Nobody but the owner can read matches from
-  there, because privileges here say nothing about it.
+  there, because privileges here say nothing about it, unless admins share them (`src/sharing.rs`).
   `remote::states` asks which clusters can be reached, only for the admin page: a search never relies on it.
 - `src/pace.rs` guesses when a running search ends, by tier. It is only a hint, and changes no result.
 - `src/quiet.rs` finds data without events for more than a day, from the first and last event of each index. It is
@@ -256,13 +256,15 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test
   has every state in it.
+- Admins choose who sees and changes the work of others (`src/sharing.rs`, `web/sharing.js`). `Analyst` has the rules, so ask them each
+  time and keep no answer. The defaults are how it was before, and apply where there are no admins.
 - Lists of IOCs (`src/lists.rs`, `web/lists.js`) only fill in the form. A search has its own copy, so nothing may look its
   IOCs up in a list later.
 - Checklists (`src/checklists.rs`, `web/checklists.js`) are copied into an investigation as next steps.
 - Next steps (`src/steps.rs`, `web/steps.js`) belong to an investigation and go through `change_one`, like notes. Someone's own
   are on their home page.
 - The timeline of an investigation (`src/timeline.rs`, `web/timeline.js`) has only times and text that someone wrote, never an event,
-  because everyone can read it.
+  because everyone can read it, unless admins say otherwise. Whatever shows its text asks `timeline::may_read` first.
 - People (`src/profiles.rs`, `web/profiles.js`): wherever the page names someone, use `person(name, id)`, which adds their
   picture, and never "you". A picture is an untrusted file, so only what `redraw` made of it is saved. Being around counts
   what someone did, not an open tab, and what they have open stays in memory.

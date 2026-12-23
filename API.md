@@ -238,6 +238,10 @@ matches or events that they have no access to.
 - `POST /api/admin/kibana` takes `{"address": "https://kibana.corp.example/s/soc"}`, or null for no
   links to Kibana. Of a longer address, only what comes before `/app/` is kept. `GET /api/admin` has
   it as `kibana`, with `by` and `time`, or null.
+- `POST /api/admin/sharing` takes `{"clusters": false, "lists": false, "timelines": true}`, which are the defaults. Each says
+  whether something is for everyone: `clusters`, seeing matches on other clusters, which can show people data that they
+  can't read in Elasticsearch; `lists`, changing lists of IOCs and checklists; and `timelines`, reading and changing the
+  timelines of investigations. `GET /api/admin` has them as `sharing`, with `rules`, `by` and `time`.
 - `GET /api/team-links` is for everyone: `{"links": [{"name": "Kibana", "address": "..."}]}`.
 - `POST /api/admin/updates` takes `{"automatic": true, "hours": {"from": 2, "to": 5}}`, in UTC, or `null`
   for any hour. It is for servers that [update themselves](deploy/gcp.md#automatic-updates), and others
@@ -438,7 +442,7 @@ the `current` template, and nothing is saved.
 
 ### Lists of IOCs
 
-Lists that the team saves, for everyone to use. Only the owner and admins can change or delete one. Not part of `/api/v1/`.
+Lists that the team saves, for everyone to use. Only the owner and admins can change or delete one, or everyone if admins chose that. Not part of `/api/v1/`.
 A search keeps its own copy of its IOCs.
 
 - `GET /api/ioc-lists`: `{"lists": [{"id": 1, "version": 2, "name": "Phishing in May", "owner": "bob", "count": 40,
@@ -1161,7 +1165,8 @@ see.
   Replies 201 with the investigation.
 - `GET /api/investigations/{id}` has everything but results: `version`, `title`,
   `summary`, `link`, `status`, `conclusion`, `owner` (the lead), `people`, `tags`,
-  `searches`, `steps`, `timeline`, `notes`, `changes` and `known_people`.
+  `searches`, `steps`, `timeline`, `notes`, `changes` and `known_people`. `timeline` is null for whoever may not read it, which
+  `reads_timeline` says too. `can_change_people` says whether they may change `owner` and `people`; if not, that is 403.
 - `POST /api/investigations/{id}` changes the parts it names: `{"version": 3, "title":
   "...", "summary": "...", "link": "...", "tags": [...], "owner": "<person>", "people":
   ["<person>"], "status": "closed", "conclusion": "..."}`. Closing needs a conclusion. A
@@ -1177,7 +1182,7 @@ see.
 - `POST /api/investigations/{id}/timeline/{entry}` replaces it: `{"version": 1, "time": "...", "text": "..."}`. An empty text removes it.
 - `GET /api/checklists` has the checklists of the team: `{"checklists": [{"id": 1, "version": 2, "name": "Phishing", "owner":
   "bob", "steps": ["..."], "changed": "...", "can_change": true}]}`. `POST` adds one: `{"name": "...", "steps": ["..."]}`, with up to
-  50 steps. `POST /api/checklists/{id}` replaces one and also takes its `version`, and `/delete` below that takes `{}`. Only the owner and admins can do that.
+  50 steps. `POST /api/checklists/{id}` replaces one and also takes its `version`, and `/delete` below that takes `{}`. Only the owner and admins can do that, or everyone if admins chose that.
 - `POST /api/investigations/{id}/checklist` adds the steps of one that aren't there yet: `{"checklist": 1}`.
 - `POST /api/investigations/{id}/marks` says what a match is: `{"ioc": "...", "ioc_type":
   "ip", "mark": "expected", "reason": "...", "replaces": null}`. `mark` is `expected`,

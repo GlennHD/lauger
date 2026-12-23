@@ -39,6 +39,7 @@ use crate::reminders;
 use crate::remote;
 use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
+use crate::sharing::Sharing;
 use crate::sso::Realm;
 use crate::steps;
 use crate::store::{self, Store};
@@ -170,6 +171,8 @@ pub struct Server {
     team_limits: Mutex<admin::Limits>,
     /// User names that changed
     pub links: Arc<Links>,
+    /// What admins decided about the work of others
+    pub sharing: Arc<Sharing>,
     /// Who did something lately
     pub around: Arc<Around>,
     /// Held while checking that the folder can be written
@@ -270,8 +273,7 @@ pub async fn serve(
     let access =
         if web.sign_in { Access::sign_in(elastic, tls.is_some(), web.proxy, sso)? } else { Access::local(elastic) };
     let access = access.with_admins(web.admin_role);
-    let mut server =
-        Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
+    let mut server = Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_shared(&access)?;
     server.min_free = watching.min_free;
     server.webhook = Webhook::new(watching.webhook_sites)?;
     crate::updates::catch_up(&server);
@@ -416,7 +418,7 @@ impl Server {
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::default();
         let (unread, reading, queue, team_limits, links) = Default::default();
-        let (around, checking, evidence, activity) = Default::default();
+        let (sharing, around, checking, evidence, activity) = Default::default();
         Ok(Self {
             limits,
             confirm,
@@ -429,6 +431,7 @@ impl Server {
             queue,
             team_limits,
             links,
+            sharing,
             around,
             checking,
             evidence,
@@ -517,9 +520,13 @@ impl Server {
         Ok(self)
     }
 
-    fn with_links(mut self, links: Arc<Links>) -> Result<Self> {
-        links.load(&self.store)?;
-        self.links = links;
+    /// What the server and everyone signed in have in common. After `with_admins`.
+    fn with_shared(mut self, access: &Access) -> Result<Self> {
+        (self.links, self.sharing) = (access.links(), access.sharing());
+        self.links.load(&self.store)?;
+        if self.has_admins() {
+            self.sharing.load(&self.store)?;
+        }
         Ok(self)
     }
 
@@ -2238,8 +2245,7 @@ pub mod tests {
     async fn listen_with(access: Access, dir: &Path) -> String {
         let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
         let server = Server::open(dir.to_path_buf(), limits, vec!["frozen".into()]).unwrap();
-        serve(Arc::new(server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap()), access)
-            .await
+        serve(Arc::new(server.with_admins(access.admin_queue()).unwrap().with_shared(&access).unwrap()), access).await
     }
 
     async fn serve(server: impl Into<Arc<Server>>, access: Access) -> String {
@@ -2988,7 +2994,7 @@ pub mod tests {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             let limits = Limits { parallel: 4, frozen: 4, timeout: 60 };
             let server = Server::open(dir.clone(), limits, vec!["frozen".into()]).unwrap();
-            let mut server = server.with_admins(access.admin_queue()).unwrap().with_links(access.links()).unwrap();
+            let mut server = server.with_admins(access.admin_queue()).unwrap().with_shared(&access).unwrap();
             change(&mut server);
             let server = Arc::new(server);
             let url = serve(server.clone(), access).await;
@@ -3874,7 +3880,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 111] = [
+    const AUDITED: [(&str, &str); 112] = [
         ("GET /api/preferences", ""),
         ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
@@ -3985,6 +3991,7 @@ pub mod tests {
         ("POST /api/admin/limits", "change-limits"),
         ("POST /api/admin/webhook", "change-webhook"),
         ("POST /api/admin/kibana", "change-kibana"),
+        ("POST /api/admin/sharing", "change-sharing"),
         ("POST /api/admin/message", "change-message"),
         ("POST /api/admin/names", "link-user-name"),
         ("POST /api/admin/names/remove", "unlink-user-name"),
@@ -4286,6 +4293,7 @@ pub mod tests {
             ("POST /api/admin/webhook", json!({ "address": null })),
             ("POST /api/admin/message", json!({ "text": "Slow today" })),
             ("POST /api/admin/kibana", json!({ "address": "https://kibana.example.com/s/soc" })),
+            ("POST /api/admin/sharing", json!({ "clusters": false, "lists": true, "timelines": true })),
             ("POST /api/admin/metrics/people", json!({ "access": "admins" })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
