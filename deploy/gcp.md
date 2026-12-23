@@ -133,10 +133,9 @@ loads the new page by itself, or shows a **Reload** button if someone is writing
 update changed the format of the database, notes, templates and settings that people saved after it are set aside, in
 the update's folder in `/var/backups/lauger`. Searches stay.
 
-**The token** is a [fine-grained one](https://github.com/settings/personal-access-tokens/new?name=lauger-updates&contents=read&expires_in=366&target_name=GlennHD)
-with access to only the `lauger` repository and only the permission **Contents: Read-only**. It can read the code and the
-builds, and change nothing. Only root on the VM can read it. It ends after a year at most, and updates then stop until you enter
-a new one. If the VM is ever lost, delete the token on GitHub.
+**The token** is a [fine-grained one](https://github.com/settings/personal-access-tokens/new?name=lauger-updates&expires_in=366)
+of your own. Give it no repositories and no permissions: every token can read public ones, and this one can change nothing.
+Only root on the VM can read it. It ends after a year at most, and updates then stop until you enter a new one. If the VM is ever lost, delete the token on GitHub.
 
 **What an update can change** is only the program `/usr/local/bin/lauger`, which has its own account without other rights. The
 updater, the service and its options change only when you run the setup again with a new package. But the program
