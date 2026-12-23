@@ -35,6 +35,7 @@ never deletes it.
 | `create-search` | A search was made, with its data, templates, range, and number of IOCs and filters. `search.earlier` is the search it repeats, if any |
 | `start-search` | A search was started or carried on, with the tiers left out. A new search that starts by itself has this right after `create-search` |
 | `stop-search` | A search was stopped by its owner |
+| `delete-search` | A search was deleted by its owner, with its data, range and number of IOCs. Its results file is gone, so this and the earlier entries are all that is left of it |
 | `take-over-search` | Someone carries on with a search that is not theirs, and gets its results. The new search is in the next entry, `create-search` |
 | `admin-stop-search` | An admin stopped a search, with the reason |
 | `change-priority` | An admin gave a search low or normal priority, with the reason |

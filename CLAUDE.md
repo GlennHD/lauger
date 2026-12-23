@@ -190,6 +190,11 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   belongs to a single search. `combine` puts several together and must never search less than each would
   alone. `combineTemplates` in the page does the same, and the browser test compares them. A search
   keeps its own data and fields, so nothing may look them up in a template later.
+- `coverageView` in `web/templates.js` is the one table that shows what data and fields cover, and changes them: on the
+  page of a template, in its editor and in the fields of a search.
+- Owners can delete a search (`src/deletion.rs`), but not while it runs, is in an investigation or is kept. The results
+  file goes last, after the audit log and everything in the database. A new table with something about a search
+  needs a line in `TABLES` there.
 - An IOC that would find a very common value (`src/common_values.rs`, `web/common-values.js`)
   gets a warning, and never anything else: it must be searched and reported like any other.
 - `waysToSearchAgain` in `web/app.js` decides what **Search again** offers. The browser test

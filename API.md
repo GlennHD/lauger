@@ -337,7 +337,7 @@ mappings of that data, but no events, and says where a search could look for eac
 {
   "sources": [
     {
-      "name": "logs-panw.panos-emea", "indices": 26, "unread": 0,
+      "name": "logs-panw.panos-emea", "found_by": ["logs-panw.*"], "indices": 26, "unread": 0,
       "types": {
         "ip": { "covered": 26, "perhaps": 0, "fields": [{ "field": "source.ip", "type": "ip", "indices": 26 }], "not_searchable": [] },
         "domain+subdomains": { "covered": 0, "perhaps": 0, "fields": [], "not_searchable": [] },
@@ -349,7 +349,7 @@ mappings of that data, but no events, and says where a search could look for eac
 }
 ```
 
-- Each data stream and standalone index is one source. `types` also has `md5`, `sha1` and `sha256`.
+- Each data stream and standalone index is one source. `found_by` has the names in `target` that find it. `types` also has `md5`, `sha1` and `sha256`.
 - `covered` counts the indices with a field for that type. `perhaps` counts those with nothing but an
   object that can hold any field (`flattened`), and `unread` those whose mapping could not be read.
 - `not_searchable` lists fields that can't be searched, as `{"detail": "...", "indices": 3}`.
@@ -820,6 +820,15 @@ The new search has the id of the old one in `earlier`, and its plan and report t
 
 No body. Finished work is kept. Replies 202; the state becomes `stopped` a
 moment later.
+
+## POST /api/searches/{id}/delete
+
+No body. Deletes a search of the caller for good, with its results file. The audit log keeps an entry. Searches
+that repeated it keep the results that they copied. Not part of `/api/v1/`. Replies 409 while others rely on it:
+
+- it is planning, waiting or searching, or a running search goes on from it
+- it is in an investigation, open or closed. `investigations` in the reply lists them, with `id`, `title` and `status`
+- someone chose to keep its events longer
 
 ## GET /api/searches/{id}/events
 

@@ -58,7 +58,16 @@
   <div id="add-to" class="notice" hidden></div>
   <form id="form" class="two">
     <section class="field wide" id="ioc-section">
-      <div class="label"><span id="ioc-label" class="strong">IOCs</span><span id="ioc-count" aria-live="polite"></span></div>
+      <div class="label"><span id="ioc-label" class="strong">IOCs</span><span id="ioc-count" aria-live="polite"></span>
+        <div class="buttons">
+          <button id="match-all" type="button" class="icon-only" hidden></button>
+          <button id="remove-common" type="button" class="icon-only" aria-label="Remove rows with very common values" data-tip="Remove rows with very common values" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
+          <button id="remove-problems" type="button" class="icon-only" aria-label="Remove rows with problems" data-tip="Remove rows with problems" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#eraser"/></svg></button>
+          <button id="clear-iocs" type="button" class="icon-only" aria-label="Clear the table" data-tip="Clear the table" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#trash-2"/></svg></button>
+          <button id="import-iocs" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#file-up"/></svg> Import file</button>
+          <input id="import-file" type="file" accept=".csv,.tsv,.json,.stix,.stix2,.txt" hidden>
+        </div>
+      </div>
       <div class="scroll sheet">
         <table aria-labelledby="ioc-label">
           <thead><tr><th class="num">Row</th><th>IOC</th><th>Type</th><th>Match</th><th>Fields</th><th>Comment</th><th><span class="unseen">Remove</span></th></tr></thead>
@@ -66,59 +75,60 @@
         </table>
       </div>
       <p id="past-summary" class="hint" aria-live="polite" hidden></p>
-      <p id="pasted" class="hint" aria-live="polite">Type or paste IOCs, one per line or as columns from a spreadsheet. lauger fills in the rest, and you can change it. IPs, IP ranges, domains, MD5, SHA-1 and SHA-256. You can also drop a CSV, MISP or STIX file here.</p>
-      <p class="buttons sheet-buttons">
-        <button id="import-iocs" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#file-up"/></svg> Import file</button>
-        <input id="import-file" type="file" accept=".csv,.tsv,.json,.stix,.stix2,.txt" hidden>
-        <button id="match-all" type="button" class="icon-only" hidden></button>
-        <button id="remove-common" type="button" class="icon-only" aria-label="Remove rows with very common values" data-tip="Remove rows with very common values" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
-        <button id="remove-problems" type="button" class="icon-only" aria-label="Remove rows with problems" data-tip="Remove rows with problems" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#eraser"/></svg></button>
-        <button id="clear-iocs" type="button" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#trash-2"/></svg> Clear table</button>
-      </p>
+      <p id="pasted" class="hint" aria-live="polite">Paste IPs, IP ranges, domains or hashes, one per line or from a spreadsheet. You can also drop a CSV, MISP or STIX file here.</p>
     </section>
-    <section class="field">
-        <div class="label"><label for="find">Data</label><span id="target-count"></span></div>
-        <input id="find" type="text" placeholder="Find a template or data, or type a pattern such as logs-*" autocomplete="off" spellcheck="false">
-        <div id="picked" class="chips"></div>
-        <p id="as-last-time" class="hint" hidden>The same data as in your last search.</p>
-        <div id="template-notes"></div>
-        <p id="not-listed" class="hint warn" hidden></p>
+    <section class="field wide range">
+      <label for="range" class="strong">Time range</label>
+      <select id="range">
+        <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
+        <option value="90">Last 90 days</option><option value="180">Last 180 days</option>
+        <option value="365">Last 365 days</option>
+        <option value="days">Other number of days</option><option value="dates">Between two times (UTC)</option>
+      </select>
+      <input id="days" type="number" min="1" max="36500" value="60" aria-label="Days back">
+      <span id="dates"><input id="from" type="datetime-local" aria-label="From"> to <input id="to" type="datetime-local" aria-label="To, empty for now"></span>
+      <span id="range-hint" class="hint"></span>
+    </section>
+    <section class="field wide" aria-labelledby="data-label">
+      <div class="label"><span id="data-label" class="strong">Data</span><span id="target-count"></span></div>
+      <input id="find-template" type="search" placeholder="Find a template" aria-label="Find a template" autocomplete="off" spellcheck="false" hidden>
+      <div id="template-choices"></div>
+      <div id="picked" class="chips"></div>
+      <div id="template-notes"></div>
+      <p id="not-listed" class="hint warn" hidden></p>
+      <p class="buttons under">
+        <button id="show-raw" type="button" class="quiet" aria-expanded="false" aria-controls="raw"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chevron-right"/></svg> <span>Data streams and indices</span></button>
+        <button id="save-template" type="button" class="quiet" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark-plus"/></svg> Save as template</button>
+      </p>
+      <div id="raw" class="raw" hidden>
         <div class="select-row">
+          <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" aria-label="Find data streams and indices" autocomplete="off" spellcheck="false">
           <button id="select-all" type="button" class="icon-only" aria-label="Select all" data-tip="Select all"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-checks"/></svg></button>
           <button id="select-none" type="button" class="icon-only" aria-label="Clear the selection" data-tip="Clear the selection"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
-          <button id="save-template" type="button" class="icon-only" aria-label="Save this data and its fields as a template" data-tip="Save this data and its fields as a template"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark-plus"/></svg></button>
-          <span class="hint">System indices are left out. To add one, type its name.</span>
+          <button id="take-apart" type="button" class="icon-only" aria-label="List the data of the templates one by one, to change it for this search" data-tip="List the data of the templates one by one, to change it for this search" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#ungroup"/></svg></button>
         </div>
         <div id="targets" class="targets"></div>
+        <p class="hint">System indices are left out. To add one, type its name.</p>
+      </div>
     </section>
-    <div>
-      <section class="field">
-        <div class="label"><label for="range">Time range</label></div>
-        <div class="range">
-          <select id="range">
-            <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
-            <option value="90">Last 90 days</option><option value="180">Last 180 days</option>
-            <option value="365">Last 365 days</option>
-            <option value="days">Other number of days</option><option value="dates">Between two times (UTC)</option>
-          </select>
-          <input id="days" type="number" min="1" max="36500" value="60" aria-label="Days back">
-          <span id="dates"><input id="from" type="datetime-local" aria-label="From"> to <input id="to" type="datetime-local" aria-label="To, empty for now"></span>
+    <details id="options" class="wide field">
+      <summary>More options<span id="options-set" class="strong"></span></summary>
+      <div class="two">
+        <section class="field">
+          <div class="label"><span class="strong">Fields</span><button id="change-fields" type="button" class="icon-only" aria-label="Change which fields hold IPs, domains and hashes" data-tip="Change which fields hold IPs, domains and hashes"><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button></div>
+          <div id="fields" class="found"></div>
+        </section>
+        <div>
+          <section class="field">
+            <div class="label"><span class="strong">Filters</span><span>Search only some of the events.</span></div>
+            <div id="filters"></div>
+          </section>
+          <label class="check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>
         </div>
-        <p id="range-hint" class="hint"></p>
-      </section>
-      <section class="field">
-        <div class="label"><span class="strong">Fields</span><button id="change-fields" type="button" class="icon-only" aria-label="Change which fields hold IPs, domains and hashes" data-tip="Change which fields hold IPs, domains and hashes"><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button></div>
-        <div id="fields" class="found"></div>
-      </section>
-      <section class="field">
-        <div class="label"><span class="strong">Filters</span><span>Optional. Search only some of the events.</span></div>
-        <div id="filters"></div>
-      </section>
-      <label class="field check"><input id="message" type="checkbox"> <span>Also search raw message text <span class="hint">(very heavy, and only for single IPs, hashes and domains set to Exact)</span></span></label>
-    </div>
-    <p class="actions"><button id="go" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> Search</button>
-      <button id="check" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search-check"/></svg> Check coverage first</button>
-      <span id="go-hint" class="hint">Always asks before it searches slow, frozen data.</span></p>
+      </div>
+    </details>
+    <p class="actions"><button id="check" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search-check"/></svg> Check coverage</button>
+      <span id="go-hint" class="hint">Shows what would be searched. Nothing is searched until you start it.</span></p>
   </form>
 </main>
 

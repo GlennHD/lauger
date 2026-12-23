@@ -21,7 +21,6 @@ function whyText({ reasons }) {
     ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version"].includes(reason));
   return reasons.filter((reason) => !(exact && reason === "not searched")).map((reason) => WHY[reason] ?? reason).join("; ");
 }
-const ACTIVE = ["planning", "waiting", "searching"];
 const upper = (text) => text && text[0].toUpperCase() + text.slice(1);
 const names = (people) => people.map(({ name }) => name).join(", ");
 
@@ -515,12 +514,13 @@ function invGaps(report) {
 function drawInvSearches() {
   const open = inv.status === "open";
   const part = Object.fromEntries(invReport.searches.map(({ id, part }) => [id, part]));
+  const filtered = inv.searches.some(({ filters = [] }) => filters.length);
   const shared = inv.searches.some(({ owner }) => owner);
   const pick = el("button", { type: "button", onclick: () => act(pick, pickSearches) }, icon("list-checks"), "Add searches");
   invParts.searches.replaceChildren(
     el("div", { className: "head" }, el("h2", {}, "Searches"), open && el("div", { className: "buttons" }, pick,
       el("button", { type: "button", onclick: () => searchFor([]) }, icon("search"), "New search"))),
-    ...(inv.searches.length ? [table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", "Filters", num("IOCs", "th"), "State", actionsHead()],
+    ...(inv.searches.length ? [table(["Made (UTC)", "Data", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), "State", actionsHead()],
       inv.searches.map((one) => {
         const gone = one.state === "lost" || part[one.id] === "lost";
         const remove = open && iconButton("circle-minus", "Take it out of this investigation", () => act(remove, async () => {
@@ -531,7 +531,7 @@ function drawInvSearches() {
         return [
           time(one.created), gone ? el("td", { className: "data" }, el("span", { className: "mono" }, one.target ? targetName(one.target) : one.id)) : dataCell(one.id, one.target),
           ...(shared ? [one.owner ?? ""] : []),
-          el("td", { className: "time" }, one.from ? `${day(one.from)} to ${day(one.to)}` : ""), (one.filters ?? []).map(filterText).join("; "),
+          el("td", { className: "time" }, one.from ? `${day(one.from)} to ${day(one.to)}` : ""), ...(filtered ? [(one.filters ?? []).map(filterText).join("; ")] : []),
           num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", { className: gone ? "r-bad" : STATES[one.state] ?? "" }, state),
           el("td", { className: "tools" }, remove),
         ];

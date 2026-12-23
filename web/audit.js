@@ -8,6 +8,7 @@ const ACTIONS = {
   "create-search": "Made a search",
   "start-search": "Started a search",
   "stop-search": "Stopped a search",
+  "delete-search": "Deleted a search",
   "take-over-search": "Took over a search",
   "open-results": "Opened results",
   "open-history": "Saw an IOC's earlier results",

@@ -13,13 +13,14 @@ access. You see only results from data that you can read.
 1. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP
    ranges, domains, MD5, SHA-1 and SHA-256. `bad[.]example` works too. lauger fills
    in the type and how it is matched, and you can change both.
-2. **Choose the data.** Tick one or more [templates](#templates), such as Firewall and DNS, or single data
-   streams and indices. The data of your last search is already chosen.
-3. **Choose the time range,** and select **Search**.
+2. **Choose the time range.**
+3. **Choose the data.** Tick one or more [templates](#templates), such as Firewall and DNS. To pick single data
+   streams and indices, select **Show data streams and indices**. The data of your last search is already chosen.
+4. **Select Check coverage.** It shows what would be searched: how much data, on which tiers, and in which fields. This
+   reads no events.
+5. **Select Start search.**
 
-If the range includes frozen data, lauger asks whether to search it. It is slow and
-heavy, and without it, IOCs that had no match show as partial. To see what would be
-searched before anything is, select **Check coverage first**.
+Frozen data is slow and heavy, so it is left out unless you tick it. Without it, IOCs that had no match show as partial.
 
 You can close the tab, because searches run on the server. The bell tells you when one ends,
 needs a choice or finds its first match.
@@ -33,6 +34,7 @@ Good to know:
 - **Import file** takes MISP exports (JSON or CSV), STIX 2 bundles and CSV files, up to 10 MB and 10,000
   IOCs. Revoked, expired and similar IOCs are listed but not selected, and so are
   URLs, because only their host can be searched. What can't be searched is listed with the reason.
+- **More options** has the filters, the fields and the raw message text. If something is set there, it says so when closed.
 - **Filters,** such as `host.name is web-1`, search only some of the events.
 - **Fields** shows where lauger looks. It reads this from your data: every field of type `ip`, and common
   names for domains and hashes. Add your own names or patterns, such as `*_ip`. `host.ip`, `observer.ip`
@@ -42,14 +44,16 @@ Good to know:
 ### Templates
 
 A template is one kind of log, such as Firewall: which data it is in, and which of its fields hold IPs, domains and
-hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can make a copy.
+hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can duplicate it.
 
-![The page of a template, with the fields it finds in each data stream](images/template.png)
+![Changing a template: one table with its data and the fields in each data stream](images/template.png)
 
-- **To make one,** open **Templates**. For data that is in no template yet, lauger suggests some by its name.
-  In a new search, the bookmark button saves the chosen data and fields as a template.
+- **To make one,** open **Templates**. If there are none yet, lauger suggests some by the names of your data.
+  In a new search, **Save as template** keeps the chosen data and fields.
 - **What it covers** shows where IPs, domains and hashes would be searched in each data stream, before you
-  search. Look for "none" where you expect some, and add the field.
+  search. Look for "none" where you expect some.
+- **To change the fields,** select **Edit**. It is the same table: the cross on a field leaves it out, and the top row
+  adds fields and patterns, such as `*_ip`. Both count for all the data of the template.
 - **Prefer patterns** such as `logs-panw.panos-*`. They also find data that is added later.
 - **Several templates at once** search all of their data. A field that one of them leaves out is still searched if
   other data may need it. The page then says so, and you can leave it out everywhere.
@@ -71,8 +75,8 @@ Below the results, **Coverage** says what was searched. Whatever was not is list
 time range and the reason: it timed out, failed, was excluded, is hidden by a role, or has a field that can't be
 searched.
 
-Open the events of an IOC to see them over time, and to filter by their values. **Show query** gives you
-the search as one Elasticsearch request for Kibana. You can download events as CSV.
+Open the events of an IOC to see them over time, and to filter by their values. You can download events as CSV. The menu
+(**More**) has the search as one Elasticsearch request for Kibana, and its results file.
 
 ### Search again
 
@@ -112,6 +116,10 @@ admin can stop it.
 
 To hear when a colleague's search ends, open it and select **Tell me when this search ends**. To take over from them,
 choose **Search again**, then **Up to now**. That makes a search of your own.
+
+**To delete a search of your own,** use the bin in the list of searches, or its menu. Its results, saved events and coverage are
+gone for everyone, and it no longer counts as an earlier search for its IOCs or in the metrics. The audit log keeps a line about it.
+Stop a running search first, and take one out of its investigations before you delete it. Searches that repeated it keep their results.
 
 **Investigations** keep the searches about one incident together, with notes, people and a lead.
 

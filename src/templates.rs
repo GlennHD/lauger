@@ -429,6 +429,8 @@ struct Seen {
 
 #[derive(Default)]
 struct Source {
+    /// The names in the target that find it
+    found_by: BTreeSet<String>,
     indices: usize,
     /// Indices whose fields could not be read
     unread: usize,
@@ -449,14 +451,14 @@ async fn check(elastic: &Elastic, target: &str, rules: &Rules, parallel: usize) 
             (name, found)
         })
         .buffered(parallel);
-    let (mut indices, mut empty) = (BTreeSet::new(), Vec::new());
+    let (mut indices, mut empty) = (BTreeMap::<String, Vec<String>>::new(), Vec::new());
     while let Some((name, found)) = lists.next().await {
         let is_refused = |error: &anyhow::Error| {
             error.downcast_ref::<HttpError>().is_some_and(|error| [403, 404].contains(&error.status))
         };
         match found {
             Ok(found) if found.is_empty() => empty.push(name),
-            Ok(found) => indices.extend(found.into_keys()),
+            Ok(found) => found.into_keys().for_each(|index| indices.entry(index).or_default().push(name.clone())),
             Err(error) if is_refused(&error) => empty.push(name),
             Err(error) => return Err(error),
         }
@@ -464,7 +466,7 @@ async fn check(elastic: &Elastic, target: &str, rules: &Rules, parallel: usize) 
     drop(lists);
     let groups = CHECKED.map(Group::automatic);
     let lookup = &Lookup::for_groups(groups.clone(), rules);
-    let mut replies = stream::iter(request::groups(indices))
+    let mut replies = stream::iter(request::groups(indices.keys().cloned()))
         .map(|names| async move {
             let caps = fetch_each(lookup, elastic, &names).await;
             (names, caps)
@@ -475,6 +477,7 @@ async fn check(elastic: &Elastic, target: &str, rules: &Rules, parallel: usize) 
         for (name, caps) in names.iter().zip(all) {
             let source = sources.entry(source_name(name)).or_default();
             source.indices += 1;
+            source.found_by.extend(indices[name].iter().cloned());
             let Some(caps) = caps else {
                 source.unread += 1;
                 continue;
@@ -519,7 +522,7 @@ impl Source {
                 (kind.name().to_string(), record)
             })
             .collect();
-        json!({ "name": name, "indices": self.indices, "unread": self.unread, "types": types })
+        json!({ "name": name, "found_by": self.found_by, "indices": self.indices, "unread": self.unread, "types": types })
     }
 }
 
@@ -909,6 +912,7 @@ mod tests {
         let found = check(&elastic, "logs-*,gone-*,typo,-logs-old", &Rules::default(), 4).await.unwrap();
         assert_eq!(found["empty"], json!(["gone-*", "typo"]));
         let [broken, fw, win] = &found["sources"].as_array().unwrap()[..] else { panic!("{found}") };
+        assert!(fw["found_by"].as_array().is_some_and(|names| !names.is_empty()), "{fw}");
         assert_eq!(
             (&broken["name"], &broken["indices"], &broken["unread"]),
             (&json!("logs-broken"), &json!(1), &json!(1))

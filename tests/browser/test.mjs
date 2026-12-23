@@ -176,20 +176,54 @@ async function auditLogIsTidy(page) {
   check(actions.join() === expected, `the audit log shows ${actions}, not ${expected}`);
 }
 
-/// Paste IOCs and click once. Only frozen data needs a second click.
-async function searchAtOnce(page) {
+/// Paste IOCs, check what is covered, and start. Frozen data is left out unless it is ticked.
+async function searchQuickly(page) {
   await page.goto(`${site}/#/`);
   await showsVersion(page);
-  await page.getByText("The same data as in your last search.").waitFor();
+  // It begins with the data of the last search
+  await page.locator("#picked").getByRole("button", { name: "Remove .ds-logs-*" }).waitFor();
+  check(!(await page.locator("#raw").isVisible()), "the data streams and indices are not hidden at first");
   check(await page.evaluate(() => document.activeElement.name === "ioc"), "IOCs can't be pasted right away");
   await page.keyboard.insertText("203.0.113.9");
   await page.locator("#range").selectOption("90");
-  await page.getByRole("button", { name: "Search", exact: true }).click();
-  await page.locator("#search .notice", { hasText: "frozen: choose to search or exclude it" }).waitFor();
-  await page.getByRole("button", { name: "Start search" }).click();
+  await page.getByRole("button", { name: "Check coverage" }).click();
+  const start = page.getByRole("button", { name: "Start search" });
+  await start.waitFor();
+  check(!(await page.getByLabel("Search frozen").isChecked()), "frozen data is searched without asking");
+  await page.locator("#search .actions", { hasText: "will be excluded" }).waitFor();
+  await start.click();
   await page.locator("#search .sub strong", { hasText: "Partial" }).waitFor();
   const { report } = await (await fetch(`${site}/api/searches/${page.url().split("/").at(-1)}`)).json();
   check(report.results[0].reasons.includes("excluded"), "frozen data was not left out");
+}
+
+/// Delete the open search from its page, but not one that an investigation needs.
+async function deleteSearches(page, kept) {
+  const askToDelete = async () => {
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.locator(".menu").getByRole("button", { name: "Delete" }).click();
+    await page.getByRole("heading", { name: "Delete this search?" }).waitFor();
+  };
+  const status = async (id) => (await fetch(`${site}/api/searches/${id}`)).status;
+  const id = page.url().split("/").at(-1);
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await accessible(page, "menu of a search");
+  await page.keyboard.press("Escape");
+  await askToDelete();
+  await accessible(page, "deleting a search");
+  await page.getByRole("button", { name: "Cancel" }).click();
+  check((await status(id)) === 200, "a search was deleted without a yes");
+  await askToDelete();
+  await page.getByRole("button", { name: "Delete search" }).click();
+  await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
+  check((await status(id)) === 404, "the deleted search is still there");
+  check((await page.locator(`#searches a[href="#/search/${id}"]`).count()) === 0, "the list shows a deleted search");
+  await page.goto(`${site}/#/search/${kept}`);
+  await askToDelete();
+  await page.getByRole("button", { name: "Delete search" }).click();
+  await page.locator("dialog").getByRole("link", { name: "Beacons from the test range" }).waitFor();
+  check((await status(kept)) === 200, "a search in an investigation was deleted");
+  await page.keyboard.press("Escape");
 }
 
 /// Make a template, change it together with a colleague, and search with it.
@@ -208,30 +242,42 @@ async function useTemplates(page) {
   const covers = page.locator("#template .coverage table");
 
   await page.goto(`${site}/#/templates`);
-  await page.getByRole("heading", { name: "Start with your data" }).waitFor();
+  await page.getByText("There are none yet.").waitFor();
   await accessible(page, "no templates");
   await page.getByRole("button", { name: "New template" }).click();
   await page.getByLabel("Name", { exact: true }).fill("Web");
   await page.locator("#template-find").fill(".ds-logs-*");
   await page.locator("#template-find").press("Enter");
-  await covers.waitFor();
+  // The same table shows the fields and changes them
+  await covers.getByText("data streams and indices").waitFor();
+  await covers.getByRole("button", { name: "Show" }).first().or(covers.getByRole("button", { name: /^Leave out / }).first()).first().waitFor();
+  const field = (await covers.getByRole("button", { name: /^Leave out / }).first().getAttribute("aria-label")).replace("Leave out ", "");
+  await covers.getByRole("button", { name: `Leave out ${field}`, exact: true }).first().click();
+  await covers.getByRole("button", { name: `Don't leave out: ${field}` }).waitFor();
+  check((await covers.getByRole("button", { name: `Leave out ${field}`, exact: true }).count()) === 0, "a field that was left out is still shown as searched");
+  await covers.getByLabel("Add fields for Hashes").first().fill("made_up_*");
+  await covers.getByLabel("Add fields for Hashes").first().press("Enter");
+  await covers.getByRole("button", { name: "Don't add: made_up_*" }).waitFor();
   await accessible(page, "new template");
   await page.getByRole("button", { name: "Save template" }).click();
   await heading("Web");
   await covers.waitFor();
+  const [made] = await latest();
+  check(JSON.stringify(made.fields).includes(field) && made.fields.hash.add.includes("made_up_*"), `the changed fields were not saved: ${JSON.stringify(made.fields)}`);
   await accessible(page, "template");
 
   // A colleague is faster, so nothing may be overwritten without asking
   await page.getByRole("link", { name: "Edit" }).click();
   await page.getByLabel("Description").fill("Mine");
-  const [web] = await latest();
-  await change(web, { name: "Theirs" });
+  const [before] = await latest();
+  await change(before, { name: "Theirs" });
   await page.getByRole("button", { name: "Save template" }).click();
   await page.getByText("Renamed from Web.").waitFor();
   check((await page.getByLabel("Description").inputValue()) === "Mine", "the text being written was lost");
   await accessible(page, "template changed by two people");
   await page.getByRole("button", { name: "Save mine anyway" }).click();
   await heading("Web");
+  await page.getByText("3 versions").click();
   await page.getByRole("button", { name: "Bring back version 2" }).waitFor();
   await accessible(page, "versions of a template");
 
@@ -265,14 +311,18 @@ async function useTemplates(page) {
   for (const { id } of others) await send(`templates/${id}/delete`, {});
 
   await page.goto(`${site}/#/templates`);
-  await page.getByRole("button", { name: "Search with Web" }).waitFor();
+  await page.getByRole("button", { name: "Use Web" }).waitFor();
   await accessible(page, "list of templates");
-  await page.getByRole("button", { name: "Search with Web" }).click();
-  await page.getByRole("group", { name: "Template Web" }).waitFor();
+  await page.getByRole("button", { name: "Use Web" }).click();
+  const web = page.locator("#template-choices").getByRole("checkbox", { name: "Web" });
+  const isUsed = () => page.waitForFunction(() => document.querySelector("#template-choices input")?.checked);
+  await isUsed();
+  await web.uncheck();
+  await web.check();
   await accessible(page, "new search with a template");
   await page.getByRole("textbox", { name: "IOC" }).first().fill("203.0.113.9");
   await page.getByRole("button", { name: "Check coverage" }).click();
-  await page.locator("#search .from").getByRole("link", { name: "Web" }).waitFor();
+  await page.locator("#search h1").getByRole("link", { name: "Web" }).waitFor();
   await page.getByRole("button", { name: "Start search" }).waitFor();
   const search = page.url();
 
@@ -287,7 +337,7 @@ async function useTemplates(page) {
   await page.reload(); // forget the version that the page had
   await again();
   await page.getByRole("button", { name: "Use it as now" }).click();
-  await page.getByRole("group", { name: "Template Web" }).waitFor();
+  await isUsed();
   check((await page.evaluate(() => wholeChoice().names.join())) === ".ds-logs-*,more", "the template is not used as it is now");
   await send(`templates/${now.id}/delete`, {});
   await page.goto(`${site}/#/searches`);
@@ -324,13 +374,19 @@ async function run() {
     // 198.51.100.3 is planted in the simulated cluster, and 203.0.113.9 is not
     await page.getByRole("textbox", { name: "IOC" }).first().fill("198.51.100.3");
     await page.getByRole("textbox", { name: "IOC" }).nth(1).fill("203.0.113.9");
+    await page.getByRole("button", { name: "Show data streams and indices" }).click();
     await page.locator("#find").fill(".ds-logs-*"); // the simulated indices have no data streams around them
     await page.locator("#find").press("Enter");
     await page.locator("#range").selectOption("90");
     await page.getByRole("textbox", { name: "IOC" }).nth(2).fill("8.8.8.8");
     await page.locator("#iocs tr").nth(3).waitFor();
     await page.locator("#iocs .note", { hasText: "Very common: Google public DNS" }).waitFor();
+    await page.getByText("More options").click();
     await accessible(page, "new search");
+    await page.getByRole("button", { name: "Change which fields hold" }).click();
+    await page.locator("dialog").getByRole("button", { name: /^Leave out / }).first().waitFor();
+    await accessible(page, "fields to search");
+    await page.keyboard.press("Escape");
     await waysAreRight(page);
     await auditLogIsTidy(page);
 
@@ -388,7 +444,8 @@ async function run() {
     await page.getByRole("button", { name: "Remove rows with very common values" }).click();
     check((await page.evaluate(() => iocRecords().length)) === 3, "removing the very common row left something else");
     await page.reload();
-    await searchAtOnce(page);
+    await searchQuickly(page);
+    await deleteSearches(page, id);
     await useTemplates(page);
 
     for (const [name, hash, heading] of [

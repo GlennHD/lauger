@@ -84,7 +84,7 @@ lauger serve
 ```
 
 Open <http://127.0.0.1:8080>, paste some IOCs, choose the data and the time range, and
-select **Search**. lauger asks before it searches frozen data, which is slow and
+select **Check coverage** and then **Start search**. Frozen data is left out unless you tick it, because it is slow and
 expensive to read. The [guide for analysts](docs/analysts.md) goes on from here.
 
 Or stay on the command line. Put one IOC on each line of `iocs.txt`, then:
