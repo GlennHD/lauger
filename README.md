@@ -1,19 +1,19 @@
 # Test coverage: 93.8%
 
-`cargo test` and the browser test run 12,186 of 12,993 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 12,390 of 13,204 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `91da65d`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `74bbf35`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
 | `src/plan.rs` | 84.4% | 303 of 359 |
 | `src/import.rs` | 86.5% | 608 of 703 |
-| `src/search.rs` | 86.7% | 1,413 of 1,630 |
+| `src/search.rs` | 86.6% | 1,412 of 1,630 |
 | `src/main.rs` | 88.0% | 307 of 349 |
 | `src/sso.rs` | 89.2% | 91 of 102 |
 | `src/fields.rs` | 89.7% | 611 of 681 |
@@ -26,20 +26,21 @@ Measured for `91da65d`. GitHub Actions writes this branch after each change to t
 | `src/monitor.rs` | 92.9% | 145 of 156 |
 | `src/auth.rs` | 94.3% | 716 of 759 |
 | `src/backup.rs` | 94.8% | 164 of 173 |
-| `src/audit.rs` | 94.9% | 223 of 235 |
+| `src/audit.rs` | 94.9% | 224 of 236 |
 | `src/webhook.rs` | 95.8% | 136 of 142 |
-| `src/api.rs` | 96.4% | 1,381 of 1,432 |
+| `src/api.rs` | 96.4% | 1,380 of 1,431 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
+| `src/people.rs` | 96.5% | 167 of 173 |
 | `src/investigations.rs` | 96.9% | 682 of 704 |
 | `src/common_values.rs` | 97.1% | 101 of 104 |
 | `src/store.rs` | 97.2% | 210 of 216 |
-| `src/history.rs` | 97.6% | 801 of 821 |
+| `src/history.rs` | 97.6% | 821 of 841 |
 | `src/notify.rs` | 97.7% | 167 of 171 |
 | `src/ioc.rs` | 97.9% | 328 of 335 |
 | `src/templates.rs` | 98.2% | 435 of 443 |
-| `src/admin.rs` | 98.6% | 280 of 284 |
+| `src/admin.rs` | 98.6% | 282 of 286 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
-| `src/metrics.rs` | 98.9% | 182 of 184 |
+| `src/metrics.rs` | 99.0% | 198 of 200 |
 | `src/unseen.rs` | 99.0% | 102 of 103 |
 | `src/combined.rs` | 99.2% | 383 of 386 |
 | `src/columns.rs` | 100.0% | 244 of 244 |
