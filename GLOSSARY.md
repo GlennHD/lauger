@@ -84,7 +84,7 @@ out without searching, which is not a gap.
 
 | Term | Meaning |
 |---|---|
-| notification * | The last thing that happened to a search: it ended, needs a choice, or found something while it was still searching. |
+| notification * | The last thing that happened to a search: it ended, needs a choice, or found something while it was still searching. Also what a colleague gave you in an investigation. |
 | reminder * | Says on the home page that it is time to search up to now again, every few days. Nothing starts by itself. |
 | follow * | Get notifications about a colleague's search. Gives no access to its results. |
 

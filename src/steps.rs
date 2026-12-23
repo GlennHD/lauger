@@ -4,6 +4,7 @@
 
 use crate::api::{Reply, Server, bad, failure};
 use crate::auth::Caller;
+use crate::given::{self, Given};
 use crate::investigations::{self, Did, change_one, check_open, conflict, person, person_name};
 use crate::journal::iso;
 use crate::time::Time;
@@ -125,6 +126,9 @@ async fn add(
             params![id, text, new.person],
         )?;
         let step = db.last_insert_rowid();
+        if let Some(person) = &new.person {
+            given::tell(db, caller, id, Given::Step(step), person)?;
+        }
         Did::new(json!({ "step": text, "how": "added" }), json!({ "step": step }))
     };
     Ok((StatusCode::CREATED, Json(change_one(&server, &caller, id, work).await?)))
@@ -186,6 +190,9 @@ async fn change(
                  WHERE id = ?1",
                 params![step, text, new.person, new.done, done, by],
             )?;
+            if let Some(person) = new.person.as_ref().filter(|_| !same_person) {
+                given::tell(db, caller, id, Given::Step(step), person)?;
+            }
         }
         // With the text from before, so that nothing gets lost
         Did::new(json!({ "step": before["text"], "how": how }), json!({ "step": step }))

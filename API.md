@@ -295,6 +295,7 @@ you follow, newest first, at most 50 and from the last 30 days:
     { "id": 1798016400123, "time": "2026-12-23T09:00:00.123+00:00", "kind": "partial", "read": false, "search": {...} }
   ],
   "following": ["20261222T031500123Z"],
+  "given": [{ "id": 7, "time": "...", "kind": "step", "read": false, "by": "ann", "investigation": { "id": 3, "title": "Phish" }, "step": "Ask IT" }],
   "message": { "text": "Frozen data is slow until noon", "by": "eve", "time": "..." }
 }
 ```
@@ -307,7 +308,9 @@ you follow, newest first, at most 50 and from the last 30 days:
   If it repeats an earlier search, only events that the earlier one did not have count.
 - Without read access to the data there is no `match`, and nothing says so.
 - You get no `stopped` for your own search, unless an admin stopped it.
-- `POST /api/notifications/read` takes `{"ids": [1798016400123]}`, at most 50.
+- `given` is what colleagues gave you in open investigations: a `step`, the `lead`, or a place on it (`person`). It goes away
+  once the step is done or belongs to someone else.
+- `POST /api/notifications/read` takes `{"ids": [1798016400123], "given": [7]}`, at most 50 of each. `given` is optional.
 - `POST /api/searches/{id}/follow` takes `{"follow": true}` or `false`, for a colleague's
   search. It gives no access to results.
 

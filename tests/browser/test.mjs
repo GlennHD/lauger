@@ -1170,6 +1170,15 @@ async function meetPeople(browser, cluster) {
   await ann.goto(`${other}/#/`);
   await ann.getByRole("heading", { name: "Your next steps" }).waitFor();
   await accessible(ann, "home page with a step");
+  // And in her notifications, until she opens the investigation
+  await ann.evaluate(() => checkNews());
+  await ann.getByRole("button", { name: "Notifications, 1 new" }).click();
+  await ann.locator("#news").getByText("admin gave you a step").waitFor();
+  await accessible(ann, "notification about a step");
+  await ann.locator("#news").getByRole("link", { name: "Phish" }).click();
+  await ann.getByRole("checkbox", { name: "Look at the proxy" }).waitFor();
+  await ann.getByRole("button", { name: "Notifications", exact: true }).waitFor();
+  await ann.goto(`${other}/#/`);
   await ann.getByRole("link", { name: "Look at the proxy" }).click();
   await ann.getByRole("checkbox", { name: "Look at the proxy" }).waitFor();
   await ann.goto(`${other}/#/searches`);

@@ -245,7 +245,8 @@ To delete several, tick them, or tick the box in the heading and choose **Select
   has assessed yet, so filter the table first.
 - **Same IOCs in** names other investigations with IOCs of this one, so that nobody works on the same incident twice.
   Point at one to see which. Very common values don't count.
-- **Next steps** say what is still to do and who does it. Yours are on your home page too. The button
+- **Next steps** say what is still to do and who does it. Yours are on your home page too, and the bell
+  tells you when a colleague gives you one, makes you the lead or adds you. The button
   next to **Add step** has the checklists of the team, such as what to do about phishing. Only the owner of one and admins can change it.
 - **What happened** is the timeline of the incident, in your words. To add an event with its time, open it on the page of its
   search and use the clock. Everyone can read it, like notes, and it is in the report.
