@@ -223,7 +223,7 @@ async function updateUnderneath(page) {
   await page.getByRole("link", { name: "Searches" }).click();
   await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
   check(loads.length === 1, `the page was loaded ${loads.length} times after an update`);
-  await page.unroute(/\/api\//);
+  await page.unrouteAll({ behavior: "wait" }); // or a reply on its way would fail
   page.off("request", note);
   await page.reload();
   await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
@@ -301,7 +301,7 @@ async function openInKibana(page, id) {
 async function metricsByPerson(page) {
   const one = (id, name, days, used, more = {}) =>
     ({ id, name, script: false, you: false, last_active: `2026-12-${10 + days}T09:00:00.000+00:00`, active_days: days, used, searches: 0, iocs: 0, events: 0, ...more });
-  const people = [one("native1/ann", "ann", 9, { searches: 9, results: 4 }, { searches: 12, iocs: 40, events: 36000 }), one("native1/bob", "bob", 3, { results: 3 }),
+  const people = [one("native1/ann", "ann", 9, { searches: 9, results: 4 }, { searches: 12, iocs: 40, events: 36000 }), one("native1/bob", "bob", 3, { results: 3 }, { around: true }),
     one("saml1/bob", "bob", 5, { investigations: 2 }), one("_es_api_key/ab12", "ann (API key nightly)", 12, { searches: 12 }, { script: true })];
   let access = "admins";
   await page.route(/\/api\/metrics\/people/, (route) => route.fulfill({ json: { access, everyone: true, from: "2026-11-24", active_since: "2026-12-01", people, unit: "day", steps: [{ from: "2026-12-01", people: 0 }, { from: "2026-12-02", people: 3 }] } }));
@@ -315,6 +315,7 @@ async function metricsByPerson(page) {
   check((await names()) === "bob (native1),bob (saml1),ann,ann (API key nightly)", `people are sorted as ${await names()}`);
   check((await page.locator(".stat-value").last().textContent()) === "3", "a script counts as a person");
   check((await page.locator("#metrics tbody a").getAttribute("href")).includes("analyst=native1%2Fann&made_from=2026-11-24"), "the link does not lead to ann's searches");
+  check((await page.locator("#metrics tbody tr").first().textContent()).includes("Around now"), "nothing says that bob is around");
   await accessible(page, "metrics by person");
   await page.getByRole("button", { name: "Filter by used for, in days" }).click();
   await page.getByRole("checkbox", { name: "Results" }).check();

@@ -1,9 +1,10 @@
 //! The metrics by person: when each was last active, what they use lauger for, and how much
 //! they searched.
 //!
-//! What they searched comes from the saved searches, like the other metrics. The rest comes
+//! What they searched comes from the saved searches, like the other metrics. The days come
 //! from the audit log, which is read when someone asks. So the log stays the only record of
-//! who did what, and a month that is moved away is gone from here too.
+//! who did what, and a month that is moved away is gone from here too. Only the last time
+//! someone was active also comes from `profiles`, which notices what the log doesn't have.
 //!
 //! These are numbers about colleagues. Only admins see everyone, until one of them opens it
 //! to all. Everyone always sees their own. Nothing here says what a search found, not even
@@ -16,8 +17,9 @@ use crate::history;
 use crate::journal::iso;
 use crate::links::Links;
 use crate::metrics::{Period, Step, Totals, bar_of, bars, unit};
+use crate::profiles;
 use crate::store;
-use crate::time::Time;
+use crate::time::{Time, start_of};
 use anyhow::{Context, Result};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Query, State as Shared};
@@ -251,15 +253,22 @@ async fn show(
         let first = totals.first();
         let mut active = server.activity.since(&server.audit.dir, first, &server.links)?;
         let mut searched = history::by_analyst(&server.store, totals, &server.links)?;
+        let mut seen = profiles::activity(&server)?;
+        let start = first.map_or(i64::MIN, start_of);
+        seen.retain(|_, one| one.last_active.is_some_and(|last| last >= start));
         if !everyone {
             let is_theirs = |owner: &String| caller.owner.is_some() && caller.owns(&Some(owner.clone()));
             active.people.retain(|owner, _| is_theirs(owner));
             searched.retain(|owner, _| is_theirs(owner));
+            seen.retain(|owner, _| is_theirs(owner));
         }
-        let owners: BTreeSet<&String> = active.people.keys().chain(searched.keys()).collect();
+        let owners: BTreeSet<&String> = active.people.keys().chain(searched.keys()).chain(seen.keys()).collect();
         let people = owners.into_iter().map(|owner| {
             let mut person = person(owner, active.people.get(owner), searched.get(owner), &active.scripts);
             person["you"] = json!(caller.owns(&Some(owner.clone())));
+            let seen = seen.get(owner).copied().unwrap_or_default();
+            person["around"] = json!(seen.around);
+            person["last_active"] = json!(last_active(active.people.get(owner)).max(seen.last_active).map(iso));
             person
         });
         let people: Vec<Value> = people.collect();
@@ -273,12 +282,18 @@ async fn show(
     Ok(Json(reply.await?))
 }
 
+fn last_active(days: Option<&BTreeMap<Date, Day>>) -> Option<i64> {
+    days?.values().map(|day| day.last).max()
+}
+
+/// All but whether they are around
 fn person(
     owner: &str,
     days: Option<&BTreeMap<Date, Day>>,
     searched: Option<&Step>,
     scripts: &HashMap<String, String>,
 ) -> Value {
+    let last = last_active(days);
     let days = days.into_iter().flatten();
     let mut used: BTreeMap<&str, u32> = BTreeMap::new();
     for part in days.clone().flat_map(|(_, day)| &day.used) {
@@ -289,7 +304,7 @@ fn person(
     json!({
         "id": owner, "name": scripts.get(owner).cloned().or_else(|| owner_name(owner)),
         "script": owner.starts_with(SCRIPT),
-        "last_active": days.clone().map(|(_, day)| day.last).max().map(iso), "active_days": days.count(),
+        "last_active": last.map(iso), "active_days": days.count(),
         "used": used, "searches": searches, "iocs": iocs, "events": events
     })
 }
@@ -440,6 +455,13 @@ mod tests {
         let first = &all["people"][0];
         assert_eq!((&first["searches"], &first["iocs"], &first["events"]), (&json!(1), &json!(2), &json!(2)));
         assert_eq!((&first["used"], &first["you"]), (&json!({ "results": 1, "searches": 1 }), &json!(false)));
+        // Reading a list is not in the log, but it is something they did
+        let seen = Time::parse(all["people"][1]["last_active"].as_str().unwrap()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        bob.get("searches").await;
+        let later = eve.get("metrics/people?days=30").await;
+        assert!(Time::parse(later["people"][1]["last_active"].as_str().unwrap()).unwrap() > seen);
+        assert_eq!((&later["people"][1]["around"], &later["people"][1]["active_days"]), (&json!(true), &json!(1)));
         assert_eq!(all["steps"].as_array().unwrap().last().unwrap()["people"], 3);
         // Nothing may tell her that it matched
         assert!(!all.to_string().contains("match") && !all.to_string().contains("found"), "{all}");

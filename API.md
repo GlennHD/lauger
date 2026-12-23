@@ -479,7 +479,7 @@ themselves, unless an admin opened it to all (`access`). Without sign-in the lis
 {
   "access": "admins", "everyone": true, "from": "2026-11-24", "active_since": "2026-12-01",
   "people": [{
-    "id": "native1/bob", "name": "bob", "script": false, "you": false,
+    "id": "native1/bob", "name": "bob", "script": false, "you": false, "around": false,
     "last_active": "2026-12-23T09:12:44.120+00:00", "active_days": 9,
     "used": { "searches": 6, "results": 9, "exports": 1 },
     "searches": 12, "iocs": 480, "events": 36000
@@ -489,7 +489,9 @@ themselves, unless an admin opened it to all (`access`). Without sign-in the lis
 }
 ```
 
-- `last_active`, `active_days` and `used` come from the audit log, which starts on
+- `around`: they did something in the last 5 minutes.
+- `last_active` also counts what is not in the audit log, such as reading a list, since lauger keeps that.
+- `active_days` and `used` come from the audit log, which starts on
   `active_since`. They leave out what lauger refused. `used` is on how many days someone used each part:
   `searches`, `results`, `exports`, `investigations`, `templates` and `admin`.
 - `searches`, `iocs` and `events` count like the totals of the team, from saved searches.
