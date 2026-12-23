@@ -1,0 +1,331 @@
+// Makes the pictures in the documentation, light and dark, from the real program and a
+// simulated cluster with made-up logs (src/demo.rs). See README.md in this folder.
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gaps, hero, terminal } from "./drawings.mjs";
+
+const root = new URL("../..", import.meta.url).pathname;
+const images = join(root, "docs/images");
+// Playwright is already there for the browser test
+const { chromium } = createRequire(join(root, "tests/browser/"))("playwright");
+const work = mkdtempSync(join(tmpdir(), "lauger-record-"));
+const site = "http://127.0.0.1:8766";
+const program = join(root, "target/debug/lauger");
+const themes = ["light", "dark"];
+const only = process.argv.slice(2);
+const started = [];
+const IOCS = ["192.0.2.77", "login.bad.example", "203.0.113.250"];
+
+function start(command, args, env, ready) {
+  const child = spawn(command, args, { cwd: root, env: { ...process.env, ...env }, detached: true });
+  started.push(child);
+  return new Promise((resolve, reject) => {
+    let output = "";
+    const read = (data) => {
+      output += data;
+      const found = output.match(ready);
+      if (found) resolve(found[0]);
+    };
+    child.stdout.on("data", read);
+    child.stderr.on("data", read);
+    child.on("exit", (code) => reject(new Error(`${command} ended with ${code}:\n${output.slice(-4000)}`)));
+    child.on("error", reject);
+  });
+}
+
+function run(command, args, options) {
+  const { status, stdout, stderr, error } = spawnSync(command, args, { encoding: "utf8", ...options });
+  if (error) throw error;
+  return { status, stdout, stderr };
+}
+
+/// Frames of a page in both themes, each shown for some time
+class Film {
+  constructor(page, name, phone) {
+    Object.assign(this, { page, name, phone, frames: [], x: phone ? 200 : 620, y: phone ? 500 : 420 });
+    for (const theme of themes) mkdirSync(join(work, name, theme), { recursive: true });
+  }
+
+  async shot(ms) {
+    const n = String(this.frames.length).padStart(4, "0");
+    for (const theme of themes) {
+      await this.page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+      await this.page.screenshot({ path: join(work, this.name, theme, `${n}.png`) });
+    }
+    this.frames.push(ms);
+  }
+
+  async pointer(x, y, pressed = false) {
+    Object.assign(this, { x, y });
+    await this.page.evaluate(([x, y, pressed, phone]) => {
+      let pointer = document.querySelector("#film-pointer");
+      if (!pointer) {
+        pointer = document.createElement("div");
+        pointer.id = "film-pointer";
+        pointer.popover = "manual"; // above dialogs
+        pointer.innerHTML = phone ? "" : `<svg width="24" height="24" viewBox="0 0 24 24"><path d="M4 2l15 11.5-6.6.9L9 20.5z" fill="#111" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+        document.body.append(pointer);
+      }
+      const size = phone ? "width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:99px;background:rgb(86 188 203 / .45);" : "background:none;";
+      pointer.style.cssText = `position:fixed;inset:auto;border:0;padding:0;overflow:visible;pointer-events:none;${size}left:${x}px;top:${y}px;transform:scale(${pressed ? .8 : 1});`;
+      if (pointer.matches(":popover-open")) pointer.hidePopover();
+      pointer.showPopover();
+    }, [x, y, pressed, this.phone]);
+  }
+
+  /// Move to something and click it.
+  async click(target, hold = 500) {
+    await target.scrollIntoViewIfNeeded();
+    const box = await target.boundingBox();
+    const [x, y] = [box.x + Math.min(box.width / 2, 120), box.y + box.height / 2];
+    const [fromX, fromY] = [this.x, this.y];
+    const steps = this.phone ? 1 : 7;
+    for (let step = 1; step <= steps; step++) {
+      const t = step / steps;
+      const eased = t * t * (3 - 2 * t);
+      await this.pointer(fromX + (x - fromX) * eased, fromY + (y - fromY) * eased);
+      await this.shot(45);
+    }
+    await this.shot(150);
+    await this.pointer(x, y, true);
+    await this.shot(120);
+    await target.click();
+    await this.page.mouse.move(0, 0);
+    await this.pointer(x, y);
+    await this.shot(hold);
+  }
+
+  async type(text) {
+    for (let at = 0; at < text.length; at += 2) {
+      await this.page.keyboard.insertText(text.slice(at, at + 2));
+      await this.shot(55);
+    }
+  }
+
+  async scroll(target, block = "start", steps = 7) {
+    const [from, to] = await target.evaluate((element, block) => {
+      const from = scrollY;
+      element.scrollIntoView({ block, behavior: "instant" });
+      const to = Math.max(0, scrollY - (block === "start" ? 16 : 0));
+      scrollTo(0, from);
+      return [from, to];
+    }, block);
+    if (Math.abs(to - from) < 4) return;
+    for (let step = 1; step <= steps; step++) {
+      const t = step / steps;
+      await this.page.evaluate((y) => scrollTo(0, y), from + (to - from) * t * t * (3 - 2 * t));
+      await this.shot(45);
+    }
+  }
+
+  async hidePointer() {
+    await this.page.evaluate(() => document.querySelector("#film-pointer")?.hidePopover());
+  }
+
+  /// Write an animation and its last frame, for whoever wants no motion.
+  save() {
+    for (const theme of themes) {
+      const folder = join(work, this.name, theme);
+      const file = (n) => join(folder, `${String(n).padStart(4, "0")}.png`);
+      // The last file is named twice, or its duration is ignored
+      const list = this.frames.map((ms, n) => `file '${file(n)}'\nduration ${ms / 1000}`).join("\n");
+      writeFileSync(join(folder, "list.txt"), `${list}\nfile '${file(this.frames.length - 1)}'\n`);
+      const out = join(images, `${this.name}-${theme}.webp`);
+      const { status, stderr } = run("ffmpeg", ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", join(folder, "list.txt"),
+        "-fps_mode", "vfr", "-c:v", "libwebp_anim", "-lossless", "1", "-compression_level", "4", "-loop", "0", out]);
+      if (status !== 0) throw new Error(stderr);
+      still(file(this.frames.length - 1), `${this.name}-still-${theme}`);
+    }
+  }
+}
+
+function still(png, name) {
+  const { status, stderr } = run("ffmpeg", ["-y", "-loglevel", "error", "-i", png, "-c:v", "libwebp", "-lossless", "1", "-compression_level", "6", join(images, `${name}.webp`)]);
+  if (status !== 0) throw new Error(stderr);
+}
+
+async function newPage(browser, name, phone) {
+  const viewport = phone ? { width: 390, height: 720 } : { width: 1240, height: 780 };
+  const context = await browser.newContext({ viewport, deviceScaleFactor: phone ? 2 : 1.4, locale: "en-GB" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(30_000);
+  await context.request.post(`${site}/api/sign-in`, { data: { username: name, password: "made-up" }, headers: { origin: site } });
+  // Tips that appear under the pointer would be in the way
+  await page.addInitScript(() => addEventListener("DOMContentLoaded", () => {
+    document.head.append(Object.assign(document.createElement("style"), { textContent: "#tip { display: none !important; }" }));
+  }));
+  await page.goto(`${site}/#/`);
+  return page;
+}
+
+const api = async (page, path, data) => {
+  const reply = await page.context().request.post(`${site}/api/${path}`, { data, headers: { origin: site } });
+  if (!reply.ok()) throw new Error(`${path}: ${await reply.text()}`);
+  return reply.json();
+};
+
+async function makeTemplates(page) {
+  const none = { add: [], leave_out: [] };
+  for (const [name, description, target] of [
+    ["Firewall", "Connections that were allowed or blocked", "logs-firewall.*,vpn-*"],
+    ["DNS", "Names that were looked up", "logs-dns.*"],
+    ["Proxy", "Web traffic", "logs-proxy.*"],
+    ["Endpoint", "Files on computers", "logs-endpoint.*"],
+  ]) await api(page, "templates", { name, description, target, fields: { ip: none, domain: none, hash: none } });
+}
+
+const paste = (page, lines) => page.evaluate((text) => {
+  const data = new DataTransfer();
+  data.setData("text/plain", text);
+  document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+}, lines.join("\n"));
+
+/// From a list of IOCs to a complete answer
+async function search(page, name, phone) {
+  const film = new Film(page, name, phone);
+  await page.locator("#nav").getByRole("link", { name: "New search" }).click();
+  const ioc = page.getByRole("textbox", { name: "IOC", exact: true });
+  await ioc.first().waitFor();
+  await page.locator("#template-choices").getByText("Firewall").waitFor();
+  if (!phone) await film.pointer(film.x, film.y);
+  await film.shot(900);
+  await film.click(page.locator("#search-name"), 150);
+  await film.type("Phishing kit");
+  await film.click(ioc.first(), 150);
+  await paste(page, IOCS);
+  await film.shot(1100);
+  await film.scroll(page.locator("#data-label"), "center");
+  for (const template of ["Firewall", "DNS", "Proxy"]) {
+    const box = page.locator("#template-choices").getByRole("checkbox", { name: template });
+    if (!(await box.isChecked())) await film.click(box, 200);
+  }
+  await page.locator("#range").selectOption("180");
+  await film.shot(500);
+  await film.click(page.getByRole("button", { name: "Check coverage" }), 100);
+  const go = page.getByRole("button", { name: "Start search" });
+  await go.waitFor();
+  await film.pointer(film.x, film.y);
+  await film.shot(1500);
+  const frozen = page.getByLabel("Search frozen");
+  if (!(await frozen.isChecked())) await film.click(frozen, 900);
+  await film.click(go, 100);
+  await film.hidePointer();
+  await page.locator("#search").getByRole("heading", { name: "Results" }).waitFor();
+  await page.evaluate(() => scrollTo(0, 0));
+  const state = page.locator("#search .sub strong");
+  for (let n = 0; n < 60; n++) {
+    await film.shot(280);
+    if (/^(Complete|Partial|Failed)$/.test(await state.innerText().catch(() => ""))) break;
+    await page.waitForTimeout(150);
+  }
+  if ((await state.innerText()) !== "Complete") throw new Error("the search did not end as complete");
+  await film.shot(2200);
+  await film.scroll(page.getByRole("heading", { name: /^Coverage/ }), "center");
+  await film.shot(3500);
+  await film.scroll(page.locator("#search h1"), "start");
+  await film.shot(2500);
+  film.save();
+}
+
+/// Pictures that don't move
+async function stills(page) {
+  const shoot = async (name, clip) => {
+    await page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
+    for (const theme of themes) {
+      await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+      const png = join(work, `${name}-${theme}.png`);
+      await page.screenshot({ path: png, fullPage: true, clip: { x: 0, y: 0, width: 1240, height: clip } });
+      still(png, `${name}-${theme}`);
+    }
+  };
+  const none = { add: [], leave_out: [] };
+  const { templates } = await (await page.context().request.get(`${site}/api/templates`)).json();
+  const ids = (...names) => templates.filter(({ name }) => names.includes(name)).map(({ id }) => ({ id }));
+  const make = async (name, iocs, last, templates) => {
+    const { id } = await api(page, "searches", { name, target: "", templates, fields: { ip: none, domain: none, hash: none }, iocs, last });
+    await page.goto(`${site}/#/search/${id}`);
+    const frozen = page.getByLabel("Search frozen");
+    await page.getByRole("button", { name: "Start search" }).waitFor();
+    if (await frozen.count()) await frozen.check();
+    await page.getByRole("button", { name: "Start search" }).click();
+    await page.locator("#search .sub strong", { hasText: "Complete" }).waitFor();
+    return id;
+  };
+  const first = await make("Phishing kit", "192.0.2.77,ip,server from the report\nlogin.bad.example,domain,fake sign-in page\n203.0.113.250", "90d", ids("Firewall", "DNS", "Proxy"));
+  await page.locator("#search").getByRole("heading", { name: "Coverage: complete" }).waitFor();
+  await shoot("results", 800);
+  const second = await make("Its server, 180 days", "192.0.2.77", "180d", ids("Firewall"));
+
+  const { id } = await api(page, "investigations", {
+    title: "Phishing: login.bad.example", summary: "A user reported a mail with a link to a fake sign-in page.", tags: ["phishing"], searches: [first, second],
+  });
+  await api(page, `investigations/${id}/notes`, { text: "Two offices looked the name up. Waiting for the mail logs." });
+  await page.goto(`${site}/#/investigations`);
+  await page.goto(`${site}/#/investigation/${id}`);
+  await page.locator("#investigation table").first().getByText("203.0.113.250").waitFor();
+  await shoot("investigation", 960);
+
+  await page.goto(`${site}/#/template/${ids("Firewall")[0].id}`);
+  await page.getByRole("link", { name: "Edit" }).click();
+  await page.locator("#template .coverage table").getByText("client_ip").first().waitFor();
+  await shoot("template", 480);
+
+  await page.locator("#nav").getByRole("link", { name: "New search" }).click();
+  await page.locator("#search-name").fill("Phishing kit, December");
+  await page.getByRole("textbox", { name: "IOC", exact: true }).first().click();
+  await paste(page, ["192.0.2.77", "login.bad.example", "198.51.100.0/24"]);
+  for (const name of ["Firewall", "DNS"]) await page.locator("#template-choices").getByRole("checkbox", { name }).check();
+  await page.locator("#iocs").getByText(/^Match/).first().waitFor();
+  await shoot("new-search", 800);
+}
+
+async function main() {
+  const wanted = (name) => only.length === 0 || only.includes(name);
+  mkdirSync(images, { recursive: true });
+  for (const theme of themes) {
+    writeFileSync(join(images, `hero-${theme}.svg`), hero(theme, false));
+    writeFileSync(join(images, `hero-phone-${theme}.svg`), hero(theme, true));
+    writeFileSync(join(images, `gaps-${theme}.svg`), gaps(theme));
+  }
+  if (only.length === 1 && only[0] === "drawings") return;
+  const build = spawnSync("cargo", ["build", "--locked", "--bin", "lauger"], { cwd: root, stdio: "inherit" });
+  if (build.status !== 0) throw new Error("lauger did not build");
+  const cluster = await start("cargo", ["test", "--locked", "--bin", "lauger", "demo_server", "--", "--ignored", "--nocapture"], {}, /http:\/\/127\.0\.0\.1:\d+/);
+
+  if (wanted("terminal")) {
+    const iocs = join(work, "iocs.txt");
+    writeFileSync(iocs, `${IOCS.join("\n")}\n`);
+    const { stdout, stderr } = run(program, ["search", "logs-*", "--iocs", "iocs.txt", "--last", "180d", "--yes", "--out", "results.ndjson"],
+      { cwd: work, env: { ...process.env, ELASTIC_URL: cluster, ELASTIC_API_KEY: "made-up" } });
+    for (const theme of themes) writeFileSync(join(images, `terminal-${theme}.svg`), terminal(stdout, stderr, theme));
+  }
+
+  await start(program, ["serve", "--sign-in", "--port", "8766", "--dir", join(work, "searches")], { ELASTIC_URL: cluster }, /lauger is running/);
+  const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
+  try {
+    const maya = await newPage(browser, "maya", false);
+    await makeTemplates(maya);
+    await maya.reload();
+    const sam = await newPage(browser, "sam", true);
+    await Promise.all([
+      wanted("search") && search(maya, "search", false),
+      wanted("search-phone") && search(sam, "search-phone", true),
+    ]);
+    if (wanted("stills")) await stills(await newPage(browser, "maya", false));
+  } finally {
+    await browser.close();
+  }
+}
+
+try {
+  await main();
+} finally {
+  for (const child of started) {
+    try { process.kill(-child.pid); } catch { /* it ended already */ }
+  }
+  if (process.env.KEEP) console.log(work);
+  else rmSync(work, { recursive: true, force: true });
+}

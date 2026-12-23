@@ -1,20 +1,72 @@
-# lauger
+<div align="center">
 
-lauger ("log auger") searches Elasticsearch for indicators of compromise (IOCs)
-over long time ranges, and reports exactly what was and wasn't searched.
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/hero-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/images/hero-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
+  <img src="docs/images/hero-light.svg" alt="lauger. Search months of logs for IOCs. Know exactly what was searched.">
+</picture>
 
-It sits beside Kibana. Searching months of logs there often means splitting the
-range into many separate queries and keeping track of them by hand. With lauger
-you give it one IOC list and one range. It splits the work up, retries what
-fails, and tells you if any of the data was missed.
+[![Checks](https://github.com/GlennHD/lauger/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/GlennHD/lauger/actions/workflows/checks.yml)
+[![Test coverage](https://github.com/GlennHD/lauger/raw/coverage/badge.svg)](https://github.com/GlennHD/lauger/tree/coverage)
+[![Dependencies](https://github.com/GlennHD/lauger/actions/workflows/dependencies.yml/badge.svg?branch=main)](https://github.com/GlennHD/lauger/actions/workflows/dependencies.yml)
 
-lauger only reads from Elasticsearch. It does not enrich or score IOCs.
+**[First search](#your-first-search)** · **[For analysts](docs/analysts.md)** · **[For a team](docs/server.md)** · **[API](API.md)** · **[Limits](#limits)**
 
-![Results of a search, with matches and what was covered](docs/images/results.png)
+</div>
 
-> **Status:** early. It has been tried on small Elasticsearch 9.5 clusters, with real
-> cold and frozen data, and on a simulated large one, but not on a real cluster at
-> production scale. No independent person has reviewed its security. See [Limits](#limits).
+lauger ("log auger") searches Elasticsearch for indicators of compromise (IOCs) over long time ranges,
+and reports exactly what was and wasn't searched.
+
+It sits beside Kibana, where months of logs often mean many separate queries that you keep track
+of by hand. Here it is one IOC list and one range. lauger only reads, and does not enrich or score IOCs.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/search-phone-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 600px)" srcset="docs/images/search-phone-still-light.webp">
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/search-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/search-still-light.webp">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/search-phone-dark.webp">
+  <source media="(max-width: 600px)" srcset="docs/images/search-phone-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.webp">
+  <img src="docs/images/search-light.webp" alt="Recording: IOCs are pasted, three kinds of logs chosen and coverage checked. The search then goes through 6 months of logs, and ends with two matches, one IOC without a match, and complete coverage.">
+</picture>
+
+## Why you can trust a "no match"
+
+lauger splits a search into small pieces, and keeps count of each one. What times out is cut in half and searched
+again. What still fails is a gap that you can see.
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/gaps-dark.svg">
+  <img src="docs/images/gaps-light.svg" alt="A piece that times out is cut in half and searched. One that keeps failing becomes a gap, so an IOC that was not found is partial." width="640">
+</picture>
+
+</div>
+
+| Result | Meaning |
+|---|---|
+| 🟢&nbsp;**match** | At least one event matched. |
+| ⚪&nbsp;**no&nbsp;match** | No events matched, and everything in scope was searched. |
+| 🟠&nbsp;**partial** | No events have matched so far, but not everything in scope was searched. The IOC could still be there. |
+
+"No match" covers only the fields that lauger searches, in the data that you can read. See
+[what it does not tell you](docs/analysts.md#what-no-match-does-not-tell-you).
+
+## What else it does
+
+- **All data tiers.** Cheap data first. Frozen data only if you say so.
+- **Carries on.** A search that was cut off continues where it stopped, and a repeated one reads only what is new.
+- **Finds the fields itself,** in data streams and standalone indices, however each product names them.
+- **For a team.** Everyone signs in with their own Elasticsearch access, and works on investigations together.
+- **Imports** MISP, STIX and CSV, and has an [API](API.md) for scripts and SOAR tools.
+
+> [!IMPORTANT]
+> **Status: early.** It has been tried on small Elasticsearch 9.5 clusters, with real cold and frozen data, and on a
+> simulated large one, but not on a real cluster at production scale. No independent person has reviewed its
+> security. See [Limits](#limits).
 
 ## Your first search
 
@@ -93,18 +145,12 @@ Or stay on the command line. Put one IOC on each line of `iocs.txt`, then:
 lauger search "logs-*" --iocs iocs.txt --last 180d
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/terminal-dark.svg">
+  <img src="docs/images/terminal-light.svg" alt="The command line: totals for each tier, progress, then the result of each IOC and its coverage.">
+</picture>
+
 If that fails, see [When something breaks](docs/server.md#when-something-breaks).
-
-### What the results mean
-
-| Result | Meaning |
-|---|---|
-| **match** | At least one event matched. |
-| **no match** | No events matched, and everything in scope was searched. |
-| **partial** | No events have matched so far, but not everything in scope was searched. The IOC could still be there. |
-
-"No match" covers only the fields that lauger searches, in the data that you can read. See
-[what it does not tell you](docs/analysts.md#what-no-match-does-not-tell-you).
 
 ## Documentation
 
@@ -135,14 +181,8 @@ If that fails, see [When something breaks](docs/server.md#when-something-breaks)
 
 ## Development
 
-```
-cargo test
-cargo clippy --all-targets
-```
-
-The tests use a fake Elasticsearch, so they need no cluster. [lab](lab/README.md) has a
-real one, with all four data tiers and single sign-on. Don't run the programs in `src/bin`:
-they write test data to the cluster in `.env`.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to test and what to look out for, and [SECURITY.md](SECURITY.md) how to
+report a security problem.
 
 The icons in `web/icons.svg` are from [Lucide](https://lucide.dev), under the licenses in
 that file. They are built into the program, so the page loads nothing from outside.

@@ -10,9 +10,9 @@ name: Checks
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md']
+    paths-ignore: &no-code ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
   pull_request:
-    paths-ignore: ['**.md']
+    paths-ignore: *no-code
 
 concurrency:
   group: checks-${{ github.ref }}
@@ -31,6 +31,10 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      LLVM_COV: '0.9.4'
+    outputs:
+      coverage: ${{ steps.coverage.outputs.summary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,17 +45,39 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ env.RUSTUP_TOOLCHAIN }}-
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          key: rust-coverage-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-coverage-${{ env.RUSTUP_TOOLCHAIN }}-
+      - id: llvm-cov
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: cargo-llvm-cov-${{ env.LLVM_COV }}
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt,llvm-tools
+      - if: steps.llvm-cov.outputs.cache-hit != 'true'
+        run: cargo install cargo-llvm-cov --version "$LLVM_COV" --locked
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      # Both tests also count which lines they run, in the same build
+      - name: cargo test --locked
+        run: |
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov clean --profraw-only
+          cargo test --locked
       - name: Browser test
         working-directory: tests/browser
         run: |
+          eval "$(cargo llvm-cov show-env --sh)"
           npm ci --no-fund
           BROWSER_CHANNEL=chrome node test.mjs
+      - name: Measure the coverage
+        id: coverage
+        continue-on-error: true
+        run: |
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov report --lcov --output-path coverage.lcov
+          python3 .github/coverage.py measure coverage.lcov > coverage.json
+          echo "summary=$(cat coverage.json)" >> "$GITHUB_OUTPUT"
+          jq -r '"Tests run \(1000 * .covered / .lines | round / 10)% of the Rust code."' coverage.json >> "$GITHUB_STEP_SUMMARY"
 
   release:
     needs: test
@@ -111,3 +137,25 @@ jobs:
             --latest --title "$LAUGER_VERSION" --notes "$(git log -1 --format=%s)"
           gh release list --limit 100 --exclude-drafts --json tagName --jq '.[10:][].tagName' |
             xargs -rn1 gh release delete --yes --cleanup-tag
+      # Last, and never a reason to fail, so that it can't keep a build from servers
+      - name: Show the coverage on its branch
+        if: ${{ !cancelled() && needs.test.outputs.coverage }}
+        continue-on-error: true
+        env:
+          COVERAGE: ${{ needs.test.outputs.coverage }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          gh auth setup-git
+          folder=$RUNNER_TEMP/coverage
+          if git fetch origin coverage; then
+            git worktree add -B coverage "$folder" FETCH_HEAD
+          else
+            git worktree add --orphan -b coverage "$folder"
+          fi
+          echo "$COVERAGE" | python3 .github/coverage.py publish "$folder"
+          git -C "$folder" add --all
+          git -C "$folder" commit --quiet -m "Coverage of ${GITHUB_SHA::7}"
+          git -C "$folder" push origin coverage
