@@ -1984,7 +1984,6 @@ $("find").addEventListener("keydown", (event) => {
 $("range").addEventListener("change", drawRange);
 $("days").addEventListener("input", drawRange);
 $("message").addEventListener("change", () => { iocsChanged(); drawOptions(); });
-window.addEventListener("hashchange", () => { if ($("sign-in").hidden && !loadNewPage()) route(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) loadNewPage(); });
 $("reload").addEventListener("click", () => location.reload());
 $("sign-in-form").addEventListener("submit", (event) => {
@@ -1996,4 +1995,8 @@ $("sign-out").addEventListener("click", () => act($("sign-out"), signOut));
 drawRange();
 drawTargets();
 drawWay();
-begin().catch(showError);
+// The other files hold most of the pages, and on a slow connection they arrive after this one
+document.addEventListener("DOMContentLoaded", () => {
+  window.addEventListener("hashchange", () => { if ($("sign-in").hidden && !loadNewPage()) route(); });
+  begin().catch(showError);
+});
