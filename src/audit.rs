@@ -57,6 +57,7 @@ pub enum Action {
     ChangeCommonValues,
     ChangeTeamLinks,
     ChangeUpdates,
+    CheckForUpdates,
     AskForUpdate,
     ChangePicture,
     /// By an admin, unlike the others
@@ -108,6 +109,7 @@ impl Action {
             Action::ChangeCommonValues => ("change-common-values", "configuration", "change"),
             Action::ChangeTeamLinks => ("change-team-links", "configuration", "change"),
             Action::ChangeUpdates => ("change-updates", "configuration", "change"),
+            Action::CheckForUpdates => ("check-for-updates", "configuration", "info"),
             Action::AskForUpdate => ("ask-for-update", "configuration", "info"),
             Action::ChangePicture => ("change-picture", "configuration", "change"),
             Action::StopOther => ("admin-stop-search", "database", "info"),

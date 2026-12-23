@@ -103,30 +103,17 @@ async function loadHome(byItself = false) {
   }
 }
 
-/// How a search is doing. Partial must never sound as if everything was searched.
-function homeState(search) {
-  const { state, matches, message, progress } = search;
-  if (ACTIVE.includes(state)) {
-    const { done, total } = progress ?? {};
-    // Rounded down, so that it never says 100% while something is left
-    const share = state === "searching" && total > 0 ? ` ${Math.min(99, Math.floor((done / total) * 100))}%` : "";
-    return `${state === "waiting" ? "Waiting for a turn" : upper(state)}${share}${matches > 0 ? `, ${plural(matches, "IOC")} matched so far` : ""}`;
-  }
-  if (state === "ready" && !message) return "Ready to start";
-  if (state === "stopped" && matches > 0) return `Stopped, ${plural(matches, "IOC")} matched so far`;
-  return newsText({ kind: state, search });
-}
-
 function homeSearch(search, whose = true) {
   const { progress, state } = search;
   const hint = searchHint(search) || plural(search.ioc_count, "IOC");
   return el("li", {},
     el("p", { className: "line" },
       el("a", { href: `#/search/${search.id}`, className: search.name ? "" : "untitled" }, searchName(search)),
-      el("span", { className: newsColor({ kind: state, search }) }, homeState(search))),
+      el("span", { className: foundColor(search) }, foundText(search))),
     state === "searching" && progress?.total > 0 && el("progress", { max: progress.total, value: progress.done, ariaLabel: `Progress of ${searchLabel(search)}` }),
-    el("p", { className: "hint" }, joined([whose && person(search.owner), hint,
-      search.created && el("span", { data: { tip: `${utc(search.created)} UTC` } }, ago(search.created))])));
+    el("div", { className: "line" }, el("p", { className: "hint" }, joined([whose && person(search.owner), hint,
+      search.created && el("span", { data: { tip: `${utc(search.created)} UTC` } }, ago(search.created))])),
+    el("p", { className: "how" }, search.tiers?.length > 0 && tierMarks(search), stateMark(search))));
 }
 
 const homeInvestigation = ({ id, title, owner, search_count: searches, updated }) => el("li", {},

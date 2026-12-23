@@ -118,7 +118,7 @@ After a change reaches `main` and passes the checks, GitHub builds lauger. The V
 installs it once no search is running and nobody has used lauger for 10 minutes. People then have to sign in again.
 
 [Admins](#make-yourself-an-admin) can choose when that happens. On the **Admin** page, under **Updates**, they see what
-the updater is doing, turn automatic updates off, limit them to some hours, or select **Update now**, which waits for nobody.
+the updater is doing, turn automatic updates off, limit them to some hours, or select **Check for updates**. If there is a newer build, **Update to build 90** installs it and waits for nobody.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../docs/images/update-dark.svg">

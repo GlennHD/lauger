@@ -11,7 +11,7 @@
 
 use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
-use crate::columns::{Columns, Conditions, PageEnd, Seen};
+use crate::columns::{self, Columns, Conditions, PageEnd, Seen};
 use crate::expiry::{self, Run};
 use crate::ioc::{Group, Ioc, Kind, refang};
 use crate::journal::{Scope, iso, note_like};
@@ -832,7 +832,7 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
     let mut find = db.prepare_cached(
         "SELECT v.kind, v.value AS ioc, p.part, p.comment, p.looked, p.result, p.coverage, p.events, p.first_match,
           p.last_match, p.reasons, p.left_out, s.id, s.owner, s.target, s.start, s.end, s.filters, s.fields, s.search_message,
-          s.state, s.coverage AS whole_coverage, s.no_data_before, s.groups, s.sources, s.first_ioc,
+          s.state, s.coverage AS whole_coverage, s.left_out AS whole_left_out, s.work, s.no_data_before, s.groups, s.sources, s.first_ioc,
           (SELECT name FROM search_name WHERE search = s.id) AS name
          FROM past_ioc p JOIN past_search s ON s.number = p.search JOIN past_value v ON v.number = p.value
          WHERE p.value = ?1 AND p.created = ?2 AND p.search = ?3",
@@ -854,7 +854,8 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
                 "filters": parse(row, "filters")?, "fields": parse(row, "fields")?,
                 "ioc_fields": group["fields"], "automatic_fields": group["automatic_fields"],
                 "search_message": row.get::<_, bool>("search_message")?,
-                "searched": row.get::<_, bool>("looked")?, "indices": group["indices"], "coverage": text("whole_coverage")?
+                "searched": row.get::<_, bool>("looked")?, "indices": group["indices"], "coverage": text("whole_coverage")?,
+                "search_left_out": json_in(text("whole_left_out")?), "tiers": tiers_of(&json_in(text("work")?))
             }),
             results: json!({
                 "events_minimum": result.as_deref() == Some("match") && coverage.as_deref() != Some("complete"),
@@ -967,6 +968,7 @@ pub struct Brief {
     ioc_count: i64,
     state: String,
     coverage: Option<String>,
+    tiers: BTreeSet<String>,
 }
 
 impl Brief {
@@ -975,11 +977,17 @@ impl Brief {
             "id": self.id, "created": (self.created > 0).then(|| iso(self.created)),
             "owner": self.owner.as_deref().and_then(api::owner_name), "yours": analyst.owns(&self.owner),
             "name": self.name, "first_ioc": self.first_ioc, "left_out": self.left_out,
-            "target": self.target, "from": iso(self.range.0), "to": iso(self.range.1), "filters": self.filters,
+            "tiers": self.tiers, "target": self.target, "from": iso(self.range.0), "to": iso(self.range.1), "filters": self.filters,
             "ioc_count": self.ioc_count, "coverage": self.coverage,
             "state": live.get(&self.id).map_or(self.state.as_str(), |state| state.name())
         })
     }
+}
+
+/// The tiers that a search looked at, from its "work"
+fn tiers_of(work: &Value) -> BTreeSet<String> {
+    let sums = ["tiers", "reused"].iter().filter_map(|part| work[part].as_array()).flatten();
+    sums.filter_map(|sum| sum["tier"].as_str()).flat_map(|tier| tier.split('+').map(String::from)).collect()
 }
 
 fn json_in(text: Option<String>) -> Value {
@@ -990,7 +998,7 @@ fn json_in(text: Option<String>) -> Value {
 pub fn brief(db: &Connection, id: &str) -> Result<Option<Brief>> {
     let mut find = db.prepare_cached(
         "SELECT owner, created, target, start, end, filters, ioc_count, state, coverage, first_ioc, left_out,
-          (SELECT name FROM search_name WHERE search = id) FROM past_search WHERE id = ?1",
+          (SELECT name FROM search_name WHERE search = id), work FROM past_search WHERE id = ?1",
     )?;
     let brief = find.query_row([id], |row| {
         let filters: String = row.get(5)?;
@@ -1007,6 +1015,7 @@ pub fn brief(db: &Connection, id: &str) -> Result<Option<Brief>> {
             first_ioc: row.get(9)?,
             left_out: json_in(row.get(10)?),
             name: row.get(11)?,
+            tiers: tiers_of(&json_in(row.get(12)?)),
         })
     });
     Ok(brief.optional()?)
@@ -1105,10 +1114,11 @@ fn fitting(db: &Connection, listing: &Listing, live: &Live) -> Result<(Condition
         all.and(&format!(
             "(instr(lower(s.target), {text}) OR instr(lower(n.name), {text})
               OR instr(lower(substr(s.owner, instr(s.owner, '/') + 1)), {text})
-              OR instr(coalesce(r.state, s.state), {text})
+              OR instr({}, {text})
               OR EXISTS (SELECT 1 FROM json_each(s.filters) f
                WHERE instr(lower(f.value ->> 'field'), {text}) OR instr(lower(f.value ->> 'values'), {text}))
-              OR {in_ioc})"
+              OR {in_ioc})",
+            columns::state_in_words()
         ));
     }
     if let Some(owners) = &listing.owners {
@@ -1168,15 +1178,12 @@ impl Listed {
         };
         let created: i64 = row.get("created")?;
         let owner = text("owner")?;
-        let work = parse("work")?;
-        let tiers = ["tiers", "reused"].iter().filter_map(|part| work[part].as_array()).flatten();
-        let tiers: BTreeSet<&str> = tiers.filter_map(|sum| sum["tier"].as_str()?.split('+').into()).flatten().collect();
         let record = json!({
             "id": text("id")?, "created": (created > 0).then(|| iso(created)),
             "state": text("state")?, "coverage": text("coverage")?, "message": text("message")?,
             "owner": owner.as_deref().and_then(api::owner_name),
             "name": text("name")?, "first_ioc": text("first_ioc")?, "left_out": json_in(text("left_out")?),
-            "tiers": tiers, "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
+            "tiers": tiers_of(&parse("work")?), "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
             "search_message": row.get::<_, bool>("search_message")?,
             "filters": parse("filters")?, "fields": parse("fields")?,
             "ioc_count": row.get::<_, i64>("ioc_count")?, "matches": row.get::<_, Option<i64>>("matches")?

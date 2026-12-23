@@ -140,11 +140,13 @@ pub fn parse_site(text: &str) -> Result<String, String> {
 
 /// What to say about a state, or None if it is no news for a whole team. Partial must
 /// never sound as if everything was searched.
-fn news(state: State, by_admin: bool, left_out: &Value) -> Option<String> {
-    let left_out: Vec<&str> = left_out.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+/// `tiers` are those that were searched, if the rest was left out by choice.
+fn news(state: State, by_admin: bool, tiers: Option<&[String]>) -> Option<String> {
     Some(match state {
-        State::Complete => "Search complete".into(),
-        State::Partial if !left_out.is_empty() => format!("Search done, {} not searched", left_out.join(" and ")),
+        State::Complete => "Search completed".into(),
+        State::Partial if tiers.is_some_and(|tiers| !tiers.is_empty()) => {
+            format!("Search completed in {}", tiers.unwrap_or_default().join(", "))
+        }
         State::Partial => "Search partial, not everything was searched".into(),
         State::Failed => "Search failed".into(),
         State::Ready => "Search needs a choice before it can go on".into(),
@@ -172,8 +174,8 @@ fn which(name: Option<&str>, owner: Option<&str>, target: &str) -> String {
 
 /// Tell the channel how a search ended. This never waits, and never fails the search.
 pub fn tell(server: &Arc<Server>, id: &str, entry: &Entry) {
-    let left_out = entry.report_part("left_out");
-    let Some(news) = news(entry.state, entry.stopped_by.is_some(), &left_out) else { return };
+    let tiers = entry.left_out_only().then(|| entry.tiers_searched());
+    let Some(news) = news(entry.state, entry.stopped_by.is_some(), tiers.as_deref()) else { return };
     let setting = match server.store.setting::<Option<Setting>>(SETTING) {
         Ok(Some(setting)) => setting,
         Ok(None) => return,
@@ -360,7 +362,7 @@ mod tests {
         assert_eq!(
             got[1],
             format!(
-                "Search complete: Untitled by `bob`, in `logs`\n{lauger}/#/{}",
+                "Search completed: Untitled by `bob`, in `logs`\n{lauger}/#/{}",
                 search.replace("searches", "search")
             )
         );
@@ -423,13 +425,17 @@ mod tests {
 
     #[test]
     fn messages_say_no_more_than_the_state() {
-        let say = |state| news(state, false, &Value::Null);
+        let say = |state| news(state, false, None);
         assert_eq!(say(State::Partial).unwrap(), "Search partial, not everything was searched");
-        assert_eq!(news(State::Partial, false, &json!(["frozen"])).unwrap(), "Search done, frozen not searched");
+        assert_eq!(
+            news(State::Partial, false, Some(&["hot".into(), "warm".into()])).unwrap(),
+            "Search completed in hot, warm"
+        );
+        assert_eq!(news(State::Partial, false, Some(&[])), say(State::Partial), "it searched no tier in full");
         for state in [State::Planning, State::Waiting, State::Searching, State::Stopped] {
             assert_eq!(say(state), None, "{state:?}");
         }
-        assert!(news(State::Stopped, true, &Value::Null).unwrap().contains("by an admin"));
+        assert!(news(State::Stopped, true, None).unwrap().contains("by an admin"));
 
         assert_eq!(which(None, Some("bob"), "a,b,c,d,e"), "Untitled by `bob`, in `a, b, c` and 2 more");
         assert_eq!(which(Some("a`<!channel>\nb"), Some("bob"), "secret"), "`a!channelb` by `bob`");

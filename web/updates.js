@@ -11,43 +11,55 @@ const canChooseUpdates = ({ updater }) => Boolean(updater) && !updater.too_old;
 /// What the form was filled in with. While that stays the same, the form does too.
 const updateChoices = (updates) => JSON.stringify([updates.automatic, updates.hours, updates.set_at, canChooseUpdates(updates)]);
 
+const guide = (text) => el("a", { className: "in-text", href: GUIDE, target: "_blank", rel: "noopener noreferrer" }, text);
+const smallName = (version) => buildName(version).toLowerCase();
+
 /// What the updater says of itself, and what an admin should know about it
 function updateNotes({ updater, automatic }) {
-  const guide = (text) => el("a", { className: "in-text", href: GUIDE, target: "_blank", rel: "noopener noreferrer" }, text);
   if (!updater) return [el("p", { className: "sub" }, "This server doesn't update itself. ", guide("How to set that up"))];
   const { checked, paused, too_old: tooOld, asked } = updater;
   const news = updater.news?.replace(/\bbuild-(\d+)/g, "build $1");
   const problem = news?.startsWith("PROBLEM: ") && news.slice("PROBLEM: ".length);
   const warn = (...text) => el("div", { className: "notice warn" }, el("p", {}, ...text));
   return [
-    news && !problem && el("p", { className: "sub" }, `${upper(news)}.`),
+    // That one is the newest is said above, and may be old news by now
+    news && !problem && !/ is (the newest|installed)$/.test(news) && el("p", { className: "sub" }, `${upper(news)}.`),
     problem && el("div", { className: "notice bad" }, el("p", {}, el("strong", {}, "The last update check failed. "), `${upper(problem)}.`)),
-    checked && el("p", { className: "sub" }, `Last looked for a new build on ${utc(checked)} UTC.`),
-    asked && el("p", { className: "sub", role: "status" }, "An update was asked for. It usually begins within a minute, and after 10 at most."),
+    checked && el("p", { className: "sub" }, `Last checked on ${utc(checked)} UTC.`),
+    asked && el("p", { className: "sub", role: "status" }, "The update usually begins within a minute, and after 10 at most."),
     checked && Date.now() - Date.parse(checked) > SILENT && warn("The updater has not looked for over an hour. Run ", el("code", {}, "sudo lauger-update status"), " on the server."),
     tooOld && warn("Updates can't be set here yet, because the updater on the server is older than this page. ", guide("Run the setup again once")),
     paused && warn(el("strong", {}, "Updates are paused on the server, "), "and so are security fixes. To go on, run ", el("code", {}, "sudo lauger-update resume"), " there."),
-    !paused && !tooOld && !automatic && warn(el("strong", {}, "Automatic updates are off. "), "Security fixes wait too, until someone selects ", el("strong", {}, "Update now"), "."),
+    !paused && !tooOld && !automatic && warn(el("strong", {}, "Automatic updates are off. "), "Security fixes wait too, until an admin installs them here."),
   ].filter(Boolean);
 }
 
+/// First check, and only if there is a newer build, offer to install it.
 function drawUpdates() {
   const { updates } = adminState;
   const { version, updater } = updates;
   const now = `${version} ${JSON.stringify(updater)} ${updates.automatic}`;
   if (adminParts.updates.dataset.shows === now) return; // so that the button keeps the focus
   adminParts.updates.dataset.shows = now;
-  const button = canChooseUpdates(updates) && !updater.paused
-    && el("button", { type: "button", disabled: updater.asked, onclick: () => askToUpdate(adminState.searches.length) }, icon("rotate-ccw"), "Update now");
+  const { newer, looking, asked, paused, up_to_date: newest } = updater ?? {};
+  const can = canChooseUpdates(updates);
+  const install = can && newer && !paused
+    && el("button", { type: "button", className: "primary", disabled: asked, onclick: () => askToUpdate(adminState.searches.length, newer) }, icon("rotate-ccw"), asked ? "Updating" : `Update to ${smallName(newer)}`);
+  const check = can && !asked && el("button", { type: "button", disabled: looking, onclick: () => act(check, async () => {
+    await api("admin/updates/check", {});
+    await refreshAdmin();
+  }) }, icon("search-check"), looking ? "Checking" : newer ? "Check again" : "Check for updates");
   adminParts.updates.replaceChildren(
     el("h2", {}, "Updates"),
-    el("p", {}, el("strong", {}, buildName(version)), " is running.", updater?.newer && ` ${buildName(updater.newer)} is ready.`),
-    ...updateNotes(updates),
-    ...(button ? [el("p", {}, button)] : []));
+    el("p", { role: "status" }, el("strong", {}, buildName(version)), " is running. ",
+      looking ? "Looking for a newer one." : newer ? `${buildName(newer)} is ready.`
+        : newest && el("span", { className: "state completed" }, icon("circle-check"), "Up to date")),
+    ...(install || check ? [el("p", { className: "buttons" }, install, check)] : []),
+    ...updateNotes(updates));
 }
 
 /// It restarts lauger for everyone, so say what that means first.
-function askToUpdate(searches) {
+function askToUpdate(searches, newer) {
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   const go = el("button", { type: "button", className: "primary", onclick: async () => {
     go.disabled = true;
@@ -60,9 +72,9 @@ function askToUpdate(searches) {
       problem.hidden = false;
       go.disabled = false;
     }
-  } }, icon("rotate-ccw"), "Update now");
-  openDialog("Update now", el("div", {},
-    el("p", {}, "If there is a newer build, it is installed right away. lauger is gone for a minute or more, and everyone has to sign in again."),
+  } }, icon("rotate-ccw"), "Update");
+  openDialog(`Update to ${smallName(newer)}?`, el("div", {},
+    el("p", {}, "lauger is gone for a minute or more, and everyone has to sign in again. If an even newer build comes out first, that one is installed."),
     searches > 0 && el("p", {}, el("strong", {}, `${plural(searches, "search", "searches")} will stop. `), "What was found is saved, and their owners can carry on with them."),
     problem,
     el("p", { className: "buttons" }, go)));

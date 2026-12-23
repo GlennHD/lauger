@@ -213,6 +213,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/team-links/remove", post(team_links::remove))
         .route("/api/admin/updates", post(updates::change))
         .route("/api/admin/updates/now", post(updates::ask))
+        .route("/api/admin/updates/check", post(updates::look))
         .route("/api/admin/people/remove-picture", post(profiles::remove_picture))
         .route("/api/admin/metrics/people", post(people::change))
         .route("/api/admin/searches/{id}/stop", post(stop))
@@ -259,6 +260,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
         _ if request.uri().path().starts_with("/api/admin/common-values") => Action::ChangeCommonValues,
         _ if request.uri().path().starts_with("/api/admin/team-links") => Action::ChangeTeamLinks,
         Some("updates") => Action::ChangeUpdates,
+        Some("check") => Action::CheckForUpdates,
         Some("now") => Action::AskForUpdate,
         _ if request.uri().path().starts_with("/api/admin/people") => Action::ChangePicture,
         Some("stop") => Action::StopOther,

@@ -34,8 +34,13 @@ const FILE: &str = "updates.json";
 const SETTING: &str = "updates";
 /// As in the updater: an older "Update now" no longer counts
 const ASKED_LATELY: i64 = 60 * 60;
+/// After "Check for updates", the updater's timer does it within this time, if nothing else did
+const LOOKS_WITHIN: i64 = 12 * 60;
+/// An answer from GitHub this short before is as good as a new one, and one check can't start
+/// while another is going on.
+const JUST_NOW: i64 = 60;
 
-/// The updater's file has exactly this.
+/// The updater's file has exactly this. It ignores what it doesn't know.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Wishes {
     automatic: bool,
@@ -43,6 +48,11 @@ struct Wishes {
     hours: Option<Hours>,
     /// When someone last chose "Update now", in seconds since 1970
     asked: Option<i64>,
+    /// When someone last chose "Check for updates", in seconds since 1970. The updater doesn't
+    /// know this: it asks GitHub whenever the file changes, and installs nothing because of it
+    /// that it would not install anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    look: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,7 +65,7 @@ struct Setting {
 
 impl Default for Setting {
     fn default() -> Self {
-        Self { wishes: Wishes { automatic: true, hours: None, asked: None }, by: None, time: None }
+        Self { wishes: Wishes { automatic: true, hours: None, asked: None, look: None }, by: None, time: None }
     }
 }
 
@@ -84,6 +94,21 @@ struct Failed {
 /// None if this server doesn't update itself
 fn updater(server: &Server) -> Option<Updater> {
     serde_json::from_slice(&std::fs::read(&server.updater).ok()?).ok()
+}
+
+/// Whether the updater still has to do what "Check for updates" asked for. When GitHub didn't
+/// answer, only its news says so.
+fn is_looking(server: &Server, look: Option<i64>, updater: &Updater) -> bool {
+    let Some(look) = look.filter(|look| seconds() - look < LOOKS_WITHIN) else { return false };
+    if updater.checked.is_some_and(|checked| checked as i64 >= look - JUST_NOW) {
+        return false;
+    }
+    let failed = updater.news.as_ref().is_some_and(|news| news.starts_with("PROBLEM: "));
+    let written = std::fs::metadata(&server.updater).and_then(|file| file.modified()).ok();
+    let written = written.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    // The news from before stays while it asks, which takes a moment
+    let answered = written.is_some_and(|time| time.as_secs() as i64 >= look) && seconds() - look > 10;
+    !(failed && answered)
 }
 
 fn seconds() -> i64 {
@@ -134,13 +159,15 @@ fn save(server: &Server, setting: &Setting) -> Result<()> {
 pub fn show(server: &Server) -> Result<Value> {
     let Setting { wishes, by, time } = server.store.setting(SETTING)?;
     let updater = updater(server).map(|updater| {
+        let looking = is_looking(server, wishes.look, &updater);
+        let up_to_date = updater.newest.as_ref().is_some_and(|name| number(name) <= number(crate::VERSION));
         let Updater { news, checked, newest, failed, paused, settings, asked } = updater;
         let failed = failed.map(|failed| failed.name);
         let newer = newest.filter(|name| number(name) > number(crate::VERSION) && failed.as_ref() != Some(name));
         let checked = checked.and_then(|seconds| Time::from_millis((seconds * 1000.0) as i64));
         let waits = wishes.asked != asked && wishes.asked.is_some_and(|asked| seconds() - asked < ASKED_LATELY);
         json!({
-            "news": news, "checked": checked.map(|time| time.iso()), "newer": newer, "paused": paused,
+            "news": news, "checked": checked.map(|time| time.iso()), "newer": newer, "up_to_date": up_to_date, "looking": looking, "paused": paused,
             "too_old": settings.is_none(), "asked": waits
         })
     });
@@ -180,11 +207,25 @@ pub async fn change(
     }
     find_updater(&server)?;
     let old: Setting = server.store.setting(SETTING).map_err(broken)?;
-    let wishes = Wishes { automatic, hours, asked: old.wishes.asked };
+    let wishes = Wishes { automatic, hours, ..old.wishes };
     let setting = Setting { wishes, by: caller.name.clone(), time: Some(iso(Time::now().millis())) };
     server.record(&caller, Action::ChangeUpdates, json!({ "updates": { "automatic": automatic, "hours": hours } }))?;
     save(&server, &setting).map_err(broken)?;
     Ok(Json(show(&server).map_err(broken)?))
+}
+
+/// Look for a newer build, and only say what there is.
+pub async fn look(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    _: Bytes,
+) -> Reply<(StatusCode, Json<Value>)> {
+    find_updater(&server)?;
+    let mut setting: Setting = server.store.setting(SETTING).map_err(broken)?;
+    setting.wishes.look = Some(seconds());
+    server.record(&caller, Action::CheckForUpdates, json!({ "version": crate::VERSION }))?;
+    save(&server, &setting).map_err(broken)?;
+    Ok((StatusCode::ACCEPTED, Json(show(&server).map_err(broken)?)))
 }
 
 /// Look for a newer build and install it, without waiting for a quiet moment.
@@ -229,7 +270,9 @@ mod tests {
         assert_eq!(eve.post("admin/updates", off.clone()).await.0, 409);
         updater(json!({ "news": "build-7 is the newest", "checked": 1.5 }));
         assert_eq!(eve.get("admin").await["updates"]["updater"]["too_old"], true);
-        for (path, body) in [("admin/updates", off.clone()), ("admin/updates/now", json!({}))] {
+        for (path, body) in
+            [("admin/updates", off.clone()), ("admin/updates/now", json!({})), ("admin/updates/check", json!({}))]
+        {
             assert_eq!(eve.post(path, body).await.0, 409, "{path}");
         }
         assert!(!test.dir.join(FILE).exists());
@@ -238,7 +281,7 @@ mod tests {
         updater(json!({ "news": "build-9 waits", "checked": 1.5, "newest": "build-9", "settings": follows }));
         let shown = eve.get("admin").await["updates"].clone();
         let expected = json!({ "news": "build-9 waits", "checked": "1970-01-01T00:00:01.500+00:00", "newer": "build-9",
-            "paused": false, "too_old": false, "asked": false });
+            "up_to_date": false, "looking": false, "paused": false, "too_old": false, "asked": false });
         assert_eq!((&shown["updater"], &shown["automatic"]), (&expected, &json!(true)));
 
         for bad in [
@@ -261,6 +304,24 @@ mod tests {
         updater(json!({ "settings": follows, "asked": asked, "newest": "build-9", "failed": { "name": "build-9" } }));
         let shown = eve.get("admin").await["updates"]["updater"].clone();
         assert_eq!((&shown["asked"], &shown["newer"]), (&json!(false), &Value::Null), "one that failed is not offered");
+
+        // Checking installs nothing, so what was asked before stays as it is
+        let look = |checked: i64, news: &str| {
+            updater(
+                json!({ "settings": follows, "asked": asked, "newest": "build-9", "checked": checked, "news": news }),
+            )
+        };
+        look(1, "build-9 waits");
+        assert_eq!(eve.post("admin/updates/check", json!({})).await.0, 202);
+        let told = wishes(&test);
+        assert_eq!(told["asked"], asked);
+        assert!(seconds() - told["look"].as_i64().unwrap() < 60);
+        let looking = async || eve.get("admin").await["updates"]["updater"]["looking"].clone();
+        assert_eq!(looking().await, true);
+        look(1, "PROBLEM: could not reach GitHub");
+        assert_eq!(looking().await, true, "this can be the news from before");
+        look(seconds(), "build-9 waits");
+        assert_eq!(looking().await, false);
 
         // Only whoever runs the server can end a pause that was made there
         updater(json!({ "settings": follows, "paused": true }));
