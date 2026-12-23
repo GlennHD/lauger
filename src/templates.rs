@@ -260,6 +260,10 @@ pub struct Wanted {
     version: Option<i64>,
 }
 
+pub fn how_many(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("SELECT count(*) FROM template", [], |row| row.get(0))
+}
+
 /// A template that a search was made from. It can have been changed or deleted since.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Used {

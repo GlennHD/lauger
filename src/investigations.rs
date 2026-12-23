@@ -766,6 +766,14 @@ async fn list(
     Ok(Json(blocking(move || Ok(server.store.read(|db| find(db, &wanted, &caller)))).await??))
 }
 
+/// For the home page: the open ones that changed last, of everyone or of the caller
+pub fn open_ones(db: &Connection, caller: &Caller, team: bool, limit: usize) -> Reply<Value> {
+    // Without sign-in, nobody owns any of them
+    let person = (!team && caller.owner.is_some()).then(|| "me".into());
+    let wanted = Wanted { status: Some("open".into()), person, limit: Some(limit), ..Default::default() };
+    Ok(find(db, &wanted, caller)?["investigations"].take())
+}
+
 fn find(db: &Connection, wanted: &Wanted, caller: &Caller) -> Reply<Value> {
     let mut conditions = vec!["1"];
     let mut values: Vec<Sql> = Vec::new();

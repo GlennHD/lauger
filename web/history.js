@@ -9,21 +9,25 @@ let pastNumber = 0; // only the newest request counts
 const pastKey = ({ ioc, ioc_type }) => `${ioc_type} ${ioc}`;
 const historyLink = ({ ioc, ioc_type }) => `#/ioc/${encodeURIComponent(ioc_type)}/${encodeURIComponent(ioc)}`;
 
+/// Look up what `past` doesn't know yet about these rows. Returns what went wrong, or "".
+async function findPast(lines) {
+  const fresh = (line) => Date.now() - (past.get(pastKey(line))?.when ?? 0) < PAST_LIFETIME;
+  const wanted = new Map(lines.filter((line) => !fresh(line)).map((line) => [pastKey(line), { ioc: line.ioc, ioc_type: line.ioc_type }]));
+  if (!wanted.size) return "";
+  try {
+    const { iocs } = await api("history", { iocs: [...wanted.values()] });
+    const found = new Map(iocs.map((one) => [pastKey(one), one]));
+    for (const key of wanted.keys()) past.set(key, { when: Date.now(), found: found.get(key) ?? null });
+    return "";
+  } catch (error) {
+    return `Earlier searches could not be looked up: ${error.message}`;
+  }
+}
+
 /// Called when the table has been checked, with the rows that were understood.
 async function lookUpPast(lines) {
   const number = ++pastNumber;
-  const fresh = (line) => Date.now() - (past.get(pastKey(line))?.when ?? 0) < PAST_LIFETIME;
-  const wanted = new Map(lines.filter((line) => !fresh(line)).map((line) => [pastKey(line), { ioc: line.ioc, ioc_type: line.ioc_type }]));
-  let problem = "";
-  if (wanted.size) {
-    try {
-      const { iocs } = await api("history", { iocs: [...wanted.values()] });
-      const found = new Map(iocs.map((one) => [pastKey(one), one]));
-      for (const key of wanted.keys()) past.set(key, { when: Date.now(), found: found.get(key) ?? null });
-    } catch (error) {
-      problem = `Earlier searches could not be looked up: ${error.message}`;
-    }
-  }
+  const problem = await findPast(lines);
   if (number === pastNumber) drawPast(problem);
 }
 
@@ -134,7 +138,7 @@ async function drawHistory() {
     removeRows(iocRows());
     $("iocs").prepend(iocRow({ ioc: bare(ioc), match: { "domain+exact": "exact", "domain+subdomains": "subdomains" }[ioc_type] ?? "" }));
     iocsChanged();
-    location.hash = "#/";
+    location.hash = "#/new";
   } }, icon("search"), "New search for this");
   $("ioc").replaceChildren(
     el("div", { className: "head" },

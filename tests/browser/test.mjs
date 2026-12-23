@@ -54,6 +54,46 @@ async function accessible(page, name) {
 /// The version is at the bottom of every page.
 const showsVersion = (page) => page.locator("#version").getByText(/^lauger (build-)?\d/).waitFor();
 
+/// The home page of someone new leads to a first search, and takes pasted IOCs along.
+async function firstVisit(page) {
+  await page.goto(site);
+  await page.getByRole("heading", { name: "Your first search" }).waitFor();
+  check(await page.evaluate(() => document.activeElement.id === "look-up-iocs"), "IOCs can't be pasted right away");
+  await page.keyboard.insertText("203.0.113.9\nnot an IOC!");
+  await page.getByText("1 IOC, not searched before, 1 problem").waitFor();
+  await accessible(page, "home, for someone new");
+  await page.getByRole("button", { name: "Search for these" }).click();
+  await page.getByRole("heading", { name: "New search", level: 1 }).waitFor();
+  await page.waitForFunction(() => iocRecords().length === 3);
+  check((await page.evaluate(() => iocRecords()[1].ioc)) === "not an IOC!", "a line that is no IOC was dropped without a word");
+  await page.goto(`${site}/#/`);
+  check((await page.getByLabel("Look up IOCs").inputValue()) === "", "the IOCs are still on the home page");
+  await page.goto(`${site}/#/new`);
+  await page.getByRole("button", { name: "Clear the table" }).click();
+}
+
+/// With searches, it shows how they ended, and what is known about an IOC.
+async function visitHome(page) {
+  await page.goto(`${site}/#/`);
+  const searches = page.locator("#home-lists section", { has: page.getByRole("heading", { name: "Searches" }) });
+  await searches.getByText("Partial, 1 IOC matched so far").first().waitFor();
+  await page.getByRole("heading", { name: "Found lately" }).waitFor();
+  await page.getByRole("heading", { name: "Open investigations" }).waitFor();
+  check((await page.getByRole("heading", { name: "Your first search" }).count()) === 0, "someone with searches is told how to begin");
+  await page.getByLabel("Look up IOCs").fill("198.51.100.3\n203.0.113.9\n203.0.113.200");
+  await page.getByText("3 IOCs, 2 searched before").waitFor();
+  const lines = await page.locator("#look-up-past li").allInnerTexts();
+  check(lines.length === 2 && lines[0].includes("Match") && !/no match(?!, frozen not searched)/i.test(lines[1]), `the look-up says ${lines}`);
+  await accessible(page, "home");
+  const says = await page.evaluate(() => {
+    const one = { can_read: true, matches: 0, progress: { done: 999, total: 1000 } };
+    return [{ state: "searching" }, { state: "waiting" }, { state: "ready" }, { state: "stopped" }, { state: "partial" },
+      { state: "complete", can_read: false, matches: null }].map((other) => homeState({ ...one, ...other })).join("; ");
+  });
+  check(says === "Searching 99%; Waiting for a turn; Ready to start; Stopped; Partial, no match so far; Complete, results hidden", `the home page says ${says}`);
+  await page.getByLabel("Look up IOCs").fill("");
+}
+
 /// Look at something else until the bell says that the search ended, and go back to it.
 async function hearAboutIt(page) {
   await page.goto(`${site}/#/searches`);
@@ -148,7 +188,7 @@ async function updateUnderneath(page) {
   const loads = [];
   const note = (request) => request.isNavigationRequest() && loads.push(request.url());
   const updated = page.locator("#updated");
-  await page.goto(`${site}/#/`);
+  await page.goto(`${site}/#/new`);
   await page.reload();
   const ioc = page.getByLabel("IOC", { exact: true }).first();
   await ioc.fill("203.0.113.77");
@@ -220,7 +260,7 @@ async function auditLogIsTidy(page) {
 
 /// Paste IOCs, check what is covered, and start. Frozen data is left out unless it is ticked.
 async function searchQuickly(page) {
-  await page.goto(`${site}/#/`);
+  await page.goto(`${site}/#/new`);
   await showsVersion(page);
   // It begins with the data of the last search
   await page.locator("#picked").getByRole("button", { name: "Remove .ds-logs-*" }).waitFor();
@@ -487,7 +527,7 @@ async function useTemplates(page) {
   check((await page.evaluate(() => wholeChoice().names.join())) === ".ds-logs-*,more", "the template is not used as it is now");
   await send(`templates/${now.id}/delete`, {});
   await page.goto(`${site}/#/searches`);
-  await page.goto(`${site}/#/`);
+  await page.goto(`${site}/#/new`);
   await page.locator("#picked").getByRole("button", { name: "Remove more" }).waitFor();
   await again();
   check((await page.getByRole("button", { name: "Use the current version" }).count()) === 0, "a deleted template is offered");
@@ -516,7 +556,7 @@ async function run() {
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
 
-    await page.goto(site);
+    await firstVisit(page);
     // 198.51.100.3 is planted in the simulated cluster, and 203.0.113.9 is not
     await page.getByRole("textbox", { name: "IOC" }).first().fill("198.51.100.3");
     await page.getByRole("textbox", { name: "IOC" }).nth(1).fill("203.0.113.9");
@@ -564,6 +604,7 @@ async function run() {
     await accessible(page, "results");
 
     await investigate(page, id);
+    await visitHome(page);
     await page.goto(`${site}/#/search/${id}`);
 
     // Nothing has changed since, so the frozen tier needs no choice this time

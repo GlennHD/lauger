@@ -142,6 +142,16 @@ fn days(from: Option<Date>, to: Option<Date>) -> (Option<i64>, Option<i64>) {
 }
 
 impl Asked {
+    /// For the home page: the newest ones, of everyone or of the analyst
+    pub fn newest(mine: bool, limit: usize) -> Self {
+        Self { mine, limit: Some(limit), ..Default::default() }
+    }
+
+    /// For the home page: the newest ones made since that day in which the analyst can see a match
+    pub fn matched(since: Date, limit: usize) -> Self {
+        Self { result: Some("match".into()), made_from: Some(since), limit: Some(limit), ..Default::default() }
+    }
+
     /// Call `Server::look` with it before listing.
     pub fn listing(self, server: &Server, analyst: &Analyst) -> Reply<Listing> {
         let mut owners = self.mine.then(|| analyst.names());

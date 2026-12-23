@@ -277,6 +277,23 @@ you follow, newest first, at most 50 and from the last 30 days:
 A request with the header `X-Lauger-By-Itself` does not count as using the session. The
 page sends it when it asks for notifications, so that a forgotten tab is still signed out.
 
+## The home page
+
+`GET /api/home` replies with everything on the home page at once:
+
+```json
+{ "team": false, "made": true, "templates": 3, "searches": [...], "found": [...], "investigations": [...] }
+```
+
+- `searches`: up to 8, first those that are running or waiting, then the newest. They are as in `GET /api/searches`, with
+  `progress` (or null) while they run.
+- `found`: the 5 newest searches of the last 30 days, of anyone, in which you can see a match. Nothing says that others
+  were left out, because that would tell that they matched.
+- `investigations`: the 5 open ones that changed last, as in `GET /api/investigations`.
+- `?team=false` limits `searches` and `investigations` to your own, and `?team=true` shows everyone's. Without it you get
+  your own, or everyone's if you have made no search yet. `team` says which.
+- `made` is false if you have made no search yet. `templates` counts everyone's.
+
 ## GET /api/targets
 
 What there is to search. `patterns` group standalone indices whose names differ

@@ -6,9 +6,16 @@ see the [README](../README.md) for yourself, or [Run lauger for a team](server.m
 If your team runs lauger, open its address and sign in with your own Elasticsearch
 access. You see only results from data that you can read.
 
+**The home page** shows running and recent searches, what was found lately and open investigations, yours or your
+team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
+
+![The home page: what is known about three pasted IOCs, searches, matches and investigations](images/home.png)
+
 ## Search
 
 ![The search page, with IOCs in the table and data chosen](images/search.png)
+
+Select **New search**.
 
 1. **Give it a name,** if you like. Otherwise it is "Untitled", and you can rename it later.
 2. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP

@@ -111,6 +111,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   missing. The page then says "no match, frozen not searched", but never a plain "no match". `partial` in the API stays.
 - Text on the page is short: one idea per line, no sentence that repeats what is shown. `plainError` in
   `web/app.js` puts Elasticsearch's errors in plain words and keeps the original one click away.
+- The home page (`src/home.rs`, `web/home.js`) is "#/", and a new search is "#/new". It gets everything in one request, from
+  the same functions as the lists, so the access rules are the same. A search in "found" says that it matched, so it is only
+  there for whoever can read it, and the page never says that some are missing.
 - User names change, and admins can link old ones to new ones (`src/links.rs`). Ask
   `Analyst::owns` whether a search is theirs, `Analyst::trusts` whether they may start it,
   and `Analyst::can_read` whether they may see results. Never compare owners directly.
