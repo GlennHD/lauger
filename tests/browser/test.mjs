@@ -393,9 +393,14 @@ async function filterAndDeleteSeveral(page) {
   await page.getByRole("button", { name: "Filter by state" }).click();
   await page.getByLabel("Ready", { exact: true }).check();
   await page.keyboard.press("Escape");
-  // The address has it all
+  // The address has it all, also if the file that draws the list is the last to arrive
+  await page.route(/\/searches\.js/, async (route) => {
+    await new Promise((resolve) => { setTimeout(resolve, 500); });
+    await route.continue();
+  });
   await page.reload();
   await firstIs("Bulk 00");
+  await page.unrouteAll({ behavior: "wait" });
   check(/name=bulk/.test(page.url()) && /sort=name/.test(page.url()) && /state=ready/.test(page.url()), `the address is ${page.url()}`);
   check((await rows.count()) === 50, `the first page has ${await rows.count()} searches`);
 
@@ -658,6 +663,7 @@ async function run() {
       await page.goto(`${site}/${hash}`);
       await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
       await page.waitForLoadState("networkidle");
+      await page.waitForFunction(() => !document.querySelector("main:not([hidden]) [inert]")); // the list from before is gone
       await accessible(page, name);
     }
     check(errors.length === 0, `errors in the page:\n${errors.join("\n")}`);
