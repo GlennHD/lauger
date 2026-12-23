@@ -37,15 +37,26 @@ const askToStop = ({ id, owner }, after) =>
       await after();
     });
 
+/// The parts of the page: the address, the name and what is on each
+const ADMIN_TABS = [["", "Status", ["load"]], ["limits", "Limits", ["limits"]], ["team", "Team", ["message", "links", "kibana", "common"]],
+  ["people", "People", ["names", "pictures"]], ["server", "Server", ["updates", "updateSettings", "webhook", "expiry"]]];
+
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), updates: el("div"), updateSettings: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div"), kibana: el("div"), pictures: el("div") };
+  adminParts = { ...Object.fromEntries(ADMIN_TABS.flatMap(([, , parts]) => parts).map((part) => [part, el("div")])), last: el("p") };
+  const [open, , shown] = ADMIN_TABS.find(([name]) => name === addressParts()[2]) ?? ADMIN_TABS[0];
+  const tabs = el("div", { className: "segments admin-tabs", role: "navigation", ariaLabel: "Admin" }, ADMIN_TABS.map(([name, text]) => {
+    const tab = el("a", { className: "button", href: name ? `#/admin/${name}` : "#/admin" }, text);
+    if (name === open) tab.ariaCurrent = "page";
+    return tab;
+  }));
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.updates, adminParts.updateSettings, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.kibana, adminParts.names, adminParts.pictures);
-  drawPictures(adminParts.pictures).catch(showError);
-  drawExpiry(adminParts.expiry).catch(showError);
+    tabs, ...shown.map((part) => adminParts[part]));
+  // The others are drawn too, but not on the page
+  if (shown.includes("pictures")) drawPictures(adminParts.pictures).catch(showError);
+  if (shown.includes("expiry")) drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
 
@@ -65,11 +76,13 @@ async function refreshAdmin(byItself = false) {
     const oldCommon = JSON.stringify(adminState?.common_values);
     const oldUpdates = adminState && updateChoices(adminState.updates);
     const oldLinks = JSON.stringify(adminState?.team_links);
+    const oldMessage = JSON.stringify(adminState?.message);
     const oldKibana = JSON.stringify(adminState?.kibana);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
     if (first || JSON.stringify(latest.webhook.set) !== oldWebhook) drawWebhook();
+    if (first || JSON.stringify(latest.message) !== oldMessage) drawMessageForm();
     drawUpdates();
     if (first || updateChoices(latest.updates) !== oldUpdates) drawUpdateSettings();
     drawLastMessage();
@@ -87,7 +100,7 @@ async function refreshAdmin(byItself = false) {
 }
 
 function drawLoad() {
-  const { requests, most, limits, searches } = adminState;
+  const { requests, most, limits, searches, health } = adminState;
   const waiting = searches.filter(({ state }) => state === "waiting").length;
   const atOnce = limits.requests ?? most.requests;
   const focus = adminParts.load.contains(document.activeElement) ? document.activeElement.dataset.key : null;
@@ -118,11 +131,12 @@ function drawLoad() {
         iconButton("square", "Stop", () => askToStop(search, refreshAdmin), { data: { key: `stop ${id}` } })),
     ];
   });
-  adminParts.load.replaceChildren(
-    el("div", { className: "stats" },
+  adminParts.load.replaceChildren(...healthProblems(health),
+    el("div", { className: "stats health" },
       stat(`${count(requests.running)} of ${count(atOnce)}`, "Requests running", `${count(requests.frozen)} on frozen data`),
       stat(count(requests.waiting), "Requests waiting", "for one of those to finish"),
-      stat(count(searches.length - waiting), "Searches running", waiting ? `${count(waiting)} waiting for a turn` : "none waiting for a turn")),
+      stat(count(searches.length - waiting), "Searches running", waiting ? `${count(waiting)} waiting for a turn` : "none waiting for a turn"),
+      healthTiles(health)),
     el("h2", {}, "Running and waiting searches"),
     rows.length
       ? table(["Name", "Analyst", "State", num("Indices done", "th"), num("Requests running", "th"), num("Waiting", "th"), num("Time used", "th"), actionsHead()], rows)

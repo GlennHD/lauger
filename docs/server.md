@@ -203,6 +203,7 @@ Admins see no more results than before. On the **Admin** page, in the menu at th
   <img src="images/admin-light.webp" alt="An admin limits each analyst to 5 searches at once, allows frozen data from 20:00 to 06:00 UTC only, and saves">
 </picture>
 
+- **See how the server is doing:** free disk space and how long it lasts, failed requests, and whether Elasticsearch answers.
 - **Stop a search** or give it low priority, with a reason. Its owner keeps what was found and can carry on.
 - **Change or delete any template,** for example when its owner has left.
 - **Set limits** on searches and requests at once, for each analyst and for the team. Analysts already take turns.
@@ -210,6 +211,7 @@ Admins see no more results than before. On the **Admin** page, in the menu at th
 - **Set hours for frozen data,** in UTC. Searches do all other data first, then wait and go on by themselves.
 - **Pause new searches,** for example during an upgrade of the cluster.
 - **Keep the list of very common values,** such as your own domains, for which analysts get a warning.
+- **Show a message** at the top of everyone's page, such as "Frozen data is slow until noon".
 - **Put links in the menu** at the top right, such as to Kibana. Everyone sees them, so leave out anything secret.
 - **Remove a profile picture** that doesn't belong there.
 - **Let analysts open a match in Kibana.** Enter the address of Kibana, with the space that analysts use, such as

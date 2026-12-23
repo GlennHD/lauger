@@ -106,6 +106,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   this computer without `--sign-in` and HTTPS, its own or a proxy's. Each search is a task (`src/api.rs`) around the same code
   as `search`, and all of them share one limit on requests (`src/queue.rs`),
   by analyst first, then by search.
+- The page for admins has tabs (`ADMIN_TABS` in `web/admin.js`): put anything new in the one where it belongs. Their message for
+  everyone (`src/message.rs`) comes with the notifications.
 - Admins (`src/admin.rs`) have the Elasticsearch role in `--admin-role`. Their requests go in
   `admin::router`, which refuses others. Being an admin must never replace `check_access`. A
   started search is `waiting` until `admin::begin_waiting` gives it a turn, so call

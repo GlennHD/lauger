@@ -452,7 +452,7 @@ const GUIDE = {
 /// What an admin does
 const ADMIN = {
   async admin(film, page) {
-    await page.goto(`${site}/#/admin`);
+    await page.goto(`${site}/#/admin/limits`);
     await page.getByRole("heading", { name: "Limits" }).waitFor();
     await film.begin();
     await film.scroll(page.getByRole("heading", { name: "Limits" }));

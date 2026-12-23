@@ -21,6 +21,7 @@ async function checkNews() {
     const changed = JSON.stringify(news) !== JSON.stringify(latest.notifications);
     news = latest.notifications;
     following = new Set(latest.following);
+    drawMessage(latest.message);
     $("bell").hidden = false;
     $("bell-button").dataset.tip = "Notifications";
     if (changed) drawNews();
@@ -41,6 +42,7 @@ function stopNews() {
   news = [];
   following = new Set();
   $("bell").hidden = true;
+  drawMessage(null);
   $("bell-status").textContent = "";
   if ($("news").matches(":popover-open")) $("news").hidePopover();
   $("news").replaceChildren();

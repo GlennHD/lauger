@@ -69,6 +69,7 @@ fn part_of(action: &str) -> Option<&'static str> {
         | "change-limits"
         | "change-webhook"
         | "change-kibana"
+        | "change-message"
         | "change-common-values"
         | "change-team-links"
         | "change-updates"
