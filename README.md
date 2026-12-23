@@ -1,24 +1,24 @@
-# Test coverage: 93.9%
+# Test coverage: 94.0%
 
-`cargo test` and the browser test run 13,878 of 14,772 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,002 of 14,899 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `22c20a5`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `47a1188`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
 | `src/quiet.rs` | 72.1% | 31 of 43 |
 | `src/plan.rs` | 85.9% | 358 of 417 |
 | `src/report.rs` | 86.5% | 364 of 421 |
-| `src/import.rs` | 86.5% | 608 of 703 |
-| `src/search.rs` | 86.5% | 1,524 of 1,761 |
+| `src/search.rs` | 86.5% | 1,523 of 1,760 |
+| `src/import.rs` | 86.8% | 627 of 722 |
 | `src/main.rs` | 86.9% | 313 of 360 |
 | `src/sso.rs` | 89.2% | 91 of 102 |
-| `src/fields.rs` | 90.9% | 666 of 733 |
+| `src/fields.rs` | 91.3% | 700 of 767 |
 | `src/deletion.rs` | 91.3% | 157 of 172 |
 | `src/filter.rs` | 91.7% | 55 of 60 |
 | `src/reuse.rs` | 92.4% | 231 of 250 |
@@ -31,16 +31,16 @@ Measured for `22c20a5`. GitHub Actions writes this branch after each change to t
 | `src/audit.rs` | 95.1% | 231 of 243 |
 | `src/webhook.rs` | 95.8% | 138 of 144 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.7% | 1,427 of 1,476 |
+| `src/api.rs` | 96.5% | 1,425 of 1,476 |
 | `src/people.rs` | 96.8% | 183 of 189 |
 | `src/investigations.rs` | 97.0% | 714 of 736 |
-| `src/common_values.rs` | 97.1% | 101 of 104 |
+| `src/common_values.rs` | 97.1% | 102 of 105 |
 | `src/remote.rs` | 97.2% | 139 of 143 |
 | `src/store.rs` | 97.2% | 210 of 216 |
 | `src/notify.rs` | 97.7% | 168 of 172 |
 | `src/reminders.rs` | 97.7% | 84 of 86 |
 | `src/history.rs` | 97.8% | 837 of 856 |
-| `src/ioc.rs` | 97.9% | 328 of 335 |
+| `src/ioc.rs` | 98.0% | 401 of 409 |
 | `src/templates.rs` | 98.4% | 540 of 549 |
 | `src/updates.rs` | 98.4% | 121 of 123 |
 | `src/admin.rs` | 98.7% | 298 of 302 |
