@@ -208,10 +208,13 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   reply is 409 with the `current` one, and nothing is saved.
 - Only one server can use a results folder. Make files with `store::create_new` and
   folders with `store::create_dir`, so that other accounts can't read them.
-- A template (`src/templates.rs`, `web/templates.js`) is one kind of log: its data and fields, and nothing that
-  belongs to a single search. `combine` puts several together and must never search less than each would
-  alone. `combineTemplates` in the page does the same, and the browser test compares them. A search
+- A template (`src/templates.rs`, `web/templates.js`) is for one type of IOC (`Class`) in one kind of log: its data and
+  fields, and nothing that belongs to a single search. `combine` puts several together and must never search less
+  than each would alone. `combineTemplates` in the page does the same, and the browser test compares them. A search
   keeps its own data and fields, so nothing may look them up in a template later.
+- So each type can have its own data: `Scope.targets`, where empty means that all of `target` is for every type. The
+  "plan" record says which indices are only for some types (`only_for`). A type without any data is "not chosen": it is
+  not searched, has no gaps and must never be "no match", and everything that shows a search must say so.
 - `coverageView` in `web/templates.js` is the one table that shows what data and fields cover, and changes them: on the
   page of a template, in its editor and in the fields of a search.
 - `smartTable` in `web/table.js` makes tables that filter and sort by their headings. What is chosen is in the address

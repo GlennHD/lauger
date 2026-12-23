@@ -14,7 +14,7 @@ use crate::columns;
 use crate::combined;
 use crate::common_values;
 use crate::expiry;
-use crate::fields::{self, Rules};
+use crate::fields::{self, Class, Rules};
 use crate::filter::Filter;
 use crate::history::{self, Listing, Live};
 use crate::investigations;
@@ -34,7 +34,7 @@ use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
 use crate::team_links;
-use crate::templates;
+use crate::templates::{self, Chosen};
 use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
@@ -1125,7 +1125,8 @@ impl Entry {
             "low_priority": self.low_priority, "rests_until": self.rests_until(),
             "name": self.name, "first_ioc": self.scope.iocs.first().map(|ioc| &ioc.value),
             "left_out": report["left_out"],
-            "target": self.scope.target, "templates": self.templates,
+            "target": self.scope.target, "targets": self.scope.targets, "templates": self.templates,
+            "not_chosen": self.scope.not_chosen(),
             "from": iso(self.scope.start.millis()), "to": iso(self.scope.end.millis()),
             "search_message": self.scope.search_message, "earlier": self.scope.earlier, "filters": self.scope.filters, "fields": self.scope.rules,
             "ioc_count": self.scope.iocs.len(), "matches": matches
@@ -1238,6 +1239,9 @@ async fn change_metrics(
 #[serde(deny_unknown_fields)]
 struct Target {
     target: String,
+    /// The data for each type of IOC, if they don't share the same
+    #[serde(default)]
+    targets: BTreeMap<Class, String>,
     #[serde(default)]
     fields: Rules,
 }
@@ -1248,20 +1252,19 @@ async fn fields(
     Extension(analyst): Extension<Arc<Analyst>>,
     body: Result<Json<Target>, JsonRejection>,
 ) -> Reply<Json<Value>> {
-    let Json(Target { target, fields: rules }) = body?;
+    let Json(Target { target, targets, fields: rules }) = body?;
     let target = parse_target(&target).map_err(bad)?;
+    targets.values().try_for_each(|target| parse_target(target).map(|_| ())).map_err(bad)?;
     rules.check().map_err(bad)?;
-    let all = fields::union(&analyst.elastic.share(), &target, &["*"])
-        .await
-        .map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    let found = fields::look_up(&analyst.elastic.share(), &target, &targets, &rules).await;
+    let (all, used, suggested) = found.map_err(|error| failure(StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
     let types: BTreeMap<&String, &str> = all
         .iter()
         .map(|(name, types)| (name, if types.len() > 1 { "mixed" } else { types.first().map_or("", String::as_str) }))
         .collect();
     Ok(Json(json!({
         "fields": types,
-        "used": fields::suggestions(&fields::used(&all, &rules)),
-        "suggested": fields::suggestions(&fields::suggest(&all, &rules, fields::CLASSES))
+        "used": fields::suggestions(&used), "suggested": fields::suggestions(&suggested)
     })))
 }
 
@@ -1493,10 +1496,13 @@ async fn create(
     if iocs.is_empty() {
         return Err(bad("the IOC list is empty"));
     }
-    let (target, rules, templates) = templates::for_search(&server.store, &new.templates, &new.target, &new.fields)?;
+    let asked = search::classes_of(&iocs);
+    let (Chosen { target, targets, rules }, templates) =
+        templates::for_search(&server.store, &new.templates, &new.target, &new.fields, &asked)?;
     new.filters.iter().try_for_each(Filter::check).map_err(bad)?;
     let scope = Scope {
         target,
+        targets,
         start,
         end,
         iocs,
@@ -3230,7 +3236,7 @@ pub mod tests {
         let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
         let search = bob.begin().await;
         bob.wait(&search, "complete").await;
-        let new = json!({ "name": "daily", "target": "logs" });
+        let new = json!({ "name": "daily", "type": "ip", "target": "logs" });
         let (status, template) = bob.post("templates", new.clone()).await;
         assert_eq!(status, 201, "{template}");
         let template = format!("templates/{}", template["id"]);
@@ -4077,7 +4083,7 @@ pub mod tests {
         assert_eq!(test.new_actions(&mut seen), [""; 0]);
 
         // The rest, in order. The template has id 1.
-        let template = json!({ "name": "Web", "target": "logs" });
+        let template = json!({ "name": "Web", "type": "ip", "target": "logs" });
         let id = search.strip_prefix("searches/").unwrap();
         let mark = json!({ "ioc": "198.51.100.1", "ioc_type": "ip", "mark": "expected", "reason": "say why" });
         let soon = iso(Time::now().plus_days(9).millis());
@@ -4336,7 +4342,7 @@ pub mod tests {
         let body = json!({ "target": "logs", "iocs": "198.51.100.1", "last": "7d" });
         assert_eq!(bob.post("searches", body).await.0, 500);
         assert_eq!(bob.get("searches").await["searches"].as_array().unwrap().len(), 1);
-        assert_eq!(bob.post("templates", json!({ "name": "Web", "target": "logs" })).await.0, 500);
+        assert_eq!(bob.post("templates", json!({ "name": "Web", "type": "ip", "target": "logs" })).await.0, 500);
         assert_eq!(bob.get("templates").await, json!({ "templates": [] }));
         assert_eq!(bob.post("metrics", json!({ "minutes_per_query": 7 })).await.0, 500);
         assert_ne!(bob.get("metrics").await["minutes_per_query"], 7);

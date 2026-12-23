@@ -13,8 +13,9 @@ use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
 use crate::columns::{Columns, Conditions, PageEnd, Seen};
 use crate::expiry::{self, Run};
+use crate::fields::Class;
 use crate::ioc::{Group, Ioc, Kind, refang};
-use crate::journal::{Scope, iso, note_like};
+use crate::journal::{OnlyFor, Scope, iso, note_like, only_for};
 use crate::links::Links;
 use crate::metrics;
 use crate::request::Slice;
@@ -127,6 +128,8 @@ pub enum Status {
     /// Some of it was searched, but not all
     Partial,
     Missed,
+    /// It is not in scope for them: a template for another type of IOC chose it
+    Outside,
 }
 
 /// An index in scope, by original name
@@ -141,6 +144,8 @@ pub struct Looked {
     pub groups: Vec<Status>,
     /// IOC types with values or fields in this index that no search can find
     pub not_searchable: BTreeSet<Kind>,
+    /// The types of IOC that it is in scope for. None if all are.
+    pub only: Option<BTreeSet<Class>>,
 }
 
 /// The groups of IOCs in a search, in a fixed order
@@ -160,6 +165,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
     let mut unmapped: HashMap<String, Vec<Group>> = HashMap::new();
     let mut begun: HashMap<String, BTreeSet<Group>> = HashMap::new();
     let mut limited: BTreeSet<String> = BTreeSet::new();
+    let mut only = OnlyFor::new();
     let mut planned = false;
     let mut like = None;
     for line in file.split(b'\n') {
@@ -185,6 +191,9 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
                     let time = |field: &str| Some(Time::parse(index[field].as_str()?).ok()?.millis());
                     let slice = Slice { from: time("from").context("no start")?, to: time("to").context("no end")? };
                     let name = index["index"].as_str().context("no index")?;
+                    if let Some(classes) = only_for(index)? {
+                        only.insert(name.into(), classes);
+                    }
                     // A later plan can know of events that came after it was searched
                     if !done.contains_key(name) {
                         slices.insert(name.into(), (slice, !index["events"].is_null()));
@@ -226,8 +235,11 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
             _ if begun.get(name).is_some_and(|groups| groups.contains(group)) => Status::Partial,
             _ => Status::Missed,
         };
+        let is_outside =
+            |group: &Group| only.get(name).is_some_and(|classes| !classes.contains(&Class::of(group.kind)));
         // Whoever searched it could not see everything in it
         let status = |group: &Group| match status(group) {
+            _ if is_outside(group) => Status::Outside,
             Status::Searched if limited.contains(name) => Status::Partial,
             Status::Unmapped if limited.contains(name) => Status::Missed,
             status => status,
@@ -250,6 +262,7 @@ pub fn indices(file: impl BufRead, groups: &[Group], finished: bool) -> Result<O
                     })
                     .collect(),
                 not_searchable: not_searchable.remove(name).filter(|_| !done.contains_key(name)).unwrap_or_default(),
+                only: only.get(name).cloned(),
             },
         );
     }
@@ -305,6 +318,7 @@ fn read(id: &str, path: &Path) -> Result<Past> {
                     Status::Partial => tally.partial += 1,
                     Status::Unmapped => tally.unmapped += 1,
                     Status::Missed => tally.missed += 1,
+                    Status::Outside => {}
                 }
             }
         }
@@ -1307,6 +1321,7 @@ pub mod tests {
         let time = |ms| Time::from_millis(ms).unwrap();
         let scope = Scope {
             target: "logs-*".into(),
+            targets: Default::default(),
             start: time(0),
             end: time(9 * DAY),
             iocs: ioc::parse_list(iocs).unwrap(),

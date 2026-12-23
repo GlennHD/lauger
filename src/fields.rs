@@ -7,10 +7,11 @@
 
 use crate::filter::{Filter, Operator};
 use crate::ioc::{Group, Kind};
-use crate::journal::Scope;
+use crate::journal::{OnlyFor, Scope};
 use crate::request::{self, is_timeout};
 use crate::reuse::hash;
 use crate::search::original_name;
+use crate::templates::Chosen;
 use crate::unseen::hides_fields;
 use crate::{Elastic, HttpError};
 use anyhow::{Result, ensure};
@@ -74,8 +75,9 @@ pub struct Field {
     pub nested: Option<String>,
 }
 
-/// The kinds of field that analysts can define
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// The types of IOC that data, fields and templates are for. Each covers a few `Kind`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Class {
     Ip,
     Domain,
@@ -101,7 +103,11 @@ impl Class {
         }
     }
 
-    fn plural(self) -> &'static str {
+    pub fn from_name(name: &str) -> Option<Self> {
+        CLASSES.into_iter().find(|class| class.name() == name)
+    }
+
+    pub fn plural(self) -> &'static str {
         match self {
             Class::Ip => "IPs",
             Class::Domain => "domains",
@@ -228,6 +234,13 @@ impl Rules {
             Class::Domain => &mut self.domain,
             Class::Hash => &mut self.hash,
         }
+    }
+
+    /// What these say about one type of IOC, and nothing about the others
+    pub fn only(&self, class: Class) -> Self {
+        let mut rules = Self::default();
+        *rules.of_mut(class) = self.of(class).clone();
+        rules
     }
 
     pub fn check(&self) -> Result<()> {
@@ -677,6 +690,8 @@ struct Seen {
     problems: BTreeMap<String, usize>,
     without: usize,
     without_in: BTreeSet<String>,
+    /// How many indices are in scope for these IOCs
+    indices: usize,
 }
 
 /// The fields found in all the indices of a search
@@ -693,10 +708,12 @@ pub struct Survey {
     pub fingerprints: HashMap<String, String>,
 }
 
-/// `names` are indices, and `source_name` turns one into the name to show.
+/// `names` are indices, and `source_name` turns one into the name to show. An index counts
+/// only for the types of IOC that it is in scope for.
 pub async fn survey(
     elastic: &Elastic,
     scope: &Scope,
+    only: &OnlyFor,
     names: Vec<String>,
     parallel: usize,
     source_name: fn(&str) -> String,
@@ -704,6 +721,14 @@ pub async fn survey(
     let lookup = Lookup::new(scope);
     let mut survey = Survey { indices: names.len(), ..Default::default() };
     survey.groups = lookup.groups.iter().map(|group| (group.clone(), Seen::default())).collect();
+    let is_in_scope = |name: &str, group: &Group| {
+        only.get(original_name(name)).is_none_or(|classes| classes.contains(&Class::of(group.kind)))
+    };
+    for name in &names {
+        for (group, seen) in &mut survey.groups {
+            seen.indices += usize::from(is_in_scope(name, group));
+        }
+    }
     let mut missing = lookup.typed();
     let mut replies = stream::iter(request::groups(names))
         .map(|names| {
@@ -725,7 +750,7 @@ pub async fn survey(
             }
             let blocked = lookup.blocked(&caps);
             let mut all = Vec::new();
-            for (group, seen) in &mut survey.groups {
+            for (group, seen) in survey.groups.iter_mut().filter(|(group, _)| is_in_scope(name, group)) {
                 let usable = match &blocked {
                     Some(Blocked::Problem(problem)) => Usable { fields: Vec::new(), problem: Some(problem.clone()) },
                     Some(Blocked::Unmapped) => Usable::default(),
@@ -749,9 +774,18 @@ pub async fn survey(
     drop(replies);
     survey.missing = missing.into_iter().map(String::from).collect();
     let classes: BTreeSet<Class> = survey.groups.keys().map(|group| Class::of(group.kind)).collect();
-    match union(elastic, &scope.target, HINTS).await {
-        Ok(all) => survey.suggested = suggest(&all, &scope.rules, classes),
-        Err(error) => eprintln!("Could not look for more fields to suggest: {error:#}"),
+    // Types that share their data are looked up together
+    let mut by_target: BTreeMap<&str, Vec<Class>> = BTreeMap::new();
+    for class in classes {
+        if let Some(target) = scope.target_for(class) {
+            by_target.entry(target).or_default().push(class);
+        }
+    }
+    for (target, classes) in by_target {
+        match union(elastic, target, HINTS).await {
+            Ok(all) => survey.suggested.extend(suggest(&all, &scope.rules, classes)),
+            Err(error) => eprintln!("Could not look for more fields to suggest: {error:#}"),
+        }
     }
     survey
 }
@@ -778,7 +812,7 @@ impl Survey {
                     .collect();
                 json!({
                     "ioc_type": group.kind.name(), "asked": group.fields, "fields": fields, "not_searchable": problems,
-                    "indices_without": seen.without,
+                    "indices": seen.indices, "indices_without": seen.without,
                     "without": seen.without_in.iter().take(NAMES_SHOWN).collect::<Vec<_>>(),
                     "without_count": seen.without_in.len()
                 })
@@ -797,7 +831,13 @@ impl Survey {
             fields.sort_by_key(|(_, indices)| std::cmp::Reverse(**indices));
             let shown: Vec<String> =
                 fields.iter().map(|(field, indices)| format!("{} ({indices})", field.name)).collect();
-            let shown = if shown.is_empty() { "NONE".into() } else { shown.join(", ") };
+            let shown = if seen.indices == 0 && self.indices > 0 {
+                "not searched, because no data was chosen for these".into()
+            } else if shown.is_empty() {
+                "NONE".into()
+            } else {
+                shown.join(", ")
+            };
             println!("  {:<18} {shown}", group.kind.name());
             if seen.without > 0 {
                 let names: Vec<&str> = seen.without_in.iter().take(3).map(String::as_str).collect();
@@ -871,6 +911,39 @@ pub async fn union(elastic: &Elastic, target: &str, patterns: &[&str]) -> Result
     Ok(all)
 }
 
+/// Fields by name, with their types
+pub type Known = BTreeMap<String, BTreeSet<String>>;
+/// For each class, the names and types of some fields
+type ByClass = BTreeMap<Class, Vec<(String, String)>>;
+
+/// All the fields of some data, those that would be searched for each class, and others that
+/// may be worth adding. `targets` is as in `Scope`.
+pub async fn look_up(
+    elastic: &Elastic,
+    target: &str,
+    targets: &BTreeMap<Class, String>,
+    rules: &Rules,
+) -> Result<(Known, ByClass, ByClass)> {
+    let (mut fields, mut all_used, mut all_suggested) = (Known::new(), ByClass::new(), ByClass::new());
+    // Classes that share their data are looked up together
+    let mut by_target: BTreeMap<&str, Vec<Class>> = BTreeMap::new();
+    for class in CLASSES {
+        let own = if targets.is_empty() { Some(target) } else { targets.get(&class).map(String::as_str) };
+        if let Some(target) = own {
+            by_target.entry(target).or_default().push(class);
+        }
+    }
+    for (target, classes) in by_target {
+        let all = union(elastic, target, &["*"]).await?;
+        all_used.extend(used(&all, rules).into_iter().filter(|(class, _)| classes.contains(class)));
+        all_suggested.extend(suggest(&all, rules, classes));
+        for (name, types) in all {
+            fields.entry(name).or_default().extend(types);
+        }
+    }
+    Ok((fields, all_used, all_suggested))
+}
+
 /// Which of these fields would be searched for each class
 pub fn used(all: &BTreeMap<String, BTreeSet<String>>, rules: &Rules) -> BTreeMap<Class, Vec<(String, String)>> {
     let mut used = BTreeMap::new();
@@ -936,10 +1009,9 @@ pub fn suggestions(fields: &BTreeMap<Class, Vec<(String, String)>>) -> Value {
 }
 
 /// For the `fields` command
-pub async fn print_target(elastic: &Elastic, target: &str, rules: &Rules) -> Result<()> {
-    let all = union(elastic, target, &["*"]).await?;
+pub async fn print_target(elastic: &Elastic, chosen: &Chosen) -> Result<()> {
+    let (all, used, suggested) = look_up(elastic, &chosen.target, &chosen.targets, &chosen.rules).await?;
     ensure!(!all.is_empty(), "no fields found: check the target");
-    let (used, suggested) = (used(&all, rules), suggest(&all, rules, CLASSES));
     for (class, fields) in &used {
         println!("Searched for {}", class.plural());
         if fields.is_empty() {
@@ -1021,6 +1093,7 @@ mod tests {
     fn lookup(list: &str, rules: Rules, search_message: bool) -> Lookup {
         Lookup::new(&Scope {
             target: "logs".into(),
+            targets: Default::default(),
             start: Time::now(),
             end: Time::now(),
             iocs: ioc::parse_list(list).unwrap(),

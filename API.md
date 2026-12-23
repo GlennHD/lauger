@@ -358,8 +358,9 @@ Elastic itself and are left out, but can still be typed as a target.
 
 ## Templates
 
-A template describes one kind of log: which data it is in, and which of its fields hold IPs,
-domains and hashes. Templates are kept in the database in the results folder. Everyone can use
+A template says where to look for one type of IOC in one kind of log: which data it is in, and
+which of its fields hold these IOCs. Its `type` is `ip`, `domain` or `hash`. Templates are kept in the
+database in the results folder. Everyone can use
 all of them, and only the owner and admins can change or delete one. They hold names
 only: searches still run with the analyst's own access.
 
@@ -369,10 +370,10 @@ only: searches still run with the analyst's own access.
 {
   "templates": [
     {
-      "id": 1, "version": 3, "name": "Firewall", "description": "Firewalls of all sites",
+      "id": 1, "version": 3, "type": "ip", "name": "Firewall", "description": "Firewalls of all sites",
       "target": "logs-panw.panos-*,logs-fortinet.*", "fields": { "ip": { "add": [], "leave_out": ["nat.*"] }, ... },
       "owner": "bob", "yours": false, "can_change": false,
-      "changed": "2026-12-22T10:00:00+00:00", "changed_by": "bob",
+      "changed": "2026-12-22T10:00:00+00:00", "changed_by": "bob", "split_from": null,
       "searches": 12, "last_used": "2026-12-23T09:00:00+00:00", "last_used_by_you": null
     }
   ]
@@ -382,13 +383,17 @@ only: searches still run with the analyst's own access.
 - `owner` and `changed_by` are null without sign-in. `changed` is null for a template from
   before lauger wrote it down.
 - `searches` counts the searches of the whole team that used it.
+- `split_from`: templates used to be for all types at once. Each became one for `ip`, which kept its `id`, and new ones
+  for `domain` and `hash`. This is the `id` it had, and null once it is changed. In `versions`,
+  `type` is null for one from before that.
 
-`POST /api/templates` takes `name`, `target`, and optionally `description` and `fields` (see
-[Fields](#fields)). It replies 201 with the new template, or 409 if the name is taken.
+`POST /api/templates` takes `type`, `name`, `target`, and optionally `description` and `fields` (see
+[Fields](#fields)), which can only have fields for that type. It replies 201 with the new template, or 409 if the
+name is taken by another one of that type.
 
 `GET /api/templates/{id}` replies with one, and with all of its `versions`, newest first.
 
-`POST /api/templates/{id}` changes one. It takes the same as a new one, and the
+`POST /api/templates/{id}` changes one. It takes the same as a new one, though its `type` stays, and the
 `version` that the change is based on. If someone else changed it since, the reply is 409 with
 the `current` template, and nothing is saved.
 
@@ -425,16 +430,21 @@ This is what you can read now. Only the report of a search says what was searche
 
 ### Searching with templates
 
-`POST /api/searches` takes `"templates": [{"id": 1}, {"id": 4, "version": 2}]`. The search covers
-the data of all of them, and that of `target`, which can then be left out.
+`POST /api/searches` takes `"templates": [{"id": 1}, {"id": 4, "version": 2}]`. The search looks for
+each IOC in the data of the templates for its type, and in that of `target`, which can then be left out.
 
-- Fields that any of them adds are added for all of the data.
-- A field is left out only if every template leaves it out and `target` has no other data. So
+- If `target` is left out and no template is for a type in the list, those IOCs are not searched. The search
+  lists the type in `not_chosen`, and their results are `partial`, with the reason `not chosen`. If that is true
+  of all of them, the reply is 400.
+- Templates for types that are not in the list are not used.
+- Fields that any of them adds are added for all of the data of their type.
+- A field is left out only if every template for its type leaves it out and `target` has no other data. So
   together they never search less than each would alone. `fields` of the search itself still wins.
-- A template that leaves out data (`-logs-old-*`) can only be used on its own, because
+- A template that leaves out data (`-logs-old-*`) can only be used with others that have the same data, because
   Elasticsearch would take that away from the others too. Otherwise the reply is 400.
-- With `version`, the reply is 409 if the template has changed since.
-- The search gets its own copy, as its `target` and `fields`. Its `templates` say where that
+- With `version`, the reply is 409 if the template has changed since. Without it, the `id` of a template from before
+  they had types also stands for those that were split from it, so that older scripts search the same.
+- The search gets its own copy, as its `targets` and `fields`. Its `templates` say where that
   came from, with the versions. Changing or deleting a template never changes a search.
 
 ## GET /api/metrics
@@ -522,7 +532,7 @@ These are names, or patterns where `*` stands for anything. All parts are option
 `leave_out` wins over `add`.
 
 `POST /api/fields` takes `{"target": "logs-*", "fields": {...}}`, where `fields` is
-optional. It looks up mappings only, and replies with:
+optional. So is `targets`, if each type has its own data, such as `{"ip": "logs-*", "hash": "edr-*"}`. It looks up mappings only, and replies with:
 
 ```json
 {
@@ -715,8 +725,9 @@ With `coverage` `partial`, `matches` is a minimum. `created` is when the search 
 made, or null if its results file has another name.
 
 - `name` is what the owner called it, or null. `first_ioc` helps to tell searches without a name apart.
-- `left_out` lists tiers, such as `["frozen"]`, if the analyst left them out by choice and nothing else is
-  missing. The state is still `partial`. Otherwise it is null. Results of an IOC have it too, under the same rule.
+- `left_out` lists what the analyst left out by choice, if nothing else is missing: tiers, such as `"frozen"`, and
+  types of IOC that no data was chosen for (`"IPs"`, `"domains"` or `"hashes"`). The state is still `partial`.
+  Otherwise it is null. Results of an IOC have it too, under the same rule, but only with tiers.
 
 Query, all optional:
 
@@ -728,7 +739,7 @@ Query, all optional:
 - `mine`: `true` for only your own.
 - `name`, `data`: only searches with this text in the name, or in the names of their data or templates.
 - `analyst`: an `id` from `GET /api/searches/analysts`, or `me`.
-- `state`: one or more states, with commas. Here `left_out` is a partial search that only misses tiers its analyst
+- `state`: one or more states, with commas. Here `left_out` is a partial search that only misses what its analyst
   left out by choice, and `partial` is any other.
 - `result`: one or more of `match`, `no-match`, `incomplete` (nothing matched so far, but not everything was
   searched), `none` (nothing was searched yet) and `hidden` (you can't read the results, whatever they are).
@@ -764,12 +775,14 @@ Poll this while the search is `planning` or `searching`.
   "coverage": "partial",
   "message": null,
   "target": "lauger-fakedata-*",
+  "targets": {},
+  "not_chosen": [],
   "from": "2026-06-25T03:15:00.123+00:00",
   "to": "2026-12-22T03:15:00.123+00:00",
   "search_message": false,
   "filters": [],
   "fields": { "ip": { "add": [], "leave_out": [] }, "...": {} },
-  "templates": [{ "id": 1, "version": 3, "name": "Firewall" }],
+  "templates": [{ "id": 1, "version": 3, "name": "Firewall", "type": "ip" }],
   "ioc_count": 2,
   "matches": 1,
   "iocs": [{ "ioc": "198.51.100.7", "ioc_type": "ip", "fields": ["*"], "automatic_fields": true, "comment": "" }],
@@ -788,7 +801,7 @@ Poll this while the search is `planning` or `searching`.
           "ioc_type": "ip", "asked": ["*"],
           "fields": [{ "field": "dst_ip", "type": "keyword", "nested": null, "indices": 150 }],
           "not_searchable": [{ "detail": "src_ip has type long", "indices": 10 }],
-          "indices_without": 20, "without": ["logs-mail-default"], "without_count": 1
+          "indices": 180, "indices_without": 20, "without": ["logs-mail-default"], "without_count": 1
         }
       ],
       "missing": ["mistyped_ip"],
@@ -830,6 +843,10 @@ Poll this while the search is `planning` or `searching`.
 }
 ```
 
+- `target` is all of the data. `targets` says which part of it each type of IOC is searched in, such as `{"ip":
+  "logs-panw.*", "hash": "logs-edr.*"}`, if templates were used. Empty means that all of it is for every type.
+- `not_chosen`: types in the list that no data was chosen for (`ip`, `domain` or `hash`). They are not searched, so
+  their results are never "no match". The report has it too.
 - `plan` is null until planning is done, and after a server restart.
 - `plan.tiers[].tier` is where the data really is. It can be a mix, such as
   `cold+frozen`. Sizes and shard counts are for primary shards.
@@ -838,7 +855,8 @@ Poll this while the search is `planning` or `searching`.
 - `reasons`: only on results that were not searched for everywhere, once the search is
   finished. `timed out`, `failed`, `not searchable`, `excluded`, `limited by a role`, `unmapped` (no
   index has the fields), `no @timestamp` (a match has no time) or `not checked`
-  (events without a time were not looked for), or `older version`: see `report.outdated`.
+  (events without a time were not looked for), `not chosen` (no data for this type of IOC: see `not_chosen`), or
+  `older version`: see `report.outdated`.
 - `report.outdated`: true if an older version of lauger ran the search and missed ways in
   which some of these IOCs can be logged. Their results are then never "no match". It
   can't be started again, but `again` searches everything.
@@ -846,7 +864,7 @@ Poll this while the search is `planning` or `searching`.
   search says nothing about the time before it. If `total.indices` is 0, there is
   no data in the range at all.
 - `plan.needs_choice`: tiers that `start` needs a choice for.
-- `plan.fields`: the fields found for each type of IOC, and in how many indices.
+- `plan.fields`: the fields found for each type of IOC, and in how many of the `indices` that are searched for it.
   `without` names the data streams and indices that have none, up to 20 of
   `without_count`. `missing` has names and patterns that were asked for and that no
   index has. `unread` indices are looked up again when they are searched.
@@ -1097,7 +1115,7 @@ hand on, and `report.csv` as a table of IOCs.
   the CSV file has the time in `result`. Anything else without a match is `partial`. Both have
   `reasons`: `not asked`, `other times`, `filters`, `fields`, `not searched`, `timed out`,
   `failed`, `excluded`, `not searchable`, `limited by a role`, `not checked` (events without a time), `no
-  @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
+  @timestamp`, `unmapped`, `not chosen` (no data for this type of IOC), `no data`, `hidden`, `running`, `nothing searched` or `lost`.
 - `events` is the most that one search saw, because searches can overlap.
 - `filters` and `left_out` (fields) are what all of the searches have in common.
 - `events_removed_at`: when saved events of these searches last expired, or null. Results

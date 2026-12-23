@@ -26,7 +26,7 @@ initials. **About lauger** says which build runs.
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/new-search-still-dark.webp">
   <source media="(prefers-reduced-motion: reduce)" srcset="images/new-search-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/new-search-dark.webp">
-  <img src="images/new-search-light.webp" alt="A search gets a name, pasted IOCs, a time range and two templates. Then its coverage shows the data and fields, before it starts">
+  <img src="images/new-search-light.webp" alt="A search gets a name, pasted IOCs, a time range and templates for each type of IOC. Then its coverage shows the data and fields, before it starts">
 </picture>
 
 Paste IOCs on the home page, or select **Searches**, **New search**.
@@ -36,8 +36,9 @@ Paste IOCs on the home page, or select **Searches**, **New search**.
    ranges, domains, MD5, SHA-1 and SHA-256. `bad[.]example` works too. lauger fills
    in the type and how it is matched, and you can change both.
 3. **Choose the time range.**
-4. **Choose the data.** Tick one or more [templates](#templates), such as Firewall and DNS. To pick single data
-   streams and indices, select **Show data streams and indices**. The data of your last search is already chosen.
+4. **Choose the data.** Tick [templates](#templates) for each type in your list, such as Firewall for IPs and
+   Endpoint for hashes. A type without any is marked, because it is not searched. To pick single data streams and
+   indices for every type, select **Show data streams and indices**. The data of your last search is already chosen.
 5. **Select Check coverage.** It shows what would be searched: how much data, on which tiers, and in which fields. This
    reads no events.
 6. **Select Start search.**
@@ -66,27 +67,30 @@ Good to know:
 
 ### Templates
 
-A template is one kind of log, such as Firewall: which data it is in, and which of its fields hold IPs, domains and
-hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can duplicate it.
+A template says where to look for one type of IOC in one kind of log, such as IPs in firewall logs: which data, and
+which of its fields. It is for IPs, domains or hashes, because few logs have all three. A hash is then never
+partial because of logs without hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can duplicate it.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/template-still-dark.webp">
   <source media="(prefers-reduced-motion: reduce)" srcset="images/template-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/template-dark.webp">
-  <img src="images/template-light.webp" alt="In the Firewall template, one IP field is left out and another added. The table shows which data has fields for IPs, domains and hashes">
+  <img src="images/template-light.webp" alt="In the Firewall template, one IP field is left out and another added. The table shows which data has fields for IPs">
 </picture>
 
-- **To make one,** open **Templates**. If there are none yet, lauger suggests some by the names of your data.
+- **To make one,** open **Templates**. If there are none yet, lauger suggests some by the names of your data, and checks
+  which types of IOC they have fields for.
   In a new search, **Save as template** keeps the chosen data and fields.
-- **What it covers** shows where IPs, domains and hashes would be searched in each data stream, before you
-  search. Look for "none" where you expect some.
+- **What it covers** shows which fields would be searched in each data stream, before you search. Take out data that
+  says "none".
 - **To change the fields,** select **Edit**. It is the same table: the cross on a field leaves it out, and the top row
   adds fields and patterns, such as `*_ip`. Both count for all the data of the template.
 - **Prefer patterns** such as `logs-panw.panos-*`. They also find data that is added later.
-- **Several templates at once** search all of their data. A field that one of them leaves out is still searched if
-  other data may need it. The page then says so, and you can leave it out everywhere.
+- **Several templates at once** search all of their data, each for its own type. A field that one of them leaves out is
+  still searched if another one for that type may need it. The page then says so, and you can leave it out everywhere.
 - **Each search keeps its own copy.** Changing or deleting a template never changes a search that used it. When
   you repeat one, you can switch to the template as it is now.
+- **"Not searched"** in the results means that no data was chosen for that type of IOC. It never means "no match".
 - **Every version is kept,** with who changed what, and can be brought back.
 
 ## Read the results

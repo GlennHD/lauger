@@ -3,7 +3,7 @@
 
 // ---- The list ----
 
-const STATES = [["planning,waiting,searching", "Running"], ["ready", "Ready"], ["complete", "Complete"], ["left_out", "Complete, without some tiers"],
+const STATES = [["planning,waiting,searching", "Running"], ["ready", "Ready"], ["complete", "Complete"], ["left_out", "Complete, some left out"],
   ["partial", "Partial"], ["stopped", "Stopped"], ["failed", "Failed"]];
 const RESULTS = [["match", "Match"], ["no-match", "No match"], ["incomplete", "No match, not all searched"], ["none", "Nothing searched"], ["hidden", "Results hidden"]];
 

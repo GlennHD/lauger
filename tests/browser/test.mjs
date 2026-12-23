@@ -593,8 +593,8 @@ async function useTemplates(page) {
     check(reply.ok, `${path} was refused: ${await reply.clone().text()}`);
     return reply.json();
   };
-  const change = ({ id, name, description, target, fields, version }, now) =>
-    send(`templates/${id}`, { name, description, target, fields, version, ...now });
+  const change = ({ id, name, type, description, target, fields, version }, now) =>
+    send(`templates/${id}`, { name, type, description, target, fields, version, ...now });
   const latest = async () => (await (await fetch(`${site}/api/templates`)).json()).templates;
   const heading = (name) => page.locator("#template").getByRole("heading", { name, level: 1, exact: true }).waitFor();
   const covers = page.locator("#template .coverage table");
@@ -603,6 +603,7 @@ async function useTemplates(page) {
   await page.getByRole("heading", { name: "Templates", level: 1 }).waitFor();
   await accessible(page, "no templates");
   await page.getByRole("button", { name: "New template" }).click();
+  await page.getByRole("radio", { name: "Hashes" }).check();
   await page.locator("#template-name").fill("Web");
   await page.locator("#template-find").fill(".ds-logs-*");
   await page.locator("#template-find").press("Enter");
@@ -613,15 +614,15 @@ async function useTemplates(page) {
   await covers.getByRole("button", { name: `Leave out ${field}`, exact: true }).first().click();
   await covers.getByRole("button", { name: `Don't leave out: ${field}` }).waitFor();
   check((await covers.getByRole("button", { name: `Leave out ${field}`, exact: true }).count()) === 0, "a field that was left out is still shown as searched");
-  await covers.getByLabel("Add fields for Hashes").first().fill("made_up_*");
-  await covers.getByLabel("Add fields for Hashes").first().press("Enter");
+  await covers.getByRole("combobox", { name: "Add fields for Hashes" }).fill("made_up_*");
+  await covers.getByRole("combobox", { name: "Add fields for Hashes" }).press("Enter");
   await covers.getByRole("button", { name: "Don't add: made_up_*" }).waitFor();
   await accessible(page, "new template");
   await page.getByRole("button", { name: "Save template" }).click();
   await heading("Web");
   await covers.waitFor();
   const [made] = await latest();
-  check(JSON.stringify(made.fields).includes(field) && made.fields.hash.add.includes("made_up_*"), `the changed fields were not saved: ${JSON.stringify(made.fields)}`);
+  check(made.type === "hash" && made.fields.hash.leave_out.includes(field) && made.fields.hash.add.includes("made_up_*"), `the changed fields were not saved: ${JSON.stringify(made.fields)}`);
   await accessible(page, "template");
 
   // A colleague is faster, so nothing may be overwritten without asking
@@ -642,23 +643,29 @@ async function useTemplates(page) {
   // The page shows what will be searched, and the server decides it. Both must agree.
   const fields = (add, leave_out) => ({ ip: { add, leave_out } });
   const others = [
-    await send("templates", { name: "A", target: "a-*,b", fields: fields(["one"], ["x", "y"]) }),
-    await send("templates", { name: "B", target: "b,c", fields: fields(["two"], ["y", "z"]) }),
+    await send("templates", { name: "A", type: "ip", target: "a-*,b", fields: fields(["one"], ["x", "y"]) }),
+    await send("templates", { name: "B", type: "ip", target: "b,c", fields: fields(["two"], ["y", "z"]) }),
+    await send("templates", { name: "A", type: "hash", target: "b,e", fields: { hash: { add: ["six"], leave_out: ["y"] } } }),
   ];
+  const [a, b, hashes] = others.map(({ id }) => id);
   for (const [ids, extra, own] of [
-    [[others[0].id], [], fields([], [])], [others.map(({ id }) => id), [], fields([], [])],
-    [others.map(({ id }) => id), [], fields(["y"], ["one"])], [others.map(({ id }) => id), ["b", "d"], fields(["three"], ["x"])],
-    [[others[1].id], ["d"], fields([], [])], [[], ["d"], fields(["one"], ["x"])],
+    [[a], [], fields([], [])], [[a, b], [], fields([], [])],
+    [[a, b], [], fields(["y"], ["one"])], [[a, b], ["b", "d"], fields(["three"], ["x"])],
+    [[b], ["d"], fields([], [])], [[], ["d"], fields(["one"], ["x"])],
+    [[hashes], [], fields([], [])], [[b, hashes, a], [], fields(["three"], [])], [[hashes, b], ["b", "d"], fields([], ["two"])],
   ]) {
     const here = await page.evaluate(async ([ids, extra, own]) => {
       await loadTemplates();
-      const { names, fields } = combineTemplates(ids.map((id) => templates.find((one) => one.id === id)), extra, { ...noRules(), ...own });
-      return { target: names.join(","), fields };
+      const { names, fields, by } = combineTemplates(ids.map((id) => templates.find((one) => one.id === id)), extra, { ...noRules(), ...own });
+      return { target: names.join(","), fields, targets: dataOf({ names, fields, by }).targets };
     }, [ids, extra, own]);
-    const { target, fields: there } = await send("searches", {
-      target: extra.join(","), templates: ids.map((id) => ({ id })), fields: own, iocs: "203.0.113.9", last: "1d",
+    const { target, targets, not_chosen, fields: there } = await send("searches", {
+      target: extra.join(","), templates: ids.map((id) => ({ id })), fields: own, iocs: `203.0.113.9\n${"d".repeat(32)}`, last: "1d",
     });
     check(target === here.target, `the page shows ${here.target}, but ${target} is searched`);
+    const [ours, theirs] = [here.targets, targets].map((one) => JSON.stringify(Object.entries(one).sort()));
+    if (ids.length) check(ours === theirs, `the page shows ${JSON.stringify(here.targets)}, but ${JSON.stringify(targets)} is searched`);
+    check(String(not_chosen) === String(["ip", "hash"].filter((type) => !here.targets[type])), `it says that no data was chosen for ${not_chosen}, with ${JSON.stringify(here.targets)}`);
     for (const name of ["ip", "domain", "hash"]) {
       for (const list of ["add", "leave_out"]) {
         const [a, b] = [here.fields[name][list], there[name][list]].map((one) => String([...one].sort()));
@@ -671,6 +678,9 @@ async function useTemplates(page) {
   await page.goto(`${site}/#/templates`);
   await page.getByRole("button", { name: "Use Web" }).waitFor();
   await accessible(page, "list of templates");
+  await page.getByRole("button", { name: /^IPs/ }).click();
+  await page.getByText("No templates fit this view.").waitFor();
+  await page.getByRole("button", { name: /^Hashes/ }).click();
   await page.getByRole("button", { name: "Use Web" }).click();
   const web = page.locator("#template-choices").getByRole("checkbox", { name: "Web" });
   const isUsed = () => page.waitForFunction(() => document.querySelector("#template-choices input")?.checked);
@@ -678,11 +688,23 @@ async function useTemplates(page) {
   await web.uncheck();
   await web.check();
   await accessible(page, "new search with a template");
-  await page.getByRole("textbox", { name: "IOC" }).first().fill("203.0.113.9");
+  // A type of IOC without data is never searched silently, and never "no match"
+  const row = page.getByRole("textbox", { name: "IOC" });
+  await row.first().fill("203.0.113.9");
+  await page.getByText("Not searched. There is no data for IPs.").waitFor();
   await page.getByRole("button", { name: "Check coverage" }).click();
+  await page.getByText("None of the templates is for IPs").waitFor();
+  await row.nth(1).fill("d".repeat(32));
+  await page.locator(".for-type.hash").getByText("1 in your list").waitFor();
+  await page.getByText("Not searched: no data is chosen for IPs.").waitFor();
+  await accessible(page, "new search with a type that no template is for");
+  await page.getByRole("button", { name: "Check coverage" }).click();
+  await page.getByText("Will not be searched.").waitFor();
   await page.locator("#search .from").getByRole("link", { name: "Web" }).waitFor();
   await page.getByRole("button", { name: "Start search" }).waitFor();
   const search = page.url();
+  const shown = await page.evaluate(() => [resultText({ result: "partial", reasons: ["not chosen"] }), stateText({ state: "partial", left_out: ["frozen", "hashes"] })]);
+  check(shown.join() === "not searched,complete, without frozen and hashes", `it says ${shown}`);
 
   // The search has its own copy. The template may be used as it is now, but only if asked
   const [now] = await latest();
