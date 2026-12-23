@@ -6,6 +6,11 @@ One `lauger serve` serves the whole team. It has a data folder of its own, needs
 needs no internet access. Analysts sign in with their own Elasticsearch access, and lauger searches as them. So
 it has no user list, and Elasticsearch decides what each analyst sees.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/setup-dark.svg">
+  <img src="images/setup-light.svg" alt="Analysts sign in to lauger with their own Elasticsearch access. lauger searches as them, only reads, and keeps searches and the audit log on the server" width="640">
+</picture>
+
 1. [Give analysts access to the data](#access-to-data)
 2. [Install it](#install)
 3. [Choose how it gets HTTPS](#https)
@@ -186,6 +191,13 @@ Everyone with that Elasticsearch role is an admin. It can be an empty role, beca
 `PUT /_security/role/lauger_admin` with `{}`. Without `--admin-role` there are no admins. API keys are never admins.
 
 Admins see no more results than before. On the **Admin** page they can:
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/admin-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/admin-still-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="images/admin-dark.webp">
+  <img src="images/admin-light.webp" alt="An admin limits each analyst to 5 searches at once, allows frozen data from 20:00 to 06:00 UTC only, and saves">
+</picture>
 
 - **Stop a search** or give it low priority, with a reason. Its owner keeps what was found and can carry on.
 - **Change or delete any template,** for example when its owner has left.

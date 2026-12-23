@@ -10,15 +10,19 @@ access. You see only results from data that you can read.
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
 <picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/home-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/home-dark.webp">
-  <img src="images/home-light.webp" alt="The home page: what is known about three pasted IOCs, searches, matches and investigations">
+  <img src="images/home-light.webp" alt="Three IOCs are pasted on the home page, which shows what earlier searches found, then the searches of the team">
 </picture>
 
 ## Search
 
 <picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/new-search-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/new-search-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/new-search-dark.webp">
-  <img src="images/new-search-light.webp" alt="The search page, with IOCs in the table and data chosen">
+  <img src="images/new-search-light.webp" alt="A search gets a name, pasted IOCs, a time range and two templates. Then its coverage shows the data and fields, before it starts">
 </picture>
 
 Select **New search**.
@@ -62,8 +66,10 @@ A template is one kind of log, such as Firewall: which data it is in, and which 
 hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can duplicate it.
 
 <picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/template-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/template-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/template-dark.webp">
-  <img src="images/template-light.webp" alt="Changing a template: one table with its data and the fields in each data stream">
+  <img src="images/template-light.webp" alt="In the Firewall template, one IP field is left out and another added. The table shows which data has fields for IPs, domains and hashes">
 </picture>
 
 - **To make one,** open **Templates**. If there are none yet, lauger suggests some by the names of your data.
@@ -82,8 +88,10 @@ hashes. Everyone can use every template. Only whoever made it and admins can cha
 ## Read the results
 
 <picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/results-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/results-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/results-dark.webp">
-  <img src="images/results-light.webp" alt="Results: three IOCs with matches, their fields, events and times">
+  <img src="images/results-light.webp" alt="The results of a search, the events of one match over time, the fields of one event, and a filter for its computer">
 </picture>
 
 | Result | Meaning |
@@ -157,8 +165,10 @@ To delete several, tick them, or tick the box in the heading and choose **Select
 **Investigations** keep the searches about one incident together, with notes, people and a lead.
 
 <picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/investigation-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/investigation-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="images/investigation-dark.webp">
-  <img src="images/investigation-light.webp" alt="An investigation, with the results of its searches in one table">
+  <img src="images/investigation-light.webp" alt="A match in an investigation is called suspicious, with a reason, and a note is added">
 </picture>
 
 - **Start one** under **Investigations**, or from a search with **Add to an investigation**.

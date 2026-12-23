@@ -28,6 +28,38 @@ ${body}
 </svg>
 `;
 
+/// Shows parts of a drawing at their second. After T seconds it starts again. The parts are
+/// drawn as they are at the end, so without its animation the drawing is complete.
+function clock(T, fade) {
+  const p = (seconds) => ((seconds / T) * 100).toFixed(2);
+  let rules = `.show { animation: ${T}s infinite; }\n.fill { transform-box: fill-box; transform-origin: left; animation: ${T}s infinite; }\n`;
+  let id = 0;
+  const add = (frames) => {
+    rules += `@keyframes c${id} { ${frames} }\n`;
+    return `style="animation-name:c${id++}"`;
+  };
+  return {
+    style: () => rules,
+    /// Something that shows from one second until another, or to the end
+    show(inside, from, to) {
+      const end = to ? `${p(to)}% { opacity: 1; } ${p(to + fade)}%, 100% { opacity: 0; }` : "96.5% { opacity: 1; } 99%, 100% { opacity: 0; }";
+      return `<g class="show" ${add(`0%, ${p(from)}% { opacity: 0; } ${p(from + fade)}%, ${end}`)}${to ? ' opacity="0"' : ""}>${inside}</g>`;
+    },
+    /// A shape that fills from the left
+    fill(shape, from, took = 0.5) {
+      return shape.replace("<rect", `<rect class="fill" ${add(`0%, ${p(from)}% { transform: scaleX(0); opacity: 1; } ${p(from + took)}%, 96.5% { transform: none; opacity: 1; } 99%, 100% { transform: none; opacity: 0; }`)}`);
+    },
+    /// Something that moves through [second, x, y]
+    move(inside, places) {
+      const steps = places.map(([at, x, y]) => `${p(at)}% { transform: translate(${x}px, ${y}px); }`).join(" ");
+      const [, x, y] = places.at(-1);
+      return `<g class="show" transform="translate(${x} ${y})" ${add(`${steps} 100% { transform: translate(${x}px, ${y}px); }`)}>${inside}</g>`;
+    },
+  };
+}
+
+const panel = (c, width, height) => `<rect x=".75" y=".75" width="${width - 1.5}" height="${height - 1.5}" rx="12" fill="${c.panel}" stroke="${c.line}" stroke-width="1.5"/>`;
+
 /// Always the same "random" numbers, so that a new recording changes nothing else
 function dice(seed) {
   let state = seed;
@@ -119,25 +151,10 @@ export function gaps(theme) {
   const c = COLORS[theme];
   const [left, size, step, high] = [20, 68, 75, 34];
   const at = (n) => left + n * step;
-  let style = "";
-  let body = `<rect x=".75" y=".75" width="638.5" height="408.5" rx="12" fill="${c.panel}" stroke="${c.line}" stroke-width="1.5"/>`;
-  let id = 0;
-  const T = 12;
+  const { style, show, fill: grow } = clock(12, 0.25);
+  let body = panel(c, 640, 410);
   /// A piece that fills from the left at some second
-  const fill = (x, y, w, color, from, took = 0.5) => {
-    const name = `f${id++}`;
-    const p = (seconds) => ((seconds / T) * 100).toFixed(1);
-    style += `@keyframes ${name} { 0%, ${p(from)}% { transform: scaleX(0); opacity: 1; } ${p(from + took)}%, 96% { transform: none; opacity: 1; } 99%, 100% { transform: none; opacity: 0; } }\n`;
-    return `<rect class="fill" style="animation-name:${name}" x="${x}" y="${y}" width="${w}" height="${high}" rx="4" fill="${color}"/>`;
-  };
-  /// Something that shows from one second until another, or to the end
-  const show = (inside, from, to) => {
-    const name = `s${id++}`;
-    const p = (seconds) => ((seconds / T) * 100).toFixed(1);
-    const end = to ? `${p(to)}% { opacity: 1; } ${p(to + 0.2)}%, 100% { opacity: 0; }` : "96% { opacity: 1; } 99%, 100% { opacity: 0; }";
-    style += `@keyframes ${name} { 0%, ${p(from)}% { opacity: 0; } ${p(from + 0.25)}%, ${end} }\n`;
-    return `<g class="show" style="animation-name:${name}"${to ? ' opacity="0"' : ""}>${inside}</g>`;
-  };
+  const fill = (x, y, w, color, from) => grow(`<rect x="${x}" y="${y}" width="${w}" height="${high}" rx="4" fill="${color}"/>`, from);
   const word = (x, y, text, color, more = "") => `<text x="${x}" y="${y}" font-size="19" fill="${color}" ${more || SANS}>${text}</text>`;
   const rows = [["firewall", 30], ["dns", 128], ["vpn", 226]];
   for (const [name, y] of rows) {
@@ -166,9 +183,17 @@ export function gaps(theme) {
     word(left, y, ioc, c.text, MONO) + word(212, y, result, color, `font-weight="700" ${SANS}`) + word(292, y, why, c.dim);
   body += show(verdict(346, "192.0.2.77", "match", c.match, "in firewall and dns"), 8.2);
   body += show(verdict(382, "203.0.113.250", "partial", c.partial, "it could still be in the gap"), 8.8);
-  style = `.fill { transform-box: fill-box; transform-origin: left; animation: ${T}s infinite; }\n.show { animation: ${T}s infinite; }\n${style}`;
-  return svg(640, 410, "A slice that times out is cut in half and searched. One that keeps failing is a gap, so an IOC that was not found is partial, not no match.", style, body);
+  return svg(640, 410, "A slice that times out is cut in half and searched. One that keeps failing is a gap, so an IOC that was not found is partial, not no match.", style(), body);
 }
+
+const [WIDE, HIGH] = [9.03, 23]; // of a letter and a line in a terminal
+
+const terminalWindow = (c, width, height, body) => `${panel(c, width, height)}
+<path d="M1 40H${width - 1}" stroke="${c.line}"/>${[24, 44, 64].map((x) => `<circle cx="${x}" cy="21" r="6" fill="${c.line}"/>`).join("")}<g font-size="15" ${MONO}>${body}</g>`;
+
+/// A command that is typed a letter at a time
+const typed = (c, command, y, show, from, each) => `<text x="22" y="${y}" fill="${c.accent}" font-weight="700">$</text>${
+  [...command].map((letter, i) => letter === " " ? "" : show(`<text x="${(22 + (i + 2) * WIDE).toFixed(1)}" y="${y}" fill="${c.text}">${escape(letter)}</text>`, from + i * each)).join("")}`;
 
 /// A real search on the command line, from what it printed
 export function terminal(output, progress, theme) {
@@ -181,29 +206,17 @@ export function terminal(output, progress, theme) {
   const steps = progress.split("\n").filter((line) => /^\[\d+\/\d+\]/.test(line));
   const some = [0.02, 0.1, 0.2, 0.33, 0.47, 0.6, 0.74, 0.88, 1].map((part) => steps[Math.min(steps.length - 1, Math.floor(part * steps.length))]);
   const command = "lauger search \"logs-*\" --iocs iocs.txt --last 180d --yes";
-  const [size, wide, high, T] = [15, 9.03, 23, 16];
+  const { style, show } = clock(16, 0.01);
+  const [wide, high] = [WIDE, HIGH];
   const width = Math.ceil(44 + Math.max(...lines.slice(last, last + 4).map((line) => line.length)) * wide);
-  let style = "";
   let body = "";
   let y = 74;
-  let n = 0;
-  const p = (seconds) => ((seconds / T) * 100).toFixed(2);
   const color = (line) =>
     line.startsWith("match") ? c.match : line.startsWith("partial") ? c.partial : line.startsWith("Coverage") ? c.accent
       : /^(TIER|RESULT)/.test(line) ? c.dim : c.text;
   const bold = (line) => /^(match|Coverage)/.test(line) ? ' font-weight="700"' : "";
   const text = (line, at) => `<text x="22" y="${at}" fill="${color(line)}"${bold(line)} xml:space="preserve" textLength="${(line.length * wide).toFixed(1)}">${escape(line)}</text>`;
-  const show = (inside, seconds, until) => {
-    const name = `l${n++}`;
-    const gone = until ? `${p(until)}% { opacity: 1; } ${p(until + 0.01)}%, 100% { opacity: 0; }` : "97% { opacity: 1; } 99%, 100% { opacity: 0; }";
-    style += `@keyframes ${name} { 0%, ${p(seconds)}% { opacity: 0; } ${p(seconds + 0.01)}%, ${gone} }\n`;
-    return `<g class="show" style="animation-name:${name}"${until ? ' opacity="0"' : ""}>${inside}</g>`;
-  };
-  // Typed a letter at a time
-  body += `<text x="22" y="${y}" fill="${c.accent}" font-weight="700">$</text>`;
-  [...command].forEach((letter, i) => {
-    if (letter !== " ") body += show(`<text x="${(22 + (i + 2) * wide).toFixed(1)}" y="${y}" fill="${c.text}">${escape(letter)}</text>`, 0.5 + i * 0.045);
-  });
+  body += typed(c, command, y, show, 0.5, 0.045);
   let time = 3.4;
   y += high * 1.4;
   for (const line of table) {
@@ -220,8 +233,105 @@ export function terminal(output, progress, theme) {
     y += line ? high : high * 0.4;
   }
   const height = Math.round(y);
-  style = `.show { animation: ${T}s infinite; }\n${style}`;
-  const frame = `<rect x=".75" y=".75" width="${width - 1.5}" height="${height - 1.5}" rx="12" fill="${c.panel}" stroke="${c.line}" stroke-width="1.5"/>
-<path d="M1 40H${width - 1}" stroke="${c.line}"/>${[24, 44, 64].map((x) => `<circle cx="${x}" cy="21" r="6" fill="${c.line}"/>`).join("")}`;
-  return svg(width, height, `${command}, with its output: totals by tier, three results and "Coverage: complete"`, style, `${frame}<g font-size="${size}" ${MONO}>${body}</g>`);
+  return svg(width, height, `${command}, with its output: totals by tier, three results and "Coverage: complete"`, style(), terminalWindow(c, width, height, body));
+}
+
+/// Commands and what they printed, as [command, output]
+export function session(steps, theme, label) {
+  const c = COLORS[theme];
+  const all = steps.flatMap(([command, output]) => [`$ ${command}`, ...output]);
+  const T = 5 + steps.length * 2.4;
+  const { style, show } = clock(T, 0.01);
+  const width = Math.ceil(44 + Math.max(...all.map((line) => line.length)) * WIDE);
+  let body = "";
+  let y = 74;
+  steps.forEach(([command, output], n) => {
+    const from = 0.4 + n * 2.4;
+    const prompt = typed(c, command, y, show, from, 1.2 / command.length);
+    body += n === 0 ? prompt : show(prompt, from - 0.2);
+    y += HIGH;
+    output.forEach((line) => {
+      body += show(`<text x="22" y="${y}" fill="${c.match}" xml:space="preserve" textLength="${(line.length * WIDE).toFixed(1)}">${escape(line)}</text>`, from + 1.5);
+      y += HIGH;
+    });
+    y += HIGH * 0.5;
+  });
+  const height = Math.round(y - HIGH * 0.5);
+  return svg(width, height, label, style(), terminalWindow(c, width, height, body));
+}
+
+/// An index on its way through the data tiers, which rename it
+export function tiers(theme) {
+  const c = COLORS[theme];
+  const { style, show, move } = clock(12, 0.3);
+  const [left, high] = [150, 78];
+  const rows = [
+    ["hot", "firewall-000042", "New events are written here"],
+    ["warm", "firewall-000042", "Only read from now on"],
+    ["cold", "restored-firewall-000042", "Mounted from a snapshot"],
+    ["frozen", "partial-firewall-000042", "Mostly in the snapshot, so slow to read"],
+  ];
+  let body = panel(c, 640, 332);
+  const at = (n) => 0.5 + n * 2.4;
+  const y = (n) => 10 + n * high;
+  rows.forEach(([tier, name, what], n) => {
+    body += `<rect x="10" y="${y(n)}" width="118" height="${high - 2}" rx="6" fill="${c.tiers[n]}"/>
+<text x="69" y="${y(n) + 45}" text-anchor="middle" font-size="21" font-weight="600" fill="${c.onTier[n]}" ${SANS}>${tier}</text>`;
+    body += show(`<text x="${left + 14}" y="${y(n) + 34}" font-size="20" font-weight="600" fill="${c.text}" ${MONO}>${
+      name.replace(/^(restored-|partial-)/, `<tspan fill="${c.partial}">$1</tspan>`)}</text>
+<text x="${left + 14}" y="${y(n) + 60}" font-size="18" fill="${c.dim}" ${SANS}>${what}</text>`, at(n) + 0.3);
+  });
+  const places = rows.flatMap((_, n) => [[n === 0 ? 0 : at(n), left, y(n)], [n === 3 ? 12 : at(n + 1) - 0.4, left, y(n)]]);
+  body += move(`<rect width="480" height="${high - 2}" rx="6" fill="none" stroke="${c.accent}" stroke-width="2.5"/>`, places);
+  return svg(640, 332, "An index moves from hot to warm, cold and frozen. In cold its name starts with restored-, and in frozen with partial-.", style(), body);
+}
+
+/// Steps that follow each other, as [name, what happens]
+export function flow(steps, theme) {
+  const c = COLORS[theme];
+  const { style, show, fill } = clock(3 + steps.length * 1.5, 0.3);
+  const high = 74;
+  const height = steps.length * high + 20;
+  let body = panel(c, 640, height);
+  steps.forEach(([name, what], n) => {
+    const y = 47 + n * high;
+    const from = 0.5 + n * 1.5;
+    if (n + 1 < steps.length) {
+      body += `<path d="M46 ${y}v${high}" stroke="${c.line}" stroke-width="4"/>`;
+      body += `<g transform="translate(48 ${y}) rotate(90)">${fill(`<rect width="${high}" height="4" fill="${c.match}"/>`, from + 0.5, 1)}</g>`;
+    }
+    body += `<circle cx="46" cy="${y}" r="16" fill="${c.panel}" stroke="${c.line}" stroke-width="3"/>`;
+    body += show(`<circle cx="46" cy="${y}" r="17.5" fill="${c.match}"/><path d="M38 ${y}l6 6 11-12" fill="none" stroke="${c.panel}" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>`, from);
+    body += `<text x="84" y="${y - 3}" font-size="21" font-weight="600" fill="${c.text}" ${SANS}>${escape(name)}</text>
+<text x="84" y="${y + 22}" font-size="18" fill="${c.dim}" ${SANS}>${escape(what)}</text>`;
+  });
+  return svg(640, height, `${steps.map(([name, what]) => `${name}: ${what}`).join(". ")}.`, style(), body);
+}
+
+/// Who talks to whom when a team uses lauger
+export function setup(theme) {
+  const c = COLORS[theme];
+  const { style, show, move } = clock(12, 0.3);
+  let body = panel(c, 640, 386);
+  const box = (x, w, name) => `<rect x="${x}" y="22" width="${w}" height="196" rx="10" fill="${c.bg}" stroke="${c.line}" stroke-width="1.5"/>
+<text x="${x + w / 2}" y="54" text-anchor="middle" font-size="20" font-weight="600" fill="${c.text}" ${SANS}>${name}</text>`;
+  body += box(20, 132, "Analysts") + box(250, 132, "lauger") + box(470, 150, "Elasticsearch");
+  [88, 130, 172].forEach((y) => {
+    body += `<circle cx="86" cy="${y - 4}" r="8" fill="${c.accent}"/><path d="M70 ${y + 21}a16 14 0 0 1 32 0Z" fill="${c.accent}"/>`;
+  });
+  body += `<rect x="272" y="82" width="88" height="42" rx="6" fill="${c.accent}"/><text x="316" y="109" text-anchor="middle" font-size="18" font-weight="600" fill="${c.panel}" ${SANS}>search</text>`;
+  body += show(`<path d="M284 152v40c0 14 64 14 64 0v-40" fill="${c.panel}" stroke="${c.match}" stroke-width="2.5"/><ellipse cx="316" cy="152" rx="32" ry="10" fill="${c.panel}" stroke="${c.match}" stroke-width="2.5"/>`, 7.6);
+  ["hot", "warm", "cold", "frozen"].forEach((tier, n) => {
+    body += `<rect x="493" y="${72 + n * 34}" width="104" height="30" rx="5" fill="${c.tiers[n]}"/><text x="545" y="${93 + n * 34}" text-anchor="middle" font-size="17" fill="${c.onTier[n]}" ${SANS}>${tier}</text>`;
+  });
+  const arrow = (x, y, w, back) => `<path d="M${x} ${y}h${w}M${back ? `${x + 9} ${y - 7}l-9 7 9 7` : `${x + w - 9} ${y - 7}l9 7-9 7`}" fill="none" stroke="${c.dim}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`;
+  body += arrow(162, 103, 78) + arrow(390, 103, 72) + arrow(390, 172, 72, true) + arrow(162, 172, 78, true);
+  const dot = (y, color, from, start, end) =>
+    show(move(`<circle r="8" fill="${color}"/>`, [[0, start, y], [from, start, y], [from + 1.2, end, y], [12, end, y]]), from - 0.2, from + 1.2);
+  body += dot(103, c.accent, 0.7, 168, 234) + dot(103, c.accent, 3, 398, 464) + dot(172, c.found, 5.3, 464, 398) + dot(172, c.found, 9, 234, 168);
+  const line = (n, text, from) => show(`<circle cx="38" cy="${252 + n * 34}" r="13" fill="${c.accent}"/><text x="38" y="${258 + n * 34}" text-anchor="middle" font-size="17" font-weight="600" fill="${c.panel}" ${SANS}>${n + 1}</text>
+<text x="62" y="${258 + n * 34}" font-size="19" fill="${c.text}" ${SANS}>${text}</text>`, from);
+  body += line(0, "Analysts sign in with their own Elasticsearch access.", 0.7) + line(1, "lauger searches as them, and only reads.", 3)
+    + line(2, "Searches and the audit log stay on the server.", 7.6) + line(3, "Each analyst sees only what they may read.", 9);
+  return svg(640, 386, "Analysts sign in to lauger with their own Elasticsearch access. lauger searches as them, only reads, and keeps searches and the audit log on the server.", style(), body);
 }

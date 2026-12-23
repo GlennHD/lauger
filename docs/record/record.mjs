@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gaps, hero, terminal } from "./drawings.mjs";
+import { flow, gaps, hero, session, setup, terminal, tiers } from "./drawings.mjs";
 
 const root = new URL("../..", import.meta.url).pathname;
 const images = join(root, "docs/images");
@@ -119,6 +119,13 @@ class Film {
       await this.page.evaluate((y) => scrollTo(0, y), from + (to - from) * t * t * (3 - 2 * t));
       await this.shot(45);
     }
+  }
+
+  /// The first picture, from the top of the page
+  async begin(ms = 1200) {
+    await this.page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
+    await this.pointer(this.x, this.y);
+    await this.shot(ms);
   }
 
   async hidePointer() {
@@ -235,28 +242,29 @@ async function search(page, name, phone) {
 }
 
 /// Find some searches in the list by a filter, and delete them together
-async function searches(page, colleague) {
+/// A search of the DNS logs, made and finished in the background
+async function quickly(who, name, iocs, last) {
   const none = { add: [], leave_out: [] };
-  const target = "logs-dns.*";
-  const run = async (who, name, iocs, last) => {
-    const { id } = await api(who, "searches", { name, target, fields: { ip: none, domain: none, hash: none }, iocs, last });
-    const one = async () => (await (await who.context().request.get(`${site}/api/searches/${id}`)).json()).state;
-    const until = async (states) => {
-      for (let n = 0; n < 200; n++) {
-        if (states.includes(await one())) return;
-        await who.waitForTimeout(100);
-      }
-      throw new Error(`${name} is ${await one()}`);
-    };
-    await until(["ready"]);
-    await api(who, `searches/${id}/start`, {});
-    await until(["complete", "partial"]);
+  const { id } = await api(who, "searches", { name, target: "logs-dns.*", fields: { ip: none, domain: none, hash: none }, iocs, last });
+  const one = async () => (await (await who.context().request.get(`${site}/api/searches/${id}`)).json()).state;
+  const until = async (states) => {
+    for (let n = 0; n < 200; n++) {
+      if (states.includes(await one())) return;
+      await who.waitForTimeout(100);
+    }
+    throw new Error(`${name} is ${await one()}`);
   };
+  await until(["ready"]);
+  await api(who, `searches/${id}/start`, {});
+  await until(["complete", "partial"]);
+}
+
+async function searches(page, colleague) {
   for (const [who, name, iocs, last] of [
     [page, "Phishing kit", "192.0.2.77\nlogin.bad.example", "30d"], [page, "Test of the DNS logs", "203.0.113.4", "3d"],
-    [colleague, "Beacon, week 50", "203.0.113.90\n203.0.113.91", "20d"], [page, "Test, exact names", "www.bad.example", "3d"],
+    [page, "Test, exact names", "www.bad.example", "3d"],
     [colleague, "Report of the sharing group", "198.51.100.20\nfiles.bad.example", "40d"], [page, "Test with one IP", "203.0.113.9", "3d"],
-  ]) await run(who, name, iocs, last);
+  ]) await quickly(who, name, iocs, last);
 
   const film = new Film(page, "searches", false);
   await page.locator("#nav").getByRole("link", { name: "Searches" }).click();
@@ -307,45 +315,164 @@ async function prepare(page) {
   return { first, investigation: id, template: ids("Firewall")[0].id };
 }
 
-/// Pictures that don't move
-async function stills(page, made) {
-  const shoot = async (name, height) => {
-    await page.setViewportSize({ width: 1320, height });
-    await page.evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0); });
-    for (const theme of themes) {
-      await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
-      const png = join(work, `${name}-${theme}.png`);
-      await page.screenshot({ path: png });
-      still(png, `${name}-${theme}`);
+const RELEASE = [
+  ["Change main", "Nothing runs if only documentation changed"],
+  ["Test it", "Format, Clippy, cargo test and a real browser"],
+  ["Publish it", "A numbered release, and the test coverage"],
+  ["Servers install it", "Those that update themselves"],
+];
+const UPDATE = [
+  ["Look for a new build", "Every 10 minutes"],
+  ["Wait for a quiet moment", "No search runs, and nobody used it for 10 minutes"],
+  ["Make a backup", "Of the program, the database and all searches"],
+  ["Start the new build", "People sign in again"],
+  ["Check that it keeps running", "Or bring back the version before"],
+];
+
+/// Some requests of a script, as anyone could type them
+async function script() {
+  const vars = { LAUGER: site, KEY: Buffer.from("demo:made-up").toString("base64") };
+  const define = `api() { curl -s "$LAUGER/api/v1/$1" -H "Authorization: ApiKey $KEY" "\${@:2}"; }`;
+  const bash = (command) => run("bash", ["-c", `${define}\n${command}`], { env: { ...process.env, ...vars } }).stdout.trim();
+  const make = `api searches --json '{"target": "logs-*", "last": "90d", "iocs": "192.0.2.77"}' | jq -r .id`;
+  vars.ID = bash(make);
+  const until = async (state) => {
+    for (let n = 0; bash("api searches/$ID | jq -r .state") !== state; n++) {
+      if (n > 50) throw new Error(`The search of the script is never ${state}: ${bash("api searches/$ID")}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
   };
-  await page.goto(`${site}/#/search/${made.first}`);
-  await page.locator("#search").getByRole("heading", { name: "Coverage: complete" }).waitFor();
-  await shoot("results", 860);
-  await page.goto(`${site}/#/investigations`);
-  await page.goto(`${site}/#/investigation/${made.investigation}`);
-  await page.locator("#investigation table").first().getByText("203.0.113.250").waitFor();
-  await shoot("investigation", 1000);
-
-  await page.goto(`${site}/#/template/${made.template}`);
-  await page.getByRole("link", { name: "Edit" }).click();
-  await page.locator("#template .coverage table").getByText("client_ip").first().waitFor();
-  await shoot("template", 640);
-
-  await page.locator("#nav").getByRole("link", { name: "New search" }).click();
-  await page.locator("#search-name").fill("Phishing kit, December");
-  await page.getByRole("textbox", { name: "IOC", exact: true }).first().click();
-  await paste(page, ["192.0.2.77", "login.bad.example", "198.51.100.0/24"]);
-  for (const name of ["Firewall", "DNS"]) await page.locator("#template-choices").getByRole("checkbox", { name }).check();
-  await page.locator("#iocs").getByText(/^Match/).first().waitFor();
-  await shoot("new-search", 880);
-
-  await page.goto(`${site}/#/`);
-  await page.locator("#look-up-iocs").fill("192.0.2.77\nlogin.bad.example\n198.51.100.0/24");
-  await page.locator("#look-up-past li").nth(1).waitFor();
-  await page.locator("#home").getByText("Phishing: login.bad.example").first().waitFor();
-  await shoot("home", 860);
+  const steps = [[define, []], [`ID=$(${make})`, []]];
+  const step = (command) => steps.push([command, bash(command).split("\n").filter(Boolean)]);
+  await until("ready");
+  step("api searches/$ID | jq -c '[.state, .plan.needs_choice]'");
+  step(`api searches/$ID/start --json '{"tiers": {"frozen": "search"}}' | jq -r .state`);
+  await until("complete");
+  step("api searches/$ID | jq -c '.state, (.report.results[] | {ioc, result, events})'");
+  for (const theme of themes) {
+    writeFileSync(join(images, `api-${theme}.svg`), session(steps, theme, "A script makes a search with an API key, starts it, and reads that it is complete and what matched"));
+  }
 }
+
+/// What an analyst does on each page of the guide
+const GUIDE = {
+  async home(film, page) {
+    await page.locator("#home").getByText("Phishing: login.bad.example").first().waitFor();
+    await film.begin();
+    await film.click(page.locator("#look-up-iocs"), 200);
+    for (const line of ["192.0.2.77", "\nlogin.bad.example", "\n198.51.100.0/24"]) {
+      await page.keyboard.insertText(line);
+      await film.shot(250);
+    }
+    await page.locator("#look-up-past li").nth(1).waitFor();
+    await film.shot(2500);
+    await film.click(page.locator("#home").getByRole("button", { name: "Team" }), 1500);
+    await film.click(page.locator("#home").getByRole("button", { name: "Mine" }), 2500);
+  },
+
+  async "new-search"(film, page) {
+    await page.locator("#nav").getByRole("link", { name: "New search" }).click();
+    await page.locator("#template-choices").getByText("Firewall").waitFor();
+    await film.begin();
+    await film.click(page.locator("#search-name"), 150);
+    await film.type("Phishing kit, December");
+    await film.click(page.getByRole("textbox", { name: "IOC", exact: true }).first(), 300);
+    await paste(page, ["hxxp://login[.]bad[.]example/", "192.0.2.77", "198.51.100.0/24"]);
+    await page.locator("#iocs").getByText(/^Match/).first().waitFor();
+    await film.shot(2500);
+    await page.locator("#range").selectOption("180");
+    await film.shot(900);
+    for (const name of ["Firewall", "DNS"]) {
+      const box = page.locator("#template-choices").getByRole("checkbox", { name });
+      if (!(await box.isChecked())) await film.click(box, 100);
+      await page.waitForTimeout(600); // it can add a line, which moves the button
+      await film.shot(700);
+    }
+    await film.click(page.getByRole("button", { name: "Check coverage" }), 100);
+    await page.getByRole("button", { name: "Start search" }).waitFor();
+    await film.shot(3500);
+  },
+
+  async template(film, page, made) {
+    await page.goto(`${site}/#/template/${made.template}`);
+    await page.getByRole("link", { name: "Edit" }).click();
+    const table = page.locator("#template .coverage table");
+    await table.getByText("client_ip").first().waitFor();
+    await film.begin();
+    await film.click(table.getByRole("button", { name: "Leave out gateway_ip" }).first(), 100);
+    await page.waitForTimeout(600); // the table is drawn again
+    await film.shot(1500);
+    await film.click(table.getByRole("button", { name: /observer.ip/ }).first(), 100);
+    await page.waitForTimeout(600);
+    await film.shot(1800);
+    await film.click(page.getByRole("button", { name: "Save template" }), 100);
+    await page.locator("#template").getByRole("heading", { name: "Firewall", level: 1, exact: true }).waitFor();
+    await page.locator("#template .coverage table").waitFor();
+    await film.shot(3000);
+  },
+
+  async results(film, page, made) {
+    await page.goto(`${site}/#/search/${made.first}`);
+    await page.locator("#search").getByRole("heading", { name: "Coverage: complete" }).waitFor();
+    await film.begin(2000);
+    await film.click(page.locator("#search button[data-ioc='192.0.2.77']").first(), 100);
+    const events = page.locator("#search table.events");
+    await events.getByRole("button", { name: "Event details" }).first().waitFor();
+    await film.shot(2200);
+    await film.click(events.getByRole("button", { name: "Event details" }).first(), 1500);
+    await film.click(events.getByRole("button", { name: /^Filter for host.name / }).first(), 100);
+    await page.waitForTimeout(600);
+    await film.shot(3000);
+  },
+
+  async investigation(film, page, made) {
+    await page.goto(`${site}/#/investigation/${made.investigation}`);
+    const table = page.locator("#investigation table").first();
+    await table.getByText("203.0.113.250").waitFor();
+    await film.begin(1800);
+    await film.click(table.getByRole("button", { name: "Say what the match of 192.0.2.77 is" }), 700);
+    await film.click(page.getByRole("textbox", { name: "Reason", exact: true }), 150);
+    await film.type("Server of the phishing kit");
+    await film.click(page.locator("dialog").getByRole("button", { name: "Save" }), 100);
+    await table.getByText("Server of the phishing kit").waitFor();
+    await film.shot(2000);
+    await film.scroll(page.getByLabel("New note"), "center");
+    await film.click(page.getByLabel("New note"), 150);
+    await film.type("Blocked it on the firewall.");
+    await film.click(page.getByRole("button", { name: "Add note" }), 100);
+    await page.locator(".note-card", { hasText: "Blocked it" }).waitFor();
+    await film.shot(3000);
+  },
+};
+
+/// What an admin does
+const ADMIN = {
+  async admin(film, page) {
+    await page.goto(`${site}/#/admin`);
+    await page.getByRole("heading", { name: "Limits" }).waitFor();
+    await film.begin();
+    await film.scroll(page.getByRole("heading", { name: "Limits" }));
+    const each = page.getByLabel("Searches at once").first();
+    await film.click(each, 150);
+    await film.type("5");
+    await page.getByLabel("Frozen data from").selectOption("20");
+    await film.shot(1200);
+    await film.click(page.getByRole("button", { name: "Save limits" }), 100);
+    await page.getByText("Last changed by").waitFor();
+    await film.shot(3000);
+  },
+
+  async audit(film, page) {
+    await page.goto(`${site}/#/admin/audit`);
+    const rows = page.locator("#admin tbody tr");
+    await rows.nth(4).waitFor();
+    await film.begin(2200);
+    await film.click(page.locator("#admin").getByRole("button", { name: /^Filter by what/i }), 900);
+    await film.click(page.locator(".column-filter").getByRole("radio", { name: "Opened results" }), 1500);
+    await page.keyboard.press("Escape");
+    await film.shot(3000);
+  },
+};
 
 async function main() {
   const wanted = (name) => only.length === 0 || only.includes(name);
@@ -354,6 +481,10 @@ async function main() {
     writeFileSync(join(images, `hero-${theme}.svg`), hero(theme, false));
     writeFileSync(join(images, `hero-phone-${theme}.svg`), hero(theme, true));
     writeFileSync(join(images, `gaps-${theme}.svg`), gaps(theme));
+    writeFileSync(join(images, `tiers-${theme}.svg`), tiers(theme));
+    writeFileSync(join(images, `setup-${theme}.svg`), setup(theme));
+    writeFileSync(join(images, `release-${theme}.svg`), flow(RELEASE, theme));
+    writeFileSync(join(images, `update-${theme}.svg`), flow(UPDATE, theme));
   }
   if (only.length === 1 && only[0] === "drawings") return;
   const build = spawnSync("cargo", ["build", "--locked", "--bin", "lauger"], { cwd: root, stdio: "inherit" });
@@ -368,20 +499,36 @@ async function main() {
     for (const theme of themes) writeFileSync(join(images, `terminal-${theme}.svg`), terminal(stdout, stderr, theme));
   }
 
-  await start(program, ["serve", "--sign-in", "--port", "8766", "--dir", join(work, "searches")], { ELASTIC_URL: cluster }, /lauger is running/);
+  await start(program, ["serve", "--sign-in", "--admin-role", "lauger_admin", "--port", "8766", "--dir", join(work, "searches")], { ELASTIC_URL: cluster }, /lauger is running/);
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   try {
     const maya = await newPage(browser, "maya", false);
     await makeTemplates(maya);
     await maya.reload();
+    const sam = await newPage(browser, "sam", false);
+    await quickly(sam, "Beacon, week 50", "203.0.113.90\n203.0.113.91", "20d");
     const made = await prepare(await newPage(browser, "maya", false));
-    if (wanted("stills")) await stills(await newPage(browser, "maya", false), made);
+    // Several at once, each on a page of its own
+    const together = async (names) => {
+      const films = await Promise.all(names.filter(wanted).map(async (name) => {
+        const page = await newPage(browser, ADMIN[name] ? "admin" : "maya", false);
+        const film = new Film(page, name, false);
+        await (ADMIN[name] ?? GUIDE[name])(film, page, made).catch((error) => { throw new Error(`${name}: ${error.message}`); });
+        await page.close();
+        return film;
+      }));
+      films.forEach((film) => film.save()); // not before, because this stops the others
+    };
+    await together(["home", "new-search", "results", "investigation"]);
     const phone = await newPage(browser, "maya", true);
     await Promise.all([
       wanted("search") && search(maya, "search", false),
       wanted("search-phone") && search(phone, "search-phone", true),
     ]);
-    if (wanted("searches")) await searches(maya, await newPage(browser, "sam", false));
+    if (wanted("searches")) await searches(maya, sam);
+    if (wanted("api")) await script();
+    // The admin's frozen hours would keep the searches above waiting
+    await together(["template", "admin", "audit"]);
   } finally {
     await browser.close();
   }

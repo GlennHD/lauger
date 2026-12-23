@@ -22,6 +22,11 @@ minimum, shown with a plus sign, such as `4+`.
 | partial | Something in scope was not searched. |
 | unmapped | The index has none of the fields that hold this type of IOC, or lacks a field that a filter needs. This makes a result partial only if it is true of every index searched. |
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/gaps-dark.svg">
+  <img src="docs/images/gaps-light.svg" alt="A slice that times out is cut in half and searched. One that keeps failing is a gap, so an IOC that was not found is partial, not no match" width="640">
+</picture>
+
 If all that is missing is a tier that the analyst left out by choice, the page names it instead of
 saying partial: "no match, frozen not searched" for an IOC, and "complete, without frozen" for the
 search. The API still says `partial`, with the tiers in `left_out`.
@@ -99,6 +104,15 @@ out without searching, which is not a gap.
 | covered * | In the time range of an index that was searched completely. Elasticsearch can rule out much of it without reading it. |
 | queries avoided * | The fewest extra queries it would take to cover the same time by hand, without repeating one that was too large for lauger. |
 | time saved * | An estimate: queries avoided × the minutes that one query by hand takes, which the team can set. |
+
+## Data tiers
+
+How one standalone index moves through them, and what Elasticsearch calls it there:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tiers-dark.svg">
+  <img src="docs/images/tiers-light.svg" alt="An index moves from hot to warm, cold and frozen. In cold its name starts with restored-, and in frozen with partial-" width="640">
+</picture>
 
 ## Other terms
 

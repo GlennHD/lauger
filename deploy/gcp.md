@@ -111,6 +111,11 @@ lauger needs no user or key of its own.
 After a change reaches `main` and passes the checks, GitHub builds lauger. The VM asks for a new build every 10 minutes and
 installs it once no search is running and nobody has used lauger for 10 minutes. People then have to sign in again.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/images/update-dark.svg">
+  <img src="../docs/images/update-light.svg" alt="The updater looks for a new build, waits for a quiet moment, makes a backup, starts the build, and checks that it keeps running" width="640">
+</picture>
+
 It makes a backup first. If the new build doesn't keep running, the version before comes back, with the database as it
 was, and the VM waits for the next build.
 

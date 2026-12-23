@@ -77,14 +77,21 @@ def trend(rows, theme):
         for value in (low, (low + high) / 2, high)
     )
     points = " ".join(f"{x(n):.1f},{y(value):.1f}" for n, value in enumerate(values))
-    last = f'<circle cx="{x(len(values) - 1):.1f}" cy="{y(values[-1]):.1f}" r="4" fill="{color["accent"]}"/>'
+    last = f'<circle class="last" cx="{x(len(values) - 1):.1f}" cy="{y(values[-1]):.1f}" r="4" fill="{color["accent"]}"/>'
     dates = (
         f'<text x="50" y="174" fill="{color["dim"]}">{rows[0][0]}</text>'
         f'<text x="740" y="174" text-anchor="end" fill="{color["dim"]}">{rows[-1][0]}</text>'
     )
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 184" width="760" role="img" aria-label="Coverage over time, now {values[-1]:.1f}%">
+<style>
+.line {{ stroke-dasharray: 1; animation: draw 8s infinite; }}
+.last {{ animation: show 8s infinite; }}
+@keyframes draw {{ 0% {{ stroke-dashoffset: 1; opacity: 1; }} 30%, 95% {{ stroke-dashoffset: 0; opacity: 1; }} 100% {{ stroke-dashoffset: 0; opacity: 0; }} }}
+@keyframes show {{ 0%, 28% {{ opacity: 0; }} 32%, 95% {{ opacity: 1; }} 100% {{ opacity: 0; }} }}
+@media (prefers-reduced-motion: reduce) {{ .line, .last {{ animation: none; }} }}
+</style>
 <g font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12">{grid}{dates}
-<polyline points="{points}" fill="none" stroke="{color["accent"]}" stroke-width="2.5" stroke-linejoin="round"/>{last}</g>
+<polyline class="line" pathLength="1" points="{points}" fill="none" stroke="{color["accent"]}" stroke-width="2.5" stroke-linejoin="round"/>{last}</g>
 </svg>
 """
 

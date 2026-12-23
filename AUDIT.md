@@ -8,6 +8,13 @@ as `2026-12.ndjson`. It can't be turned off. If lauger can't write to it, for ex
 because the disk is full, results, exports, new searches and sign-ins are refused.
 Signing out and stopping a search always work.
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/audit-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/audit-still-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/audit-dark.webp">
+  <img src="docs/images/audit-light.webp" alt="The audit log on the page, filtered to show only who opened results">
+</picture>
+
 ## Who can read it
 
 - **On the server:** only the account that runs lauger, and administrators of that

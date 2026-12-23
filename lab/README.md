@@ -4,6 +4,11 @@ A throwaway Elasticsearch for testing lauger, with one small node each for hot,
 warm, cold and frozen data. Everything in it is made up. ILM really moves the
 indices, so cold ones are mounted from a snapshot and frozen ones only partially.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/images/tiers-dark.svg">
+  <img src="../docs/images/tiers-light.svg" alt="An index moves from hot to warm, cold and frozen. In cold its name starts with restored-, and in frozen with partial-" width="640">
+</picture>
+
 You need Docker with Compose, 6 GB of free memory, and Python 3.10 or later. The
 checks also need `openssl`. Elastic's trial license starts by itself and covers
 frozen data and single sign-on for 30 days.

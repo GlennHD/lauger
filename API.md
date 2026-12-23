@@ -96,6 +96,13 @@ request it replies 409. lauger remembers a key for 7 days, separately for each a
 
 ### An example
 
+In a shell:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/api-dark.svg">
+  <img src="docs/images/api-light.svg" alt="A script makes a search with an API key, starts it, and reads that it is complete and what matched">
+</picture>
+
 This Python script searches 180 days for two IOCs, and leaves frozen data out. It needs only
 Python, `LAUGER_URL` (such as `https://lauger.example.com`) and `LAUGER_KEY`.
 
