@@ -19,16 +19,24 @@
 <script src="/investigations.js" defer></script>
 <script src="/expiry.js" defer></script>
 <script src="/restart.js" defer></script>
+<script src="/team-links.js" defer></script>
 <script src="/notify.js" defer></script>
 <script src="/searches.js" defer></script>
 </head>
 <body>
 <header class="top">
   <a class="brand" href="#/"><img src="/icon.svg" alt="" width="24" height="24">lauger</a>
-  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#house"/></svg> Home</a><a href="#/new"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> New search</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a><a id="admin-link" href="#/admin" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a></nav>
+  <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#house"/></svg> Home</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a></nav>
   <span id="bell" class="bell" hidden><button id="bell-button" type="button" class="icon-only" popovertarget="news" aria-label="Notifications" data-tip="Notifications"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bell"/></svg><span id="bell-count" class="bell-count" aria-hidden="true" hidden></span></button><span id="bell-status" class="unseen" role="status"></span></span>
   <section id="news" class="news" popover aria-label="Notifications"></section>
-  <span id="user" class="user" hidden><span id="user-name"></span> <button id="sign-out" type="button" class="icon-only" aria-label="Sign out" data-tip="Sign out"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg></button></span>
+  <span id="user" class="user" hidden><button id="user-button" type="button" class="icon-only" popovertarget="user-menu"><svg class="icon" aria-hidden="true"><use href="/icons.svg#circle-user-round"/></svg></button></span>
+  <div id="user-menu" class="menu user-menu" popover>
+    <p id="user-name" class="user-name"></p>
+    <a id="admin-link" href="#/admin" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a>
+    <div id="team-links" class="team-links"></div>
+    <a href="https://github.com/GlennHD/lauger" target="_blank" rel="noopener noreferrer" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#github"/></svg> lauger on GitHub</a>
+    <button id="sign-out" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#log-out"/></svg> Sign out</button>
+  </div>
 </header>
 <div id="updated" class="notice updated" role="status" hidden><p><strong>lauger was updated.</strong> Finish what you are writing, then reload. <button id="reload" type="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#rotate-ccw"/></svg> Reload</button></p></div>
 <p id="error" class="error" role="alert" hidden></p>

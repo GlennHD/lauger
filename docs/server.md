@@ -190,7 +190,7 @@ lauger serve --sign-in --admin-role lauger_admin ...
 Everyone with that Elasticsearch role is an admin. It can be an empty role, because lauger only looks at its name:
 `PUT /_security/role/lauger_admin` with `{}`. Without `--admin-role` there are no admins. API keys are never admins.
 
-Admins see no more results than before. On the **Admin** page they can:
+Admins see no more results than before. On the **Admin** page, in the menu at the top right, they can:
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/admin-still-dark.webp">
@@ -206,6 +206,7 @@ Admins see no more results than before. On the **Admin** page they can:
 - **Set hours for frozen data,** in UTC. Searches do all other data first, then wait and go on by themselves.
 - **Pause new searches,** for example during an upgrade of the cluster.
 - **Keep the list of very common values,** such as your own domains, for which analysts get a warning.
+- **Put links in the menu** at the top right, such as to Kibana. Everyone sees them, so leave out anything secret.
 - **Let saved events expire.** See [below](#expiry).
 - **Link an old user name to a new one,** so that old searches and templates are theirs again. Make sure that both
   are the same person. This gives nobody access to results.

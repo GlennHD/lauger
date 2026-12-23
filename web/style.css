@@ -36,10 +36,11 @@ a:hover { text-decoration: underline; }
 nav { display: flex; gap: 18px; }
 nav a { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
 nav a[aria-current] { color: var(--text); font-weight: 600; }
-.user { display: flex; align-items: center; margin-left: auto; color: var(--dim); overflow-wrap: anywhere; }
-.user button { margin-left: 8px; }
+.user { margin-left: auto; }
+.user .icon { width: 20px; height: 20px; }
+.top:has(> .bell:not([hidden])) .user { margin-left: 0; }
+.bell:not([hidden]) { margin-right: -14px; }
 .bell { margin-left: auto; }
-.bell + .news + .user { margin-left: 0; }
 .bell button.icon-only { position: relative; width: 28px; height: 28px; }
 .bell-count { position: absolute; top: -5px; right: -5px; min-width: 18px; padding: 0 5px; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: 12px; font-weight: 600; line-height: 18px; }
 .news { position: fixed; inset: 58px 20px auto auto; width: min(340px, calc(100vw - 24px)); max-height: min(560px, calc(100vh - 80px)); margin: 0; padding: 12px 0 0; font-size: 13px; overflow: auto; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgb(0 0 0 / .25); }
@@ -68,9 +69,9 @@ nav a[aria-current] { color: var(--text); font-weight: 600; }
 .hint { margin: 6px 0 0; }
 .actions .hint { margin: 0; }
 input, textarea, button, select { font: inherit; color: inherit; }
-input[type=text], input[type=password], input[type=number], input[type=datetime-local], input[type=date], select, textarea { width: 100%; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+input[type=text], input[type=url], input[type=password], input[type=number], input[type=datetime-local], input[type=date], select, textarea { width: 100%; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
 /* As high as a button, whatever the browser thinks of dates and lists */
-input:is([type=text], [type=password], [type=number], [type=datetime-local], [type=date], [type=search]), select { height: 38px; }
+input:is([type=text], [type=url], [type=password], [type=number], [type=datetime-local], [type=date], [type=search]), select { height: 38px; }
 textarea { resize: vertical; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 h2:focus-visible { outline: 0; }
@@ -271,7 +272,7 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 18px 0
 .notice.bad { border-color: var(--bad); }
 pre { margin: 0; padding: 10px 12px; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
-@media (max-width: 760px) { .two { grid-template-columns: minmax(0, 1fr); } #go-hint { display: none; } .top { flex-wrap: wrap; gap: 8px 14px; padding: 12px; } nav { order: 1; flex-wrap: wrap; gap: 4px 12px; width: 100%; } nav .icon { display: none; } .news { right: 12px; } }
+@media (max-width: 760px) { .two { grid-template-columns: minmax(0, 1fr); } #go-hint { display: none; } .top { flex-wrap: wrap; gap: 8px 14px; padding: 12px; } nav { order: 1; flex-wrap: wrap; gap: 4px 12px; width: 100%; } nav .icon { display: none; } .news, .user-menu { right: 12px; } .bell:not([hidden]) { margin-right: -4px; } }
 
 /* Tables that sort and filter by their headings (table.js) */
 .smart .heading { display: inline-flex; align-items: center; gap: 2px; }
@@ -369,6 +370,8 @@ details[open] > summary { margin-bottom: 10px; }
 .limits fieldset { min-width: 0; margin: 0; padding: 12px 18px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .limits legend { padding: 0 6px; font-weight: 600; }
 .limits input[type=number] { max-width: 160px; }
+.audit-filters { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: flex-end; margin-bottom: 16px; }
+.audit-filters .field { flex: 1 1 240px; margin: 0; }
 #admin .why { width: 34ch; }
 #admin * + form.limits, #admin .sub + * { margin-top: 16px; }
 #admin .hint + .r-bad + .preview { margin-top: 12px; }
@@ -479,6 +482,15 @@ h1 + .mono { font-size: 13px; }
 .menu { position: fixed; inset: auto; margin: 0; padding: 6px; min-width: 200px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgb(0 0 0 / .25); }
 .menu > * { display: flex; justify-content: flex-start; width: 100%; border-color: transparent; background: none; }
 .menu > :is(button, a.button, button.danger):hover, .menu > :focus-visible { border-color: transparent; background: var(--bg); }
+/* Wide enough for most names of links. Longer ones wrap. */
+.user-menu { inset: 58px 20px auto auto; width: max-content; max-width: min(320px, calc(100vw - 24px)); max-height: calc(100vh - 80px); overflow: auto; }
+.user-menu a.button { display: flex; justify-content: flex-start; width: 100%; border-color: transparent; background: none; white-space: normal; overflow-wrap: anywhere; }
+.user-menu a.button:is(:hover, :focus-visible) { background: var(--bg); }
+.user-menu .icon { flex: none; }
+.user-name { padding: 6px 12px; font-weight: 600; overflow-wrap: anywhere; }
+.user-menu p { margin: 0; }
+.team-links { flex-direction: column; }
+.team-links:not(:empty) { margin: 6px 0; padding: 6px 0; border-block: 1px solid var(--line); }
 
 /* The next step stays in view */
 #search .actions { position: sticky; bottom: 0; z-index: 2; margin-top: 20px; padding: 12px 0; background: var(--bg); border-top: 1px solid var(--line); }

@@ -210,6 +210,7 @@ async function updateUnderneath(page) {
   await page.getByRole("link", { name: "Metrics" }).click();
   await page.getByRole("heading", { name: "Metrics", level: 1 }).waitFor();
   check(loads.length === 0, "the page was loaded again while someone was writing");
+  await page.getByRole("link", { name: "Searches" }).click();
   await page.getByRole("link", { name: "New search" }).click();
   check((await ioc.inputValue()) === "203.0.113.77", "an update lost what someone wrote");
   // With nothing to lose, the next page is the new one
@@ -227,6 +228,36 @@ async function updateUnderneath(page) {
   await page.reload();
   await page.getByRole("heading", { name: "Searches", level: 1 }).waitFor();
   check(!(await updated.isVisible()), "the page says that it is old, but it is not");
+}
+
+/// The menu at the top right has the team's links. Without sign-in it has no name and no way out.
+async function openMenu(page) {
+  const links = [{ name: "Kibana", address: "https://kibana.example.com/" }, { name: "Not a link", address: "javascript:alert(1)" }];
+  await page.route(/\/api\/team-links$/, (route) => route.fulfill({ json: { links } }));
+  await page.goto(`${site}/#/searches`);
+  const button = page.getByRole("button", { name: "Menu", exact: true });
+  const menu = page.locator("#user-menu");
+  await button.click();
+  const kibana = menu.getByRole("link", { name: "Kibana" });
+  await kibana.waitFor();
+  check((await kibana.getAttribute("rel")).includes("noopener"), "a link of the team can control lauger's tab");
+  const shown = (await menu.innerText()).split("\n").map((line) => line.trim()).filter(Boolean).join();
+  check(shown === "Kibana,lauger on GitHub", `the menu has ${shown}`);
+  await accessible(page, "menu");
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+
+  // As if an admin called Ann had signed in
+  await page.evaluate(() => showUser({ user: "ann", admin: true, version: null }));
+  await page.getByRole("button", { name: "Menu of ann" }).click();
+  await menu.getByRole("button", { name: "Sign out" }).waitFor();
+  await accessible(page, "menu of an admin");
+  await menu.getByRole("link", { name: "Admin" }).click();
+  await page.getByRole("heading", { name: "Admin", level: 1 }).waitFor();
+  check(!(await menu.isVisible()), "the menu stays open on the next page");
+  await page.unroute(/\/api\/team-links$/);
+  await page.goto(`${site}/#/`);
+  await page.reload();
 }
 
 /// Each state offers only ways to search again that the server accepts in it.
@@ -654,6 +685,7 @@ async function run() {
     await deleteSearches(page, id);
     await filterAndDeleteSeveral(page);
     await useTemplates(page);
+    await openMenu(page);
     await updateUnderneath(page);
 
     for (const [name, hash, heading] of [

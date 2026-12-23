@@ -39,11 +39,11 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.names);
+    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.names);
   drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
 }
@@ -62,6 +62,7 @@ async function refreshAdmin() {
     const oldWebhook = JSON.stringify(adminState?.webhook.set);
     const oldNames = JSON.stringify(adminState?.names);
     const oldCommon = JSON.stringify(adminState?.common_values);
+    const oldLinks = JSON.stringify(adminState?.team_links);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
@@ -69,6 +70,7 @@ async function refreshAdmin() {
     drawLastMessage();
     if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
     if (first || JSON.stringify(latest.common_values) !== oldCommon) drawCommonValues();
+    if (first || JSON.stringify(latest.team_links) !== oldLinks) drawTeamLinks();
   } catch (error) {
     if (mine !== visit) return;
     lost = true;

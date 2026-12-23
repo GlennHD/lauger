@@ -9,6 +9,9 @@ access. You see only results from data that you can read.
 **The home page** shows running and recent searches, what was found lately and open investigations, yours or your
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
+**The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. You also
+sign out there.
+
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">
   <source media="(prefers-reduced-motion: reduce)" srcset="images/home-still-light.webp">
@@ -25,7 +28,7 @@ team's. Paste IOCs there to see who searched for them before, and select **Searc
   <img src="images/new-search-light.webp" alt="A search gets a name, pasted IOCs, a time range and two templates. Then its coverage shows the data and fields, before it starts">
 </picture>
 
-Select **New search**.
+Paste IOCs on the home page, or select **Searches**, **New search**.
 
 1. **Give it a name,** if you like. Otherwise it is "Untitled", and you can rename it later.
 2. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP

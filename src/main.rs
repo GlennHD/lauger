@@ -41,6 +41,7 @@ mod search;
 mod sim;
 mod sso;
 mod store;
+mod team_links;
 mod templates;
 mod time;
 mod unseen;

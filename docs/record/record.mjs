@@ -371,7 +371,8 @@ const GUIDE = {
   },
 
   async "new-search"(film, page) {
-    await page.locator("#nav").getByRole("link", { name: "New search" }).click();
+    await page.locator("#nav").getByRole("link", { name: "Searches" }).click();
+    await page.locator("#searches").getByRole("link", { name: "New search" }).click();
     await page.locator("#template-choices").getByText("Firewall").waitFor();
     await film.begin();
     await film.click(page.locator("#search-name"), 150);

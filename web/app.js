@@ -286,6 +286,8 @@ function showSignIn() {
   visit += 1;
   for (const id of ["nav", "user", "version", ...PAGES]) $(id).hidden = true;
   $("sign-in").hidden = false;
+  if ($("user-menu").matches(":popover-open")) $("user-menu").hidePopover();
+  $("team-links").replaceChildren();
   stopNews();
 }
 
@@ -296,14 +298,19 @@ function showUser({ user: name, admin: isAdmin, version }) {
   user = name;
   admin = isAdmin === true;
   $("admin-link").hidden = !admin;
+  // Without sign-in, the menu only has links
   $("user-name").textContent = name ?? "";
-  $("user").hidden = !name;
+  $("user-name").hidden = $("sign-out").hidden = !name;
+  $("user-button").dataset.tip = name ?? "Menu";
+  $("user-button").ariaLabel = name ? `Menu of ${name}` : "Menu";
+  $("user").hidden = false;
   // An old page must not say that it is the new version
   if (version && !newPage) $("version").textContent = `lauger ${version}`;
   $("version").hidden = !version;
   $("nav").hidden = false;
   $("sign-in").hidden = true;
   route();
+  loadTeamLinks().catch(showError);
   checkNews();
 }
 
@@ -1916,9 +1923,9 @@ function route() {
   const [, page = ""] = addressParts();
   if (page && (!PAGES.includes(page) || page === "home" || (page === "admin" && !admin))) return location.replace("#/");
   for (const id of PAGES) $(id).hidden = id !== (page || "home");
-  document.querySelectorAll("nav a").forEach((link) => {
+  document.querySelectorAll("nav a, #admin-link").forEach((link) => {
     // The page of one search is under Searches, and so on
-    const part = { search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
+    const part = { new: "searches", search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
     if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === addressParts().join("/") ? "page" : "true"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();

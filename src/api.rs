@@ -30,6 +30,7 @@ use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
 use crate::store::{self, Store};
+use crate::team_links;
 use crate::templates;
 use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
@@ -342,6 +343,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(columns::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(home::router(server.clone()))
+        .merge(team_links::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
         // Everything above needs an analyst. What follows does not.
@@ -2325,6 +2327,34 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn admins_put_links_in_the_menu_of_everyone() {
+        let elastic = elastic_with(Arc::default(), Arc::default()).await;
+        let test = Test::with_server("team_links", with_admins(elastic), |_| ()).await;
+        let (bob, eve) = (test.browser("bob").await, test.browser("eve").await); // eve is an admin
+        let link = |name: &str, address: &str| json!({ "name": name, "address": address });
+        assert_eq!(bob.get("team-links").await, json!({ "links": [] }));
+        assert_eq!(eve.post("admin/team-links", link("Kibana", "javascript:alert(1)")).await.0, 400);
+        for (name, address) in [("Kibana", "https://old.example"), ("Wiki", "https://wiki.example/lauger")] {
+            assert_eq!(eve.post("admin/team-links", link(name, address)).await.0, 200);
+        }
+        // Changing one leaves it in its place
+        assert_eq!(eve.post("admin/team-links", link("Kibana", "https://kibana.example/")).await.0, 200);
+        let expected = [link("Kibana", "https://kibana.example/"), link("Wiki", "https://wiki.example/lauger")];
+        assert_eq!(bob.get("team-links").await, json!({ "links": expected }));
+        assert_eq!(eve.get("admin").await["team_links"][0]["by"], "eve");
+        for status in [200, 404] {
+            assert_eq!(eve.post("admin/team-links/remove", json!({ "name": "Kibana" })).await.0, status);
+        }
+        assert_eq!(bob.get("team-links").await, json!({ "links": expected[1..] }));
+        for n in 2..=20 {
+            let more = eve.post("admin/team-links", link(&format!("Link {n}"), "https://a.example")).await;
+            assert_eq!(more.0, 200);
+        }
+        assert_eq!(eve.post("admin/team-links", link("Too many", "https://a.example")).await.0, 400);
+        assert_eq!(eve.post("admin/team-links", link("Wiki", "https://b.example")).await.0, 200);
+    }
+
+    #[tokio::test]
     async fn common_values_only_warn() {
         let test = Test::with_sign_in("common", elastic_with_users(Arc::default()).await).await;
         let (ann, eve) = (test.browser("ann").await, test.browser("eve").await);
@@ -3735,7 +3765,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 69] = [
+    const AUDITED: [(&str, &str); 72] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3814,6 +3844,10 @@ pub mod tests {
         ("POST /api/admin/names/remove", "unlink-user-name"),
         ("POST /api/admin/common-values", "change-common-values"),
         ("POST /api/admin/common-values/remove", "change-common-values"),
+        // Which links the menu has
+        ("GET /api/team-links", ""),
+        ("POST /api/admin/team-links", "change-team-links"),
+        ("POST /api/admin/team-links/remove", "change-team-links"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
         // Like the list of searches, and which of these someone has read or follows
@@ -3998,6 +4032,7 @@ pub mod tests {
             ("POST /api/history", json!({ "iocs": [{ "ioc": "198.51.100.1", "ioc_type": "ip" }] })),
             ("GET /api/notifications", Value::Null),
             ("GET /api/home", Value::Null),
+            ("GET /api/team-links", Value::Null),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
             ("POST /api/searches/{id}/follow", json!({ "follow": true })),
             ("GET /api/searches/{id}/events", Value::Null),
@@ -4054,6 +4089,8 @@ pub mod tests {
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
             ("POST /api/admin/common-values", json!({ "value": "*.corp.example", "what": "our own" })),
             ("POST /api/admin/common-values/remove", json!({ "value": "*.corp.example" })),
+            ("POST /api/admin/team-links", json!({ "name": "Kibana", "address": "https://kibana.example.com" })),
+            ("POST /api/admin/team-links/remove", json!({ "name": "Kibana" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),
         ] {

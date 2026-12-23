@@ -59,6 +59,7 @@ never deletes it.
 | `create-template`, `change-template`, `delete-template` | A template was made, changed or deleted |
 | `change-setting` | A setting for the whole team was changed |
 | `change-common-values` | An admin changed the list of very common values, with the value |
+| `change-team-links` | An admin changed the links in the menu, with the name and address |
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |
