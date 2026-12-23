@@ -1,19 +1,19 @@
 # Test coverage: 94.3%
 
-`cargo test` and the browser test run 14,900 of 15,808 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 14,943 of 15,851 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `7b11500`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `5ddef59`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
 | `src/quiet.rs` | 72.1% | 31 of 43 |
 | `src/plan.rs` | 85.9% | 358 of 417 |
-| `src/search.rs` | 86.5% | 1,523 of 1,760 |
+| `src/search.rs` | 86.6% | 1,535 of 1,772 |
 | `src/import.rs` | 86.8% | 627 of 722 |
 | `src/main.rs` | 86.9% | 313 of 360 |
 | `src/report.rs` | 87.1% | 384 of 441 |
@@ -63,6 +63,7 @@ Measured for `7b11500`. GitHub Actions writes this branch after each change to t
 | `src/links.rs` | 100.0% | 64 of 64 |
 | `src/message.rs` | 100.0% | 14 of 14 |
 | `src/names.rs` | 100.0% | 52 of 52 |
+| `src/pace.rs` | 100.0% | 31 of 31 |
 | `src/page.rs` | 100.0% | 30 of 30 |
 | `src/preferences.rs` | 100.0% | 62 of 62 |
 | `src/repeats.rs` | 100.0% | 38 of 38 |
