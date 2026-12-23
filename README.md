@@ -1,31 +1,32 @@
-# Test coverage: 83.6%
+# Test coverage: 81.4%
 
-`cargo test` and the browser test run 12,278 of 14,682 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 12,445 of 15,293 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `1605014`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `9a4255d`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
+| `src/audit.rs` | 64.5% | 214 of 332 |
+| `src/page.rs` | 65.0% | 26 of 40 |
+| `src/store.rs` | 66.0% | 198 of 300 |
+| `src/main.rs` | 67.4% | 296 of 439 |
 | `src/import.rs` | 67.9% | 576 of 848 |
 | `src/metrics.rs` | 69.1% | 195 of 282 |
-| `src/main.rs` | 69.4% | 300 of 432 |
-| `src/page.rs` | 71.8% | 28 of 39 |
-| `src/store.rs` | 71.9% | 205 of 285 |
+| `src/api.rs` | 70.8% | 1,344 of 1,897 |
 | `src/reuse.rs` | 72.3% | 222 of 307 |
-| `src/audit.rs` | 72.8% | 222 of 305 |
-| `src/api.rs` | 76.5% | 1,363 of 1,782 |
-| `src/admin.rs` | 78.2% | 283 of 362 |
-| `src/history.rs` | 78.6% | 796 of 1,013 |
+| `src/admin.rs` | 72.5% | 274 of 378 |
+| `src/auth.rs` | 76.7% | 715 of 932 |
+| `src/history.rs` | 78.5% | 795 of 1,013 |
+| `src/investigations.rs` | 78.7% | 629 of 799 |
 | `src/templates.rs` | 79.6% | 403 of 506 |
 | `src/expiry.rs` | 80.4% | 483 of 601 |
 | `src/names.rs` | 81.0% | 51 of 63 |
 | `src/unseen.rs` | 81.0% | 102 of 126 |
-| `src/investigations.rs` | 82.8% | 645 of 779 |
 | `src/plan.rs` | 84.4% | 303 of 359 |
 | `src/search.rs` | 84.7% | 1,413 of 1,669 |
 | `src/sso.rs` | 89.2% | 91 of 102 |
@@ -36,7 +37,6 @@ Measured for `1605014`. GitHub Actions writes this branch after each change to t
 | `src/request.rs` | 92.4% | 73 of 79 |
 | `src/restart.rs` | 92.9% | 92 of 99 |
 | `src/monitor.rs` | 92.9% | 145 of 156 |
-| `src/auth.rs` | 94.3% | 716 of 759 |
 | `src/backup.rs` | 94.8% | 164 of 173 |
 | `src/webhook.rs` | 95.8% | 136 of 142 |
 | `src/people.rs` | 96.6% | 168 of 174 |
@@ -44,6 +44,7 @@ Measured for `1605014`. GitHub Actions writes this branch after each change to t
 | `src/notify.rs` | 97.7% | 167 of 171 |
 | `src/ioc.rs` | 97.9% | 328 of 335 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
+| `src/profiles.rs` | 98.7% | 234 of 237 |
 | `src/combined.rs` | 99.2% | 383 of 386 |
 | `src/columns.rs` | 100.0% | 244 of 244 |
 | `src/home.rs` | 100.0% | 54 of 54 |
