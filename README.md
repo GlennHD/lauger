@@ -1,13 +1,13 @@
-# Test coverage: 93.7%
+# Test coverage: 93.8%
 
-`cargo test` and the browser test run 12,104 of 12,911 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 12,186 of 12,993 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `16d2d9c`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `91da65d`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -26,9 +26,9 @@ Measured for `16d2d9c`. GitHub Actions writes this branch after each change to t
 | `src/monitor.rs` | 92.9% | 145 of 156 |
 | `src/auth.rs` | 94.3% | 716 of 759 |
 | `src/backup.rs` | 94.8% | 164 of 173 |
-| `src/audit.rs` | 94.9% | 222 of 234 |
+| `src/audit.rs` | 94.9% | 223 of 235 |
 | `src/webhook.rs` | 95.8% | 136 of 142 |
-| `src/api.rs` | 96.4% | 1,380 of 1,431 |
+| `src/api.rs` | 96.4% | 1,381 of 1,432 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
 | `src/investigations.rs` | 96.9% | 682 of 704 |
 | `src/common_values.rs` | 97.1% | 101 of 104 |
@@ -37,7 +37,7 @@ Measured for `16d2d9c`. GitHub Actions writes this branch after each change to t
 | `src/notify.rs` | 97.7% | 167 of 171 |
 | `src/ioc.rs` | 97.9% | 328 of 335 |
 | `src/templates.rs` | 98.2% | 435 of 443 |
-| `src/admin.rs` | 98.6% | 275 of 279 |
+| `src/admin.rs` | 98.6% | 280 of 284 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
 | `src/metrics.rs` | 98.9% | 182 of 184 |
 | `src/unseen.rs` | 99.0% | 102 of 103 |
@@ -50,4 +50,5 @@ Measured for `16d2d9c`. GitHub Actions writes this branch after each change to t
 | `src/names.rs` | 100.0% | 52 of 52 |
 | `src/page.rs` | 100.0% | 30 of 30 |
 | `src/repeats.rs` | 100.0% | 38 of 38 |
+| `src/team_links.rs` | 100.0% | 75 of 75 |
 | `src/time.rs` | 100.0% | 63 of 63 |
