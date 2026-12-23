@@ -21,6 +21,11 @@ four data tiers and single sign-on.
 
 [CLAUDE.md](CLAUDE.md) explains how the parts fit together, and why.
 
+## Pull requests
+
+For a new feature, please open an issue first. Whatever reaches main installs itself on servers, so the owner reads every
+pull request from someone else before merging it.
+
 ## Pictures
 
 The recordings and drawings in the guides come from [one script](docs/record/README.md). Run it when the page changes.
