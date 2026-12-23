@@ -9,9 +9,9 @@ name: Checks
 on:
   push:
     branches: [main]
-    paths-ignore: &no-code ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+  # Without paths, because main requires `test`, and would wait forever for a run that never starts
   pull_request:
-    paths-ignore: *no-code
 
 concurrency:
   group: checks-${{ github.ref }}
@@ -27,7 +27,30 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
 
 jobs:
+  # Whether a pull request changes more than documentation: the same paths as above
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.code.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # GitHub checks out the merge, and its first parent is main
+      - id: code
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+            git diff --quiet HEAD^1 HEAD -- . ':!*.md' ':!docs' ':!.github/ISSUE_TEMPLATE'; then
+            echo "code=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Main requires this, and GitHub counts skipped as passed. So only a clear "no" skips it.
   test:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'no' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

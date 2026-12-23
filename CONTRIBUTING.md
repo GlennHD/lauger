@@ -34,5 +34,5 @@ The recordings and drawings in the guides come from [one script](docs/record/REA
 
 Changes to the code are tested on main and in pull requests. After that, main is published as a
 [release](https://github.com/GlennHD/lauger/releases), and servers that update themselves install it. The same
-run writes the [test coverage](https://github.com/GlennHD/lauger/tree/coverage). Changes to
-documentation alone run nothing.
+run writes the [test coverage](https://github.com/GlennHD/lauger/tree/coverage). For changes
+to documentation alone, the tests are skipped.

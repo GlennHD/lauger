@@ -34,7 +34,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- serve --sign-in
 
 GitHub runs `.github/workflows/checks.yml` on main and on pull requests only, to save
-minutes, and not for changes to documentation alone, so run the same locally before merging into main: `cargo fmt --check`,
+minutes, and skips `test` for changes to documentation alone, so run the same locally before merging into main: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` and `npm test` in
 `tests/browser/`. Dependencies are checked for known holes when `Cargo.toml` or
 `Cargo.lock` change. Fix a test that fails now and then; don't retry it or give it more
@@ -146,6 +146,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
   name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
   restart cut off.
+- Main can require the checks `test` and `updates`, so they must report on every pull request: never rename those jobs or
+  give their `pull_request` a `paths` filter. `dependencies` has one, so it can't be required.
 - After a push to main passes, `checks.yml` publishes a build, and the hosted VM installs it by
   itself (`deploy/lauger-update`, `deploy/gcp.md`). So whatever reaches main reaches people. The updater needs
   `--version`, `backup`, `/ready` and these counters: `build_info`, `active_searches` and `unused_seconds`. It
