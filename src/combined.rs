@@ -125,6 +125,11 @@ struct Kept {
 }
 
 impl Cache {
+    /// The search was deleted.
+    pub fn forget(&self, id: &str) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    }
+
     pub fn read(&self, id: &str, path: &Path, running: bool) -> Result<Arc<Evidence>> {
         let file = path.metadata()?;
         let stat = (file.len(), file.modified()?);

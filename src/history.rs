@@ -513,19 +513,37 @@ pub fn forget(store: &Store, gone: &HashSet<&str>) -> Result<()> {
         return Ok(());
     }
     store.write(|db| {
-        db.execute_batch("CREATE TEMP TABLE gone (number INTEGER PRIMARY KEY)")?;
-        for id in gone {
-            db.execute("INSERT INTO gone SELECT number FROM past_search WHERE id = ?1", [id])?;
-        }
+        forget_in(db, gone)?;
+        // A file that was replaced can leave some behind too
         db.execute_batch(
-            "DELETE FROM past_ioc WHERE search IN (SELECT number FROM gone);
-             DELETE FROM past_search WHERE number IN (SELECT number FROM gone);
-             DELETE FROM past_value WHERE NOT EXISTS (SELECT 1 FROM past_ioc WHERE past_ioc.value = past_value.number);
-             DELETE FROM past_sources WHERE number NOT IN (SELECT sources FROM past_search WHERE sources IS NOT NULL);
-             DROP TABLE gone",
+            "DELETE FROM past_value WHERE NOT EXISTS (SELECT 1 FROM past_ioc WHERE past_ioc.value = past_value.number);
+             DELETE FROM past_sources WHERE number NOT IN (SELECT sources FROM past_search WHERE sources IS NOT NULL)",
         )?;
-        anyhow::Ok(())
+        Ok(())
     })
+}
+
+/// The same, as part of a larger change. It looks only at what these searches had, because
+/// everyone waits for it.
+pub fn forget_in(db: &Transaction, gone: &HashSet<&str>) -> Result<()> {
+    db.execute_batch("CREATE TEMP TABLE gone (number INTEGER PRIMARY KEY)")?;
+    for id in gone {
+        db.execute("INSERT INTO gone SELECT number FROM past_search WHERE id = ?1", [id])?;
+    }
+    db.execute_batch(
+        "CREATE TEMP TABLE gone_value AS
+          SELECT DISTINCT value FROM past_ioc WHERE search IN (SELECT number FROM gone);
+         CREATE TEMP TABLE gone_sources AS
+          SELECT DISTINCT sources FROM past_search WHERE number IN (SELECT number FROM gone) AND sources IS NOT NULL;
+         DELETE FROM past_ioc WHERE search IN (SELECT number FROM gone);
+         DELETE FROM past_search WHERE number IN (SELECT number FROM gone);
+         DELETE FROM past_value WHERE number IN (SELECT value FROM gone_value)
+          AND NOT EXISTS (SELECT 1 FROM past_ioc WHERE past_ioc.value = past_value.number);
+         DELETE FROM past_sources WHERE number IN (SELECT sources FROM gone_sources)
+          AND number NOT IN (SELECT sources FROM past_search WHERE sources IS NOT NULL);
+         DROP TABLE gone; DROP TABLE gone_value; DROP TABLE gone_sources",
+    )?;
+    Ok(())
 }
 
 // Looking up IOCs

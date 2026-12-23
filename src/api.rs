@@ -33,7 +33,7 @@ use crate::templates;
 use crate::time::{Time, last_days};
 use crate::webhook::{self, Webhook};
 use crate::{Elastic, HttpError, parse_days, parse_target};
-use crate::{monitor, restart};
+use crate::{deletion, monitor, restart};
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -197,6 +197,10 @@ pub fn bad(error: impl std::fmt::Display) -> Failure {
     failure(StatusCode::BAD_REQUEST, error)
 }
 
+fn gone() -> Failure {
+    failure(StatusCode::NOT_FOUND, "no such search: its owner may have deleted it")
+}
+
 /// Something is wrong on the server, such as a full disk
 pub fn broken(error: impl Into<anyhow::Error>) -> Failure {
     failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", error.into()))
@@ -331,6 +335,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(investigations::router(server.clone()))
         .merge(templates::router(server.clone()))
         .merge(expiry::router(server.clone()))
+        .merge(deletion::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
@@ -435,12 +440,15 @@ impl Server {
         }
         let path = self.path(id);
         if !is_id(id) || !path.exists() {
-            return Err(failure(StatusCode::NOT_FOUND, "no such search"));
+            return Err(gone());
         }
         let mut entry = blocking(move || load(&path).context("could not read this search")).await?;
         (entry.stopped_by, entry.low_priority) = self.notices(id).map_err(broken)?;
         entry.templates = templates::used_by(&self.store, id)?;
         let mut searches = self.searches();
+        if !self.path(id).exists() {
+            return Err(gone()); // while it was read
+        }
         searches.retain(|_, entry| entry.is_live() || entry.used.elapsed() < KEPT);
         searches.entry(id.into()).or_insert(entry);
         Ok(())
@@ -509,7 +517,7 @@ impl Server {
     }
 
     pub fn find<'a>(&self, searches: &'a mut BTreeMap<String, Entry>, id: &str) -> Reply<&'a mut Entry> {
-        searches.get_mut(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "no such search"))
+        searches.get_mut(id).ok_or_else(gone)
     }
 
     /// Find a search to change it, which only its owner may do. It runs with their
@@ -2714,7 +2722,10 @@ pub mod tests {
         );
         assert_eq!(reply["rejected"][0]["line"], 3);
         assert_eq!(test.post("searches/none/start", json!({})).await.0, 404);
-        assert_eq!(test.get("searches/none").await, json!({ "error": "no such search" }));
+        assert_eq!(
+            test.get("searches/none").await,
+            json!({ "error": "no such search: its owner may have deleted it" })
+        );
     }
 
     #[tokio::test]
@@ -3687,7 +3698,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 62] = [
+    const AUDITED: [(&str, &str); 63] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3720,6 +3731,7 @@ pub mod tests {
         ("POST /api/searches/{id}/start", "start-search"),
         ("POST /api/searches/{id}/again", "create-search"),
         ("POST /api/searches/{id}/stop", "stop-search"),
+        ("POST /api/searches/{id}/delete", "delete-search"),
         // Only once there are results
         ("GET /api/searches/{id}", "open-results"),
         ("GET /api/searches/{id}/events", "open-events"),
@@ -4062,6 +4074,13 @@ pub mod tests {
         ];
         assert_eq!(test.new_actions(&mut seen), expected);
         called.insert("POST /api/searches/{id}/again");
+
+        // ann's own, which the admin stopped
+        for (who, status) in [(&bob, 403), (&ann, 200)] {
+            assert_eq!(who.post(&format!("{own}/delete"), json!({})).await.0, status);
+        }
+        assert_eq!(test.new_actions(&mut seen), ["bob delete-search failure", "ann delete-search success"]);
+        called.insert("POST /api/searches/{id}/delete");
 
         // Refusals
         for path in ["events", "timeline", "events.csv", "file"] {

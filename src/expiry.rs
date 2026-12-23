@@ -392,6 +392,14 @@ impl Stored {
     }
 }
 
+/// Who chose to keep a search, if that counts. Without a limit nobody can see or end it.
+pub fn kept_search(server: &Server, db: &Connection, id: &str) -> Result<Option<Value>> {
+    if !server.has_admins() || setting(db)?.days.is_none() {
+        return Ok(None);
+    }
+    Ok(kept(db, "search", id, Time::now().millis())?)
+}
+
 /// Who keeps the events of a search or investigation, and why
 fn kept(db: &Connection, kind: &str, id: &str, now: i64) -> rusqlite::Result<Option<Value>> {
     let mut find =
@@ -511,6 +519,9 @@ fn expire(server: &Server, search: &Stored, days: u32, now: i64) -> Result<()> {
         let file = path.metadata()?;
         Ok((file.len(), file.modified()?))
     };
+    if !path.exists() {
+        return Ok(()); // its owner just deleted it
+    }
     let before = stat()?;
     let mut report = None;
     if search.sum(upto).1 > 0 {
@@ -526,7 +537,7 @@ fn expire(server: &Server, search: &Stored, days: u32, now: i64) -> Result<()> {
     {
         // Nobody can start it, keep it or change the limit from here on
         let mut searches = server.searches();
-        if searches.get(id).is_some_and(|entry| entry.state.is_active()) || stat()? != before {
+        if searches.get(id).is_some_and(|entry| entry.state.is_active()) || !stat().is_ok_and(|now| now == before) {
             return Ok(());
         }
         let done = server.store.write(|db| {
