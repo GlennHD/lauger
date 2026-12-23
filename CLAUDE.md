@@ -228,6 +228,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   analyst can read. It covers all saved searches, through `src/history.rs`. The results
   file has the sizes in its "plan" record and a "cut" record for each slice that
   was too large. Leave out what was not recorded, and never count work twice.
+- The metrics by person (`src/people.rs`, `web/people.js`) read the audit log when someone asks, and keep nothing
+  on disk. Only admins see everyone until one opens it to all. Never add anything that tells what a search found.
+  A new audit action needs a decision in `part_of`.
 - `src/import.rs` reads CSV, MISP and STIX files. Everything that could be an IOC ends
   up in its list or in its problems. Files are untrusted: nothing they point to is fetched.
 - Raw message text is only searched with `--search-message`, because it is heavy.

@@ -71,6 +71,8 @@ pub enum Action {
     LinkName,
     UnlinkName,
     OpenAudit,
+    /// The metrics of others, by name
+    OpenPeople,
     ChangeExpiry,
     KeepEvents,
     /// By the server itself
@@ -116,6 +118,7 @@ impl Action {
             Action::LinkName => ("link-user-name", "configuration", "creation"),
             Action::UnlinkName => ("unlink-user-name", "configuration", "deletion"),
             Action::OpenAudit => ("open-audit-log", "database", "access"),
+            Action::OpenPeople => ("open-people-metrics", "database", "access"),
             Action::ChangeExpiry => ("change-expiry", "configuration", "change"),
             Action::KeepEvents => ("keep-events", "database", "change"),
             Action::RemoveEvents => ("remove-events", "database", "deletion"),
@@ -132,6 +135,7 @@ impl Action {
                 | Action::OpenInvestigation
                 | Action::OpenReport
                 | Action::OpenAudit
+                | Action::OpenPeople
         )
     }
 }
@@ -290,7 +294,7 @@ fn append(path: &Path, line: &str) -> std::io::Result<()> {
 }
 
 /// The log's files, oldest first
-fn files(dir: &Path) -> Result<Vec<String>> {
+pub fn files(dir: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for file in std::fs::read_dir(dir).with_context(|| format!("could not read {}", dir.display()))? {
         let name = file?.file_name().to_string_lossy().into_owned();

@@ -39,6 +39,7 @@ const ACTIONS = {
   "keep-events": "Kept events longer, or stopped that",
   "remove-events": "Expired events were removed",
   "open-audit-log": "Read the audit log",
+  "open-people-metrics": "Saw the metrics by person",
   "start-server": "The server started",
 };
 

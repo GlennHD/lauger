@@ -188,7 +188,9 @@ To delete several, tick them, or tick the box in the heading and choose **Select
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.
 - **Download the report** as a web page to read or print, or as CSV.
 
-**Metrics** shows what lauger has done for the team, with an estimate of the time saved.
+**Metrics** shows what lauger has done for the team, with an estimate of the time saved. **People** there shows when
+each person was active and what they use lauger for. Admins see everyone, and others only themselves, unless an admin
+opens it to all.
 
 If a search says that its events were removed, an admin has set a limit for how long they are kept. Its result
 still counts. **Keep them longer** prevents this for a search or a closed investigation.

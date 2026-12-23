@@ -13,23 +13,33 @@ function duration(minutes) {
   return [hours < 10 ? String(Math.round(hours * 10) / 10) : count(Math.round(hours)), hours === 1 ? "hour" : "hours"];
 }
 
-async function drawMetrics() {
-  const metrics = await api(period ? `metrics?days=${period}` : "metrics");
+/// The heading of both pages: totals of the team, and by person. `again` draws the page.
+function metricsHead(part, again, sub) {
+  // Without sign-in, nobody has a name
+  const parts = user && el("div", { className: "segments", role: "navigation", ariaLabel: "Metrics" }, [["", "Team"], ["people", "People"]].map(([name, text]) => {
+    const link = el("a", { className: "button", href: name ? `#/metrics/${name}` : "#/metrics" }, text);
+    if (name === part) link.ariaCurrent = "page";
+    return link;
+  }));
   const periods = el("div", { className: "segments", role: "group", ariaLabel: "Period" }, PERIODS.map(([days, name]) => {
     const button = el("button", { type: "button", ariaPressed: String(days === period), onclick: () => act(button, async () => {
       period = days;
-      await drawMetrics();
+      await again();
     }) }, name);
     return button;
   }));
+  return el("div", { className: "head" }, el("div", {}, el("h1", {}, "Metrics"), sub), el("div", { className: "metrics-choices" }, parts, periods));
+}
+
+async function drawMetrics() {
+  const mine = visit;
+  const metrics = await api(period ? `metrics?days=${period}` : "metrics");
+  if (mine !== visit) return; // the analyst has moved on
   const { searches, analysts } = metrics;
   $("metrics").replaceChildren(
-    el("div", { className: "head" },
-      el("div", {}, el("h1", {}, "Metrics"),
-        el("p", { className: "sub" }, searches
-          ? `${plural(searches, "search", "searches")}${analysts > 1 ? ` by ${count(analysts)} analysts` : ""}`
-          : "No searches were run in this period.")),
-      periods),
+    metricsHead("", drawMetrics, el("p", { className: "sub" }, searches
+      ? `${plural(searches, "search", "searches")}${analysts > 1 ? ` by ${count(analysts)} analysts` : ""}`
+      : "No searches were run in this period.")),
     ...(searches ? [savedPanel(metrics.saved), searchedPanel(metrics), foundPanel(metrics.found), trends(metrics), counting(metrics)] : []));
 }
 
@@ -100,31 +110,36 @@ const CHARTS = [
   ["queries_avoided", "Queries nobody had to run", (n) => plural(n, "query", "queries")],
 ];
 
-function trends({ steps, unit, searches, left_out }) {
+const barName = ({ from }, unit) => unit === "month" ? from.slice(0, 7) : unit === "week" ? `Week of ${from}` : from;
+
+/// Bars for one of the numbers in the steps. `words(n)` says what a bar stands for.
+function barChart({ steps, unit }, key, words, unknown = false) {
+  const most = Math.max(...steps.map((step) => step[key]));
+  const rest = unknown ? "Not recorded for these searches" : most ? `Most in a ${unit}: ${short(most)}` : "None in this period";
+  const readout = el("p", { className: "sub" }, rest);
+  const bars = el("div", { className: "bars", ariaHidden: "true", onpointerleave: () => { readout.textContent = rest; } },
+    steps.map((step) => {
+      const bar = el("i");
+      // Small amounts must not look like none
+      bar.style.height = step[key] ? `max(2px, ${100 * step[key] / most}%)` : "0";
+      return el("span", { onpointerenter: () => { readout.textContent = `${barName(step, unit)}: ${words(step[key])}`; } }, bar);
+    }));
+  return [readout, bars, el("div", { className: "axis" }, el("span", {}, steps[0]?.from), el("span", {}, steps.at(-1)?.from))];
+}
+
+function trends(metrics) {
+  const { steps, unit, searches, left_out } = metrics;
   if (!steps.length) return null;
-  const name = ({ from }) => unit === "month" ? from.slice(0, 7) : unit === "week" ? `Week of ${from}` : from;
-  const chart = ([key, title, words]) => {
-    const most = Math.max(...steps.map((step) => step[key]));
-    const unknown = key === "events" && left_out.too_old + left_out.filtered >= searches;
-    const rest = unknown ? "Not recorded for these searches" : most ? `Most in a ${unit}: ${short(most)}` : "None in this period";
-    const readout = el("p", { className: "sub" }, rest);
-    const bars = el("div", { className: "bars", ariaHidden: "true", onpointerleave: () => { readout.textContent = rest; } },
-      steps.map((step) => {
-        const bar = el("i");
-        // Small amounts must not look like none
-        bar.style.height = step[key] ? `max(2px, ${100 * step[key] / most}%)` : "0";
-        return el("span", { onpointerenter: () => { readout.textContent = `${name(step)}: ${words(step[key])}`; } }, bar);
-      }));
-    return el("div", { className: "chart" }, el("h3", {}, title), readout, bars,
-      el("div", { className: "axis" }, el("span", {}, steps[0].from), el("span", {}, steps.at(-1).from)));
-  };
+  const unknown = left_out.too_old + left_out.filtered >= searches;
+  const chart = ([key, title, words]) =>
+    el("div", { className: "chart" }, el("h3", {}, title), barChart(metrics, key, words, key === "events" && unknown));
   return el("section", {},
     el("h2", {}, "Over time"),
     el("div", { className: "charts" }, CHARTS.map(chart)),
     el("details", {}, el("summary", {}, "Show as a table"),
       table([upper(unit), num("Searches run", "th"), num("Events covered", "th"), num("IOCs checked", "th"), num("Queries nobody had to run", "th")],
         steps.filter((step) => step.searches).reverse().map((step) =>
-          [name(step), num(count(step.searches)), num(count(step.events)), num(count(step.iocs)), num(count(step.queries_avoided))]))));
+          [barName(step, unit), num(count(step.searches)), num(count(step.events)), num(count(step.iocs)), num(count(step.queries_avoided))]))));
 }
 
 function counting({ left_out: { too_old, filtered, undated } }) {

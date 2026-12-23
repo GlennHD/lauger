@@ -450,6 +450,35 @@ Elasticsearch is only asked which data you can read.
 `POST /api/metrics` takes `{"minutes_per_query": 5}`, from 1 to 60. Any analyst can
 change it, for everyone. It is kept in the database in the results folder.
 
+## GET /api/metrics/people
+
+The same by person, for the last `days` (optional). Admins get everyone, and others only
+themselves, unless an admin opened it to all (`access`). Without sign-in the list is empty.
+
+```json
+{
+  "access": "admins", "everyone": true, "from": "2026-11-24", "active_since": "2026-12-01",
+  "people": [{
+    "id": "native1/bob", "name": "bob", "script": false, "you": false,
+    "last_active": "2026-12-23T09:12:44.120+00:00", "active_days": 9,
+    "used": { "searches": 6, "results": 9, "exports": 1 },
+    "searches": 12, "iocs": 480, "events": 36000
+  }],
+  "unit": "day",
+  "steps": [{ "from": "2026-12-01", "people": 4 }]
+}
+```
+
+- `last_active`, `active_days` and `used` come from the audit log, which starts on
+  `active_since`. They leave out what lauger refused. `used` is on how many days someone used each part:
+  `searches`, `results`, `exports`, `investigations`, `templates` and `admin`.
+- `searches`, `iocs` and `events` count like the totals of the team, from saved searches.
+- Nothing here says what was found, because not everyone may know that.
+- `script`: an API key. These are not in `steps`, which count people.
+- Someone who did nothing in that time is not in the list.
+
+`POST /api/admin/metrics/people` takes `{"access": "everyone"}` or `{"access": "admins"}`. Only for admins.
+
 ## Fields
 
 lauger finds the fields for each type of IOC in the mapping of each index. Templates

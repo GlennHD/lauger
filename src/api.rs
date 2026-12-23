@@ -21,9 +21,10 @@ use crate::investigations;
 use crate::ioc::{self, Ioc};
 use crate::journal::{self, Scope, iso};
 use crate::links::Links;
-use crate::metrics::{self, Setting, Totals};
+use crate::metrics::{self, Period, Setting, Totals};
 use crate::notify;
 use crate::page;
+use crate::people;
 use crate::plan::{self, Limits, Plan};
 use crate::queue::{Load, Member, Watch};
 use crate::repeats::Repeat;
@@ -148,6 +149,8 @@ pub struct Server {
     /// Files can be large, so pages must not wait for this.
     reading: Mutex<()>,
     pub audit: Arc<Audit>,
+    /// What the audit log says about who used lauger when
+    pub activity: people::Activity,
     /// Results files that a report was made from
     pub evidence: combined::Cache,
     /// If there are admins, the queue they set limits for
@@ -346,6 +349,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(columns::router(server.clone()))
         .merge(notify::router(server.clone()))
         .merge(home::router(server.clone()))
+        .merge(people::router(server.clone()))
         .merge(team_links::router(server.clone()))
         .merge(restart::router(server))
         .merge(crate::import::router())
@@ -383,7 +387,7 @@ impl Server {
         history::catch_up(&store, &dir, &files).context("could not read the saved searches")?;
         let audit = Arc::new(Audit::open(dir.join("audit"))?);
         let searches = Mutex::default();
-        let (unread, reading, queue, team_limits, links, checking, evidence) = Default::default();
+        let (unread, reading, queue, team_limits, links, checking, evidence, activity) = Default::default();
         Ok(Self {
             limits,
             confirm,
@@ -398,6 +402,7 @@ impl Server {
             links,
             checking,
             evidence,
+            activity,
             min_free: 0,
             webhook: Webhook::new(Vec::new())?,
             updater: crate::updates::STATE.into(),
@@ -1158,13 +1163,6 @@ async fn targets(Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Valu
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Period {
-    /// How many days back. Without it, all of them.
-    days: Option<u32>,
-}
-
 /// Totals of all the saved searches. What was found counts only where the analyst can
 /// read the data, and that is all this asks Elasticsearch.
 async fn show_metrics(
@@ -1172,10 +1170,7 @@ async fn show_metrics(
     Extension(analyst): Extension<Arc<Analyst>>,
     query: Result<Query<Period>, QueryRejection>,
 ) -> Reply<Json<Value>> {
-    let Query(Period { days }) = query?;
-    if days.is_some_and(|days| !(1..=36_500).contains(&days)) {
-        return Err(bad("days must be from 1 to 36500"));
-    }
+    let days = query?.0.days()?;
     let setting: Setting = server.store.setting(metrics::SETTING).map_err(broken)?;
     let (this, caller) = (server.clone(), analyst.clone());
     let (totals, sources) = blocking(move || {
@@ -2181,7 +2176,7 @@ pub mod tests {
     }
 
     impl Test {
-        async fn new(name: &str, elastic: Elastic) -> Self {
+        pub async fn new(name: &str, elastic: Elastic) -> Self {
             let dir = std::env::temp_dir().join(format!("lauger-test-{}-{name}", std::process::id()));
             Self { url: listen(elastic, &dir).await, dir, client: reqwest::Client::new() }
         }
@@ -3769,7 +3764,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 74] = [
+    const AUDITED: [(&str, &str); 76] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3793,6 +3788,9 @@ pub mod tests {
         // Only totals
         ("GET /api/metrics", ""),
         ("POST /api/metrics", "change-setting"),
+        // Only for those who see their colleagues there
+        ("GET /api/metrics/people", "open-people-metrics"),
+        ("POST /api/admin/metrics/people", "change-setting"),
         // Once for each search whose results are shown
         ("POST /api/history", "open-history"),
         ("GET /api/history", "open-history"),
@@ -4095,6 +4093,7 @@ pub mod tests {
             ("POST /api/admin/expiry", json!({ "days": 90, "seen": 0 })),
             ("POST /api/admin/limits", json!({ "searches_each": 3 })),
             ("POST /api/admin/webhook", json!({ "address": null })),
+            ("POST /api/admin/metrics/people", json!({ "access": "admins" })),
             ("POST /api/admin/names", json!({ "old": "old/ann", "new": "native1/ann", "reason": "moved" })),
             ("POST /api/admin/names/remove", json!({ "old": "old/ann" })),
             ("POST /api/admin/common-values", json!({ "value": "*.corp.example", "what": "our own" })),
@@ -4122,6 +4121,11 @@ pub mod tests {
             }
             called.insert(request);
         }
+        for who in [&ann, &eve, &eve] {
+            assert_eq!(who.status("metrics/people?days=30").await, 200);
+        }
+        assert_eq!(test.new_actions(&mut seen), ["eve open-people-metrics success"]);
+        called.insert("GET /api/metrics/people");
         // Reading the log is in the log too, once for each filter
         let request = "admin/audit?user=ann&before=5";
         assert_eq!((ann.status(request).await, eve.status(request).await), (403, 200));
