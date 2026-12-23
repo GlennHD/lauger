@@ -10,7 +10,7 @@ use crate::auth::{Analyst, Caller};
 use crate::columns::Asked;
 use crate::history::Listing;
 use crate::time::Time;
-use crate::{investigations, templates};
+use crate::{investigations, reminders, templates};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Extension, Query, State as Shared};
 use axum::routing::get;
@@ -51,6 +51,7 @@ async fn show(
     if team {
         searches = latest(&server, &analyst, true).await?;
     }
+    let due = reminders::due(&server, &caller, &analyst).await?;
     let found = found(&server, &analyst).await?;
     let (this, who) = (server.clone(), caller.clone());
     let (investigations, templates) = blocking(move || {
@@ -60,7 +61,7 @@ async fn show(
     })
     .await??;
     Ok(Json(json!({
-        "team": team, "made": made, "templates": templates,
+        "team": team, "made": made, "templates": templates, "due": due,
         "searches": searches, "found": found, "investigations": investigations
     })))
 }
@@ -113,7 +114,7 @@ mod tests {
         let test = Test::with_sign_in("home", elastic_with(Arc::default(), busy.clone()).await).await;
         let (ann, bob, eve) = (test.browser("ann").await, test.browser("bob").await, test.browser("eve").await);
         let empty = json!({
-            "team": true, "made": false, "templates": 0, "searches": [], "found": [], "investigations": []
+            "team": true, "made": false, "templates": 0, "due": [], "searches": [], "found": [], "investigations": []
         });
         assert_eq!(eve.get("home").await, empty);
 

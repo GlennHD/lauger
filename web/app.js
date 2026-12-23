@@ -1275,6 +1275,7 @@ function drawHead() {
   const query = el("button", { type: "button", onclick: () => act(query, openQuery) }, icon("code"), "Show query");
   const more = menuButton("More", [
     search.report?.results && !ACTIVE.includes(search.state) && el("button", { type: "button", onclick: openSummary }, icon("copy"), "Summary for a ticket"),
+    waysToSearchAgain(search).includes("now") && el("button", { type: "button", onclick: openReminder }, icon("clock"), "Remind me to search again"),
     query,
     search.report?.results && el("a", { href: `/api/searches/${search.id}/file`, download: "", className: "button" }, icon("file-down"), "Download results file"),
     admin && el("a", { href: `#/admin/audit/${search.id}`, className: "button" }, icon("shield"), "Audit log"),
@@ -1291,7 +1292,7 @@ function drawHead() {
         el("p", { className: "sub" },
           `${plural(search.ioc_count, "IOC")}, ${clock(search.from).slice(0, 16)} to ${clock(search.to).slice(0, 16)} ${zoneName()}`, ...(search.owner ? [", by ", person(search.owner)] : []), ". ",
           el("strong", {}, stateMark(search)), " ", search.report?.tiers?.length > 0 && tierMarks({ tiers: tiersOf(search.report), left_out: search.report.left_out })),
-        hereToo()),
+        reminderLine(search), hereToo()),
       el("div", { className: "buttons" },
         ACTIVE.includes(search.state) && (search.yours !== false ? stop
           : admin && el("button", { onclick: () => askToStop(search, refresh) }, icon("square"), "Stop as admin")),

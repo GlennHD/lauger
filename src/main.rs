@@ -35,6 +35,7 @@ mod preferences;
 mod profiles;
 mod queue;
 mod quiet;
+mod reminders;
 mod remote;
 mod repeats;
 mod report;

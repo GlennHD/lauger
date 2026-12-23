@@ -198,6 +198,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   news. What else they say comes from `Server::summaries`, like the list of searches, so
   the access rules are the same. A match is left out for whoever can't read the data. What
   the page asks by itself must not keep a session open (`BY_ITSELF` in `src/auth.rs`).
+- Reminders (`src/reminders.rs`, `web/reminders.js`) only say on the home page that it is time to search again. Nothing may start
+  by itself, because lauger keeps no credentials. `again` moves a reminder to the new search.
 - Expiry (`src/expiry.rs`, `web/expiry.js`) removes saved events from results files, and
   nothing else: counts and coverage stay, and "searched" records say how many events were
   removed. It is off until an admin has seen a preview. Age counts from when lauger read an event

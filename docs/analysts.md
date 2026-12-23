@@ -151,6 +151,8 @@ says that shards failed, it does not show everything: trust the count in lauger.
 - **Only the rest:** only what is missing, for example frozen data that you left out.
 - **Up to now:** the same IOCs and data, from the same start until now. It reads only what is new
   or has changed since, and marks new events, such as "2 new". It also works on a colleague's search, if you can read all of its data.
+  To do this regularly, select **Remind me to search again** under **More**. Your home page then offers it when it is time.
+  lauger never searches by itself.
 - **With changes:** the form filled in with the same settings. It reads everything again.
 
 lauger knows what has not changed because Elasticsearch numbers every write to an index. So an event that
@@ -221,6 +223,7 @@ To delete several, tick them, or tick the box in the heading and choose **Select
 - **"No match until" a time** means that everything up to then was searched for that IOC, and newer events were not. You see
   it when a colleague searches for other IOCs later. The time can be up to 3 days before the search was made, because events
   can arrive late. When you pass the result on, always include the time.
+- **Order of matches** shows what came first, from the first to the last match of each IOC.
 - **Say what a match is,** suspicious or expected, with a reason.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.

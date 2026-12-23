@@ -75,7 +75,7 @@ Each has a default, so nothing waits for an answer.
 | Which Elasticsearch role makes someone a lauger admin (`--admin-role`) | Elastic admins | No admins |
 | Whether everyone may read notes in investigations | Team lead | Yes, as with searches |
 | How many requests may run at once, and when frozen data may be searched | Elastic admins | 8 requests, at most half on frozen, at any hour. Admins can set hours on their page |
-| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: an analyst uses **Search up to now** |
+| Whether lauger may hold a key for [scheduled searches](#options-for-scheduled-searches) | Team lead, Elastic admins | No: lauger reminds an analyst, who uses **Search up to now** |
 | Whether searches are announced in a channel, and where (`--webhook-site`) | Team lead | Only in the page |
 
 ### Options for scheduled searches
@@ -91,8 +91,7 @@ results, but no way into Elasticsearch. Every option but the first gives that up
 | **3. A key for each analyst** | lauger makes an API key as the analyst, with read access to only the data in that schedule and an end date. | Many keys to protect, encrypted on disk with a secret that is kept elsewhere. A key keeps the access that the analyst had when it was made, also after they change jobs or leave, until it ends or is revoked. Analysts need `manage_own_api_key`. |
 | **4. Store passwords or refresh tokens** | Nothing that 3 does not do better. | A stolen password works everywhere. Don't. |
 
-**Advice:** build 1 first. It is small, and since only new data is read, a click a week costs
-little. If searches must run unattended, choose 2 with a key limited to the data streams
+**Built:** 1. Since only new data is read, a click a week costs little. If searches must run unattended, choose 2 with a key limited to the data streams
 that scheduled searches need, and let only [admins](docs/server.md#admins) make
 schedules. That is one key to watch and to replace. Choose 3 only if analysts have very
 different access.

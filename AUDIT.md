@@ -130,7 +130,7 @@ where it has them. The rest is under `lauger`. `user.domain` is the Elasticsearc
 - **Sign-ins that never reached Elasticsearch,** because there were too many failures
   or Elasticsearch did not answer. The failures before them are there.
 - **Sessions that ran out.** Only signing out is written.
-- **Which notifications someone got or read, and which searches they follow.** They say no more
+- **Which notifications someone got or read, which searches they follow or want to be reminded of.** They say no more
   than the list of searches.
 - **Who is around, and what they have open.** That is only in memory. The time when each person was last active is in the
   database.

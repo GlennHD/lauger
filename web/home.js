@@ -136,7 +136,7 @@ function firstSteps({ templates: ready }) {
 }
 
 function drawHome(home) {
-  const { team, made, searches, found, investigations } = home;
+  const { team, made, searches, found, due, investigations } = home;
   const views = user && el("div", { className: "segments home-view", role: "group", ariaLabel: "Whose" }, [[false, "Mine"], [true, "Team"]].map(([value, label]) =>
     el("button", { type: "button", ariaPressed: String(value === team), onclick: () => {
       localStorage.setItem(HOME_TEAM, value);
@@ -147,6 +147,7 @@ function drawHome(home) {
     investigations.length > 0 && homeList("Open investigations", "All investigations", "#/investigations", investigations.map(homeInvestigation)),
   ].filter(Boolean);
   const nodes = [
+    due.length > 0 && dueList(due),
     !made && firstSteps(home),
     (made || !team || searches.length > 0 || side.length > 0) && views,
     el("div", { className: "home" },
