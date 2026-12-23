@@ -9,11 +9,17 @@ access. You see only results from data that you can read.
 **The home page** shows running and recent searches, what was found lately and open investigations, yours or your
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
-![The home page: what is known about three pasted IOCs, searches, matches and investigations](images/home.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/home-dark.webp">
+  <img src="images/home-light.webp" alt="The home page: what is known about three pasted IOCs, searches, matches and investigations">
+</picture>
 
 ## Search
 
-![The search page, with IOCs in the table and data chosen](images/search.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/new-search-dark.webp">
+  <img src="images/new-search-light.webp" alt="The search page, with IOCs in the table and data chosen">
+</picture>
 
 Select **New search**.
 
@@ -55,7 +61,10 @@ Good to know:
 A template is one kind of log, such as Firewall: which data it is in, and which of its fields hold IPs, domains and
 hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can duplicate it.
 
-![Changing a template: one table with its data and the fields in each data stream](images/template.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/template-dark.webp">
+  <img src="images/template-light.webp" alt="Changing a template: one table with its data and the fields in each data stream">
+</picture>
 
 - **To make one,** open **Templates**. If there are none yet, lauger suggests some by the names of your data.
   In a new search, **Save as template** keeps the chosen data and fields.
@@ -72,7 +81,10 @@ hashes. Everyone can use every template. Only whoever made it and admins can cha
 
 ## Read the results
 
-![Results: three IOCs with matches, their fields, events and times](images/results.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/results-dark.webp">
+  <img src="images/results-light.webp" alt="Results: three IOCs with matches, their fields, events and times">
+</picture>
 
 | Result | Meaning |
 |---|---|
@@ -130,6 +142,13 @@ choose **Search again**, then **Up to now**. That makes a search of your own.
 **To find a search,** use the funnels in the headings of the list, or select a heading to sort. They look at all searches,
 not only the ones shown. The address keeps your filters, so you can bookmark the list or send a colleague the link.
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/searches-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="images/searches-still-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="images/searches-dark.webp">
+  <img src="images/searches-light.webp" alt="Recording: the list of searches is filtered by name, and the three that are left are selected and deleted together.">
+</picture>
+
 **To delete a search of your own,** use the bin in the list of searches, or its menu. Its results, saved events and coverage are
 gone for everyone, and it no longer counts as an earlier search for its IOCs or in the metrics. The audit log keeps a line about it.
 Stop a running search first, and take one out of its investigations before you delete it. Searches that repeated it keep their results.
@@ -137,7 +156,10 @@ To delete several, tick them, or tick the box in the heading and choose **Select
 
 **Investigations** keep the searches about one incident together, with notes, people and a lead.
 
-![An investigation, with the results of its searches in one table](images/investigation.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/investigation-dark.webp">
+  <img src="images/investigation-light.webp" alt="An investigation, with the results of its searches in one table">
+</picture>
 
 - **Start one** under **Investigations**, or from a search with **Add to an investigation**.
 - **Results of all searches** says "no match" only if the searches together covered the same data, times and fields for

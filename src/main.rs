@@ -7,6 +7,8 @@ mod columns;
 mod combined;
 mod common_values;
 mod deletion;
+#[cfg(test)]
+mod demo;
 mod expiry;
 #[cfg(test)]
 mod fake;

@@ -8,6 +8,7 @@ use crate::Elastic;
 use crate::fields::fits;
 use crate::ioc::{self, Ioc, Kind};
 use crate::queue::Queue;
+use crate::search::source_name;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -189,6 +190,10 @@ pub struct World {
     pub event_size: usize,
     /// The roles of whoever searches
     pub roles: Vec<&'static str>,
+    /// Indices such as ".ds-logs-a-2026.07.01-000001" are in a data stream
+    pub streams: bool,
+    /// Makes the source of an event, for pictures of the page
+    pub source: Option<fn(&Index, &Hit) -> Value>,
     /// Don't write down what was covered, to save memory
     pub forget: bool,
     pub requests: BTreeMap<&'static str, usize>,
@@ -373,8 +378,14 @@ impl World {
             return self.msearch(body);
         }
         if api == "_resolve" {
-            let indices: Vec<Value> = self.indices.iter().map(|index| json!({ "name": index.name() })).collect();
-            return (200, json!({ "indices": indices, "data_streams": [] }));
+            let streams: BTreeSet<String> = self.indices.iter().filter_map(|index| self.stream(index)).collect();
+            let streams: Vec<Value> = streams.iter().map(|name| json!({ "name": name })).collect();
+            let one = |index: &Index| match self.stream(index) {
+                Some(stream) => json!({ "name": index.name(), "data_stream": stream }),
+                None => json!({ "name": index.name() }),
+            };
+            let indices: Vec<Value> = self.indices.iter().map(one).collect();
+            return (200, json!({ "indices": indices, "data_streams": streams }));
         }
         let found = match self.resolve(target) {
             Ok(found) => found,
@@ -403,16 +414,29 @@ impl World {
         }
     }
 
+    fn stream(&self, index: &Index) -> Option<String> {
+        (self.streams && index.original.starts_with(".ds-")).then(|| source_name(&index.original))
+    }
+
     fn resolve(&self, target: &str) -> Result<Vec<usize>, Answer> {
         let mut found = BTreeSet::new();
         for part in target.split(',') {
             let matching: Vec<usize> = match part.strip_suffix('*') {
                 Some(start) => (0..self.indices.len())
                     .filter(|&i| {
-                        self.indices[i].original.starts_with(start) || self.indices[i].name().starts_with(start)
+                        let index = &self.indices[i];
+                        index.original.starts_with(start)
+                            || index.name().starts_with(start)
+                            || self.stream(index).is_some_and(|stream| stream.starts_with(start))
                     })
                     .collect(),
-                None => self.names.get(part).copied().into_iter().collect(),
+                None => match self.names.get(part) {
+                    Some(&i) => vec![i],
+                    None => {
+                        let inside = |&i: &usize| self.stream(&self.indices[i]).as_deref() == Some(part);
+                        (0..self.indices.len()).filter(inside).collect()
+                    }
+                },
             };
             if matching.is_empty() && part.starts_with(".ds-") {
                 // What an analyst sees who can only read the data stream
@@ -526,7 +550,7 @@ impl World {
         }
 
         let (mut total, mut failed, mut timed_out, mut shards, mut took) = (0, 0, false, 0, 1);
-        let mut hits: Vec<(String, Hit)> = Vec::new();
+        let mut hits: Vec<(usize, Hit)> = Vec::new();
         let mut by_index = Vec::new();
         let (mut first, mut last) = (i64::MAX, i64::MIN);
         for &i in found {
@@ -585,7 +609,7 @@ impl World {
                         .iter()
                         .filter(|hit| (from..to).contains(&hit.time) && asked.contains(&hit.shard))
                         .filter(|hit| hit.matches(&iocs))
-                        .map(|hit| (name.clone(), hit.clone())),
+                        .map(|hit| (i, hit.clone())),
                 );
                 if !broken && !timed_out && !self.forget {
                     if !self.terms.contains(&iocs) {
@@ -630,10 +654,14 @@ impl World {
             .iter()
             .take(size)
             .enumerate()
-            .map(|(n, (name, hit))| {
+            .map(|(n, (i, hit))| {
+                let index = &self.indices[*i];
+                let source = match self.source {
+                    Some(source) => source(index, hit),
+                    None => json!({ "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler }),
+                };
                 json!({
-                    "_index": name, "_id": format!("{}-{n}", hit.time),
-                    "_source": { "@timestamp": hit.time, "ioc": hit.ioc, "filler": filler },
+                    "_index": index.name(), "_id": format!("{}-{n}", hit.time), "_source": source,
                     "matched_queries": iocs.iter()
                         .filter(|term| hit.matches(&BTreeSet::from([(*term).clone()])))
                         .map(|(field, _)| field).collect::<BTreeSet<_>>()

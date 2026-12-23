@@ -1,0 +1,32 @@
+name: Something is wrong
+description: lauger fails, or shows something that isn't right
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out real log data, IOCs, host names and keys. For a security problem, see [SECURITY.md](https://github.com/GlennHD/lauger/blob/main/SECURITY.md) instead.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can someone else make it happen?
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: lauger's is at the bottom of its page, or from `lauger --version`.
+      placeholder: lauger build-45, Elasticsearch 9.5
+    validations:
+      required: true
+  - type: checkboxes
+    id: wrong-result
+    attributes:
+      label: Is a result wrong?
+      options:
+        - label: It says "no match" or "complete", but something was missed

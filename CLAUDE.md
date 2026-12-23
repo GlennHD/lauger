@@ -36,7 +36,7 @@ otherwise split long ranges into many separate queries. Enrichment is out of sco
     cargo run --bin lauger -- serve --sign-in
 
 GitHub runs `.github/workflows/checks.yml` on main and on pull requests only, to save
-minutes, so run the same locally before merging into main: `cargo fmt --check`,
+minutes, and not for changes to documentation alone, so run the same locally before merging into main: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` and `npm test` in
 `tests/browser/`. Dependencies are checked for known holes when `Cargo.toml` or
 `Cargo.lock` change. Fix a test that fails now and then; don't retry it or give it more
@@ -141,7 +141,10 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   APIs. A session and its searches share one `Token`, because refresh tokens work once.
 - `README.md` gets a new person to a first search, `docs/analysts.md` is for analysts and
   `docs/server.md` for whoever runs the server. Say each thing in one of them, and change them, with
-  their screenshots, when the page or an option changes.
+  their pictures, when the page or an option changes. `docs/record/record.mjs` makes every picture, light
+  and dark, from the real program and `src/demo.rs`. Never add one with real data.
+- `checks.yml` also measures how much of the Rust code the tests run (`.github/coverage.py`), and keeps it on the
+  `coverage` branch, which only GitHub Actions writes. Nothing goes to another service.
 - `deploy/` and `Dockerfile` are how teams install it. Counters (`src/monitor.rs`) never
   name an IOC, index, search or analyst. `src/restart.rs` stops cleanly and lists what a
   restart cut off.
