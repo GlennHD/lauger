@@ -723,7 +723,7 @@ async function pasteCells(cells, row) {
     types !== undefined && `Types came from ${name(types)}.`,
     comments.length && `${names(comments)} went into Comment.`,
     heading && all.length === 1 && `Left out the heading ${name(0)}.`,
-  ].filter(Boolean).map((text) => text[0].toUpperCase() + text.slice(1)).join(" ");
+  ].filter(Boolean).map(upper).join(" ");
 }
 
 $("iocs").addEventListener("input", (event) => {
@@ -888,7 +888,7 @@ function openRules() {
       picked.clear();
       before.used.forEach((id) => used.add(id));
       before.picked.forEach((name) => picked.add(name));
-      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.textContent = `${upper(error.message)}.`;
       problem.hidden = false;
       loadFields().catch(() => {});
     }
@@ -1248,7 +1248,7 @@ function openAgain(ways) {
       await work();
       $("dialog").close();
     } catch (error) {
-      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.textContent = `${upper(error.message)}.`;
       problem.hidden = false;
     }
     button.disabled = false;
@@ -1500,7 +1500,7 @@ function resultCell(row) {
   const kind = { match: "r-match", "no match": "r-none" }[result] ?? (wrong ? "r-bad" : "r-partial");
   const why = whyIncomplete(row);
   return el("td", { className: kind }, resultText(row),
-    why && el("span", { className: "why" }, result === "match" ? `There may be more: ${why}` : `${why[0].toUpperCase()}${why.slice(1)}`));
+    why && el("span", { className: "why" }, result === "match" ? `There may be more: ${why}` : upper(why)));
 }
 
 /// What this search took from an earlier one, and why that is right
@@ -1680,7 +1680,7 @@ function results(report) {
 
 function coverage(report) {
   const out = [el("h2", {}, `Coverage: ${stateText({ state: report.coverage, left_out: report.left_out })}`)];
-  if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${report.problem[0].toUpperCase()}${report.problem.slice(1)}.`));
+  if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${upper(report.problem)}.`));
   if (report.tiers.length) {
     const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
     const tiers = report.tiers.map((t) => ({
