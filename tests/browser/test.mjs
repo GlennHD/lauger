@@ -57,6 +57,7 @@ const showsVersion = (page) => page.locator("#version").getByText(/^lauger (buil
 /// The home page of someone new leads to a first search, and takes pasted IOCs along.
 async function firstVisit(page) {
   await page.goto(site);
+  await page.waitForFunction(() => document.querySelector(".brand img").naturalWidth > 0); // the icon loads
   await page.getByRole("heading", { name: "Your first search" }).waitFor();
   check(await page.evaluate(() => document.activeElement.id === "look-up-iocs"), "IOCs can't be pasted right away");
   await page.keyboard.insertText("203.0.113.9\nnot an IOC!");

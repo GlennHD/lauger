@@ -32,7 +32,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .brand:hover, a.button:hover { text-decoration: none; }
 .top { display: flex; gap: 28px; align-items: center; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
-.brand { font: 700 17px var(--mono); color: var(--text); }
+.brand { display: inline-flex; align-items: center; gap: 9px; font: 700 17px var(--mono); color: var(--text); }
 nav { display: flex; gap: 18px; }
 nav a { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
 nav a[aria-current] { color: var(--text); font-weight: 600; }

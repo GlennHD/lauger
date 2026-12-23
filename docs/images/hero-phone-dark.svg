@@ -9,11 +9,23 @@
 @keyframes turn { 0% { transform: translateY(0); } 62%, 90% { transform: translateY(-312px); } 100% { transform: translateY(-260px); } }
 @keyframes reveal { 0%, 8% { transform: scaleY(0); opacity: 1; } 60%, 95% { transform: none; opacity: 1; } 99%, 100% { transform: none; opacity: 0; } }
 @keyframes chip { 0%, 62% { opacity: 0; transform: translateY(6px); } 66%, 95% { opacity: 1; transform: none; } 99%, 100% { opacity: 0; } }
+.mark path { transform-box: fill-box; transform-origin: center; animation: mark 11s infinite both; }
+.mark path:nth-child(2) { animation-delay: .25s; }
+.mark path:nth-child(3) { animation-delay: .5s; }
+.mark > path { animation-delay: .75s; }
+@keyframes mark { 0%, 1% { transform: scale(0); } 5%, 95% { transform: none; } 99%, 100% { transform: scale(0); } }
 .lit { animation: lit 11s infinite; }
 @keyframes lit { 0%, 8% { clip-path: inset(0 0 100% 0); opacity: .92; } 60%, 95% { clip-path: inset(0 0 0 0); opacity: .92; } 99%, 100% { clip-path: inset(0 0 0 0); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }</style>
+<g class="mark" transform="translate(80 22) scale(0.96875)"><rect width="64" height="64" rx="14" fill="#0b6470"/>
+  <g stroke="#fff" stroke-width="7" stroke-linecap="round">
+    <path d="M16.4 21L47.6 11"/>
+    <path d="M20.5 31.5L43.5 24.2"/>
+    <path d="M24.6 41.7L39.4 37"/>
+  </g>
+  <path d="M27.9 48.6L36.1 46.3L32 54.5Z" fill="#ffc44d" stroke="#ffc44d" stroke-width="3.2" stroke-linejoin="round"/></g>
 <g font-family="-apple-system, 'Segoe UI', system-ui, 'Noto Sans', Helvetica, Arial, sans-serif" text-anchor="middle">
-<text x="250" y="78" font-size="72" font-weight="700" fill="#e2e8eb" letter-spacing="-2" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Consolas, 'Liberation Mono', monospace">lauger</text>
+<text x="286" y="78" font-size="72" font-weight="700" fill="#e2e8eb" letter-spacing="-2" font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Consolas, 'Liberation Mono', monospace">lauger</text>
 <text x="250" y="126" font-size="29" fill="#e2e8eb">Search months of logs for IOCs.</text>
 <text x="250" y="164" font-size="29" fill="#93a1aa">Know exactly what was searched.</text>
 </g>
