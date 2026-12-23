@@ -11,6 +11,7 @@ use crate::auth::Caller;
 use crate::fields::Class;
 use crate::ioc::Ioc;
 use crate::journal::{Scope, iso};
+use crate::preferences;
 use crate::search;
 use crate::team_links::check_address;
 use crate::time::Time;
@@ -54,6 +55,28 @@ fn check_kibana(address: &str) -> Result<String> {
     url.set_query(None);
     url.set_fragment(None);
     Ok(url.as_str().trim_end_matches('/').into())
+}
+
+/// The address without its space, and the space. The one that Kibana starts with is "default",
+/// and has nothing in the address.
+fn split_space(address: &str) -> (&str, &str) {
+    match address.rsplit_once("/s/") {
+        Some((base, space)) if !space.contains('/') => (base, space),
+        _ => (address, "default"),
+    }
+}
+
+pub fn space_of(address: &str) -> String {
+    split_space(address).1.into()
+}
+
+/// The same Kibana, in the space that somebody prefers
+fn in_space(address: &str, space: Option<&str>) -> String {
+    match space {
+        None => address.into(),
+        Some("default") => split_space(address).0.into(),
+        Some(space) => format!("{}/s/{space}", split_space(address).0),
+    }
 }
 
 /// One of the pills above the events in Discover
@@ -114,6 +137,7 @@ async fn open(
     let Some(Setting { address, .. }) = setting(&server)? else {
         return Err(failure(StatusCode::NOT_FOUND, "no admin has set the address of Kibana"));
     };
+    let address = in_space(&address, preferences::of(&server, &caller).map_err(broken)?.kibana_space.as_deref());
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     let Some((ioc, first, last)) = entry.match_of(&ioc, &ioc_type) else {
@@ -217,6 +241,20 @@ mod tests {
         let length = make(100).unwrap().len();
         assert!(length < MAX_LINK, "{length}");
         assert!(make(2_000).unwrap_err().to_string().contains("too many fields"));
+    }
+
+    #[test]
+    fn everyone_can_have_a_space_of_their_own() {
+        for (address, space, expected) in [
+            ("https://kibana.example/s/soc", None, "https://kibana.example/s/soc"),
+            ("https://kibana.example/s/soc", Some("tier-2"), "https://kibana.example/s/tier-2"),
+            ("https://kibana.example/base", Some("tier-2"), "https://kibana.example/base/s/tier-2"),
+            ("https://kibana.example/base/s/soc", Some("default"), "https://kibana.example/base"),
+        ] {
+            assert_eq!(in_space(address, space), expected);
+        }
+        let spaces = ["https://kibana.example/s/soc", "https://kibana.example"].map(space_of);
+        assert_eq!(spaces, ["soc", "default"]);
     }
 
     #[test]

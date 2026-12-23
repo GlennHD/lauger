@@ -8,6 +8,7 @@ use crate::Elastic;
 use crate::fields::fits;
 use crate::ioc::{self, Ioc, Kind};
 use crate::queue::Queue;
+use crate::remote;
 use crate::search::source_name;
 use axum::Router;
 use axum::body::Bytes;
@@ -127,11 +128,17 @@ impl Index {
 
     /// ILM adds a prefix on the cold and frozen tiers.
     pub fn name(&self) -> String {
-        match self.tier {
-            "cold" => format!("restored-{}", self.original),
-            "frozen" => format!("partial-{}", self.original),
-            _ => self.original.clone(),
-        }
+        let (cluster, original) = remote::split(&self.original);
+        let added = match self.tier {
+            "cold" => "restored-",
+            "frozen" => "partial-",
+            _ => "",
+        };
+        format!("{cluster}{added}{original}")
+    }
+
+    fn is_backing(&self) -> bool {
+        remote::split(&self.original).1.starts_with(".ds-")
     }
 
     fn mapping(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -290,6 +297,18 @@ fn error(status: u16, kind: &str, reason: String) -> Answer {
     (status, json!({ "error": { "type": kind, "reason": reason }, "status": status }))
 }
 
+/// Elasticsearch leaves out another cluster that fails, and replies as if nothing was wrong.
+fn without_errors(target: &str, (status, reply): Answer) -> Answer {
+    if status == 200 || !remote::is_remote(target) {
+        return (status, reply);
+    }
+    let failure = json!({ "status": "skipped", "failures": [{ "reason": reply["error"] }] });
+    let clusters = json!({ "total": 1, "skipped": 1, "failed": 0, "details": { "east": failure } });
+    let shards = json!({ "total": 0, "successful": 0, "failed": 0 });
+    let hits = json!({ "total": { "value": 0 }, "hits": [] });
+    (200, json!({ "timed_out": false, "_shards": shards, "_clusters": clusters, "hits": hits }))
+}
+
 impl World {
     pub fn total_requests(&self) -> usize {
         self.requests.values().sum()
@@ -357,7 +376,7 @@ impl World {
             for (i, index) in self.indices.iter().enumerate() {
                 self.names.insert(index.name(), i);
                 // The old name is an alias, except for the indices of data streams
-                if !index.original.starts_with(".ds-") {
+                if !index.is_backing() {
                     self.names.insert(index.original.clone(), i);
                 }
             }
@@ -377,6 +396,14 @@ impl World {
         if api == "_msearch" {
             return self.msearch(body);
         }
+        if let Some((_, target)) = path.split_once("/_resolve/index/").filter(|_| query.contains("closed")) {
+            let closed: Vec<Value> = (self.resolve(target).unwrap_or_default().into_iter())
+                .map(|i| &self.indices[i])
+                .filter(|index| index.is(Trouble::Closed))
+                .map(|index| json!({ "name": index.name(), "attributes": ["closed"] }))
+                .collect();
+            return (200, json!({ "indices": closed }));
+        }
         if api == "_resolve" {
             let streams: BTreeSet<String> = self.indices.iter().filter_map(|index| self.stream(index)).collect();
             let streams: Vec<Value> = streams.iter().map(|name| json!({ "name": name })).collect();
@@ -389,9 +416,13 @@ impl World {
         }
         let found = match self.resolve(target) {
             Ok(found) => found,
+            Err(answer) if api == "_search" => return without_errors(target, answer),
             Err(answer) => return answer,
         };
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
+        if remote::is_remote(target) && !["_field_caps", "_search"].contains(&api) {
+            return error(400, "illegal_argument_exception", format!("{api} does not reach other clusters"));
+        }
         match api {
             "_settings" => {
                 let one = |&i: &usize| (self.indices[i].name(), json!({ "settings": self.indices[i].settings() }));
@@ -408,14 +439,14 @@ impl World {
             "_field_caps" => self.field_caps(&found, query, &body),
             "_search" => {
                 let shard = query.split_once("_shards:").map(|(_, n)| n.parse().unwrap());
-                self.search(&found, shard, &body)
+                without_errors(target, self.search(&found, shard, &body))
             }
             _ => error(400, "illegal_argument_exception", format!("not simulated: {path}")),
         }
     }
 
     fn stream(&self, index: &Index) -> Option<String> {
-        (self.streams && index.original.starts_with(".ds-")).then(|| source_name(&index.original))
+        (self.streams && index.is_backing()).then(|| source_name(&index.original))
     }
 
     fn resolve(&self, target: &str) -> Result<Vec<usize>, Answer> {
@@ -438,7 +469,7 @@ impl World {
                     }
                 },
             };
-            if matching.is_empty() && part.starts_with(".ds-") {
+            if matching.is_empty() && !part.ends_with('*') && remote::split(part).1.starts_with(".ds-") {
                 // What an analyst sees who can only read the data stream
                 return Err(error(403, "security_exception", format!("unauthorized on indices [{part}]")));
             }
@@ -472,12 +503,23 @@ impl World {
     }
 
     fn field_caps(&self, found: &[usize], query: &str, body: &Value) -> Answer {
+        let mut found = found.to_vec();
+        if let Some(tier) = body["index_filter"]["term"]["_tier"].as_str() {
+            found.retain(|&i| format!("data_{}", self.indices[i].tier) == tier);
+        }
+        // A pattern finds no closed indices
+        if query == "filter_path=indices,failures" {
+            found.retain(|&i| !self.indices[i].is(Trouble::Closed));
+        }
+        if found.is_empty() {
+            return (200, json!({ "indices": [], "fields": {} }));
+        }
         let wanted: Vec<&str> = body["fields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
         let (dead, live): (Vec<&Index>, Vec<&Index>) = found
             .iter()
             .map(|&i| &self.indices[i])
             .partition(|index| index.is(Trouble::Red) || index.is(Trouble::Closed));
-        if live.is_empty() {
+        if live.is_empty() && query != "filter_path=indices,failures" {
             return error(503, "no_shard_available_action_exception", "all shards failed".into());
         }
         let mut fields = Map::new();
@@ -511,6 +553,9 @@ impl World {
         let mut reply = json!({ "indices": names, "fields": fields });
         if !dead.is_empty() {
             reply["failed_indices"] = json!(dead.len());
+            let reason = json!({ "type": "no_shard_available_action_exception", "reason": "no shard" });
+            let failed = |index: &&Index| json!({ "indices": [index.name()], "failure": { "error": reason } });
+            reply["failures"] = dead.iter().map(failed).collect();
         }
         (200, reply)
     }
@@ -524,10 +569,12 @@ impl World {
         let replies: Vec<Value> = lines
             .chunks(2)
             .map(|pair| {
-                let (status, mut reply) = match self.resolve(pair[0]["index"].as_str().unwrap()) {
+                let target = pair[0]["index"].as_str().unwrap();
+                let answer = match self.resolve(target) {
                     Ok(found) => self.search(&found, None, &pair[1]),
                     Err(answer) => answer,
                 };
+                let (status, mut reply) = without_errors(target, answer);
                 reply["status"] = json!(status);
                 reply
             })
@@ -668,13 +715,21 @@ impl World {
                 })
             })
             .collect();
+        // What "profile" says about a query for fields: those that the index has
+        let has = |index: &Index| {
+            let fields = index.mapping().map(|(name, _)| format!("ConstantScore(FieldExistsQuery [field={name}])"));
+            let query = json!([{ "description": fields.collect::<Vec<_>>().join(" ") }]);
+            json!({ "id": format!("[node][{}][0]", index.name()), "searches": [{ "query": query }] })
+        };
+        let profile: Vec<Value> =
+            if body["profile"].is_null() { Vec::new() } else { found.iter().map(|&i| has(&self.indices[i])).collect() };
         let bound = |time: i64| if total > 0 { json!({ "value": time }) } else { json!({ "value": null }) };
         (
             200,
             json!({
                 "took": took, "timed_out": timed_out,
                 "_shards": { "total": shards, "successful": shards - failed, "failed": failed },
-                "hits": { "total": { "value": total }, "hits": events },
+                "hits": { "total": { "value": total }, "hits": events }, "profile": { "shards": profile },
                 "aggregations": {
                     "by_index": { "buckets": by_index }, "iocs": { "buckets": buckets },
                     "first": bound(first), "last": bound(last)

@@ -430,7 +430,7 @@ fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidenc
 }
 
 /// What to call the data that an index belongs to
-fn data_name(index: &str) -> String {
+pub fn data_name(index: &str) -> String {
     let source = source_name(index);
     if source == index { api::pattern(index) } else { source }
 }

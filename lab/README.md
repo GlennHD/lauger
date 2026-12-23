@@ -33,6 +33,13 @@ flattened objects, aliases, runtime fields, values that are not indexed and more
 covers scripts with API keys: limited, revoked and expired ones too. These scripts only ever talk to this computer. `again` and `renamed_during_search`
 move a few indices for good, so after some runs it needs a new lab.
 
+## Two clusters
+
+`clusters.py` checks searches of another cluster: one that is down, roles that hide data there, and values that
+Elasticsearch did not index. It needs any two throwaway clusters that can reach each other, and changes both:
+
+    python3 clusters.py http://127.0.0.1:9210 http://127.0.0.1:9220 127.0.0.1:9320   # a minute
+
 ## A large team
 
 `load.py` needs no Docker. It runs a real lauger server for 40 analysts and 4 scripts

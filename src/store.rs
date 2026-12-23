@@ -13,8 +13,8 @@
 
 use crate::time::Time;
 use crate::{
-    admin, common_values, expiry, history, investigations, links, metrics, names, notify, profiles, repeats,
-    team_links, templates,
+    admin, common_values, expiry, history, investigations, links, metrics, names, notify, preferences, profiles,
+    repeats, team_links, templates,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -60,6 +60,7 @@ const STEPS: &[(&str, Change)] = &[
     ("team links", team_links::make_table),
     ("people", profiles::make_table),
     ("templates for one type", templates::split),
+    ("preferences", preferences::make_table),
 ];
 
 pub struct Store {

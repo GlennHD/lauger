@@ -61,6 +61,13 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Events without an `@timestamp` cannot match a time range, so `plan` does not
   count them.
 
+- Data on another cluster (`east:logs-*`, `src/remote.rs`) says less: no settings, mappings or sizes. Elasticsearch leaves out a
+  cluster that it can't reach without an error, so every reply goes through `remote::skipped`. Take names apart with
+  `remote::split`, and never test them for `.ds-` or `partial-` directly. Nobody but the owner can read matches from
+  there, because privileges here say nothing about it.
+- `src/quiet.rs` finds data without events for more than a day, from the first and last event of each index. It is
+  only a hint, and changes no result.
+
 - `search` searches one index at a time (`--parallel` raises this) and halves any
   time slice that times out. Anything it cannot search becomes a gap, and an
   IOC with a gap is "partial", never "no match". Indices where an IOC type's
@@ -269,6 +276,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   was planted, and `lab/schemas.py` does the same for many ways to map the same fields,
   `lab/team.py` for analysts with different access, and `lab/keys.py` for API keys.
   Run them after changing how `search`, `plan` or sign-in talk to Elasticsearch.
+
+- `lab/clusters.py` checks searches of another cluster, against any two throwaway ones. Run it after changing `src/remote.rs`.
 
 - `lab/live/` keeps adding made-up events to a lab that testers share, as a service on a VM. Get
   approval before running it, or what `live.py console` prints, against anything but the throwaway one.

@@ -437,9 +437,33 @@ async fn no_false_claims_whatever_goes_wrong() {
         .await;
 }
 
+/// Look for what `move_elsewhere` moved where it is now.
+fn follow_elsewhere(scope: &mut Scope) {
+    for target in scope.targets.values_mut().chain([&mut scope.target]) {
+        *target = target
+            .replace(".ds-logs-source001*", "east:.ds-logs-source001*")
+            .replace(".ds-logs-source004*", "east:.ds-logs-source004*");
+        if target == ".ds-logs-*" {
+            target.push_str(",east:.ds-logs-*");
+        }
+    }
+}
+
+/// Move some of the data streams to another cluster.
+fn move_elsewhere(indices: &mut [Index]) {
+    for index in
+        indices.iter_mut().filter(|index| ["source001", "source004"].iter().any(|name| index.original.contains(name)))
+    {
+        index.original.insert_str(0, "east:");
+    }
+}
+
 async fn chaos(seed: u64) {
     let mut random = Random(seed);
     let mut indices = sim::big_cluster(6, 40, END);
+    if seed.is_multiple_of(2) {
+        move_elsewhere(&mut indices);
+    }
     let mut moves = Vec::new();
     for index in &mut indices {
         index.shards = 1 + random.below(3);
@@ -504,6 +528,9 @@ async fn chaos(seed: u64) {
         1 => choose(&mut case.scope, [0..4, 2..6, 5..6]),
         2 => choose(&mut case.scope, [1..6, 0..3, 0..0]),
         _ => {}
+    }
+    if seed.is_multiple_of(2) {
+        follow_elsewhere(&mut case.scope);
     }
     let exclude: &[&str] = if seed.is_multiple_of(3) { &["frozen"] } else { &[] };
     let ready = case.plan(&elastic).await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
@@ -754,6 +781,7 @@ async fn several(seed: u64) -> [usize; 4] {
     const DAYS: i64 = 40;
     let mut random = Random(seed + 1_000);
     let mut indices = sim::big_cluster(3, DAYS, END);
+    move_elsewhere(&mut indices);
     for index in &mut indices {
         if random.below(3) == 0 {
             index.fields.retain(|field| *field != "url.domain");
@@ -787,9 +815,11 @@ async fn several(seed: u64) -> [usize; 4] {
         let mut case = Case::new(&format!("several{seed}-{n}"), own.map(|(_, ioc)| ioc.clone()).collect(), from);
         let hour = (random.below(3) * random.below(24)) as i64 * HOUR / 2;
         case.scope.end = Time::from_millis(END - 1 - to * DAY - if to > 0 { hour } else { 0 }).unwrap();
-        case.scope.target = [".ds-logs-*", ".ds-logs-source000*"][if n < 3 { 0 } else { random.below(2) }].into();
+        case.scope.target =
+            [".ds-logs-*,east:.ds-logs-*", ".ds-logs-source000*"][if n < 3 { 0 } else { random.below(2) }].into();
         if n % 2 == 1 && !seed.is_multiple_of(3) {
             choose(&mut case.scope, [0..2, 0..1 + random.below(3), random.below(2)..2]);
+            follow_elsewhere(&mut case.scope);
         }
         let exclude: &[&str] = if random.below(5) == 0 { &["frozen"] } else { &[] };
         sim.lock().unwrap().search = n;

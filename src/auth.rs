@@ -12,6 +12,7 @@ use crate::links::Links;
 use crate::monitor;
 use crate::profiles::{self, Around};
 use crate::queue::{Member, Queue};
+use crate::remote;
 use crate::search::{original_name, source_name};
 use crate::sso::{self, Auth, Kind, Realm};
 use crate::{Elastic, HttpError};
@@ -170,11 +171,18 @@ enum Reads {
 }
 
 /// Ask Elasticsearch which of these the user can read. Those it says nothing about are left out.
+///
+/// That includes all data on other clusters: roles here can say yes when the other cluster
+/// says no, and nothing tells which fields it hides. So only the owner of a search can see it.
 async fn readable(elastic: &Elastic, names: &BTreeSet<String>) -> Result<BTreeMap<String, bool>> {
+    let names: BTreeSet<&String> = names.iter().filter(|name| !remote::is_remote(name)).collect();
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let question = json!({ "index": [{ "names": names, "privileges": ["read"] }] });
     let ask = elastic.post_once("_security/user/_has_privileges", &question);
     let reply = tokio::time::timeout(CHECK_TIMEOUT, ask).await??;
-    Ok(names.iter().filter_map(|name| Some((name.clone(), reply["index"][name]["read"].as_bool()?))).collect())
+    Ok(names.iter().filter_map(|&name| Some((name.clone(), reply["index"][name]["read"].as_bool()?))).collect())
 }
 
 /// Those of the names that Elasticsearch doesn't call readable, for `Data`
@@ -188,12 +196,13 @@ pub async fn unconfirmed(elastic: &Elastic, mut names: BTreeSet<String>) -> BTre
 }
 
 /// Those of these indices in which a role hides events or fields from whoever searches,
-/// by original name. Elasticsearch leaves those events out without saying so.
+/// by original name. `remote::hidden` is for data on other clusters. Elasticsearch leaves those events out without saying so.
 pub async fn limited<'a>(
     elastic: &Elastic,
     target: &str,
     indices: impl Iterator<Item = &'a str>,
 ) -> Result<BTreeSet<String>> {
+    let Some(target) = &remote::parts(target).1 else { return Ok(BTreeSet::new()) };
     let (roles, hides_events) = match elastic.get("_security/user/_privileges").await {
         Ok(reply) => (list(&reply["indices"]), false),
         // An API key with roles of its own can't ask that, but can look itself up.

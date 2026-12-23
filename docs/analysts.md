@@ -64,6 +64,18 @@ Good to know:
   and `threat.*` are left out unless you add them, because they don't show what happened.
 - **Also search raw message text** is very heavy. Use it only for a few IOCs and a short range.
 
+### Other clusters
+
+If your Elasticsearch is connected to others (cross-cluster search), their data is in the list too, with the name of
+the cluster in front: `east:logs-*`. `*:logs-*` is all of them, without this one. `-east:*` leaves one out. It works
+the same in templates and on the command line. What is different:
+
+- **If a cluster can't be reached, the search stops and says so.** Kibana would show the results of the others, as if
+  there was nothing more.
+- **Only you see your matches there.** Colleagues see the search and its coverage, because lauger can't check whether
+  they may read data on another cluster.
+- **Up to now** reads all of that data again, and its size stays unknown.
+
 ### Templates
 
 A template says where to look for one type of IOC in one kind of log, such as IPs in firewall logs: which data, and
@@ -142,8 +154,9 @@ same name, and a role that now shows other events, but exactly as many. If that 
 
 ### What "no match" does not tell you
 
-- **Data that is gone or never arrived.** If the data starts well after the start of your range,
-  lauger says so, but does not look for gaps in the middle.
+- **Data that is gone or never arrived.** Under Coverage, open **No events for part of the range**: it lists what has none
+  for more than a day, such as a firewall that stopped sending logs. lauger looks at the first and last event of
+  each index, so it can miss a gap inside one.
 - **Data you can't read.** Elasticsearch leaves out indices that you have no access to, so
   lauger can't know about them. If a role hides some events or fields, the result is partial. One case
   goes unnoticed: an API key with roles of its own, whose owner has a role that hides fields.

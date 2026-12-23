@@ -28,8 +28,11 @@ use crate::notify;
 use crate::page;
 use crate::people;
 use crate::plan::{self, Limits, Plan};
+use crate::preferences;
 use crate::profiles::{self, Around};
 use crate::queue::{Load, Member, Watch};
+use crate::quiet::Quiet;
+use crate::remote;
 use crate::repeats::Repeat;
 use crate::search::{self, Progress, Ready, Tiers};
 use crate::sso::Realm;
@@ -359,6 +362,7 @@ fn router(server: Arc<Server>, access: Arc<Access>) -> Router {
         .merge(team_links::router(server.clone()))
         .merge(kibana::router(server.clone()))
         .merge(profiles::router(server.clone()))
+        .merge(preferences::router(server.clone()))
         .merge(restart::router(server.clone()))
         .merge(crate::import::router())
         // Runs after `require`, which says who it is
@@ -745,6 +749,7 @@ impl Server {
         let time = |time: Option<Time>| time.map(|time| iso(time.millis()));
         plan["first_event"] = json!(time(rows.iter().map(|row| row.first).min()));
         plan["no_data_before"] = json!(time(search::no_data_before(rows, ready.scope.start)));
+        plan["quiet"] = Quiet::find(&ready.plan, ready.scope.start, ready.scope.end).record();
         plan["needs_choice"] = json!(self.needs_choice(ready));
         plan["fields"] = ready.survey.record();
         if ready.reuse.is_some() {
@@ -1185,8 +1190,16 @@ fn ioc_record(ioc: &Ioc) -> Value {
 // Request handlers
 
 async fn targets(Extension(analyst): Extension<Arc<Analyst>>) -> Reply<Json<Value>> {
-    match analyst.elastic.share().get("_resolve/index/*?expand_wildcards=open").await {
-        Ok(reply) => Ok(Json(group_targets(&reply))),
+    let elastic = analyst.elastic.share();
+    let (here, elsewhere) =
+        tokio::join!(elastic.get("_resolve/index/*?expand_wildcards=open"), remote::suggestions(&elastic));
+    match here {
+        Ok(mut reply) => {
+            for (list, more) in elsewhere {
+                reply[list].as_array_mut().into_iter().for_each(|list| list.extend(more.clone()));
+            }
+            Ok(Json(group_targets(&reply)))
+        }
         // An admin of lauger may have no access to any data
         Err(error) if error.downcast_ref::<HttpError>().is_some_and(|error| error.status == 403) => {
             Ok(Json(group_targets(&Value::Null)))
@@ -1286,12 +1299,12 @@ fn group_targets(reply: &Value) -> Value {
     let streams: Vec<Value> = list("data_streams")
         .iter()
         .map(|stream| stream["name"].clone())
-        .filter(|name| name.as_str().is_some_and(|name| !name.starts_with('.')))
+        .filter(|name| name.as_str().is_some_and(|name| !remote::split(name).1.starts_with('.')))
         .collect();
     let mut patterns: BTreeMap<String, usize> = BTreeMap::new();
     for index in list("indices") {
         if let (Some(name), None) = (index["name"].as_str(), index["data_stream"].as_str()) {
-            *patterns.entry(pattern(search::original_name(name))).or_default() += 1;
+            *patterns.entry(pattern(&search::original_name(name))).or_default() += 1;
         }
     }
     let patterns: Vec<Value> =
@@ -3838,7 +3851,9 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 86] = [
+    const AUDITED: [(&str, &str); 88] = [
+        ("GET /api/preferences", ""),
+        ("POST /api/preferences", ""),
         ("GET /api/searches/{id}/affected", "open-events"),
         ("GET /api/investigations/{id}/affected", "open-report"),
         ("GET /api/session", ""),
@@ -4133,6 +4148,8 @@ pub mod tests {
             ("GET /api/people", Value::Null),
             ("POST /api/people/around", json!({ "active": true, "at": null })),
             ("POST /api/people/picture", json!({ "picture": PICTURE })),
+            ("GET /api/preferences", Value::Null),
+            ("POST /api/preferences", json!({ "time_zone": "Asia/Tokyo" })),
             ("POST /api/notifications/read", json!({ "ids": [1] })),
             ("POST /api/searches/{id}/follow", json!({ "follow": true })),
             ("GET /api/searches/{id}/events", Value::Null),
