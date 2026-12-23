@@ -152,6 +152,8 @@ impl Index {
         let part = match ioc.group.kind {
             Kind::Ip | Kind::Cidr => "ip",
             Kind::Domain | Kind::Subdomains => "domain",
+            Kind::Email => "email",
+            Kind::Filename => "file.name",
             _ => "hash",
         };
         let wanted = |name: &str| match ioc.group.is_automatic() {
@@ -852,7 +854,9 @@ fn values(query: &Value, found: &mut BTreeSet<Term>) {
                                 None => ("", pattern),
                             };
                             let whole = names.strip_suffix(ioc::DOT);
-                            assert!(whole.is_some() || !names.contains("\\."), "misses the dot at the end: {pattern}");
+                            let is_domain =
+                                names.contains("\\.") && !field.contains("email") && !field.contains("file");
+                            assert!(whole.is_some() || !is_domain, "misses the dot at the end: {pattern}");
                             let names = whole.unwrap_or(names).trim_matches(['(', ')']).split('|');
                             found.extend(
                                 names.map(|name| (field.clone(), format!("{start}{}", name.replace('\\', "")))),

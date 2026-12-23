@@ -381,7 +381,7 @@ has the name of the cluster in front, such as `east:logs-*`. A cluster that does
 ## Templates
 
 A template says where to look for one type of IOC in one kind of log: which data it is in, and
-which of its fields hold these IOCs. Its `type` is `ip`, `domain` or `hash`. Templates are kept in the
+which of its fields hold these IOCs. Its `type` is `ip`, `domain`, `hash`, `email` or `filename`. Templates are kept in the
 database in the results folder. Everyone can use
 all of them, and only the owner and admins can change or delete one. They hold names
 only: searches still run with the analyst's own access.
@@ -442,7 +442,7 @@ mappings of that data, but no events, and says where a search could look for eac
 }
 ```
 
-- Each data stream and standalone index is one source. `found_by` has the names in `target` that find it. `types` also has `md5`, `sha1` and `sha256`.
+- Each data stream and standalone index is one source. `found_by` has the names in `target` that find it. `types` also has `md5`, `sha1`, `sha256`, `email` and `filename`.
 - `covered` counts the indices with a field for that type. `perhaps` counts those with nothing but an
   object that can hold any field (`flattened`), and `unread` those whose mapping could not be read.
 - `not_searchable` lists fields that can't be searched, as `{"detail": "...", "indices": 3}`.
@@ -635,8 +635,8 @@ The reply to the first example:
 
 - `iocs` has no duplicates. A duplicate adds its fields and comment to the first.
 - `lines` has every line that was understood, with its number.
-- Types are `ip`, `cidr`, `domain+subdomains`, `domain+exact`, `md5`, `sha1` and
-  `sha256`. `domain+subdomains` is written `*.bad.example`, and matches
+- Types are `ip`, `cidr`, `domain+subdomains`, `domain+exact`, `md5`, `sha1`,
+  `sha256`, `email` and `filename`. `domain+subdomains` is written `*.bad.example`, and matches
   `bad.example` and every name below it. `domain+exact` matches only that name.
   You can also send `domain`, which means `domain+subdomains`, as does no type.
 - For a URL, only the host is used, and the URL goes into the comment. Other text
@@ -748,7 +748,7 @@ made, or null if its results file has another name.
 
 - `name` is what the owner called it, or null. `first_ioc` helps to tell searches without a name apart.
 - `left_out` lists what the analyst left out by choice, if nothing else is missing: tiers, such as `"frozen"`, and
-  types of IOC that no data was chosen for (`"IPs"`, `"domains"` or `"hashes"`). The state is still `partial`.
+  types of IOC that no data was chosen for (`"IPs"`, `"domains"`, `"hashes"`, `"email addresses"` or `"file names"`). The state is still `partial`.
   Otherwise it is null. Results of an IOC have it too, under the same rule, but only with tiers.
 
 Query, all optional:
@@ -870,7 +870,7 @@ Poll this while the search is `planning` or `searching`.
 
 - `target` is all of the data. `targets` says which part of it each type of IOC is searched in, such as `{"ip":
   "logs-panw.*", "hash": "logs-edr.*"}`, if templates were used. Empty means that all of it is for every type.
-- `not_chosen`: types in the list that no data was chosen for (`ip`, `domain` or `hash`). They are not searched, so
+- `not_chosen`: types in the list that no data was chosen for (`ip`, `domain`, `hash`, `email` or `filename`). They are not searched, so
   their results are never "no match". The report has it too.
 - `plan` is null until planning is done, and after a server restart.
 - `plan.tiers[].tier` is where the data really is. It can be a mix, such as

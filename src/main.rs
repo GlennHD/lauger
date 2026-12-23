@@ -111,7 +111,7 @@ enum Command {
         target: Option<String>,
         #[command(flatten)]
         templates: TemplateArgs,
-        /// File of IPs, IP ranges, domains and file hashes, one per line
+        /// File of IPs, IP ranges, domains, file hashes, email addresses and file names, one per line
         #[arg(long, value_name = "FILE", required_unless_present_any = ["resume", "again"])]
         iocs: Option<PathBuf>,
         /// How far back to look, in days, such as 180d. Starts at midnight UTC
@@ -148,7 +148,7 @@ enum Command {
     },
     /// Turn a CSV, MISP or STIX file into an IOC list, to check and then search
     Import(import::Args),
-    /// Show which fields hold IPs, domains and hashes, and others that may
+    /// Show which fields hold each type of IOC, and others that may
     Fields {
         /// Data stream or index pattern, such as logs-firewall.default
         #[arg(value_parser = parse_target, required_unless_present = "template")]

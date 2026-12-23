@@ -31,6 +31,7 @@ fn misp_events_keep_every_attribute() {
             "198.51.100.1 ip",
             "198.51.100.2 ip",
             "- *.url.example domain+subdomains",
+            "someone@bad.example email",
             "44d88612fea8a8f36de82e1278abb02f md5",
             "da39a3ee5e6b4b0d3255bfef95601890afd80709 sha1",
         ]
@@ -40,10 +41,10 @@ fn misp_events_keep_every_attribute() {
     assert_eq!(comment(1).1, "not for detection (to_ids is off)");
     assert_eq!(comment(2).1, "deleted in MISP");
     assert!(comment(5).0.contains("port 443"), "{:?}", comment(5));
-    // One for the unsupported type, the value that is no IP, the item that is no
+    // One for the value that is no IP, the item that is no
     // attribute and the proposal
     let problems: Vec<&str> = found.problems.iter().map(|p| p.text.as_str()).collect();
-    assert_eq!(problems, ["someone@bad.example", "not-an-ip", "7", "203.0.113.66"]);
+    assert_eq!(problems, ["not-an-ip", "7", "203.0.113.66"]);
 }
 
 #[test]
@@ -89,6 +90,7 @@ fn stix_indicators_are_read_or_explained() {
             "203.0.113.7 ip",
             "198.51.100.0/24 cidr",
             "*.bad.example domain+subdomains",
+            "a.exe filename",
             "44d88612fea8a8f36de82e1278abb02f md5",
             "- 203.0.113.50 ip",
             "- 203.0.113.51 ip",
@@ -96,15 +98,14 @@ fn stix_indicators_are_read_or_explained() {
             "- 203.0.113.53 ip",
         ]
     );
-    let marks: Vec<&str> = found.iocs[4..].iter().map(|f| f.mark.as_str()).collect();
+    let marks: Vec<&str> = found.iocs[5..].iter().map(|f| f.mark.as_str()).collect();
     assert_eq!(marks, ["expired 2026-01-01", "revoked", "expires 2027-01-01", "an observable, not an indicator"]);
     assert_eq!(found.iocs[0].comment, "C2 address; Seen in March");
     let reasons: Vec<&str> = found.problems.iter().map(|p| p.reason.as_str()).collect();
-    assert_eq!(reasons.len(), 4, "{reasons:?}");
-    assert!(reasons[0].contains("file:name"), "{reasons:?}");
-    assert!(reasons[1].contains("AND"), "{reasons:?}");
-    assert!(reasons[2].contains("REPEATS"), "{reasons:?}");
-    assert!(reasons[3].contains("snort"), "{reasons:?}");
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(reasons[0].contains("AND"), "{reasons:?}");
+    assert!(reasons[1].contains("REPEATS"), "{reasons:?}");
+    assert!(reasons[2].contains("snort"), "{reasons:?}");
     assert_eq!(found.notes, ["Objects that are not indicators were not read: 1 malware, 1 relationship."]);
 }
 
@@ -165,9 +166,19 @@ fn csv_columns_are_guessed_and_can_be_chosen() {
     assert_eq!(found.problems.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(), ["line 5", "line 6"]);
 
     let chosen = read(text, Some(&[Use::Ioc, Use::Ignore, Use::Comment, Use::Ignore]), now()).unwrap();
-    assert_eq!(chosen.iocs.len(), 1);
+    assert_eq!(iocs(&chosen), ["203.0.113.7 ip", "setup.exe filename"]);
     assert!(chosen.notes.contains(&"Kind was left out.".to_string()), "{:?}", chosen.notes);
     assert!(read(text, Some(&[Use::Ioc]), now()).is_err());
+}
+
+#[test]
+fn email_addresses_and_file_names_next_to_other_iocs_are_about_those() {
+    let found = import("hash,name,reporter\n44d88612fea8a8f36de82e1278abb02f,eicar.exe,ann@corp.example\n");
+    assert_eq!(iocs(&found), ["44d88612fea8a8f36de82e1278abb02f md5"]);
+    assert!(found.iocs[0].comment.contains("eicar.exe"), "{}", found.iocs[0].comment);
+    assert!(found.notes.iter().any(|note| note.contains("look like IOCs")), "{:?}", found.notes);
+    let found = import("sender,attachment\nann@bad.example,invoice.docm\n");
+    assert_eq!(iocs(&found), ["ann@bad.example email", "invoice.docm filename"]);
 }
 
 #[test]

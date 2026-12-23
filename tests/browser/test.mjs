@@ -836,13 +836,15 @@ async function useTemplates(page) {
     await send("templates", { name: "A", type: "ip", target: "a-*,b", fields: fields(["one"], ["x", "y"]) }),
     await send("templates", { name: "B", type: "ip", target: "b,c", fields: fields(["two"], ["y", "z"]) }),
     await send("templates", { name: "A", type: "hash", target: "b,e", fields: { hash: { add: ["six"], leave_out: ["y"] } } }),
+    await send("templates", { name: "Mail", type: "email", target: "b,mail-*", fields: { email: { add: ["sender"], leave_out: [] } } }),
   ];
-  const [a, b, hashes] = others.map(({ id }) => id);
+  const [a, b, hashes, mail] = others.map(({ id }) => id);
   for (const [ids, extra, own] of [
     [[a], [], fields([], [])], [[a, b], [], fields([], [])],
     [[a, b], [], fields(["y"], ["one"])], [[a, b], ["b", "d"], fields(["three"], ["x"])],
     [[b], ["d"], fields([], [])], [[], ["d"], fields(["one"], ["x"])],
     [[hashes], [], fields([], [])], [[b, hashes, a], [], fields(["three"], [])], [[hashes, b], ["b", "d"], fields([], ["two"])],
+    [[mail, a], [], fields([], [])], [[a, mail], ["d"], fields([], [])],
   ]) {
     const here = await page.evaluate(async ([ids, extra, own]) => {
       await loadTemplates();
@@ -850,13 +852,13 @@ async function useTemplates(page) {
       return { target: names.join(","), fields, targets: dataOf({ names, fields, by }).targets };
     }, [ids, extra, own]);
     const { target, targets, not_chosen, fields: there } = await send("searches", {
-      target: extra.join(","), templates: ids.map((id) => ({ id })), fields: own, iocs: `203.0.113.9\n${"d".repeat(32)}`, last: "1d",
+      target: extra.join(","), templates: ids.map((id) => ({ id })), fields: own, iocs: `203.0.113.9\n${"d".repeat(32)}\nann@bad.example`, last: "1d",
     });
     check(target === here.target, `the page shows ${here.target}, but ${target} is searched`);
     const [ours, theirs] = [here.targets, targets].map((one) => JSON.stringify(Object.entries(one).sort()));
     if (ids.length) check(ours === theirs, `the page shows ${JSON.stringify(here.targets)}, but ${JSON.stringify(targets)} is searched`);
-    check(String(not_chosen) === String(["ip", "hash"].filter((type) => !here.targets[type])), `it says that no data was chosen for ${not_chosen}, with ${JSON.stringify(here.targets)}`);
-    for (const name of ["ip", "domain", "hash"]) {
+    check(String(not_chosen) === String(["ip", "hash", "email"].filter((type) => !here.targets[type])), `it says that no data was chosen for ${not_chosen}, with ${JSON.stringify(here.targets)}`);
+    for (const name of ["ip", "domain", "hash", "email", "filename"]) {
       for (const list of ["add", "leave_out"]) {
         const [a, b] = [here.fields[name][list], there[name][list]].map((one) => String([...one].sort()));
         check(a === b, `the page shows ${a} to ${list} for ${JSON.stringify([ids, extra, own])}, but the server uses ${b}`);

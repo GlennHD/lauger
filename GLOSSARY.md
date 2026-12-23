@@ -138,9 +138,9 @@ How one standalone index moves through them, and what Elasticsearch calls it the
 | very common value * | Something that is in nearly every log, such as 8.8.8.8 or the team's own domain. Admins keep the list. An IOC that would find one gets a warning, and is searched and reported like any other. |
 | team link * | A link that an admin put in the menu at the top right, such as one to Kibana. |
 | open in Kibana * | A link from a match to Kibana's Discover, with the IOC, data, filters and time filled in. An admin sets the address of Kibana. |
-| template * | Where to look for one type of IOC (IPs, domains or hashes) in one kind of log, such as Firewall: the data, and which of its fields hold them. A search can use several, looks for each IOC only with those for its type, and keeps its own copy. Not an Elasticsearch index template. |
+| template * | Where to look for one type of IOC (IPs, domains, hashes, email addresses or file names) in one kind of log, such as Firewall: the data, and which of its fields hold them. A search can use several, looks for each IOC only with those for its type, and keeps its own copy. Not an Elasticsearch index template. |
 | no data chosen * | No template or data was chosen for a type of IOC in the list, so these IOCs are not searched. Never "no match". |
 | automatic fields * | The fields that lauger finds in the mapping of each index for a type of IOC: by type for IPs, and by name. Templates and searches can add to them or leave some out. |
-| IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
+| IOC | Indicator of compromise: an IP, IP range, domain, file hash, email address or file name. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |
 | first match, last match * | The earliest and latest `@timestamp` that matched. Not "first seen" and "last seen", which ECS uses for when an intelligence source reported the indicator. |

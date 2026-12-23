@@ -656,7 +656,7 @@ fn related(wanted: &Wanted, ranges: &[(String, IpNet)]) -> Vec<(Kind, String, Re
                 name = parent;
             }
         }
-        Kind::Md5 | Kind::Sha1 | Kind::Sha256 => {}
+        Kind::Md5 | Kind::Sha1 | Kind::Sha256 | Kind::Email | Kind::Filename => {}
     }
     all
 }
