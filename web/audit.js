@@ -22,6 +22,7 @@ const ACTIONS = {
   "change-setting": "Changed a setting",
   "change-common-values": "Changed the very common values",
   "change-team-links": "Changed the links in the menu",
+  "change-picture": "Changed a profile picture",
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",
   "change-limits": "Changed the limits",

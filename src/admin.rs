@@ -14,6 +14,7 @@ use crate::history;
 use crate::journal::iso;
 use crate::links::{self, Link};
 use crate::names::is_unfit;
+use crate::profiles;
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::team_links;
@@ -206,6 +207,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/admin/common-values/remove", post(common_values::remove))
         .route("/api/admin/team-links", post(team_links::add))
         .route("/api/admin/team-links/remove", post(team_links::remove))
+        .route("/api/admin/people/remove-picture", post(profiles::remove_picture))
         .route("/api/admin/searches/{id}/stop", post(stop))
         .route("/api/admin/searches/{id}/priority", post(change_priority))
         .route_layer(middleware::from_fn_with_state(server.clone(), require))
@@ -249,6 +251,7 @@ async fn require(Shared(server): Shared<Arc<Server>>, request: Request, next: Ne
     let action = match request.uri().path().rsplit('/').next() {
         _ if request.uri().path().starts_with("/api/admin/common-values") => Action::ChangeCommonValues,
         _ if request.uri().path().starts_with("/api/admin/team-links") => Action::ChangeTeamLinks,
+        _ if request.uri().path().starts_with("/api/admin/people") => Action::ChangePicture,
         Some("stop") => Action::StopOther,
         Some("priority") => Action::ChangePriority,
         Some("webhook") => Action::ChangeWebhook,

@@ -289,9 +289,10 @@ function showSignIn() {
   if ($("user-menu").matches(":popover-open")) $("user-menu").hidePopover();
   $("team-links").replaceChildren();
   stopNews();
+  stopLooking();
 }
 
-function showUser({ user: name, admin: isAdmin, version }) {
+function showUser({ user: name, id, admin: isAdmin, version }) {
   // Nothing of the analyst before may stay on the page
   if (user && name !== user) return location.reload();
   if (loadNewPage()) return;
@@ -302,6 +303,7 @@ function showUser({ user: name, admin: isAdmin, version }) {
   $("user-name").textContent = name ?? "";
   $("user-name").hidden = $("sign-out").hidden = !name;
   $("user-button").dataset.tip = name ?? "Menu";
+  $("user-button").replaceChildren(name ? face(name, id) : icon("circle-user-round"));
   $("user-button").ariaLabel = name ? `Menu of ${name}` : "Menu";
   $("user").hidden = false;
   // An old page must not say that it is the new version
@@ -312,6 +314,7 @@ function showUser({ user: name, admin: isAdmin, version }) {
   route();
   loadTeamLinks().catch(showError);
   checkNews();
+  if (name) lookAround();
 }
 
 const drawWay = () => {
@@ -1928,6 +1931,7 @@ function route() {
     const part = { new: "searches", search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
     if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === addressParts().join("/") ? "page" : "true"; else link.removeAttribute("aria-current");
   });
+  if (user && aroundNumber) lookAround();
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {
     drawSearches().catch(showError);

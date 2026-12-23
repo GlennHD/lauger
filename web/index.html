@@ -21,6 +21,7 @@
 <script src="/restart.js" defer></script>
 <script src="/team-links.js" defer></script>
 <script src="/notify.js" defer></script>
+<script src="/profiles.js" defer></script>
 <script src="/searches.js" defer></script>
 </head>
 <body>
@@ -29,7 +30,7 @@
   <nav id="nav" hidden><a href="#/"><svg class="icon" aria-hidden="true"><use href="/icons.svg#house"/></svg> Home</a><a href="#/searches"><svg class="icon" aria-hidden="true"><use href="/icons.svg#history"/></svg> Searches</a><a href="#/templates"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bookmark"/></svg> Templates</a><a href="#/investigations"><svg class="icon" aria-hidden="true"><use href="/icons.svg#folder-open"/></svg> Investigations</a><a href="#/metrics"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chart-column"/></svg> Metrics</a></nav>
   <span id="bell" class="bell" hidden><button id="bell-button" type="button" class="icon-only" popovertarget="news" aria-label="Notifications" data-tip="Notifications"><svg class="icon" aria-hidden="true"><use href="/icons.svg#bell"/></svg><span id="bell-count" class="bell-count" aria-hidden="true" hidden></span></button><span id="bell-status" class="unseen" role="status"></span></span>
   <section id="news" class="news" popover aria-label="Notifications"></section>
-  <span id="user" class="user" hidden><button id="user-button" type="button" class="icon-only" popovertarget="user-menu"><svg class="icon" aria-hidden="true"><use href="/icons.svg#circle-user-round"/></svg></button></span>
+  <span id="user" class="user" hidden><button id="user-button" type="button" class="icon-only" popovertarget="user-menu"></button></span>
   <div id="user-menu" class="menu user-menu" popover>
     <p id="user-name" class="user-name"></p>
     <a id="admin-link" href="#/admin" class="button"><svg class="icon" aria-hidden="true"><use href="/icons.svg#shield"/></svg> Admin</a>
