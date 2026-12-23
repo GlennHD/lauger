@@ -1,26 +1,26 @@
-# Test coverage: 94.0%
+# Test coverage: 93.9%
 
-`cargo test` and the browser test run 12,841 of 13,658 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 13,001 of 13,847 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `b9bd2cc`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `c18abef`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
 | `src/plan.rs` | 84.4% | 303 of 359 |
+| `src/report.rs` | 85.4% | 334 of 391 |
 | `src/import.rs` | 86.5% | 608 of 703 |
-| `src/search.rs` | 86.6% | 1,413 of 1,631 |
+| `src/search.rs` | 86.7% | 1,414 of 1,631 |
 | `src/main.rs` | 88.0% | 307 of 349 |
 | `src/sso.rs` | 89.2% | 91 of 102 |
 | `src/fields.rs` | 89.7% | 611 of 681 |
 | `src/reuse.rs` | 91.2% | 228 of 250 |
 | `src/deletion.rs` | 91.3% | 157 of 172 |
 | `src/filter.rs` | 91.7% | 55 of 60 |
-| `src/report.rs` | 92.2% | 329 of 357 |
 | `src/request.rs` | 92.4% | 73 of 79 |
 | `src/restart.rs` | 92.9% | 92 of 99 |
 | `src/monitor.rs` | 92.9% | 145 of 156 |
@@ -29,9 +29,9 @@ Measured for `b9bd2cc`. GitHub Actions writes this branch after each change to t
 | `src/audit.rs` | 95.0% | 229 of 241 |
 | `src/webhook.rs` | 95.8% | 136 of 142 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.5% | 1,397 of 1,447 |
+| `src/api.rs` | 96.6% | 1,403 of 1,453 |
 | `src/people.rs` | 96.8% | 181 of 187 |
-| `src/investigations.rs` | 96.9% | 682 of 704 |
+| `src/investigations.rs` | 97.0% | 714 of 736 |
 | `src/common_values.rs` | 97.1% | 101 of 104 |
 | `src/store.rs` | 97.2% | 210 of 216 |
 | `src/history.rs` | 97.6% | 821 of 841 |
@@ -44,7 +44,8 @@ Measured for `b9bd2cc`. GitHub Actions writes this branch after each change to t
 | `src/profiles.rs` | 98.7% | 234 of 237 |
 | `src/metrics.rs` | 99.0% | 198 of 200 |
 | `src/unseen.rs` | 99.0% | 102 of 103 |
-| `src/combined.rs` | 99.2% | 383 of 386 |
+| `src/affected.rs` | 99.1% | 113 of 114 |
+| `src/combined.rs` | 99.2% | 386 of 389 |
 | `src/columns.rs` | 100.0% | 244 of 244 |
 | `src/home.rs` | 100.0% | 54 of 54 |
 | `src/journal.rs` | 100.0% | 189 of 189 |
