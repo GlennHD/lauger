@@ -139,6 +139,10 @@ Below the results, **Coverage** says what was searched. Whatever was not is list
 time range and the reason: it timed out, failed, was excluded, is hidden by a role, or has a field that can't be
 searched.
 
+It also says how many shards answered, and on which nodes they are. If some timed out or failed, a box says whether they are
+on the same node. Pass that on to whoever runs the cluster: one node in trouble is something they can fix, and then
+**Search again** can search the rest. If a shard has replicas, Elasticsearch doesn't say which copy it asked, so each node with one counts.
+
 Open the events of an IOC to see them over time, and to filter by their values. You can download events as CSV. The menu
 (**More**) has the search as one Elasticsearch request for Kibana, and its results file.
 

@@ -69,6 +69,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - `src/pace.rs` guesses when a running search ends, by tier. It is only a hint, and changes no result.
 - `src/quiet.rs` finds data without events for more than a day, from the first and last event of each index. It is
   only a hint, and changes no result.
+- `src/nodes.rs` counts which nodes hold the shards that answered or failed. Also only a hint. It must cost no request
+  unless something failed, and never say that a node answered, because Elasticsearch doesn't say which copy did.
 
 - `search` searches one index at a time (`--parallel` raises this) and halves any
   time slice that times out. Anything it cannot search becomes a gap, and an

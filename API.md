@@ -894,6 +894,11 @@ Poll this while the search is `planning` or `searching`.
       }
     ],
     "not_searched_count": 1,
+    "shards": {
+      "total": 180, "answered": 178, "failed": 2, "unassigned": 0, "whole_indices": 0, "replicas": false,
+      "summary": "2 of 180 shards timed out or failed. All of them were on hot-1.",
+      "nodes": [{ "node": "hot-1", "shards": 90, "failed": 2 }, { "node": "hot-2", "shards": 90, "failed": 0 }]
+    },
     "unmapped": [{ "fields": "domain", "indices": 180 }],
     "fields": { "...": "as in the plan" },
     "work": {
@@ -952,7 +957,12 @@ Poll this while the search is `planning` or `searching`.
 - `report.no_data_before`: the same as in `plan`, but kept after a server restart.
 - `reason` is `timed out`, `failed`, `excluded`, `not searchable` or `limited by a role`.
 - `not_searched` holds the first 200, with excluded ones last.
-  `not_searched_count` counts all of them.
+  `not_searched_count` counts all of them. `nodes` is there if a single shard is missing: the nodes that had a copy of it.
+- `report.shards`: the shards that this search asked, each counted once. Null until the search is finished, and for older
+  ones. `failed` ones timed out or failed for at least part of the time range, and `unassigned` of these are on no node.
+  `nodes` has the ones with the most failed shards first. Elasticsearch doesn't say which copy answered, so with `replicas` a shard counts on
+  each node that has one. `whole_indices` failed before any single shard was asked, such as closed ones, and their
+  shards are not counted, unless they are on no node. `summary` says it in words, which can change. A hint for whoever runs the cluster.
 - `work`: what the metrics count, over all runs of the search. Null in older files
   that did not record it.
 - `expiry` (next to `report`): when the saved events will be removed: `{"days": 90, "removal":

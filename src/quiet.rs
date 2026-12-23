@@ -103,6 +103,7 @@ mod tests {
             last: time(last),
             events: 1,
             shards: 1,
+            copies: Default::default(),
             bytes: Some(1),
             docs: None,
             version: None,
@@ -110,8 +111,12 @@ mod tests {
     }
 
     fn holes(rows: Vec<Row>, failed: &[&str]) -> Vec<String> {
-        let failed =
-            failed.iter().map(|name| Failed { name: name.to_string(), reason: String::new(), timed_out: false });
+        let failed = failed.iter().map(|name| Failed {
+            name: name.to_string(),
+            reason: String::new(),
+            timed_out: false,
+            shards: None,
+        });
         let plan = Plan { rows, failed: failed.collect(), ..Default::default() };
         let quiet = Quiet::find(&plan, Time::from_millis(0).unwrap(), Time::from_millis(100 * DAY - 1).unwrap());
         quiet.holes.iter().map(|hole| format!("{} {} {}", hole.data, hole.from / DAY, hole.to / DAY)).collect()
