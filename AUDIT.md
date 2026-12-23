@@ -53,7 +53,7 @@ never deletes it.
 | `unlink-user-name` | An admin removed such a link |
 | `open-results` | Someone opened a search with results that they may see |
 | `open-history` | Someone was shown what a search found for an IOC, while entering it or on its page |
-| `open-events` | Someone looked at saved events, or at the chart of them |
+| `open-events` | Someone looked at saved events, at the chart of them, or at the computers and users in them. The page of a search with matches shows those by itself |
 | `open-in-kibana` | Someone asked for a link that opens a match in Kibana. What they do there is only in the logs of Kibana and Elasticsearch |
 | `export-events` | Someone downloaded events as CSV |
 | `export-file` | Someone downloaded the results file |
@@ -68,7 +68,7 @@ never deletes it.
 | `create-investigation` | An investigation was opened, with the searches put in it |
 | `change-investigation` | An investigation was changed: which parts, which note, or which searches were added or taken out, but not what was written |
 | `open-investigation` | Someone opened an investigation, or earlier versions of a note |
-| `open-report` | Someone was shown the combined results of an investigation, with the searches whose results they saw |
+| `open-report` | Someone was shown the combined results of an investigation, or the computers and users in them, with the searches whose results they saw |
 | `export-report` | Someone downloaded that as a report or CSV, with the same |
 | `change-expiry` | An admin changed after how many days saved events are removed, or turned that off, with the limit before |
 | `keep-events` | Someone chose to keep the saved events of a search or investigation longer, with the date and reason, or ended that |

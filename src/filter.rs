@@ -69,7 +69,7 @@ impl Filter {
 }
 
 /// All the values of a field, whether logged as `a.b` or as `{ a: { b } }`
-fn collect(value: &Value, path: &str, found: &mut Vec<String>) {
+pub fn collect(value: &Value, path: &str, found: &mut Vec<String>) {
     match value {
         Value::Null => {}
         Value::Array(items) => items.iter().for_each(|item| collect(item, path, found)),
