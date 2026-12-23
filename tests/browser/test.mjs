@@ -742,8 +742,8 @@ async function useTemplates(page) {
   await page.locator("#search .from").getByRole("link", { name: "Web" }).waitFor();
   await page.getByRole("button", { name: "Start search" }).waitFor();
   const search = page.url();
-  const shown = await page.evaluate(() => [resultText({ result: "partial", reasons: ["not chosen"] }), stateText({ state: "partial", left_out: ["frozen", "hashes"] })]);
-  check(shown.join() === "not searched,complete, without frozen and hashes", `it says ${shown}`);
+  const shown = await page.evaluate(() => [resultText({ result: "partial", reasons: ["not chosen"] }), stateMark({ state: "partial", left_out: ["frozen", "hashes"] }).textContent]);
+  check(shown.join() === "not searched,Completed, hashes not searched", `it says ${shown}`);
 
   // The search has its own copy. The template may be used as it is now, but only if asked
   const [now] = await latest();

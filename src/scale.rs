@@ -159,7 +159,8 @@ impl Case {
             for (name, looked) in &looked {
                 let Some(index) = by_name.get(name.as_str()) else {
                     // Deleted while it was being planned
-                    assert!(looked.groups.iter().all(|status| *status == Status::Missed), "{name} was deleted");
+                    let honest = |status: &Status| matches!(status, Status::Missed | Status::Outside);
+                    assert!(looked.groups.iter().all(honest), "{name} was deleted");
                     continue;
                 };
                 for (group, status) in groups.iter().zip(&looked.groups) {

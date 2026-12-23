@@ -357,7 +357,6 @@ th button.icon-only.funnel.on { color: var(--accent); }
 .look-up textarea { display: block; max-height: 240px; margin-bottom: 12px; background: var(--bg); font: 14px/1.6 var(--mono); field-sizing: content; min-height: 90px; }
 .look-up .rows { margin: 14px -22px -20px; border-top: 1px solid var(--line); }
 .look-up .rows .past { margin: 0; color: var(--dim); font-size: 13.5px; }
-.look-up .past a { text-decoration: underline; }
 .rows { margin: 0; padding: 0; list-style: none; }
 .rows li { padding: 10px 16px; border-bottom: 1px solid var(--line); }
 .look-up .rows li { padding-inline: 22px; }
@@ -551,6 +550,8 @@ h1 + .mono { font-size: 13px; }
 summary .strong { font-weight: 600; }
 #options > .two { margin-top: 12px; }
 #searches td:last-child { width: 1%; }
+
+.past a { text-decoration: underline; }
 
 /* A type of IOC looks the same everywhere: on a template, in the form and on a search */
 .ip { --type: var(--ip); } .domain { --type: var(--domain); } .hash { --type: var(--hash); }
