@@ -6,9 +6,9 @@ use crate::audit::{Action, Outcome};
 use crate::auth::Caller;
 use crate::investigations::{Did, change_one, check_open, conflict, line, person_name};
 use crate::journal::iso;
+use crate::lists::may_change;
 use crate::names;
 use crate::steps::{self, MAX_STEPS, MAX_TEXT};
-use crate::templates::Editor;
 use crate::time::Time;
 use anyhow::Result;
 use axum::extract::rejection::JsonRejection;
@@ -76,10 +76,6 @@ impl Checklist {
             "changed": iso(self.changed), "can_change": may_change(server, caller, &self.owner)
         })
     }
-}
-
-fn may_change(server: &Server, caller: &Caller, owner: &Option<String>) -> bool {
-    Editor { owner: &caller.owner, is_admin: caller.is_admin(), links: &server.links }.owns(owner)
 }
 
 pub fn router(server: Arc<Server>) -> Router {

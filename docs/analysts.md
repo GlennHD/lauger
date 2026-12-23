@@ -65,7 +65,7 @@ Good to know:
 - **A warning** means that an IOC is in nearly every log, such as `8.8.8.8`. Remove it, or
   search for it like any other.
 - **Lists** has IOCs that the team saved. Add one to the table, or save the table as a list. Only its owner and admins can
-  replace or delete a list.
+  replace or delete a list, unless your admins opened that to everyone.
 - **From text** finds the IOCs in a report, an email or a web page that you paste. Links that aren't defanged, private addresses,
   file names and similar are listed but not selected, because they are often harmless. Look through the list before you add it.
 - **Import file** takes MISP exports (JSON or CSV), STIX 2 bundles and CSV files, up to 10 MB and 10,000
@@ -89,7 +89,7 @@ the same in templates and on the command line. What is different:
 - **If a cluster can't be reached, the search stops and says so.** Kibana would show the results of the others, as if
   there was nothing more.
 - **Only you see your matches there.** Colleagues see the search and its coverage, because lauger can't check whether
-  they may read data on another cluster.
+  they may read data on another cluster. Admins can open them to the whole team.
 - **Up to now** reads all of that data again, and its size stays unknown.
 
 ### Templates
@@ -252,9 +252,11 @@ To delete several, tick them, or tick the box in the heading and choose **Select
   Point at one to see which. Very common values don't count.
 - **Next steps** say what is still to do and who does it. Yours are on your home page too, and the bell
   tells you when a colleague gives you one, makes you the lead or adds you. The button
-  next to **Add step** has the checklists of the team, such as what to do about phishing. Only the owner of one and admins can change it.
+  next to **Add step** has the checklists of the team, such as what to do about phishing. Only the owner of one and admins can change it,
+  unless your admins opened that to everyone.
 - **What happened** is the timeline of the incident, in your words. To add an event with its time, open it on the page of its
-  search and use the clock. Everyone can read it, like notes, and it is in the report.
+  search and use the clock. Everyone can read it, like notes, and it is in the report. Admins can limit it
+  to the people on the investigation.
 - **To hand over,** edit the investigation and change its lead.
 - **Close it** with a conclusion. It can still be found years later, by its title, notes, tags, people or IOCs.
 - **Download the report** as a web page to read or print, or as CSV.

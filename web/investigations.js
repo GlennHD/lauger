@@ -123,7 +123,7 @@ function editInvestigation(old, searches = []) {
   const summary = el("textarea", { rows: 5, value: old?.summary ?? "" });
   const link = Object.assign(text("link"), { placeholder: "https://" });
   const tags = text("tags");
-  const people = old?.known_people ?? [];
+  const people = old?.can_change_people ? old.known_people : [];
   const lead = el("select", {}, !old?.owner && el("option", { value: "" }, "Nobody"), people.map(({ id, name }) => el("option", { value: id }, name)));
   lead.value = old?.owner?.id ?? "";
   const on = new Set(old?.people.map(({ id }) => id));
@@ -216,7 +216,7 @@ function investigationButton({ id }) {
   const show = async () => {
     const { investigations: found } = await api(`investigations?search=${encodeURIComponent(id)}`);
     if (search?.id !== id) return;
-    openWith = { search: id, investigations: found.filter(({ status }) => status === "open") };
+    openWith = { search: id, investigations: found.filter(({ status, reads_timeline }) => status === "open" && reads_timeline) };
     parts.part.replaceChildren(...(found.length ? [el("p", { className: "sub" }, `In ${plural(found.length, "investigation")}: `,
       found.flatMap((one, i) => [i > 0 && ", ", el("a", { href: `#/investigation/${one.id}` }, one.title)]))] : []));
   };
@@ -399,7 +399,7 @@ function drawInvHead() {
     await refreshInvestigation();
   });
   const people = inv.people.map(({ id }) => id);
-  const join = user && open && me && inv.owner?.id !== me.id && !inv.joined
+  const join = user && open && me && inv.owner?.id !== me.id && !inv.joined && inv.can_change_people
     && iconButton("user-plus", "Join: put me on this", () => change(join, { people: [...people, me.id] }));
   const reopen = el("button", { type: "button", onclick: () => change(reopen, { status: "open" }) }, icon("rotate-ccw"), "Open again");
   const facts = [upper(inv.status), inv.owner && el("span", {}, "led by ", person(inv.owner.name, inv.owner.id)), inv.people.length > 0 && el("span", {}, "with ", personList(inv.people)),
@@ -608,6 +608,7 @@ function drawChanges() {
     created && "opened the investigation",
     checklist && `added ${plural(steps, "step")} of the checklist “${checklist}”`, added.length && `added ${plural(added.length, "search", "searches")}`, removed.length && `took out ${plural(removed.length, "search", "searches")}`,
     note && `${how} a note`,
+    timeline === null && "changed the timeline", // of someone who can't read it
     timeline && `${how} “${timeline}” ${{ added: "to", removed: "from" }[how] ?? "in"} the timeline`,
     step && ({ added: `added the step “${step}”`, done: `did “${step}”`, removed: `removed the step “${step}”` }[how] ?? `${how === "changed" ? "changed" : "opened"} the step “${step}”${how === "changed" ? "" : " again"}`),
     ...Object.entries(changed ?? {}).map(([name, before]) => ({

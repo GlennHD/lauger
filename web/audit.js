@@ -23,6 +23,7 @@ const ACTIONS = {
   "change-common-values": "Changed the very common values",
   "change-message": "Changed the message for everyone",
   "change-kibana": "Changed the address of Kibana",
+  "change-sharing": "Changed who can see and change what",
   "open-in-kibana": "Opened a match in Kibana",
   "change-team-links": "Changed the links in the menu",
   "change-updates": "Changed when updates are installed",

@@ -190,6 +190,22 @@ pub fn check_open(db: &Connection, id: i64) -> Reply<()> {
     Err(failure(StatusCode::CONFLICT, "this investigation is closed: open it again to change it"))
 }
 
+/// Do they lead it, or are they one of its people?
+pub fn is_on(db: &Connection, id: i64, caller: &Caller) -> rusqlite::Result<bool> {
+    let mut find = db.prepare_cached(
+        "SELECT owner FROM investigation WHERE id = ?1
+         UNION ALL SELECT person FROM investigation_person WHERE investigation = ?1",
+    )?;
+    let people = find.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<Option<String>>>>()?;
+    Ok(people.iter().any(|person| caller.owns(person)))
+}
+
+/// If a timeline is only for those on it, nobody else may put themselves there. Admins may,
+/// because the lead can be gone, and everyone sees it.
+fn may_change_people(db: &Connection, id: i64, caller: &Caller) -> rusqlite::Result<bool> {
+    Ok(caller.is_admin() || timeline::may_read(db, id, caller)?)
+}
+
 /// What is in the list
 fn brief(db: &Connection, id: i64, caller: &Caller) -> Reply<Value> {
     is_there(db, id)?;
@@ -215,6 +231,8 @@ fn brief(db: &Connection, id: i64, caller: &Caller) -> Reply<Value> {
     record["tags"] = json!(texts(db, "SELECT tag FROM investigation_tag WHERE investigation = ?1 ORDER BY tag", id)?);
     let people = texts(db, "SELECT person FROM investigation_person WHERE investigation = ?1 ORDER BY person", id)?;
     record["joined"] = json!(people.iter().any(|id| caller.owns(&Some(id.clone()))));
+    record["reads_timeline"] = json!(timeline::may_read(db, id, caller)?);
+    record["can_change_people"] = json!(may_change_people(db, id, caller)?);
     record["people"] = people.iter().map(|id| person(id)).collect();
     Ok(record)
 }
@@ -258,7 +276,9 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
     }
     record["searches"] = json!(searches);
     record["steps"] = json!(steps::of(db, id)?);
-    record["timeline"] = json!(timeline::of(db, id)?);
+    let sees_timeline = timeline::may_read(db, id, caller)?;
+    // Null says that there can be one
+    record["timeline"] = if sees_timeline { json!(timeline::of(db, id)?) } else { Value::Null };
     record["notes"] = json!(notes(db, id)?);
     record["expiry"] = expiry::of_investigation(db, id).map_err(broken)?;
     let mut find = db.prepare_cached(
@@ -266,7 +286,10 @@ fn whole(db: &Connection, id: i64, caller: &Caller, live: &Live) -> Reply<Value>
     )?;
     let changes = find.query_map((id, SHOWN_CHANGES as i64), |row| {
         let what: String = row.get(2)?;
-        let what: Value = serde_json::from_str(&what).unwrap_or_default();
+        let mut what: Value = serde_json::from_str(&what).unwrap_or_default();
+        if !sees_timeline && what.get("timeline").is_some() {
+            what["timeline"] = Value::Null;
+        }
         Ok(json!({ "time": iso(row.get(0)?), "by": person_name(row.get(1)?), "what": what }))
     })?;
     record["changes"] = json!(changes.collect::<rusqlite::Result<Vec<_>>>()?);
@@ -475,13 +498,20 @@ async fn change(
             changed.insert("tags".into(), before["tags"].clone());
             set_tags(db, id, tags)?;
         }
+        let changes_owner = new.owner.as_ref().is_some_and(|owner| before["owner"]["id"] != **owner);
+        let new_people = new.people.as_ref().map(|people| people.iter().map(|id| person(id)).collect::<Value>());
+        let changes_people = new_people.is_some_and(|people| before["people"] != people);
+        if (changes_owner || changes_people) && !may_change_people(db, id, caller)? {
+            let error = "only the people on this investigation and admins can change who is on it";
+            return Err(failure(StatusCode::FORBIDDEN, error));
+        }
         let known = known_people(db, caller)?;
         let check = |person: &String| match known.contains(person) {
             true => Ok(()),
             false => Err(bad(format!("{person:?} has not used lauger yet, so they can't be chosen"))),
         };
         if let Some(owner) = &new.owner
-            && before["owner"]["id"] != *owner
+            && changes_owner
         {
             check(owner)?;
             changed.insert("owner".into(), before["owner"]["name"].clone());
@@ -489,7 +519,7 @@ async fn change(
             given::tell(db, caller, id, Given::Lead, owner)?;
         }
         if let Some(people) = &new.people
-            && before["people"] != people.iter().map(|id| person(id)).collect::<Value>()
+            && changes_people
         {
             people.iter().try_for_each(check)?;
             if people.len() > MAX_PEOPLE {

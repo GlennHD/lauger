@@ -51,6 +51,7 @@ mod reuse;
 #[cfg(test)]
 mod scale;
 mod search;
+mod sharing;
 mod signed_in;
 #[cfg(test)]
 mod sim;

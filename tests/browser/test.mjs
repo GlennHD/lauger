@@ -1235,6 +1235,31 @@ async function meetPeople(browser, cluster) {
   await admin.getByRole("button", { name: "Remove", exact: true }).click();
   await admin.locator("#team-message").waitFor({ state: "hidden" });
 
+  // Admins choose who sees and changes the work of others. The page says what that means
+  const matches = admin.getByLabel("Matches from other clusters");
+  await matches.selectOption("The whole team");
+  await admin.getByText("This can show people data that Elasticsearch doesn't let them read").waitFor();
+  await accessible(admin, "who can see and change what");
+  await matches.selectOption("Only whoever searched");
+  const timelines = admin.getByLabel("Read and change timelines");
+  await timelines.selectOption("The people on the investigation");
+  const sharing = admin.locator("form", { has: timelines });
+  await sharing.getByRole("button", { name: "Save" }).click();
+  const setBy = admin.locator("div", { has: admin.getByRole("heading", { name: "Who can see and change what" }) }).last().getByText("Set by");
+  await setBy.waitFor();
+  const asked = await ann.evaluate(async () => {
+    const { id } = await api("investigations", { title: "Quiet" });
+    await api(`investigations/${id}/timeline`, { time: "2026-07-01T10:00:00Z", text: "The mail arrives" });
+    return id;
+  });
+  await admin.goto(`${other}/#/investigation/${asked}`);
+  await admin.getByText("Only the people on this investigation can see its timeline. Add yourself to see it.").waitFor();
+  await admin.getByText("Changes", { exact: true }).click();
+  await admin.getByText("changed the timeline").waitFor();
+  await accessible(admin, "an investigation with a hidden timeline");
+  await admin.getByRole("button", { name: "Join: put me on this" }).click();
+  await admin.getByRole("cell", { name: "The mail arrives", exact: true }).waitFor();
+
   // An admin can sign someone out, and take a picture away
   await admin.goto(`${other}/#/admin/people`);
   const signedIn = admin.getByRole("row", { name: /native1\/ann\.lee/ }).first();
