@@ -129,8 +129,8 @@
       <div class="label"><span id="data-label" class="strong">Data</span><span id="target-count"></span></div>
       <input id="find-template" type="search" placeholder="Find a template" aria-label="Find a template" autocomplete="off" spellcheck="false" hidden>
       <div id="template-choices"></div>
-      <div id="picked" class="chips"></div>
       <div id="template-notes"></div>
+      <div id="picked" class="chips"></div>
       <p id="not-listed" class="hint warn" hidden></p>
       <p class="buttons under">
         <button id="show-raw" type="button" class="quiet" aria-expanded="false" aria-controls="raw"><svg class="icon" aria-hidden="true"><use href="/icons.svg#chevron-right"/></svg> <span>Data streams and indices</span></button>
@@ -141,10 +141,9 @@
           <input id="find" type="text" placeholder="Filter, or type a pattern such as logs-*" aria-label="Find data streams and indices" autocomplete="off" spellcheck="false">
           <button id="select-all" type="button" class="icon-only" aria-label="Select all" data-tip="Select all"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-checks"/></svg></button>
           <button id="select-none" type="button" class="icon-only" aria-label="Clear the selection" data-tip="Clear the selection"><svg class="icon" aria-hidden="true"><use href="/icons.svg#list-x"/></svg></button>
-          <button id="take-apart" type="button" class="icon-only" aria-label="Replace the templates with their data" data-tip="Replace the templates with their data" hidden><svg class="icon" aria-hidden="true"><use href="/icons.svg#ungroup"/></svg></button>
         </div>
         <div id="targets" class="targets"></div>
-        <p class="hint">To add a system index, type its name.</p>
+        <p class="hint">For every type of IOC. To add a system index, type its name.</p>
       </div>
     </section>
     <details id="options" class="wide field">

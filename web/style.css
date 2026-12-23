@@ -16,6 +16,10 @@
   --warm: light-dark(#3a8b97, #4aa3b0);
   --cold: light-dark(#7ab3bc, #327580);
   --frozen: light-dark(#abd0d6, #24505a);
+  /* The types of IOC. Not red, amber or green, which say how something went */
+  --ip: light-dark(#2b5fb3, #8db4f5);
+  --domain: light-dark(#7a3fa8, #c9a0ee);
+  --hash: light-dark(#a8336f, #f09ac0);
   --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 * { box-sizing: border-box; }
@@ -307,6 +311,7 @@ th button.icon-only.funnel.on { color: var(--accent); }
 @media (prefers-reduced-motion: no-preference) { .select-bar { animation: rise .16s ease-out; } }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 .state { white-space: nowrap; }
+.state > span { white-space: normal; }
 .state .icon { width: 15px; height: 15px; margin-right: 5px; vertical-align: -2px; }
 .state.completed .icon { color: var(--accent); }
 .how { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
@@ -352,7 +357,6 @@ th button.icon-only.funnel.on { color: var(--accent); }
 .look-up textarea { display: block; max-height: 240px; margin-bottom: 12px; background: var(--bg); font: 14px/1.6 var(--mono); field-sizing: content; min-height: 90px; }
 .look-up .rows { margin: 14px -22px -20px; border-top: 1px solid var(--line); }
 .look-up .rows .past { margin: 0; color: var(--dim); font-size: 13.5px; }
-.look-up .past a { text-decoration: underline; }
 .rows { margin: 0; padding: 0; list-style: none; }
 .rows li { padding: 10px 16px; border-bottom: 1px solid var(--line); }
 .look-up .rows li { padding-inline: 22px; }
@@ -443,8 +447,7 @@ button.choice { display: flex; justify-content: space-between; width: 100%; marg
 .inv-by .why { width: auto; }
 
 /* Templates */
-.template-choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
-.template-choice { display: flex; gap: 10px; align-items: baseline; padding: 11px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+.template-choice { display: flex; gap: 10px; align-items: baseline; padding: 9px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
 .template-choice:hover { border-color: var(--accent); }
 .template-choice:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--panel)); }
 .template-choice .sub { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 13.5px; }
@@ -547,3 +550,48 @@ h1 + .mono { font-size: 13px; }
 summary .strong { font-weight: 600; }
 #options > .two { margin-top: 12px; }
 #searches td:last-child { width: 1%; }
+
+.past a { text-decoration: underline; }
+
+/* A type of IOC looks the same everywhere: on a template, in the form and on a search */
+.ip { --type: var(--ip); } .domain { --type: var(--domain); } .hash { --type: var(--hash); }
+.ioc-type { display: inline-flex; align-items: center; gap: 5px; padding: 1px 9px 1px 7px; border: 1px solid color-mix(in srgb, var(--type) 40%, transparent); border-radius: 99px; background: color-mix(in srgb, var(--type) 10%, transparent); color: var(--type); font-size: 13px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
+.ioc-type .icon { width: 13px; height: 13px; color: inherit; margin: 0; }
+.title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.title .ioc-type { font-size: 14px; }
+main > .title { margin-bottom: 20px; }
+main > .title h1 { margin: 0; }
+
+.by-type { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
+.for-type { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-top: 3px solid var(--type); border-radius: 8px; background: color-mix(in srgb, var(--type) 3%, var(--bg)); }
+.for-type > * { min-width: 0; margin: 0; }
+.for-type > button { justify-self: start; }
+.for-type.missing { border-color: var(--partial); }
+.for-type.unused { border-top-color: var(--line); background: none; }
+.for-type.unused .ioc-type { --type: var(--dim); }
+.type-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 10px; min-height: 26px; }
+.type-head .hint { margin: 0; }
+.for-type input { accent-color: var(--type); }
+.for-type .template-choice:hover { border-color: var(--type); }
+.for-type .template-choice:has(:checked) { border-color: var(--type); box-shadow: inset 0 0 0 1px var(--type); background: color-mix(in srgb, var(--type) 7%, var(--panel)); }
+.not-searched { display: flex; gap: 7px; align-items: flex-start; color: var(--partial); font-size: 14px; font-weight: 600; }
+.not-searched .icon { margin-top: 2px; }
+
+.types { min-width: 0; margin: 0 0 20px; padding: 0; border: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.types legend { margin-bottom: 6px; padding: 0; font-weight: 600; }
+.type-choice { display: flex; align-items: center; gap: 12px; padding: 13px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.type-choice input { position: absolute; opacity: 0; }
+.type-choice > .icon { width: 24px; height: 24px; color: var(--type); }
+.type-choice .sub { display: block; font-size: 13.5px; }
+.type-choice:hover { border-color: var(--type); }
+.type-choice:has(:checked) { border-color: var(--type); box-shadow: inset 0 0 0 1px var(--type); background: color-mix(in srgb, var(--type) 8%, var(--panel)); }
+.type-choice:has(:focus-visible) { outline: 2px solid var(--type); outline-offset: 2px; }
+@media (max-width: 760px) { .by-type, .types { grid-template-columns: minmax(0, 1fr); } }
+
+.segments .hint { margin: 0; }
+.from { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 6px 0; }
+.from > span { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.found-types { display: flex; flex-wrap: wrap; gap: 6px; }
+.not-chosen .ioc-type { margin-right: 8px; }
+.plain-list { display: grid; gap: 6px; max-height: 40vh; overflow: auto; margin: 0 0 14px; padding: 0; list-style: none; }
+.coverage thead .ioc-type { font-size: 12.5px; }

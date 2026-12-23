@@ -469,7 +469,7 @@ impl World {
                     }
                 },
             };
-            if matching.is_empty() && remote::split(part).1.starts_with(".ds-") {
+            if matching.is_empty() && !part.ends_with('*') && remote::split(part).1.starts_with(".ds-") {
                 // What an analyst sees who can only read the data stream
                 return Err(error(403, "security_exception", format!("unauthorized on indices [{part}]")));
             }

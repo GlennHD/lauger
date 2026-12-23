@@ -7,6 +7,7 @@
 
 use crate::api::{Reply, bad};
 use crate::plan::Row;
+use crate::search::NOT_CHOSEN;
 use crate::time::Time;
 use jiff::ToSpan;
 use jiff::civil::Date;
@@ -132,8 +133,9 @@ pub fn checked(report: &Value) -> Vec<bool> {
     let results = report["results"].as_array().into_iter().flatten();
     results
         .map(|result| {
-            let unmapped = result["reasons"].as_array().is_some_and(|reasons| reasons.contains(&json!("unmapped")));
-            result["result"] != "partial" || (searched_any && !unmapped)
+            let nowhere = |reason: &Value| reason == "unmapped" || reason == NOT_CHOSEN;
+            let nowhere = result["reasons"].as_array().is_some_and(|reasons| reasons.iter().any(nowhere));
+            result["result"] != "partial" || (searched_any && !nowhere)
         })
         .collect()
 }

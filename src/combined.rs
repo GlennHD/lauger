@@ -13,13 +13,13 @@
 use crate::affected::all_saved;
 use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
-use crate::fields::{AUTOMATIC, Class};
+use crate::fields::{AUTOMATIC, CLASSES, Class};
 use crate::filter::Filter;
 use crate::history::{self, Looked, Status};
 use crate::ioc::{Group, Kind};
 use crate::journal::{Scope, iso};
 use crate::metrics;
-use crate::search::{self, source_name};
+use crate::search::{self, NOT_CHOSEN, source_name};
 use crate::time::Time;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -224,6 +224,14 @@ pub struct Piece {
     exact: bool,
     /// When the search was made
     created: Option<i64>,
+    /// The types of IOC that the search had it in scope for
+    classes: [bool; CLASSES.len()],
+}
+
+impl Piece {
+    pub fn is_for(&self, class: Class) -> bool {
+        self.classes[class as usize]
+    }
 }
 
 /// Part of the scope that was not searched for some IOCs
@@ -356,8 +364,11 @@ fn judge(name: &str, pieces: &[Piece], looks: &[Look], inputs: &[Option<&Evidenc
     for look in looks {
         let evidence = inputs[look.input].expect("only searches that count");
         let Some(looked) = evidence.indices.as_ref().and_then(|indices| indices.get(name)) else { continue };
-        asked = true;
         let status = looked.groups[look.group];
+        if status == Status::Outside {
+            continue; // the same as if this search had not known of it
+        }
+        asked = true;
         partly |= status == Status::Partial;
         // Another search of the same fields can't find those values either, even if it
         // didn't notice them
@@ -424,12 +435,23 @@ pub fn data_name(index: &str) -> String {
     if source == index { api::pattern(index) } else { source }
 }
 
-fn outcome(scope: &BTreeMap<String, Vec<Piece>>, looks: &[Look], inputs: &[Option<&Evidence>]) -> Outcome {
+fn outcome(
+    scope: &BTreeMap<String, Vec<Piece>>,
+    class: Class,
+    looks: &[Look],
+    inputs: &[Option<&Evidence>],
+) -> Outcome {
     let mut all = Outcome::default();
     let mut gaps: BTreeMap<(String, &'static str), (u64, i64, i64)> = BTreeMap::new();
     let mut until = Some(i64::MAX);
     let mut first_searched = i64::MAX;
     for (name, pieces) in scope {
+        // Data that was only chosen for other types of IOC is not missing for these
+        let pieces: Vec<Piece> = pieces.iter().filter(|piece| piece.is_for(class)).copied().collect();
+        if pieces.is_empty() {
+            continue;
+        }
+        let pieces = &pieces;
         let judged = judge(name, pieces, looks, inputs);
         let Judged { status, checked, reason, .. } = judged;
         until = until.min(judged.until.filter(|_| checked || !judged.searched));
@@ -441,7 +463,7 @@ fn outcome(scope: &BTreeMap<String, Vec<Piece>>, looks: &[Look], inputs: &[Optio
             Status::Searched => all.searched += 1,
             Status::Unmapped => all.unmapped += 1,
             Status::Partial => all.partial += 1,
-            Status::Missed => all.missed += 1,
+            Status::Missed | Status::Outside => all.missed += 1,
         }
         all.unchecked |= status == Status::Searched && !checked;
         if matches!(status, Status::Partial | Status::Missed) {
@@ -479,7 +501,9 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
         for (name, looked) in evidence.indices.iter().flatten() {
             let (from, to) = looked.slice.map_or(evidence.range(), |slice| (slice.from, slice.to));
             let exact = looked.slice.is_some() && looked.exact;
-            scope.entry(name.clone()).or_default().push(Piece { from, to, exact, created: evidence.created });
+            let classes = CLASSES.map(|class| looked.only.as_ref().is_none_or(|only| only.contains(&class)));
+            let piece = Piece { from, to, exact, created: evidence.created, classes };
+            scope.entry(name.clone()).or_default().push(piece);
         }
     }
     // A condition or field only narrows the combined scope if every search has it
@@ -506,7 +530,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
         }
     }
 
-    let mut known: HashMap<Vec<Look>, usize> = HashMap::new();
+    let mut known: HashMap<(Kind, Vec<Look>), usize> = HashMap::new();
     let mut outcomes = Vec::new();
     let mut rows = Vec::new();
     for ((kind, value), places) in order.into_iter().zip(places) {
@@ -559,7 +583,8 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
                 row.matched_fields
                     .extend(result["matched_fields"].as_object().into_iter().flat_map(|all| all.keys().cloned()));
             }
-            if evidence.indices.is_some() {
+            // A search without data for this type of IOC says nothing about the tiers
+            if evidence.indices.is_some() && result["reasons"] != json!([NOT_CHOSEN]) {
                 let left_out = result["left_out"].as_array();
                 only_by_choice &= result["coverage"] == "complete" || left_out.is_some();
                 row.left_out.extend(left_out.into_iter().flatten().filter_map(Value::as_str).map(String::from));
@@ -584,8 +609,8 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
             }
             own_reasons.extend(reasons.into_iter().flatten().map(String::from));
         }
-        row.outcome = *known.entry(looks).or_insert_with_key(|looks| {
-            outcomes.push(outcome(&scope, looks, &readable));
+        row.outcome = *known.entry((kind, looks)).or_insert_with_key(|(_, looks)| {
+            outcomes.push(outcome(&scope, Class::of(kind), looks, &readable));
             outcomes.len() - 1
         });
 
@@ -605,7 +630,15 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
             reasons.insert("not checked".into());
         }
         if outcome.searched == 0 && reasons.is_empty() {
-            reasons.insert(if outcome.total == 0 { "no data" } else { "unmapped" }.into());
+            let not_chosen = outcome.total == 0 && own_reasons.contains(NOT_CHOSEN);
+            let why = if not_chosen {
+                NOT_CHOSEN
+            } else if outcome.total == 0 {
+                "no data"
+            } else {
+                "unmapped"
+            };
+            reasons.insert(why.into());
         }
         row.complete = reasons.is_empty();
         // Another search may have covered some of a tier, but nobody knows whether all of it
@@ -732,6 +765,7 @@ mod tests {
         let time = |day: i64| Time::from_millis(day * DAY).unwrap();
         let scope = Scope {
             target: "logs-*".into(),
+            targets: Default::default(),
             start: time(days.0),
             end: time(days.1),
             iocs: ioc::parse_list(iocs).unwrap(),
@@ -756,7 +790,13 @@ mod tests {
             let slice = Some(Slice { from: from * DAY, to: to * DAY });
             (
                 name.to_string(),
-                Looked { slice, exact: true, groups: vec![*status; groups.len()], not_searchable: BTreeSet::new() },
+                Looked {
+                    slice,
+                    exact: true,
+                    groups: vec![*status; groups.len()],
+                    not_searchable: BTreeSet::new(),
+                    only: None,
+                },
             )
         });
         Evidence {

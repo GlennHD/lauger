@@ -8,6 +8,7 @@
 use crate::api::{Reply, Server, bad, broken, failure};
 use crate::audit::Action;
 use crate::auth::Caller;
+use crate::fields::Class;
 use crate::ioc::Ioc;
 use crate::journal::{Scope, iso};
 use crate::preferences;
@@ -89,11 +90,12 @@ fn pill(data: &str, label: String, query: Value) -> Value {
 /// A link to the matches of one IOC. It looks in the same fields as the search did.
 fn link(kibana: &str, id: &str, scope: &Scope, survey: &Value, ioc: &Ioc, first: Time, last: Time) -> Result<String> {
     let query = ioc.query(&search::fields_of(scope, survey, &ioc.group)).context("no field can hold this IOC")?;
+    let target = scope.target_for(Class::of(ioc.group.kind)).unwrap_or(&scope.target);
     let data = format!("lauger-{id}");
     let mut filters = vec![pill(&data, format!("IOC: {}", ioc.value), query)];
     filters.extend(scope.filters.iter().map(|filter| pill(&data, filter.to_string(), filter.query())));
     let params = json!({
-        "dataViewSpec": { "id": data, "title": scope.target, "timeFieldName": "@timestamp" },
+        "dataViewSpec": { "id": data, "title": target, "timeFieldName": "@timestamp" },
         "timeRange": { "from": first.plus(-AROUND_MS).iso(), "to": last.plus(AROUND_MS).iso(), "mode": "absolute" },
         "filters": filters, "query": { "language": "kuery", "query": "" }
     });
@@ -175,6 +177,7 @@ mod tests {
         let (start, end) = (Time::from_millis(0).unwrap(), Time::from_millis(1_000_000_000).unwrap());
         Scope {
             target: "logs-*,-logs-old".into(),
+            targets: Default::default(),
             start,
             end,
             iocs: parse_list(iocs).unwrap(),

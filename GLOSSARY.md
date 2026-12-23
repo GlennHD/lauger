@@ -31,7 +31,8 @@ minimum, which `lauger search` shows with a plus sign, such as `4+`, and the pag
 
 If all that is missing is a tier that the analyst left out by choice, the page doesn't say partial, but
 "no match" for an IOC and "completed" for the search. Next to that is always a square for each tier,
-filled if it was searched. The API still says `partial`, with the tiers in `left_out`.
+filled if it was searched. If no data was chosen for a type of IOC, it says so too, such as "completed, hashes not
+searched". The API still says `partial`, with what is missing in `left_out`.
 
 ## Who searches
 
@@ -135,7 +136,8 @@ How one standalone index moves through them, and what Elasticsearch calls it the
 | very common value * | Something that is in nearly every log, such as 8.8.8.8 or the team's own domain. Admins keep the list. An IOC that would find one gets a warning, and is searched and reported like any other. |
 | team link * | A link that an admin put in the menu at the top right, such as one to Kibana. |
 | open in Kibana * | A link from a match to Kibana's Discover, with the IOC, data, filters and time filled in. An admin sets the address of Kibana. |
-| template * | One kind of log, such as Firewall: the data it is in, and which of its fields hold IOCs. A search can use several, and keeps its own copy. Not an Elasticsearch index template. |
+| template * | Where to look for one type of IOC (IPs, domains or hashes) in one kind of log, such as Firewall: the data, and which of its fields hold them. A search can use several, looks for each IOC only with those for its type, and keeps its own copy. Not an Elasticsearch index template. |
+| no data chosen * | No template or data was chosen for a type of IOC in the list, so these IOCs are not searched. Never "no match". |
 | automatic fields * | The fields that lauger finds in the mapping of each index for a type of IOC: by type for IPs, and by name. Templates and searches can add to them or leave some out. |
 | IOC | Indicator of compromise: an IP, IP range, domain or file hash. |
 | hot, warm, cold, frozen | Elastic's data tiers, from fastest to slowest. |

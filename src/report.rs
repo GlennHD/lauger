@@ -68,6 +68,7 @@ fn reason(name: &str) -> &str {
         "not checked" => "events without a time were not checked",
         "no @timestamp" => "a matching event has no time",
         "unmapped" => "the data has no fields for it",
+        "not chosen" => "no data was chosen for this type of IOC",
         "no data" => "there was no data to search",
         "hidden" => "some searches are hidden from whoever made this report",
         "running" => "a search is still running",
@@ -81,7 +82,8 @@ fn reason(name: &str) -> &str {
 fn reasons(row: &Value) -> String {
     let mut names: Vec<&str> = list(&row["reasons"]).filter_map(Value::as_str).collect();
     // The others say more exactly why
-    let exact = ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version"];
+    let exact =
+        ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version", "not chosen"];
     if names.iter().any(|name| exact.contains(name)) {
         names.retain(|name| *name != "not searched");
     }
