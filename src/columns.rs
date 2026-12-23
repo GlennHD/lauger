@@ -447,6 +447,8 @@ mod tests {
     use crate::names;
     use std::cmp::Ordering;
 
+    type Key<'a> = &'a dyn Fn(&Value) -> Option<Value>;
+
     /// Every filter and order must choose the same as a look at each search by itself.
     #[test]
     fn columns_fit_a_scan_of_the_list() {
@@ -517,7 +519,7 @@ mod tests {
         assert_eq!(everything.len(), 29);
 
         let text = |text: &Value| text.as_str().map(|text| json!(text.to_ascii_lowercase()));
-        let keys: [(Column, &dyn Fn(&Value) -> Option<Value>); 7] = [
+        let keys: [(Column, Key); 7] = [
             (Column::Created, &|one| text(&one["created"])),
             (Column::Name, &|one| text(&one["name"])),
             (Column::Analyst, &|one| text(&one["owner"])),

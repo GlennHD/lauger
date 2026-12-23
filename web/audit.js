@@ -81,71 +81,65 @@ function joinOpenings(entries) {
   });
 }
 
-function auditRow({ time: when, user, address, action, refused, details }, short) {
+/// What it was about, in the log
+function auditAbout({ details }, short) {
   const { search, investigation, ...others } = details;
   const rest = investigation ? { ...others, ...investigation, id: undefined } : others;
   const { id, owner, target, from, to, ...more } = search ?? {};
   const about = [id && owner && `made by ${short(owner)}`, from && to && `${day(from)} to ${day(to)}`, detailText({ ...more, ...rest })].filter(Boolean).join(", ");
-  return [
-    time(when),
-    el("td", { data: { tip: user ?? "" } }, user ? short(user) : ""),
-    el("td", {}, action === "open-both" ? "Opened an investigation and its results" : ACTIONS[action] ?? action, refused && el("span", {}, " ", el("span", { className: "r-bad" }, "refused"))),
-    el("td", {},
-      investigation && el("a", { className: "in-text", href: `#/investigation/${encodeURIComponent(investigation.id)}` }, `Investigation ${investigation.id}`),
-      id && el("a", { className: "in-text", href: `#/search/${encodeURIComponent(id)}` }, target ? targetName(target) : `Search ${id}`),
-      about && el("span", { className: id || investigation ? "why wide-why" : "" }, about)),
-    address ?? "",
-  ];
+  return el("td", {},
+    investigation && el("a", { className: "in-text", href: `#/investigation/${encodeURIComponent(investigation.id)}` }, `Investigation ${investigation.id}`),
+    id && el("a", { className: "in-text", href: `#/search/${encodeURIComponent(id)}` }, target ? targetName(target) : `Search ${id}`),
+    about && el("span", { className: id || investigation ? "why wide-why" : "" }, about));
 }
 
 async function drawAudit() {
   const mine = visit;
   const here = () => mine === visit;
-  const only = decodeURIComponent(location.hash.split("/")[3] ?? ""); // the id of a search
-  const field = (label, input) => el("div", { className: "field" }, el("div", { className: "label" }, el("label", { htmlFor: input.id }, label)), input);
-  const user = el("input", { type: "text", id: "audit-user", autocomplete: "off", placeholder: "Anyone" });
-  const action = el("select", { id: "audit-action" }, el("option", { value: "" }, "Anything"),
-    Object.entries(ACTIONS).map(([name, label]) => el("option", { value: name }, label)));
-  const outcome = el("select", { id: "audit-outcome" },
-    el("option", { value: "" }, "Allowed or refused"), el("option", { value: "success" }, "Allowed"), el("option", { value: "failure" }, "Refused"));
-  const to = el("input", { type: "date", id: "audit-to" });
-  const show = el("button", { className: "primary" }, icon("search"), "Show");
-  const list = el("div", { ariaLive: "polite" });
-  const more = iconButton("chevrons-down", "Look further back");
-  let wanted = {};
+  const only = decodeURIComponent(addressParts()[3] ?? ""); // the id of a search
+  const view = readView(["user", "action", "outcome", "to"]);
+  const notes = el("div");
+  const end = el("p", { className: "sub", role: "status" });
+  let short = (id) => id;
   let entries = [];
   let next = null;
+  const list = smartTable({
+    label: "Audit log", view, nothing: "Nothing found so far.", changed: () => load(null).then(() => showError(null)).catch(showError),
+    columns: [
+      { name: "time", label: "Time (UTC)", filters: [dayFilter(null, "to", "Time")], cell: ({ time: when }) => time(when) },
+      // Each look is a line in the log, so this one waits until the name is complete
+      { name: "user", label: "Who", filters: [textFilter("user", "Who", { whole: true })], cell: ({ user: id }) => el("td", { data: { tip: id ?? "" } }, id ? short(id) : "") },
+      { name: "action", label: "What", filters: [
+        listFilter("outcome", "Outcome", async () => [["success", "Allowed"], ["failure", "Refused"]]),
+        listFilter("action", "What", async () => Object.entries(ACTIONS)),
+      ], cell: ({ action, refused }) => el("td", {}, action === "open-both" ? "Opened an investigation and its results" : ACTIONS[action] ?? action, refused && el("span", {}, " ", el("span", { className: "r-bad" }, "refused"))) },
+      { name: "about", label: "About", cell: (entry) => auditAbout(entry, short) },
+      { name: "address", label: "From address", cell: ({ address }) => address ?? "" },
+    ],
+  });
 
+  let number = 0; // only the newest request counts
   const load = async (before) => {
-    const page = await api(`admin/audit?${new URLSearchParams({ ...wanted, ...(before && { before }) })}`);
-    if (!here()) return;
+    const mineToo = ++number;
+    const page = await api(`admin/audit?${new URLSearchParams({ ...view, ...(only && { search: only }), ...(before && { before }) })}`);
+    if (!here() || mineToo !== number) return;
     entries = before ? [...entries, ...page.entries] : page.entries;
     next = page.next;
-    const short = shortNames([...page.owners, ...entries.flatMap(({ user, details }) => [user, details.search?.owner])].filter(Boolean),
+    short = shortNames([...page.owners, ...entries.flatMap(({ user, details }) => [user, details.search?.owner])].filter(Boolean),
       new Map(entries.filter((entry) => entry.user_name).map((entry) => [entry.user, entry.user_name])));
     const since = page.back_to && `${utc(page.back_to)} UTC`;
-    list.replaceChildren(
-      ...(page.damaged ? [el("div", { className: "notice bad" }, el("p", {}, `${plural(page.damaged, "line")} of the log can't be read. Run lauger audit on the server to check it.`))] : []),
-      ...(entries.length ? [table(["Time (UTC)", "Who", "What", "About", "From address"], joinOpenings(entries).map((entry) => auditRow(entry, short)))] : []),
-      empty(next
-        ? `${entries.length ? "" : "Nothing found so far. "}Looked back to ${since}. There is more before that.`
-        : `${entries.length ? "" : "Nothing found. "}This is as far back as the log on this server goes${since ? `: ${since}` : ""}.`));
+    notes.replaceChildren(...(page.damaged ? [el("div", { className: "notice bad" }, el("p", {}, `${plural(page.damaged, "line")} of the log can't be read. Run lauger audit on the server to check it.`))] : []));
+    list.draw(joinOpenings(entries));
+    end.textContent = next ? `Looked back to ${since}. There is more before that.` : `This is as far back as the log on this server goes${since ? `: ${since}` : ""}.`;
     more.hidden = next === null;
   };
-  more.onclick = () => act(more, () => load(next));
-  const look = () => act(show, async () => {
-    const chosen = { user: user.value.trim(), action: action.value, outcome: outcome.value, to: to.value, search: only };
-    wanted = Object.fromEntries(Object.entries(chosen).filter(([, value]) => value));
-    await load(null);
-  });
+  const more = iconButton("chevrons-down", "Look further back", () => act(more, () => load(next)));
   more.hidden = true;
   $("admin").replaceChildren(
     el("h1", {}, "Audit log"),
     el("p", { className: "sub" }, only
       ? el("span", {}, "Who did what with ", el("a", { className: "in-text", href: `#/search/${encodeURIComponent(only)}` }, "one search"), ". ", el("a", { className: "in-text", href: "#/admin/audit" }, "Show the whole log"))
       : "Who did what, newest first. That you looked here is written down too."),
-    el("form", { className: "audit-filters", onsubmit: (event) => { event.preventDefault(); look(); } },
-      field("Who", user), field("What", action), field("Outcome", outcome), field("Until", to), show),
-    list, el("p", {}, more));
-  await look();
+    notes, el("div", { className: "audit-list" }, list.node), end, el("p", {}, more));
+  await load(null);
 }
