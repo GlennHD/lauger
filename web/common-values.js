@@ -36,7 +36,7 @@ function drawCommonValues() {
         await api("admin/common-values", { value: value.value, what: what.value });
         await refreshAdmin();
       } catch (error) {
-        problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+        problem.textContent = `${upper(error.message)}.`;
         problem.hidden = false;
       }
       save.disabled = false;

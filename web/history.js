@@ -92,7 +92,7 @@ function pastNote({ ioc, ioc_type, searches, related_searches, running, latest, 
       look.filters.length && "only filtered events", !look.automatic_fields && "only chosen fields",
     ].filter(Boolean);
     return el("span", { data: { tip: [targetName(look.target), `${day(look.from)} to ${day(look.to)}`, ...pastLimits(look)].join("\n") } },
-      el("strong", { className }, result[0].toUpperCase() + result.slice(1)), `: ${[`${analystOf(look)}${look.created ? ` on ${day(look.created)}` : ""}`, plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
+      el("strong", { className }, upper(result)), `: ${[`${analystOf(look)}${look.created ? ` on ${day(look.created)}` : ""}`, plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
   };
   return [
     running && el("span", {}, `${analystOf(running)} ${running.yours && running.owner ? "are" : "is"} searching for this now. `),
@@ -157,7 +157,7 @@ function historyRow(look, shared, noted, limited) {
     ...(shared ? [analystOf(look)] : []),
     searchCell({ ...look, first_ioc: null }),
     el("td", { className: "time" }, `${day(look.from)} to ${day(look.to)}`),
-    el("td", { className }, result, why && el("span", { className: "why" }, why[0].toUpperCase() + why.slice(1))),
+    el("td", { className }, result, why && el("span", { className: "why" }, upper(why))),
     num(!look.searched && !indices ? "" : indices ? `${count(indices.searched)} of ${count(indices.total)}` : "not known"),
     ...(limited ? [el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit)))] : []),
     ...(noted ? [el("td", { className: "comment" }, look.comment)] : []),

@@ -17,7 +17,7 @@ function askReason(title, text, button, picture, work) {
       await work(reason.value);
       $("dialog").close();
     } catch (error) {
-      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.textContent = `${upper(error.message)}.`;
       problem.hidden = false;
     }
     go.disabled = false;
@@ -188,7 +188,7 @@ function drawWebhook() {
       await api("admin/webhook", body);
       await refreshAdmin();
     } catch (error) {
-      problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+      problem.textContent = `${upper(error.message)}.`;
       problem.hidden = false;
     }
     button.disabled = false;
@@ -256,7 +256,7 @@ function drawNames() {
         await api("admin/names", { old: old.value, new: now.value, reason: reason.value });
         await refreshAdmin();
       } catch (error) {
-        problem.textContent = `${error.message[0].toUpperCase()}${error.message.slice(1)}.`;
+        problem.textContent = `${upper(error.message)}.`;
         problem.hidden = false;
       }
       save.disabled = false;

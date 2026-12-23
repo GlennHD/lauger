@@ -122,7 +122,7 @@ function trends({ steps, unit, searches, left_out }) {
     el("h2", {}, "Over time"),
     el("div", { className: "charts" }, CHARTS.map(chart)),
     el("details", {}, el("summary", {}, "Show as a table"),
-      table([unit[0].toUpperCase() + unit.slice(1), num("Searches run", "th"), num("Events covered", "th"), num("IOCs checked", "th"), num("Queries nobody had to run", "th")],
+      table([upper(unit), num("Searches run", "th"), num("Events covered", "th"), num("IOCs checked", "th"), num("Queries nobody had to run", "th")],
         steps.filter((step) => step.searches).reverse().map((step) =>
           [name(step), num(count(step.searches)), num(count(step.events)), num(count(step.iocs)), num(count(step.queries_avoided))]))));
 }
