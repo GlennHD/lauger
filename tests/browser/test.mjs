@@ -86,21 +86,21 @@ async function firstVisit(page) {
 async function visitHome(page) {
   await page.goto(`${site}/#/`);
   const searches = page.locator("#home-lists section", { has: page.getByRole("heading", { name: "Searches" }) });
-  await searches.getByText("Partial, 1 IOC matched so far").first().waitFor();
+  await searches.locator("li", { hasText: "1 IOC matched so far" }).getByText("Partial", { exact: true }).first().waitFor();
   await page.getByRole("heading", { name: "Found lately" }).waitFor();
   await page.getByRole("heading", { name: "Open investigations" }).waitFor();
   check((await page.getByRole("heading", { name: "Your first search" }).count()) === 0, "someone with searches is told how to begin");
   await page.getByLabel("Look up IOCs").fill("198.51.100.3\n203.0.113.9\n203.0.113.200");
   await page.getByText("3 IOCs, 2 searched before").waitFor();
   const lines = await page.locator("#look-up-past li").allInnerTexts();
-  check(lines.length === 2 && lines[0].includes("Match") && !/no match(?!, frozen not searched)/i.test(lines[1]), `the look-up says ${lines}`);
+  check(lines.length === 2 && lines[0].includes("Match") && !/no match/i.test(lines[1]), `the look-up says ${lines}`);
   await accessible(page, "home");
   const says = await page.evaluate(() => {
     const one = { can_read: true, matches: 0, progress: { done: 999, total: 1000 } };
     return [{ state: "searching" }, { state: "waiting" }, { state: "ready" }, { state: "stopped" }, { state: "partial" },
-      { state: "complete", can_read: false, matches: null }].map((other) => homeState({ ...one, ...other })).join("; ");
+      { state: "complete", can_read: false, matches: null }].map((other) => ({ ...one, ...other })).map((other) => `${stateMark(other).textContent}: ${foundText(other)}`).join("; ");
   });
-  check(says === "Searching 99%; Waiting for a turn; Ready to start; Stopped; Partial, no match so far; Complete, results hidden", `the home page says ${says}`);
+  check(says === "Searching 99%: ; Waiting: ; Ready: ; Stopped: ; Partial: No match so far; Completed: Results hidden", `the home page says ${says}`);
   await page.getByLabel("Look up IOCs").fill("");
 }
 
@@ -108,7 +108,7 @@ async function visitHome(page) {
 async function hearAboutIt(page) {
   await page.goto(`${site}/#/searches`);
   const news = page.locator("#news");
-  await news.getByText("Partial, 1 IOC matched so far").waitFor({ state: "attached" });
+  await news.locator("li", { hasText: "1 IOC matched so far" }).getByText("Partial", { exact: true }).waitFor({ state: "attached" });
   check(/^\(1\) Searches - lauger$/.test(await page.title()), `the title was "${await page.title()}"`);
   await page.getByRole("button", { name: "Notifications, 1 new" }).click();
   const item = await news.locator("li").innerText();
@@ -309,18 +309,25 @@ async function aboutAndUpdates(page) {
   } }));
   await page.route(/\/api\/admin\/updates/, (route) => {
     sent.push([new URL(route.request().url()).pathname, route.request().postDataJSON()]);
-    if (route.request().url().endsWith("/now")) updates.updater.asked = true;
+    if (route.request().url().endsWith("/check")) updates.updater.looking = true;
+    else if (route.request().url().endsWith("/now")) updates.updater.asked = true;
     else Object.assign(updates, route.request().postDataJSON(), { set_by: "eve", set_at: new Date().toISOString() });
     return route.fulfill({ json: updates });
   });
   await page.evaluate(() => { showUser({ user: "eve", admin: true, version: "build-57" }); location.hash = "#/admin"; });
   await page.getByText("This server doesn't update itself.").waitFor();
-  check((await page.getByRole("button", { name: "Update now" }).count()) === 0, "an update is offered without an updater");
+  check((await page.getByRole("button", { name: /update/i }).count()) === 0, "an update is offered without an updater");
   const checked = new Date().toISOString();
   updates.updater = { news: "build-58 waits, because 1 search is running", checked, newer: "build-58", paused: false, too_old: true, asked: false };
   await page.getByText("Run the setup again once").waitFor();
   check((await page.getByLabel("Install new builds by themselves").count()) === 0, "an old updater can be set");
-  updates.updater.too_old = false;
+  updates.updater = { ...updates.updater, too_old: false, newer: null, up_to_date: true, news: "build-57 is the newest" };
+  await page.getByText("Up to date").waitFor();
+  check((await page.getByRole("button", { name: /^Update/ }).count()) === 0, "an update is offered without a newer build");
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  await page.getByText("Looking for a newer one.").waitFor();
+  check(!(await page.getByText("Up to date").isVisible()), "it says up to date while it looks");
+  Object.assign(updates.updater, { looking: false, newer: "build-58", up_to_date: false, news: "build-58 waits, because 1 search is running" });
   await page.getByText("Build 58 is ready").waitFor();
   await page.getByText("Build 58 waits, because 1 search is running.").waitFor();
   await page.getByLabel("Only from").selectOption("22");
@@ -331,16 +338,16 @@ async function aboutAndUpdates(page) {
   await page.getByRole("button", { name: "Save", exact: true }).first().click();
   await page.getByText("Automatic updates are off.").waitFor();
   await accessible(page, "updates");
-  await page.getByRole("button", { name: "Update now" }).click();
+  await page.getByRole("button", { name: "Update to build 58" }).click();
   await accessible(page, "updating now");
-  await page.locator("dialog").getByRole("button", { name: "Update now" }).click();
-  await page.getByText("An update was asked for.").waitFor();
+  await page.locator("dialog").getByRole("button", { name: "Update" }).click();
+  await page.getByText("The update usually begins within a minute").waitFor();
   const hours = { from: 22, to: 1 };
-  const expected = [["/api/admin/updates", { automatic: true, hours }], ["/api/admin/updates", { automatic: false, hours }], ["/api/admin/updates/now", {}]];
+  const expected = [["/api/admin/updates/check", {}], ["/api/admin/updates", { automatic: true, hours }], ["/api/admin/updates", { automatic: false, hours }], ["/api/admin/updates/now", {}]];
   check(JSON.stringify(sent) === JSON.stringify(expected), `an admin sent ${JSON.stringify(sent)}`);
   updates.updater = { ...updates.updater, paused: true };
   await page.getByText("Updates are paused on the server").waitFor();
-  check((await page.getByRole("button", { name: "Update now" }).count()) === 0, "a pause on the server can be passed by");
+  check((await page.getByRole("button", { name: /^Update/ }).count()) === 0, "a pause on the server can be passed by");
   await page.unrouteAll({ behavior: "wait" });
   await page.goto(`${site}/#/`);
   await page.reload();
@@ -493,11 +500,30 @@ async function searchQuickly(page) {
 async function leavingOutIsClear(page) {
   const shown = await page.evaluate(() => {
     const one = { state: "partial", result: "partial", matches: 0, can_read: true };
-    const by_choice = { ...one, left_out: ["frozen"] };
-    return [one, by_choice].flatMap((search) => [stateText(search), resultText(search), newsText({ kind: "partial", search })]);
+    const by_choice = { ...one, tiers: ["hot", "cold", "frozen"], left_out: ["cold+frozen"] };
+    return [...[one, by_choice].flatMap((search) => [stateText(search), resultText(search), newsText({ kind: "partial", search })]), tierMarks(by_choice).ariaLabel];
   });
-  check(shown.join("; ") === "partial; partial; Partial, no match so far; "
-    + "complete, without frozen; no match, frozen not searched; No match, frozen not searched", `it says ${shown.join("; ")}`);
+  // Some frozen data was searched before the rest was left out
+  check(shown.join("; ") === "partial; partial; Partial, No match so far; "
+    + "completed; no match; Completed, No match, searched hot and cold; Searched: hot, cold\nLeft out by choice: cold+frozen", `it says ${shown.join("; ")}`);
+  // As text for a ticket there are no squares for the tiers, so they are in words
+  const ticket = await page.evaluate(() => {
+    const row = { ioc: "bad.example", ioc_type: "domain", events: 0, reasons: ["excluded"], left_out: ["cold+frozen"] };
+    const tier = (name) => ({ tier: name, searched: 1, partial: 0 });
+    const report = { results: [{ ...row, result: "partial" }, { ...row, ioc: "found.example", result: "match", events_minimum: true }],
+      tiers: [tier("hot"), { ...tier("cold+frozen"), searched: 0 }], left_out: ["cold+frozen"] };
+    const before = search;
+    search = { id: "1", name: "Test", target: "logs-*", from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z", filters: [], state: "partial", left_out: report.left_out, report };
+    try {
+      return summaryText();
+    } finally {
+      search = before;
+    }
+  });
+  for (const line of ["Test: Completed\n", "Tiers searched: hot\nNot searched, by choice: cold+frozen\n", "Match (1)\n- found[.]example", "No match in the tiers that were searched (1)\n- bad[.]example"]) {
+    check(ticket.includes(line), `the summary does not say "${line}":\n${ticket}`);
+  }
+  check(!ticket.includes("+ event"), `the summary has a count with a plus:\n${ticket}`);
 }
 
 /// Messages from Elasticsearch in plain words, and never without the original
@@ -760,7 +786,7 @@ async function meetPeople(browser, cluster) {
 
   // A picture from a file, which only leaves the computer as a small new one
   await ann.getByRole("button", { name: "Menu of ann.lee" }).click();
-  await ann.getByRole("button", { name: "Profile picture" }).click();
+  await ann.getByRole("button", { name: "ann.lee Profile" }).click();
   const dialog = ann.locator("dialog");
   const wrong = { name: "a.png", mimeType: "image/png", buffer: Buffer.from("<svg onload='alert(1)'/>") };
   await dialog.locator("input[type=file]").setInputFiles(wrong);
@@ -883,7 +909,7 @@ async function run() {
     await hearAboutIt(page);
 
     // The simulated cluster has a broken index, so the search must end as partial
-    await page.locator("#search .sub strong", { hasText: /^(Partial|Complete|Failed)$/ }).waitFor();
+    await page.locator("#search .sub strong", { hasText: /^(Partial|Completed|Failed)$/ }).waitFor();
     const state = await page.locator("#search .sub strong").innerText();
     check(state === "Partial", `the search ended as ${state}, not Partial`);
     const text = await page.locator("#search").innerText();
@@ -908,13 +934,13 @@ async function run() {
     await accessible(page, "ways to search again");
     await page.getByRole("button", { name: "Search the rest" }).click();
     await page.locator("dialog").waitFor({ state: "hidden" });
-    await page.locator("#search .sub strong", { hasText: /^(Partial|Complete|Failed)$/ }).waitFor();
+    await page.locator("#search .sub strong", { hasText: /^(Partial|Completed|Failed)$/ }).waitFor();
     await again.click();
     await page.getByRole("button", { name: "Search up to now" }).click();
     await startButton.waitFor();
     await accessible(page, "coverage of searching new data");
     await startButton.click();
-    await page.locator("#search .sub strong", { hasText: /^(Partial|Complete|Failed)$/ }).waitFor();
+    await page.locator("#search .sub strong", { hasText: /^(Partial|Completed|Failed)$/ }).waitFor();
     const newer = await (await fetch(`${site}/api/searches/${page.url().split("/").at(-1)}`)).json();
     check(newer.earlier === id, "the new search does not name the earlier one");
     check(newer.report.earlier.indices > 0 && newer.report.earlier.new === 0, `not reused: ${JSON.stringify(newer.report.earlier)}`);

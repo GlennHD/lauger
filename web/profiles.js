@@ -154,7 +154,7 @@ function stopLooking() {
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden && user) lookAround(); });
 
-// ---- One's own picture ----
+// ---- One's own profile ----
 
 const PICTURE_SIDE = 256;
 
@@ -178,7 +178,8 @@ async function smallPicture(file) {
   return canvas.toDataURL("image/jpeg", 0.92);
 }
 
-function changePicture() {
+/// One's own page in the menu, to make it personal
+function openProfile() {
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   const status = el("p", { className: "unseen", role: "status" });
   const preview = face(user, me);
@@ -209,16 +210,16 @@ function changePicture() {
     preview.dataset.chosen = "";
     preview.append(el("img", { src: small, alt: "" }));
     status.textContent = "Picture chosen. Save it to use it.";
-    choose.className = "";
     save.hidden = false;
     save.focus();
   }) });
-  const choose = el("button", { type: "button", className: "primary", onclick: () => file.click() }, icon("camera"), "Choose a picture");
+  const choose = el("button", { type: "button", onclick: () => file.click() }, icon("camera"), people.get(me)?.picture ? "Change picture" : "Add picture");
   const save = el("button", { type: "button", className: "primary", hidden: true, onclick: () => work(save, () => send(chosen)) }, icon("check"), "Save");
-  const remove = people.get(me)?.picture && el("button", { type: "button", onclick: () => work(remove, () => send(null)) }, icon("trash-2"), "Remove");
-  openDialog("Profile picture", el("div", { className: "own-picture" }, preview, el("div", {}, person(user, me).lastChild,
-    el("p", { className: "sub" }, "Everyone who uses lauger here sees it. The middle of the picture is used."))),
-  file, status, problem, el("p", { className: "buttons" }, save, choose, remove));
+  const remove = people.get(me)?.picture && el("button", { type: "button", onclick: () => work(remove, () => send(null)) }, icon("trash-2"), "Remove picture");
+  openDialog("Your profile", el("div", { className: "own-picture" }, preview, el("div", {}, el("p", { className: "own-name" }, user),
+    el("p", { className: "sub" }, "Everyone who uses lauger here sees your picture."),
+    el("p", { className: "buttons" }, save, choose, remove))),
+  file, status, problem);
 }
 
 /// For admins: who has a picture, to remove one that doesn't belong here

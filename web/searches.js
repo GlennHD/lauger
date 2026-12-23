@@ -3,26 +3,19 @@
 
 // ---- The list ----
 
-const STATES = [["planning,waiting,searching", "Running"], ["ready", "Ready"], ["complete", "Complete"], ["left_out", "Complete, without some tiers"],
+const STATES = [["planning,waiting,searching", "Running"], ["ready", "Ready"], ["complete,left_out", "Completed"],
   ["partial", "Partial"], ["stopped", "Stopped"], ["failed", "Failed"]];
-const RESULTS = [["match", "Match"], ["no-match", "No match"], ["incomplete", "No match, not all searched"], ["none", "Nothing searched"], ["hidden", "Results hidden"]];
+const RESULTS = [["match", "Match"], ["no-match,left-out", "No match"], ["partial", "No match so far"], ["none", "Nothing searched"], ["hidden", "Results hidden"]];
 
-/// The number of IOCs that matched. Never a plain 0 unless everything was searched.
+/// The number of IOCs that matched. The state next to it says if there can be more.
 function matchedCell({ matches, coverage, left_out }) {
   if (coverage === null) return num("");
   if (matches === null) return num("hidden");
   const more = coverage !== "complete";
   return el("td", {
     className: matches ? "num r-match" : more && !left_out ? "num r-partial" : "num",
-    data: more ? { tip: left_out ? `${upper(without(left_out))} not searched` : "Not everything was searched" } : {},
-  }, count(matches) + (more ? "+" : ""));
-}
-
-/// A square for each tier, filled if data in it was searched
-function tiersCell({ tiers = [] }) {
-  const text = tiers.length ? `Searched in ${without(TIERS.filter((tier) => tiers.includes(tier)))}` : "Nothing searched yet";
-  return el("td", { data: { tip: text } }, el("span", { className: "tier-marks", role: "img", ariaLabel: text },
-    TIERS.map((tier) => el("i", { className: `${tier}${tiers.includes(tier) ? "" : " out"}` }))));
+    data: more && !left_out ? { tip: "Not everything was searched" } : {},
+  }, count(matches));
 }
 
 const analystOptions = async () => {
@@ -42,8 +35,8 @@ const SEARCH_COLUMNS = [
   { name: "filters", label: "Filters", when: (rows) => rows.some(({ filters }) => filters.length), cell: ({ filters }) => filters.map(filterText).join("; ") },
   { name: "iocs", label: "IOCs", num: true, sort: "down", cell: ({ ioc_count }) => count(ioc_count) },
   { name: "matched", label: "Matched", num: true, sort: "down", filters: [choiceFilter("result", "Result", RESULTS)], cell: matchedCell },
-  { name: "tiers", label: "Tiers", filters: [choiceFilter("tier", "Searched in", TIERS.map((tier) => [tier, upper(tier)]))], cell: tiersCell },
-  { name: "state", label: "State", sort: "up", filters: [choiceFilter("state", "State", STATES)], cell: (one) => el("td", { className: stateClass(one) }, stateText(one)) },
+  { name: "tiers", label: "Tiers", filters: [choiceFilter("tier", "Searched in", TIERS.map((tier) => [tier, upper(tier)]))], cell: (one) => el("td", {}, tierMarks(one)) },
+  { name: "state", label: "State", sort: "up", filters: [choiceFilter("state", "State", STATES)], cell: (one) => el("td", {}, stateMark(one)) },
 ];
 
 async function drawSearches() {

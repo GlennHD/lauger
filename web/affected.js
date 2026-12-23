@@ -84,16 +84,21 @@ const defanged = ({ ioc, ioc_type }) => (/^(ip|cidr|domain)/.test(ioc_type) ? ba
 /// The open search as text. It says the same as the page: what is missing is never left out.
 function summaryText() {
   const { report } = search;
+  // Text has no `tierMarks`, so the tiers are in words, and "no match" points at them
+  const tiers = searchedTiers({ tiers: tiersOf(report), left_out: report.left_out });
+  const inWords = (row) => resultText(row) + (row.left_out && row.result !== "match" ? " in the tiers that were searched" : "");
+  const events = (row) => (row.events_minimum ? row.events > 0 && `at least ${plural(row.events, "event")}` : plural(row.events, "event"));
   const lines = [
     `${searchName(search)}: ${upper(stateText(search))}`,
     `${location.origin}/#/search/${search.id}`,
     "",
     `Data: ${targetName(search.target)}`,
     `Range: ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC`,
+    ...(report.left_out ? [`Tiers searched: ${listed(tiers) || "none in full"}`, `Not searched, by choice: ${listed(report.left_out)}`] : []),
     ...(search.filters.length ? [`Filters: ${search.filters.map(filterText).join("; ")}`] : []),
     ...(report.problem ? [`Not complete: ${report.problem}`] : []),
   ];
-  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[a.result] - ORDER[b.result]), resultText);
+  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[a.result] - ORDER[b.result]), inWords);
   for (const [result, rows] of groups) {
     lines.push("", `${upper(result)} (${count(rows.length)})`);
     for (const row of rows.slice(0, 50)) {
@@ -101,7 +106,7 @@ function summaryText() {
       const times = row.first_match && `${utc(row.first_match).slice(0, 16)} to ${utc(row.last_match).slice(0, 16)} UTC`;
       lines.push(`- ${[
         `${defanged(row)}${row.comment ? ` (${row.comment})` : ""}`,
-        row.result === "match" && `${count(row.events)}${row.events_minimum ? "+" : ""} ${row.events === 1 && !row.events_minimum ? "event" : "events"}`,
+        row.result === "match" && events(row),
         times, !row.left_out && why && (row.result === "match" ? `there may be more: ${why}` : why),
       ].filter(Boolean).join(", ")}`);
     }

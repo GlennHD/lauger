@@ -229,10 +229,10 @@ async function search(page, name, phone) {
   const state = page.locator("#search .sub strong");
   for (let n = 0; n < 60; n++) {
     await film.shot(280);
-    if (/^(Complete|Partial|Failed)$/.test(await state.innerText().catch(() => ""))) break;
+    if (/^(Completed|Partial|Failed)$/.test((await state.innerText().catch(() => "")).trim())) break;
     await page.waitForTimeout(150);
   }
-  if ((await state.innerText()) !== "Complete") throw new Error("the search did not end as complete");
+  if ((await state.innerText()).trim() !== "Completed") throw new Error("the search did not end as complete");
   await film.shot(2200);
   await film.scroll(page.getByRole("heading", { name: /^Coverage/ }), "center");
   await film.shot(3500);

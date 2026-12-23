@@ -9,9 +9,8 @@ access. You see only results from data that you can read.
 **The home page** shows running and recent searches, what was found lately and open investigations, yours or your
 team's. Paste IOCs there to see who searched for them before, and select **Search for these** to go on.
 
-**The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. You also
-choose a **Profile picture** there, which your team sees next to your name, and sign out. Without a picture, it has your
-initials. **About lauger** says which build runs.
+**The menu at the top right** shows who you are, and has links that your admins chose, such as one to Kibana. Select
+your name to add or remove a picture, which your team sees next to it. Without one, you have your initials. **About lauger** says which build runs.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="images/home-still-dark.webp">
@@ -42,8 +41,8 @@ Paste IOCs on the home page, or select **Searches**, **New search**.
    reads no events.
 6. **Select Start search.**
 
-Frozen data is slow and heavy, so it is left out unless you tick it. IOCs without a match
-then say "no match, frozen not searched".
+Frozen data is slow and heavy, so it is left out unless you tick it. The search is still **Completed**, and
+the squares next to it show which tiers were searched: hot, warm, cold and frozen, from left to right.
 
 You can close the tab, because searches run on the server. The bell tells you when one ends,
 needs a choice or finds its first match.
@@ -100,9 +99,8 @@ hashes. Everyone can use every template. Only whoever made it and admins can cha
 
 | Result | Meaning |
 |---|---|
-| **match** | At least one event matched. With a plus sign, such as `4+`, there may be more, because not everything was searched. |
-| **no match** | No events matched, and everything in scope was searched. |
-| **no match, frozen not searched** | No events matched in everything that was searched, but you left frozen data out. The IOC could be in there. |
+| **match** | At least one event matched. If something failed, it says below why there may be more. |
+| **no match** | No events matched, and everything in scope was searched. With squares next to it, that is true of the filled tiers. You left the others out, and the IOC could be in there. |
 | **partial** | No events have matched so far, but not everything in scope was searched. The IOC could still be there. |
 
 Below the results, **Coverage** says what was searched. Whatever was not is listed with the index, the
@@ -193,7 +191,7 @@ To delete several, tick them, or tick the box in the heading and choose **Select
 
 - **Start one** under **Investigations**, or from a search with **Add to an investigation**.
 - **Results of all searches** says "no match" only if the searches together covered the same data, times and fields for
-  that IOC. **Search again** there fills in the form with the IOCs that were not searched for everywhere. Events are expected to arrive
+  that IOC. Squares next to it show the tiers, if some were left out by choice. **Search again** there fills in the form with the IOCs that were not searched for everywhere. Events are expected to arrive
   within 3 days, so one that comes later can be missed between two searches.
 - **Use the same fixed dates** (**Between two times**) for searches that belong together, with an end that has already passed.
   "Last 180 days" starts at midnight UTC, so searches of the same day start together, but each ends when it was made.

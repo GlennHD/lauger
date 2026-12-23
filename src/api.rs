@@ -1069,6 +1069,15 @@ impl Entry {
         self.report.lock().unwrap_or_else(PoisonError::into_inner)[part].clone()
     }
 
+    /// Whether only tiers are missing that the analyst left out by choice
+    pub fn left_out_only(&self) -> bool {
+        !self.report_part("left_out").is_null()
+    }
+
+    pub fn tiers_searched(&self) -> Vec<String> {
+        search::tiers_searched(&self.report.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub fn progress(&self) -> Value {
         self.report.lock().unwrap_or_else(PoisonError::into_inner)["progress"].clone()
     }
@@ -3823,7 +3832,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 85] = [
+    const AUDITED: [(&str, &str); 86] = [
         ("GET /api/searches/{id}/affected", "open-events"),
         ("GET /api/investigations/{id}/affected", "open-report"),
         ("GET /api/session", ""),
@@ -3920,6 +3929,7 @@ pub mod tests {
         ("POST /api/admin/team-links", "change-team-links"),
         ("POST /api/admin/team-links/remove", "change-team-links"),
         ("POST /api/admin/updates", "change-updates"),
+        ("POST /api/admin/updates/check", "check-for-updates"),
         ("POST /api/admin/updates/now", "ask-for-update"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
@@ -4184,6 +4194,7 @@ pub mod tests {
             ("POST /api/admin/team-links", json!({ "name": "Kibana", "address": "https://kibana.example.com" })),
             ("POST /api/admin/team-links/remove", json!({ "name": "Kibana" })),
             ("POST /api/admin/updates", json!({ "automatic": false, "hours": null })),
+            ("POST /api/admin/updates/check", json!({})),
             ("POST /api/admin/updates/now", json!({})),
             ("POST /api/admin/people/remove-picture", json!({ "id": "native1/ann" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),

@@ -29,9 +29,9 @@ pub fn router(server: Arc<Server>) -> Router {
 /// "left_out" is a partial search that only misses tiers its analyst left out by choice
 const STATES: [&str; 9] =
     ["planning", "ready", "waiting", "searching", "stopped", "partial", "left_out", "complete", "failed"];
-/// In "incomplete", nothing matched so far, but not everything was searched. In "none",
-/// nothing was searched yet.
-const RESULTS: [&str; 5] = ["match", "no-match", "incomplete", "hidden", "none"];
+/// In "incomplete", nothing matched so far, but not everything was searched: only what the
+/// analyst left out by choice ("left-out"), or more ("partial"). In "none", nothing was searched yet.
+const RESULTS: [&str; 7] = ["match", "no-match", "incomplete", "left-out", "partial", "hidden", "none"];
 const TIERS: [&str; 4] = ["hot", "warm", "cold", "frozen"];
 
 /// What `GET /api/searches` can be asked for. Lists are separated by commas.
@@ -125,6 +125,11 @@ const STATE: &str = "coalesce(r.state, s.state)";
 
 fn shown_state() -> String {
     format!("iif({STATE} = 'partial' AND nullif(s.left_out, 'null') IS NOT NULL, 'left_out', {STATE})")
+}
+
+/// As the page says it, where a search that only misses what was left out by choice is completed
+pub fn state_in_words() -> String {
+    format!("CASE {0} WHEN 'left_out' THEN 'completed' WHEN 'complete' THEN 'completed' ELSE {0} END", shown_state())
 }
 
 fn choices(text: Option<String>, known: &[&str], name: &str) -> Reply<Vec<String>> {
@@ -313,9 +318,15 @@ impl Columns {
             result = format!(
                 "CASE WHEN {coverage} IS NULL THEN 'none'
                   WHEN NOT iif(r.id IS NULL, {SOURCE} IN (SELECT value FROM json_each({readable})), r.can_read) THEN 'hidden'
-                  WHEN {matches} > 0 THEN 'match' WHEN {coverage} = 'complete' THEN 'no-match' ELSE 'incomplete' END"
+                  WHEN {matches} > 0 THEN 'match' WHEN {coverage} = 'complete' THEN 'no-match'
+                  WHEN {} = 'left_out' THEN 'left-out' ELSE 'partial' END",
+                shown_state()
             );
-            all.any_of(&result, &self.results);
+            let mut wanted = self.results.clone();
+            if wanted.iter().any(|one| one == "incomplete") {
+                wanted.extend(["left-out".into(), "partial".into()]);
+            }
+            all.any_of(&result, &wanted);
         }
 
         let Order { column, down } = self.order;
@@ -325,10 +336,10 @@ impl Columns {
             Column::Analyst => "lower(substr(s.owner, instr(s.owner, '/') + 1))".into(),
             Column::From => "s.start".into(),
             Column::Iocs => "s.ioc_count".into(),
-            Column::State => shown_state(),
+            Column::State => state_in_words(),
             Column::Matched => format!(
                 "CASE {result} WHEN 'match' THEN iif(r.id IS NULL, s.matches, r.matches)
-                  WHEN 'no-match' THEN 0 WHEN 'incomplete' THEN 0 END"
+                  WHEN 'hidden' THEN NULL WHEN 'none' THEN NULL ELSE 0 END"
             ),
         };
         if let Some(PageEnd { at, key: last }) = before {
@@ -471,6 +482,9 @@ mod tests {
             let status = [Status::Searched, Status::Missed, Status::Searched][n as usize / 2 % 3];
             let matched: Vec<&str> = iocs.iter().map(String::as_str).take((n % 5) as usize).collect();
             let mut text = file(&iocs.join("\n"), owner, &[(["logs-a", "logs-b"][n as usize % 2], status)], &matched);
+            if n % 2 == 0 && text.contains("\"reason\"") {
+                text = text.replace("\"progress\":", "\"left_out\":[\"frozen\"],\"progress\":");
+            }
             if n % 7 == 5 {
                 // Stopped before anything was searched
                 text.truncate(text.find('\n').unwrap() + 1);
@@ -518,12 +532,14 @@ mod tests {
             }
         };
         let ids = |all: &[Value]| all.iter().map(|one| one["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let by_choice = |one: &Value| one["state"] == "partial" && !one["left_out"].is_null();
         let result = |one: &Value| match (&one["coverage"], one["matches"].as_i64()) {
             (Value::Null, _) => "none",
             (_, None) => "hidden",
             (_, Some(1..)) => "match",
             (coverage, _) if coverage == "complete" => "no-match",
-            _ => "incomplete",
+            _ if by_choice(one) => "left-out",
+            _ => "partial",
         };
         let everything = ask(&Columns::default, 200);
         assert_eq!(everything.len(), 29);
@@ -536,7 +552,10 @@ mod tests {
             (Column::From, &|one| text(&one["from"])),
             (Column::Iocs, &|one| Some(one["ioc_count"].clone())),
             (Column::Matched, &|one| (result(one) != "none").then(|| one["matches"].clone()).filter(|n| !n.is_null())),
-            (Column::State, &|one| text(&one["state"])),
+            (Column::State, &|one| {
+                let completed = by_choice(one) || one["state"] == "complete";
+                if completed { Some(json!("completed")) } else { text(&one["state"]) }
+            }),
         ];
         let compare = |a: &Value, b: &Value| match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => a.cmp(&b),
@@ -570,10 +589,13 @@ mod tests {
             assert_eq!(ids(&ask(columns, 4)), ids(&expected), "{:?}", columns());
         };
         for wanted in RESULTS {
-            fits(&|| Columns { results: vec![wanted.into()], ..Default::default() }, &|one| result(one) == wanted);
+            fits(&|| Columns { results: vec![wanted.into()], ..Default::default() }, &|one| {
+                result(one) == wanted || wanted == "incomplete" && ["left-out", "partial"].contains(&result(one))
+            });
         }
-        for wanted in ["searching", "stopped", "partial", "complete"] {
-            fits(&|| Columns { states: vec![wanted.into()], ..Default::default() }, &|one| one["state"] == wanted);
+        let state = |one: &Value| if by_choice(one) { json!("left_out") } else { one["state"].clone() };
+        for wanted in ["searching", "stopped", "partial", "left_out", "complete"] {
+            fits(&|| Columns { states: vec![wanted.into()], ..Default::default() }, &|one| state(one) == wanted);
         }
         fits(&|| Columns { name: "beac".into(), ..Default::default() }, &|one| one["name"] == "Beacons");
         let day = |day: i8| Some(jiff::civil::date(2026, 1, day));

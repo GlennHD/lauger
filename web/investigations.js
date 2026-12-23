@@ -21,6 +21,8 @@ function whyText({ reasons }) {
     ["timed out", "failed", "excluded", "not searchable", "limited by a role", "older version"].includes(reason));
   return reasons.filter((reason) => !(exact && reason === "not searched")).map((reason) => WHY[reason] ?? reason).join("; ");
 }
+/// Whether an IOC can't be ruled out yet. Tiers that were left out by choice are shown with it instead.
+const isOpen = (row) => resultText(row) === "partial";
 const upper = (text) => text && text[0].toUpperCase() + text.slice(1);
 const names = (people) => people.map(({ name }) => name).join(", ");
 
@@ -167,7 +169,7 @@ function closeInvestigation() {
   const old = inv;
   let version = old.version;
   const conclusion = el("textarea", { rows: 6, required: true, value: old.conclusion });
-  const open = invReport?.partial ?? 0;
+  const open = invReport?.results.filter(isOpen).length ?? 0;
   const until = invReport?.no_matches_until ?? 0;
   formDialog("Close investigation", "Close it", "archive", [
     open > 0 && el("div", { className: "notice warn" }, el("p", {}, `${plural(open, "IOC")} can't be ruled out yet, because not everything was searched.`)),
@@ -403,12 +405,14 @@ function drawInvReport() {
     invParts.report.replaceChildren(...out, empty("No searches yet. Add the ones about this incident, or make a new one."));
     return;
   }
-  const partial = report.results.filter(({ result }) => result === "partial");
+  const partial = report.results.filter(isOpen);
   const until = report.results.filter((row) => row.until);
+  const done = report.results.every((row) => row.coverage === "complete" || row.left_out);
   const notes = [
     report.hidden_searches > 0 && el("p", {}, el("strong", {}, `${plural(report.hidden_searches, "search is", "searches are")} hidden. `),
       "You have no access to that data, so a colleague may see more."),
     report.coverage === "complete" ? el("p", {}, "Everything was searched for every IOC.")
+      : done ? el("p", {}, "Everything was searched for every IOC, except the tiers that were left out by choice.")
       : partial.length && partial.every(({ reasons }) => reasons.every((reason) => reason === "hidden")) ? el("p", {}, `From what you can see, ${plural(partial.length, "IOC")} can't be ruled out.`)
       : el("p", {}, `${upper([
         partial.length && `${plural(partial.length, "IOC")} can't be ruled out yet`,
@@ -419,17 +423,17 @@ function drawInvReport() {
     report.no_data_before && el("p", {}, `At least one search found no data before ${utc(report.no_data_before).slice(0, 16)} UTC.`),
     report.events_removed_at && el("p", {}, `Some saved events expired and were removed by ${day(report.events_removed_at)}. Results and counts have not changed.`),
   ];
-  out.push(el("div", { className: `notice ${report.coverage === "complete" ? "" : "warn"}` }, notes.filter(Boolean)),
+  out.push(el("div", { className: `notice ${done ? "" : "warn"}` }, notes.filter(Boolean)),
     report.from && el("p", { className: "sub" }, `${plural(report.indices, "index", "indices")}, ${utc(report.from).slice(0, 16)} to ${utc(report.to).slice(0, 16)} UTC.`));
 
-  const tally = Object.keys(ORDER).map((name) => [name, report.results.filter(({ result }) => result === name).length]).filter(([, n]) => n);
+  const tally = Object.keys(ORDER).map((name) => [name, report.results.filter((row) => resultText(row) === name).length]).filter(([, n]) => n);
   if (!tally.some(([name]) => name === invFilter.result)) invFilter.result = null;
   const pick = (name, label) => el("button", { type: "button", ariaPressed: String(invFilter.result === name),
     onclick: () => { invFilter.result = name; drawInvReport(); } }, label);
   const text = findIoc.value.trim().toLowerCase();
-  const rows = report.results.filter((row) => (!invFilter.result || row.result === invFilter.result)
+  const rows = report.results.filter((row) => (!invFilter.result || resultText(row) === invFilter.result)
     && [row.ioc, row.comment, TYPES[row.ioc_type], row.mark?.mark ?? "", row.mark?.reason ?? ""].some((value) => value.toLowerCase().includes(text)))
-    .sort((a, b) => ORDER[a.result] - ORDER[b.result]);
+    .sort((a, b) => ORDER[resultText(a)] - ORDER[resultText(b)]);
   const matches = report.matches > 0;
   const open = inv.status === "open";
   const unfinished = [...partial, ...until];
@@ -446,13 +450,13 @@ function drawInvReport() {
 }
 
 function invRow(row, matches, open) {
-  const why = whyText(row);
+  const why = row.left_out ? "" : whyText(row);
   const { total, searched, unmapped } = row.indices;
   const found = row.searches.filter(({ result }) => result === "match").map(({ id }) => inv.searches.find((one) => one.id === id) ?? { id });
   const marked = row.mark?.mark;
   const chosen = !row.fields.includes("*") && `${fieldsText(row)}${row.fields.length > 4 ? " fields" : ""}`;
   return [
-    el("td", { className: { match: "r-match", "no match": "r-none" }[row.result] ?? "r-partial" }, row.until ? [`${row.result} `, el("br"), `${utc(row.until).slice(0, 16)} UTC`] : row.result,
+    el("td", { className: { match: "r-match", "no match": "r-none" }[resultText(row)] ?? "r-partial" }, row.until ? [`${row.result} `, el("br"), `${utc(row.until).slice(0, 16)} UTC`] : resultText(row), row.left_out && [" ", tierMarks(row)],
       why && el("span", { className: "why" }, row.result === "match" ? `There may be more: ${why}` : row.until ? `After that, ${why}` : upper(why)),
       chosen && el("span", { className: "why", data: { tip: row.fields.join("\n") } }, chosen)),
     el("td", { className: "inv-ioc" }, el("span", { className: "mono" }, bare(row.ioc)), row.comment && el("span", { className: "why wide-why" }, row.comment)), TYPES[row.ioc_type],
@@ -460,7 +464,7 @@ function invRow(row, matches, open) {
       el("td", { className: "comment" }, row.result !== "match" ? "" : marked
         ? [el("strong", { className: marked === "suspicious" ? "r-bad" : "" }, marked), el("span", { className: "why wide-why" }, row.mark.reason, ...(row.mark.by ? [" (", person(row.mark.by), `, ${day(row.mark.time)})`] : []))]
         : el("span", { className: "sub" }, "not assessed")),
-      num(row.result === "match" ? count(row.events) + (row.events_minimum ? "+" : "") : ""),
+      num(row.result === "match" ? eventCount(row) : ""),
       el("td", { className: "time" }, row.first_match && utc(row.first_match), row.last_match && row.last_match !== row.first_match && [el("br"), `to ${utc(row.last_match)}`]),
       el("td", { className: "inv-by" }, found.map((one) => el("div", {}, el("a", { href: `#/search/${one.id}`, data: { tip: one.target?.replaceAll(",", "\n") ?? "" } }, one.created ? searchName(one) : "a search"), one.created && el("span", { className: "why" }, joined([person(one.owner), utc(one.created).slice(0, 16)], ", "))))),
     ] : []),
@@ -513,19 +517,19 @@ function drawInvSearches() {
   invParts.searches.replaceChildren(
     el("div", { className: "head" }, el("h2", {}, "Searches"), open && el("div", { className: "buttons" }, pick,
       el("button", { type: "button", onclick: () => searchFor([]) }, icon("search"), "New search"))),
-    ...(inv.searches.length ? [table(["Name", "Made (UTC)", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), "State", actionsHead()],
+    ...(inv.searches.length ? [table(["Name", "Made (UTC)", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), "Tiers", "State", actionsHead()],
       inv.searches.map((one) => {
         const gone = one.state === "lost" || part[one.id] === "lost";
         const remove = open && iconButton("circle-minus", "Take it out of this investigation", () => act(remove, async () => {
           await api(`investigations/${inv.id}/searches`, { remove: [one.id] });
           await refreshInvestigation();
         }), { label: `Take ${gone ? one.id : searchLabel(one)} out of this investigation` });
-        const state = gone ? "its results file is gone" : part[one.id] === "hidden" ? `${stateText(one)}, results hidden` : part[one.id] === "nothing searched" ? `${one.state}, nothing searched` : stateText(one);
+        const state = gone ? "its results file is gone" : stateMark(one, { hidden: ", results hidden", "nothing searched": ", nothing searched" }[part[one.id]]);
         return [
           gone ? el("td", { className: "data" }, one.target ? searchName(one) : el("span", { className: "mono" }, one.id)) : searchCell(one), time(one.created),
           ...(shared ? [person(one.owner)] : []),
           el("td", { className: "time" }, one.from ? `${day(one.from)} to ${day(one.to)}` : ""), ...(filtered ? [(one.filters ?? []).map(filterText).join("; ")] : []),
-          num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", { className: gone ? "r-bad" : stateClass(one) }, state),
+          num(one.ioc_count === undefined ? "" : count(one.ioc_count)), el("td", {}, !gone && tierMarks(one)), el("td", { className: gone ? "r-bad" : "" }, state),
           el("td", { className: "tools" }, remove),
         ];
       }))] : []));

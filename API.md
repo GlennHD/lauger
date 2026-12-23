@@ -234,8 +234,10 @@ matches or events that they have no access to.
   for any hour. It is for servers that [update themselves](deploy/gcp.md#automatic-updates), and others
   reply 409. `GET /api/admin` has `updates`: these two, `set_by`, `set_at`, the `version` that runs, and
   `updater`, which is null if there is none. That has its `news`, when it last `checked`, the `newer` build
-  that is ready or null, whether someone `paused` it on the server, whether it is `too_old` for this page, and
+  that is ready or null, whether it is `up_to_date` or still `looking` after a check, whether someone `paused` it on the server, whether it is `too_old` for this page, and
   whether an update was `asked` for that it has not begun yet.
+- `POST /api/admin/updates/check` asks the updater to look for a newer build now, and installs nothing. It
+  replies 202, and `looking` turns false once `newer` and `checked` have the answer.
 - `POST /api/admin/updates/now` installs a newer build, if there is one, without waiting for a quiet moment.
   It replies 202, or 409 if updates are paused on the server.
 
@@ -656,7 +658,7 @@ Each search looks like this:
   "ioc": "*.bad.example", "ioc_type": "domain+subdomains", "relation": "same", "comment": "C2",
   "target": "logs-*", "from": "2026-01-01T00:00:00+00:00", "to": "2026-05-01T00:00:00+00:00",
   "filters": [], "fields": {...}, "ioc_fields": ["*"], "automatic_fields": true, "search_message": false,
-  "searched": true,
+  "searched": true, "tiers": ["hot", "warm", "cold", "frozen"], "left_out": null, "search_left_out": null,
   "indices": { "total": 206, "searched": 180, "partial": 1, "unmapped": 20, "not_searched": 5 },
   "coverage": "partial", "reasons": ["timed out"], "no_data_before": null,
   "result": "match", "events": 4, "events_minimum": true,
@@ -731,14 +733,15 @@ Query, all optional:
 - `state`: one or more states, with commas. Here `left_out` is a partial search that only misses tiers its analyst
   left out by choice, and `partial` is any other.
 - `result`: one or more of `match`, `no-match`, `incomplete` (nothing matched so far, but not everything was
-  searched), `none` (nothing was searched yet) and `hidden` (you can't read the results, whatever they are).
+  searched), either `left-out` (only tiers that the analyst left out by choice) or `partial` (more), `none` (nothing was searched yet) and `hidden` (you can't read the results, whatever they are).
 - `tier`: one or more of `hot`, `warm`, `cold` and `frozen`, in which data was searched.
 - `made_from`, `made_to`: days such as `2026-12-01`, both included, in UTC.
 - `data_from`, `data_to`: the same, for searches whose time range has at least a part of these days.
 - `sort`: `created`, `name`, `analyst`, `from`, `iocs`, `matched` or `state`, with `-` in front to begin with the
   largest. Without it, `-created`. What has nothing in that column comes last.
 
-`tiers` in each search lists where data was searched.
+`tiers` in each search lists where data was searched. A tier in `left_out` can be in it too, if part of it was
+searched before the rest was left out.
 
 `yours` counts all your searches that are running or waiting for a turn, whatever the page
 shows.
@@ -859,7 +862,7 @@ Poll this while the search is `planning` or `searching`.
   record it.
 - `result` is `match`, `no match` or `partial`. While a search is unfinished, an IOC
   without matches is always `partial`, never `no match`.
-- `events_minimum`: show the count with a plus sign, such as `4+`.
+- `events_minimum`: the count is a minimum, because not everything was searched.
 - `events_saved`: at most 10,000 events are saved per IOC.
 - `report.tiers`: indices `searched` completely, `partial` (some of it was not
   searched) and `excluded`. While searching, the rest are still to do. Empty for
@@ -1111,7 +1114,9 @@ hand on, and `report.csv` as a table of IOCs.
   `failed`, `excluded`, `not searchable`, `limited by a role`, `not checked` (events without a time), `no
   @timestamp`, `unmapped`, `no data`, `hidden`, `running`, `nothing searched` or `lost`.
 - `events` is the most that one search saw, because searches can overlap.
-- `filters` and `left_out` (fields) are what all of the searches have in common.
+- `left_out` of a result lists tiers, if analysts left them out by choice and nothing else is missing. Otherwise it is
+  null. `tiers` are those that were searched, without these.
+- `filters` and `left_out` (fields) of the report are what all of the searches have in common.
 - `events_removed_at`: when saved events of these searches last expired, or null. Results
   and counts still include them.
 - `gaps` of a result is the place of its list in `gaps`.
