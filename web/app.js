@@ -203,7 +203,7 @@ let startData = "[[],[]]"; // the data that the form began with
 const writing = new Set(); // what someone typed in, outside the search form
 
 document.addEventListener("input", ({ target }) => {
-  if (target.type !== "search" && !target.closest("#new, #sign-in")) writing.add(target);
+  if (target.type !== "search" && !target.closest("#new, #sign-in, .column-filter")) writing.add(target);
 });
 
 const formData = () => JSON.stringify([[...picked], [...used]]);
@@ -211,7 +211,7 @@ const formData = () => JSON.stringify([[...picked], [...used]]);
 /// Would loading the page again lose something?
 function isWriting() {
   for (const field of writing) if (!field.isConnected || !field.value) writing.delete(field);
-  const [, page = "", id, edit] = location.hash.split("/");
+  const [, page = "", id, edit] = addressParts();
   return $("dialog").open || writing.size > 0 || !iocRecords().every(isBlank) || $("search-name").value.trim() !== "" || searchFilters.length > 0
     || (page === "" && formData() !== startData) || (page === "template" && (id === "new" || Boolean(edit)));
 }
@@ -1134,116 +1134,6 @@ async function createSearch() {
   location.hash = `#/search/${search.id}`;
 }
 
-// ---- List of searches ----
-
-const findSearch = el("input", { type: "search", placeholder: "Find by name, IOC, data or analyst", ariaLabel: "Find a search by name, IOC, data, analyst or state" });
-const onlyMine = el("input", { type: "checkbox" });
-
-/// The number of IOCs that matched. Never a plain 0 unless everything was searched.
-function matchedCell({ matches, coverage, left_out }) {
-  if (coverage === null) return num("");
-  if (matches === null) return num("hidden");
-  const more = coverage !== "complete";
-  return el("td", {
-    className: matches ? "num r-match" : more && !left_out ? "num r-partial" : "num",
-    data: more ? { tip: left_out ? `${upper(without(left_out))} not searched` : "Not everything was searched" } : {},
-  }, count(matches) + (more ? "+" : ""));
-}
-
-async function drawSearches() {
-  const visited = visit;
-  let asked = 0;
-  // Null if something else was asked for since, or the analyst has moved on
-  const load = async (before) => {
-    const mine = ++asked;
-    const find = findSearch.value.trim();
-    const page = await api(`searches?${new URLSearchParams({ ...(find && { find }), ...(user && onlyMine.checked && { mine: true }), ...(before && { before }) })}`);
-    return mine === asked && visited === visit ? page : null;
-  };
-  const list = el("div");
-  let searches = [];
-  let next = null;
-  const more = iconButton("chevrons-down", "Load more searches", () => act(more, async () => {
-    const page = await load(next);
-    if (!page) return;
-    searches = [...searches, ...page.searches];
-    next = page.next;
-    draw();
-  }));
-  const draw = () => {
-    // On a server with sign-in, searches have owners
-    const shared = Boolean(user) || searches.some((search) => search.owner);
-    const filtered = searches.some((search) => search.filters.length);
-    const rows = searches.map((search) => [
-      searchCell(search),
-      time(search.created),
-      ...(shared ? [search.yours ? "You" : search.owner ?? ""] : []),
-      el("td", { className: "time" }, `${day(search.from)} to ${day(search.to)}`),
-      ...(filtered ? [search.filters.map(filterText).join("; ")] : []),
-      num(count(search.ioc_count)),
-      matchedCell(search),
-      el("td", { className: stateClass(search) }, stateText(search)),
-      el("td", { className: "tools" }, canDelete(search) && iconButton("trash-2", "Delete", () => askToDelete(search, start), { label: `Delete the search of ${utc(search.created)}` })),
-    ]);
-    list.replaceChildren(rows.length
-      ? table(["Name", "Made (UTC)", ...(shared ? ["Analyst"] : []), "Range (UTC)", ...(filtered ? ["Filters"] : []), num("IOCs", "th"), num("Matched", "th"), "State", actionsHead()], rows)
-      : empty("No searches fit this view."));
-    more.hidden = !next;
-  };
-  const start = async () => {
-    const page = await load();
-    if (page) ({ searches, next } = page);
-    if (page) draw();
-    return page;
-  };
-  let findTimer;
-  const change = () => start().then(() => showError(null)).catch(showError);
-  onlyMine.onchange = change;
-  findSearch.oninput = () => {
-    clearTimeout(findTimer);
-    findTimer = setTimeout(change, 250);
-  };
-  const page = await start();
-  if (!page) return;
-  const none = !searches.length && !findSearch.value.trim() && !(user && onlyMine.checked);
-  const { active, waiting } = page.yours;
-  const cut = await interruptedNotice(drawSearches);
-  $("searches").replaceChildren(el("h1", {}, "Searches"), ...(none
-    ? [empty("No searches yet."), el("p", {}, el("a", { href: "#/", className: "button primary" }, icon("search"), "New search"))]
-    : [waiting > 0 && el("p", { className: "notice" }, `${count(waiting)} of your ${plural(active, "active search", "active searches")} ${waiting === 1 ? "waits" : "wait"} for a turn.`),
-      el("div", { className: "tools-row" }, findSearch, user && el("label", { className: "check" }, onlyMine, "Only mine")),
-      list, el("p", {}, more)].filter(Boolean)));
-}
-
-// ---- Deleting a search ----
-
-const ACTIVE = ["planning", "waiting", "searching"];
-const canDelete = ({ yours, state }) => yours !== false && !ACTIVE.includes(state);
-
-/// The list stays on its page until it is loaded again, and would show a deleted search or an old name.
-const forgetList = () => $("searches").replaceChildren();
-
-/// Say what is lost, and delete it. `done` runs afterwards.
-function askToDelete(search, done) {
-  const problem = el("div", { role: "alert" });
-  const remove = el("button", { type: "button", className: "danger", onclick: async () => {
-    remove.disabled = true;
-    try {
-      await api(`searches/${search.id}/delete`, {});
-      $("dialog").close();
-      Promise.resolve(done()).catch(showError);
-    } catch (error) {
-      problem.replaceChildren(el("div", { className: "notice bad" }, el("p", {}, `${error.message[0].toUpperCase()}${error.message.slice(1)}.`),
-        error.investigations && el("p", {}, error.investigations.flatMap(({ id, title }, i) => [i > 0 && ", ", el("a", { className: "in-text", href: `#/investigation/${id}`, onclick: () => $("dialog").close() }, title)]))));
-      remove.disabled = false;
-    }
-  } }, icon("trash-2"), "Delete search");
-  openDialog("Delete this search?",
-    el("p", {}, el("strong", {}, searchLabel(search)), `, ${plural(search.ioc_count, "IOC")}, ${day(search.from)} to ${day(search.to)}`),
-    el("p", {}, `${search.state === "ready" ? "It has no results yet." : `Its results are deleted${user ? " for everyone" : ""}, and no longer count in the history of its IOCs or in the metrics.`} This can't be undone.`),
-    problem, el("p", { className: "buttons" }, remove, el("button", { type: "button", onclick: () => $("dialog").close() }, "Cancel")));
-}
-
 // ---- One search ----
 
 let search = null;
@@ -1984,7 +1874,7 @@ let visit = 0;
 async function refresh() {
   clearTimeout(pollTimer);
   const mine = ++visit;
-  const id = location.hash.split("/")[2];
+  const id = addressParts()[2];
   let wait = 5000;
   try {
     const latest = await api(`searches/${id}`);
@@ -2009,13 +1899,13 @@ function route() {
   visit += 1;
   lost = false;
   showError(null);
-  const [, page = ""] = location.hash.split("/");
+  const [, page = ""] = addressParts();
   if (page && (!PAGES.includes(page) || page === "new" || (page === "admin" && !admin))) return location.replace("#/searches");
   for (const id of PAGES) $(id).hidden = id !== (page || "new");
   document.querySelectorAll("nav a").forEach((link) => {
     // The page of one search is under Searches, and so on
     const part = { search: "searches", ioc: "searches", template: "templates", investigation: "investigations" }[page] ?? page;
-    if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === location.hash ? "page" : "true"; else link.removeAttribute("aria-current");
+    if (link.hash === `#/${part}`) link.ariaCurrent = link.hash === addressParts().join("/") ? "page" : "true"; else link.removeAttribute("aria-current");
   });
   if (!iocRows().length) iocsChanged();
   if (page === "searches") {

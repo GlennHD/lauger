@@ -629,9 +629,28 @@ Query, all optional:
   owner, the state, or the field or values of a filter.
 - `ioc`: the same, but only in IOCs and comments.
 - `mine`: `true` for only your own.
+- `name`, `data`: only searches with this text in the name, or in the names of their data or templates.
+- `analyst`: an `id` from `GET /api/searches/analysts`, or `me`.
+- `state`: one or more states, with commas. Here `left_out` is a partial search that only misses tiers its analyst
+  left out by choice, and `partial` is any other.
+- `result`: one or more of `match`, `no-match`, `incomplete` (nothing matched so far, but not everything was
+  searched), `none` (nothing was searched yet) and `hidden` (you can't read the results, whatever they are).
+- `tier`: one or more of `hot`, `warm`, `cold` and `frozen`, in which data was searched.
+- `made_from`, `made_to`: days such as `2026-12-01`, both included, in UTC.
+- `data_from`, `data_to`: the same, for searches whose time range has at least a part of these days.
+- `sort`: `created`, `name`, `analyst`, `from`, `iocs`, `matched` or `state`, with `-` in front to begin with the
+  largest. Without it, `-created`. What has nothing in that column comes last.
+
+`tiers` in each search lists where data was searched.
 
 `yours` counts all your searches that are running or waiting for a turn, whatever the page
 shows.
+
+## GET /api/searches/ids and /api/searches/analysts
+
+`ids` takes the same query, and replies with `{"ids": [...], "count": 84}`: your own searches that fit and are not
+running, from all pages. `count` is everything that fits. `analysts` lists who made searches, as `{"analysts":
+[{"id": "native1/ann", "name": "ann", "you": false}]}`. Neither is part of `/api/v1/`.
 
 ## GET /api/searches/{id}
 
@@ -842,6 +861,24 @@ that repeated it keep the results that they copied. Not part of `/api/v1/`. Repl
 - it is planning, waiting or searching, or a running search goes on from it
 - it is in an investigation, open or closed. `investigations` in the reply lists them, with `id`, `title` and `status`
 - someone chose to keep its events longer
+
+## POST /api/searches/delete
+
+`{"ids": [...]}`, at most 100. Deletes several searches one by one, by the same rules and with an entry in the audit log
+for each. Not part of `/api/v1/`. Replies 200, also if some or all stay:
+
+```json
+{
+  "deleted": ["20261222T031500123Z"],
+  "staying": [{ "why": "investigation", "count": 1, "searches": [{ "id": "20261221T101500123Z", "investigations": [] }] }]
+}
+```
+
+`why` is `not_yours`, `running`, `continued` (a running search goes on from it), `investigation`, `kept` or `gone`.
+`searches` has the first 5, each as in the list, but without results. If something breaks, the error has `deleted` too.
+
+`POST /api/searches/delete/check` takes any number of ids and deletes nothing. It replies with `can_delete`, a list of
+ids, and `staying`.
 
 ## GET /api/searches/{id}/events
 

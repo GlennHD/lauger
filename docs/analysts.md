@@ -129,9 +129,13 @@ admin can stop it.
 To hear when a colleague's search ends, open it and select **Tell me when this search ends**. To take over from them,
 choose **Search again**, then **Up to now**. That makes a search of your own.
 
+**To find a search,** use the funnels in the headings of the list, or select a heading to sort. They look at all searches,
+not only the ones shown. The address keeps your filters, so you can bookmark the list or send a colleague the link.
+
 **To delete a search of your own,** use the bin in the list of searches, or its menu. Its results, saved events and coverage are
 gone for everyone, and it no longer counts as an earlier search for its IOCs or in the metrics. The audit log keeps a line about it.
 Stop a running search first, and take one out of its investigations before you delete it. Searches that repeated it keep their results.
+To delete several, tick them, or tick the box in the heading and choose **Select all that fit**. lauger first says how many go, and which stay and why.
 
 **Investigations** keep the searches about one incident together, with notes, people and a lead.
 

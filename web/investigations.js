@@ -26,62 +26,53 @@ const names = (people) => people.map(({ name }) => name).join(", ");
 
 // ---- The list ----
 
-const invView = { status: "open", person: "", tag: "" };
-const findInv = el("input", { type: "search", placeholder: "Find by title, note, tag or IOC", ariaLabel: "Find an investigation by title, note, tag or IOC" });
+let invChoices = { people: [], tags: [] }; // from the last list
+
+const INVESTIGATION_COLUMNS = [
+  { name: "title", label: "Title", cell: (one) => el("td", { className: "data" }, el("a", { href: `#/investigation/${one.id}` }, one.title)) },
+  { name: "lead", label: "Lead", when: (rows) => rows.some(({ owner }) => owner), cell: ({ owner }) => owner?.name ?? "" },
+  // The filter also finds who leads one
+  { name: "people", label: "People", when: () => invChoices.people.length > 0, cell: ({ people }) => names(people),
+    filters: [listFilter("person", "Lead or member", async () => [["me", "You"], ...invChoices.people.filter(({ name }) => name !== user).map(({ id, name }) => [id, name])])] },
+  { name: "tags", label: "Tags", filters: [listFilter("tag", "Tag", async () => invChoices.tags.map((tag) => [tag, tag]))], cell: ({ tags }) => tags.join(", ") },
+  { name: "searches", label: "Searches", num: true, cell: ({ search_count }) => count(search_count) },
+  { name: "notes", label: "Notes", num: true, cell: ({ note_count }) => count(note_count) },
+  { name: "status", label: "Status", cell: ({ status }) => status },
+  { name: "opened", label: "Opened", cell: ({ created }) => el("td", { className: "time" }, day(created)) },
+  { name: "changed", label: "Changed (UTC)", cell: ({ updated }) => minute(updated) },
+];
 
 async function openInvestigations() {
   const mine = visit;
   const here = () => mine === visit; // the analyst may have moved on
-  const list = el("div");
+  const view = readView(["text", "status", "person", "tag"]);
   const segments = el("div", { className: "segments", role: "group", ariaLabel: "Status" });
-  const person = el("select", { ariaLabel: "Person" });
-  const tag = el("select", { ariaLabel: "Tag" });
   let shown = [];
   let next = null;
   let number = 0; // only the newest request counts
   const load = async (more = false) => {
     const mineToo = ++number;
-    const wanted = { status: invView.status, text: findInv.value.trim(), person: invView.person, tag: invView.tag, before: more ? next : "" };
-    const reply = await api(`investigations?${new URLSearchParams(Object.entries(wanted).filter(([, value]) => value))}`);
+    const reply = await api(`investigations?${new URLSearchParams({ status: "open", ...view, ...(more && { before: next }) })}`);
     if (!here() || mineToo !== number) return;
+    invChoices = reply;
     shown = more ? [...shown, ...reply.investigations] : reply.investigations;
     next = reply.next;
-    draw(reply);
-  };
-  const more = iconButton("chevrons-down", "Load more investigations", () => act(more, () => load(true)));
-  const choose = (select, name, first, options) => {
-    // A choice that nobody has any more stays, or the list would not fit it
-    if (invView[name] && !options.some(([value]) => value === invView[name])) options.push([invView[name], invView[name]]);
-    select.replaceChildren(...[["", first], ...options].map(([value, label]) => el("option", { value }, label)));
-    select.value = invView[name];
-    select.hidden = !options.length;
-    select.onchange = () => { invView[name] = select.value; load().catch(showError); };
-  };
-  const draw = ({ people, tags }) => {
+    list.draw(shown);
+    further.hidden = !next;
     segments.replaceChildren(...["open", "closed", "all"].map((status) => el("button", {
-      type: "button", ariaPressed: String(status === invView.status),
-      onclick: () => { invView.status = status; load().catch(showError); },
+      type: "button", ariaPressed: String(status === (view.status ?? "open")), onclick: () => list.set({ status: status === "open" ? "" : status }),
     }, upper(status))));
-    choose(person, "person", "Everyone", people.length ? [["me", "Mine"], ...people.map(({ id, name }) => [id, name])] : []);
-    choose(tag, "tag", "Any tag", tags.map((name) => [name, name]));
-    const shared = shown.some(({ owner }) => owner);
-    const filtered = findInv.value.trim() || invView.person || invView.tag;
-    list.replaceChildren(shown.length
-      ? table(["Title", ...(shared ? ["Lead", "People"] : []), "Tags", num("Searches", "th"), num("Notes", "th"), "Status", "Opened", "Changed (UTC)"], shown.map((one) => [
-        el("td", { className: "data" }, el("a", { href: `#/investigation/${one.id}` }, one.title)),
-        ...(shared ? [one.owner?.name ?? "", names(one.people)] : []),
-        one.tags.join(", "), num(count(one.search_count)), num(count(one.note_count)), one.status,
-        el("td", { className: "time" }, day(one.created)), time(one.updated)]))
-      : empty(filtered ? "No investigations fit this view."
-        : invView.status === "open" ? "No open investigations." : "No investigations yet."));
-    more.hidden = !next;
   };
+  const further = iconButton("chevrons-down", "Load more investigations", () => act(further, () => load(true)));
+  const list = smartTable({ label: "Investigations", view, columns: INVESTIGATION_COLUMNS, nothing: "No investigations fit this view.",
+    changed: () => load().then(() => showError(null)).catch(showError) });
   let timer;
-  findInv.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load().catch(showError), 250); };
+  const find = el("input", { type: "search", value: view.text ?? "", placeholder: "Find by title, note, tag or IOC", ariaLabel: "Find an investigation by title, note, tag or IOC",
+    oninput: () => { clearTimeout(timer); timer = setTimeout(() => { if (here()) list.set({ text: find.value.trim() }); }, 250); } });
   $("investigations").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Investigations"),
       el("button", { type: "button", className: "primary", onclick: () => editInvestigation(null) }, icon("folder-plus"), "New investigation")),
-    el("div", { className: "tools-row inv-tools" }, segments, findInv, person, tag), list, el("p", {}, more));
+    el("div", { className: "tools-row inv-tools" }, segments, find), list.node, el("p", {}, further));
   await load();
 }
 
@@ -391,7 +382,7 @@ function drawInvHead() {
     el("div", { className: "head" },
       el("div", {}, el("h1", {}, inv.title), el("p", { className: "sub" }, facts.filter(Boolean).join(", ")),
         inv.tags.length > 0 && el("p", { className: "filters inv-tags" }, inv.tags.map((tag) => el("button", { type: "button", className: "tag", data: { tip: "Show others with this tag" },
-          onclick: () => { Object.assign(invView, { status: "all", person: "", tag }); findInv.value = ""; location.hash = "#/investigations"; } }, tag))),
+          onclick: () => { location.hash = `#/investigations?${new URLSearchParams({ status: "all", tag })}`; } }, tag))),
         inv.link && el("p", {}, el("a", { href: inv.link, target: "_blank", rel: "noreferrer" }, inv.link))),
       el("div", { className: "buttons" }, join,
         open && iconButton("pencil", "Change title, summary, tags or people", () => editInvestigation(inv)),

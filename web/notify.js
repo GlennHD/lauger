@@ -156,7 +156,7 @@ function searchTitle(one) {
 }
 
 function drawTitle() {
-  const page = location.hash.split("/")[1] ?? "";
+  const page = addressParts()[1] ?? "";
   const open = search && search.id === openId();
   const name = !$("sign-in").hidden ? "Sign in" : open ? searchTitle(search) : TITLES[page] ?? "Search";
   const n = unread().length;
