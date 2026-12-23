@@ -2,6 +2,8 @@
 // scripts, links and fonts from elsewhere don't work. Without its animation, a drawing
 // is at its end, which is what people see who asked for less motion.
 
+import { readFileSync } from "node:fs";
+
 // The colors of web/style.css
 const COLORS = {
   light: {
@@ -15,6 +17,8 @@ const COLORS = {
     onTier: ["#0b1a1d", "#0b1a1d", "#ffffff", "#ffffff"], found: "#ffd479", steel: "#dfe7ea", steelDark: "#7c8d96", hole: "#0b1013",
   },
 };
+/// lauger's icon, from web/icon.svg. Its lines grow one after the other, and then its tip.
+const ICON = readFileSync(new URL("../../web/icon.svg", import.meta.url), "utf8").replace(/<!--.*-->\s*|<\/?svg.*>\s*/g, "").trim();
 const SANS = `font-family="-apple-system, 'Segoe UI', system-ui, 'Noto Sans', Helvetica, Arial, sans-serif"`;
 const MONO = `font-family="ui-monospace, SFMono-Regular, 'Cascadia Mono', Consolas, 'Liberation Mono', monospace"`;
 const CALM = "@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }";
@@ -109,8 +113,8 @@ export function hero(theme, phone) {
     blades += `<path d="M-29 ${y + 9}Q0 ${y + 24} 29 ${y - 5}V${y + 4}Q0 ${y + 35} -29 ${y + 18}Z" fill="${c.steel}"/><path d="M-29 ${y + 18}Q0 ${y + 35} 29 ${y + 4}V${y + 8}Q0 ${y + 40} -29 ${y + 21}Z" fill="${c.steelDark}"/>`;
   }
   const words = phone
-    ? { x: 250, anchor: "middle", name: 72, title: 78, lines: 29, first: 126, chip: 172 }
-    : { x: 14, anchor: "start", name: 88, title: 112, lines: 30, first: 170, chip: 238 };
+    ? { x: 250, anchor: "middle", icon: 80, iconY: 22, iconSize: 62, nameX: 286, name: 72, title: 78, lines: 29, first: 126, chip: 172 }
+    : { x: 14, anchor: "start", icon: 14, iconY: 41, iconSize: 78, nameX: 108, name: 88, title: 112, lines: 30, first: 170, chip: 238 };
   const chipX = phone ? 250 - 121 : 14;
   const style = `
 .drill { animation: down 11s infinite; }
@@ -122,10 +126,16 @@ export function hero(theme, phone) {
 @keyframes turn { 0% { transform: translateY(0); } 62%, 90% { transform: translateY(-312px); } 100% { transform: translateY(-260px); } }
 @keyframes reveal { 0%, 8% { transform: scaleY(0); opacity: 1; } 60%, 95% { transform: none; opacity: 1; } 99%, 100% { transform: none; opacity: 0; } }
 @keyframes chip { 0%, 62% { opacity: 0; transform: translateY(6px); } 66%, 95% { opacity: 1; transform: none; } 99%, 100% { opacity: 0; } }
+.mark path { transform-box: fill-box; transform-origin: center; animation: mark 11s infinite both; }
+.mark path:nth-child(2) { animation-delay: .25s; }
+.mark path:nth-child(3) { animation-delay: .5s; }
+.mark > path { animation-delay: .75s; }
+@keyframes mark { 0%, 1% { transform: scale(0); } 5%, 95% { transform: none; } 99%, 100% { transform: scale(0); } }
 .lit { animation: lit 11s infinite; }
 @keyframes lit { 0%, 8% { clip-path: inset(0 0 100% 0); opacity: .92; } 60%, 95% { clip-path: inset(0 0 0 0); opacity: .92; } 99%, 100% { clip-path: inset(0 0 0 0); opacity: 0; } }`;
-  const text = `<g ${SANS} text-anchor="${words.anchor}">
-<text x="${words.x}" y="${words.title}" font-size="${words.name}" font-weight="700" fill="${c.text}" letter-spacing="-2" ${MONO}>lauger</text>
+  const text = `<g class="mark" transform="translate(${words.icon} ${words.iconY}) scale(${words.iconSize / 64})">${ICON}</g>
+<g ${SANS} text-anchor="${words.anchor}">
+<text x="${words.nameX}" y="${words.title}" font-size="${words.name}" font-weight="700" fill="${c.text}" letter-spacing="-2" ${MONO}>lauger</text>
 <text x="${words.x}" y="${words.first}" font-size="${words.lines}" fill="${c.text}">Search months of logs for IOCs.</text>
 <text x="${words.x}" y="${words.first + 38}" font-size="${words.lines}" fill="${c.dim}">Know exactly what was searched.</text>
 </g>
