@@ -29,3 +29,7 @@ fs4 = "1"
 lz-str = "0.2.1"
 mimalloc = { version = "0.1.52", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+# Libraries are rarely compiled again, and the tests spend most of their time in them
+[profile.dev.package."*"]
+opt-level = 2

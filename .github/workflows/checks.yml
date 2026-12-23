@@ -1,8 +1,9 @@
 # Runs on main and on pull requests. To save minutes, there are no scheduled runs,
-# one small runner, and a newer push cancels the run before it. On other branches,
+# only small runners, and a newer push cancels the run before it. On other branches,
 # run the same checks by hand (see CLAUDE.md) before merging.
 #
-# After a push to main passed, `release` builds lauger, and servers that update
+# On main, the tests are skipped if exactly the same files passed them in the pull request.
+# `release` publishes what `build` made, but only after `test` passed. Servers that update
 # themselves (deploy/lauger-update) install that within minutes.
 name: Checks
 
@@ -25,38 +26,74 @@ env:
   RUSTUP_TOOLCHAIN: '1.97.0'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
+  COVERAGE_TOOL: '0.9.4'
 
 jobs:
-  # Whether a pull request changes more than documentation: the same paths as above
+  # What has to be tested
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to look for the run of the pull request
     outputs:
       code: ${{ steps.code.outputs.code }}
+      files: ${{ steps.code.outputs.files }}
+      passed: ${{ steps.passed.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2 # GitHub checks out the merge, and its first parent is main
+          fetch-depth: 2 # a merge, and both of its parents
+      # Whether a pull request changes more than documentation: the same paths as above
       - id: code
         run: |
+          echo "files=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
             git diff --quiet HEAD^1 HEAD -- . ':!*.md' ':!docs' ':!.github/ISSUE_TEMPLATE'; then
             echo "code=no" >> "$GITHUB_OUTPUT"
           else
             echo "code=yes" >> "$GITHUB_OUTPUT"
           fi
+      # Pull requests can't fill the cache of main, but start with it. So main tests again to fill it.
+      - if: github.event_name == 'push'
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: tests-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          lookup-only: true
+      # The run in which these files passed, if there is one. "files" is git's hash of every file in
+      # the repository, with this one. The run must be of the branch that was merged, and that branch
+      # in this repository: a fork could change this file to say anything. In doubt, main tests again.
+      - if: steps.cache.outputs.cache-hit == 'true'
+        id: passed
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ steps.code.outputs.files }}
+        run: |
+          merged=$(git rev-parse --verify --quiet 'HEAD^2') || exit 0
+          runs=repos/$GITHUB_REPOSITORY/actions
+          for run in $(gh api "$runs/workflows/checks.yml/runs?head_sha=$merged&event=pull_request&status=success" \
+            --jq '.workflow_runs[] | select(.head_repository.id == .repository.id) | .id'); do
+            found=$(gh api "$runs/runs/$run/artifacts?name=passed-$FILES" \
+              --jq 'any(.artifacts[]; .expired == false)')
+            if [ "$found" = true ]; then
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              echo "The same files passed in [the pull request]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+          done
 
-  # Main requires this, and GitHub counts skipped as passed. So only a clear "no" skips it.
-  test:
+  rust:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'no' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'no' && !needs.changes.outputs.passed }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      COVERAGE_TOOL: '0.9.4'
-    outputs:
-      coverage: ${{ steps.coverage.outputs.summary }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,8 +104,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-coverage-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-coverage-${{ env.RUSTUP_TOOLCHAIN }}-
+          key: tests-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: tests-${{ env.RUSTUP_TOOLCHAIN }}-
       - id: llvm-cov
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -79,35 +116,150 @@ jobs:
         run: cargo install cargo-llvm-cov --version "$COVERAGE_TOOL" --locked
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Both tests also count which lines they run, in the same build
+      # Both tests also count which lines they run
       - name: cargo test --locked
         run: |
           eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov clean --profraw-only
           cargo test --locked
+      - name: Which lines ran
+        continue-on-error: true
+        run: |
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov report --lcov --output-path rust.lcov
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        continue-on-error: true
+        with:
+          name: coverage-rust
+          path: rust.lcov
+          retention-days: 1
+          overwrite: true
+
+  browser:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'no' && !needs.changes.outputs.passed }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Filled by `rust`
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: tests-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: tests-${{ env.RUSTUP_TOOLCHAIN }}-
+      - id: llvm-cov
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: cargo-llvm-cov-${{ env.COVERAGE_TOOL }}
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools
+      - if: steps.llvm-cov.outputs.cache-hit != 'true'
+        run: cargo install cargo-llvm-cov --version "$COVERAGE_TOOL" --locked
+      - name: Build lauger and the simulated cluster
+        run: |
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov clean --profraw-only
+          cargo build --all-targets --locked
       - name: Browser test
         working-directory: tests/browser
         run: |
           eval "$(cargo llvm-cov show-env --sh)"
           npm ci --no-fund
           BROWSER_CHANNEL=chrome node test.mjs
-      - name: Measure the coverage
-        id: coverage
+      - name: Which lines ran
         continue-on-error: true
         run: |
           eval "$(cargo llvm-cov show-env --sh)"
-          cargo llvm-cov report --lcov --output-path coverage.lcov
-          python3 .github/coverage.py measure coverage.lcov > coverage.json
-          echo "summary=$(cat coverage.json)" >> "$GITHUB_OUTPUT"
-          jq -r '"Tests run \(1000 * .covered / .lines | round / 10)% of the Rust code."' coverage.json >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --lcov --output-path browser.lcov
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        continue-on-error: true
+        with:
+          name: coverage-browser
+          path: browser.lcov
+          retention-days: 1
+          overwrite: true
 
-  release:
-    needs: test
+  # Main requires this, and GitHub counts skipped as passed. So it always runs, and says so if a test didn't.
+  test:
+    needs: [changes, rust, browser]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to get the coverage from the run of the pull request
+    outputs:
+      coverage: ${{ steps.coverage.outputs.summary }}
+    steps:
+      - name: Did everything pass?
+        env:
+          RESULTS: ${{ needs.changes.result }} ${{ needs.rust.result }} ${{ needs.browser.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          PASSED: ${{ needs.changes.outputs.passed }}
+        run: |
+          echo "changes, rust, browser: $RESULTS"
+          case "$RESULTS" in
+            "success success success") ;;
+            "success skipped skipped") [ "$CODE" = no ] || [ -n "$PASSED" ] ;;
+            *) exit 1 ;;
+          esac
+      # From here on, nothing is a reason to fail
+      - if: needs.rust.result == 'success'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: needs.rust.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - if: needs.rust.result == 'success'
+        name: Measure the coverage
+        continue-on-error: true
+        run: |
+          mkdir passed
+          echo "$GITHUB_SHA" > passed/commit
+          python3 .github/coverage.py measure rust.lcov browser.lcov > coverage.json
+          mv coverage.json passed/
+      # Main looks for this name. After a week it tests again.
+      - if: github.event_name == 'pull_request' && needs.rust.result == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: passed-${{ needs.changes.outputs.files }}
+          path: passed
+          retention-days: 7
+          overwrite: true
+      - if: needs.changes.outputs.passed
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: passed-${{ needs.changes.outputs.files }}
+          path: passed
+          run-id: ${{ needs.changes.outputs.passed }}
+          github-token: ${{ github.token }}
+      - id: coverage
+        continue-on-error: true
+        run: |
+          [ -e passed/coverage.json ] || exit 0
+          echo "summary=$(jq -c . passed/coverage.json)" >> "$GITHUB_OUTPUT"
+          jq -r '"Tests run \(1000 * .covered / .lines | round / 10)% of the Rust code."' passed/coverage.json >> "$GITHUB_STEP_SUMMARY"
+
+  # At the same time as the tests. Nobody gets it before they passed.
+  build:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: write # only to publish the build
+    outputs:
+      changed: ${{ steps.program.outputs.changed }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -137,6 +289,7 @@ jobs:
             ~/.cargo/git
             target
           key: release-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ env.RUSTUP_TOOLCHAIN }}-
       - if: steps.program.outputs.changed
         id: audit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -151,9 +304,39 @@ jobs:
         run: cargo audit
       - if: steps.program.outputs.changed
         run: cargo build --release --locked --bin lauger
+      - if: steps.program.outputs.changed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lauger
+          path: target/release/lauger
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  release:
+    needs: [test, build]
+    # Without !cancelled(), GitHub skips this whenever `rust` was skipped
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # only to publish the build
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      LAUGER_VERSION: build-${{ github.run_number }} # as in `build`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: needs.build.outputs.changed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: lauger
+          path: target/release
       # It stays a draft, which servers don't see, until the program is uploaded
       - name: Publish, and keep the last 10
-        if: steps.program.outputs.changed
+        if: needs.build.outputs.changed
         run: |
           gh release create "$LAUGER_VERSION" target/release/lauger --target "$GITHUB_SHA" \
             --latest --title "$LAUGER_VERSION" --notes "$(git log -1 --format=%s)"

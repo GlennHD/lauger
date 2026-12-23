@@ -252,7 +252,8 @@ fn everyone(server: &Server, caller: &Caller) -> Reply<Vec<Value>> {
     })?;
     // With the names that they had before, which old searches still show
     let mut people: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for id in known.iter().chain(pictures.keys()) {
+    // Someone can be around before that is saved
+    for id in known.iter().chain(pictures.keys()).chain(activity.keys()) {
         let now = server.links.now(id);
         let names = people.entry(now.clone()).or_default();
         names.extend([owner_name(id), owner_name(&now)].into_iter().flatten());
@@ -510,6 +511,9 @@ mod tests {
             (&seen["around"], &seen["at"]["search"], &seen["at"]["ioc_count"]),
             (&json!(true), &json!(id), &json!(2))
         );
+        server.around.mark("native1/zoe");
+        assert_eq!(of(&bob.get("people").await, "native1/zoe")["around"], true, "not saved yet, but here");
+        server.around.leave("native1/zoe");
         by_itself(&eve, ping(true, json!({ "investigation": 77 }))).await;
         assert_eq!(of(&bob.get("people").await, "native1/eve")["at"], Value::Null, "there is no such investigation");
 
