@@ -98,6 +98,10 @@ SCHEMAS = {
     # Elasticsearch stops mapping new fields once there are too many
     "manyfields": (ECS, lambda i, d, s: {**ecs("10.0.0.1", "a.good.example", "0" * 64), "x1": 1, "x2": 2, "x3": 3, **flat(i, d, s)},
                    {"index.mapping.total_fields.limit": 12, "index.mapping.total_fields.ignore_dynamic_beyond_limit": True}),
+    # Every event adds others, so that those with IOCs are lost among thousands
+    "manyignored": (ECS, lambda i, d, s: {**ecs("10.0.0.1", "a.good.example", "0" * 64), **{f"x{s[n:n + 8]}": 1 for n in range(12)},
+                                          **({} if d.startswith("host") else flat(i, d, s))},
+                    {"index.mapping.total_fields.limit": 9, "index.mapping.total_fields.ignore_dynamic_beyond_limit": True}),
     "disabled": ({**ECS, "raw": {"type": "object", "enabled": False}},
                  lambda i, d, s: {**ecs("10.0.0.1", "a.good.example", "0" * 64), "raw": flat(i, d, s)}),
     # Values that are too long to be a domain are no reason to doubt the result
@@ -105,7 +109,7 @@ SCHEMAS = {
                    lambda i, d, s: ecs(i, d.replace("host7.", "x" * 2000), s)),
 }
 # For these, lauger has to say that it could not look everywhere
-NOT_ALL_SEARCHABLE = {"text", "flattened", "unmapped", "malformed", "toolong", "notindexed", "number", "manyfields", "disabled"}
+NOT_ALL_SEARCHABLE = {"text", "flattened", "unmapped", "malformed", "toolong", "notindexed", "number", "manyfields", "manyignored", "disabled"}
 
 
 def planted(name):

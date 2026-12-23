@@ -629,8 +629,8 @@ pub fn cut_off_report(scope: &Scope, journal: Journal) -> Value {
 }
 
 /// Why a search from an older lauger can't be carried on with
-pub const OUTDATED: &str = "an older version of lauger ran this search, and it missed domains that are logged with a \
-                            dot at the end. So search for them again, instead of carrying on with this";
+pub const OUTDATED: &str = "an older version of lauger ran this search, and it missed some ways in which these IOCs \
+                            can be logged. So search for them again, instead of carrying on with this";
 
 /// In the report of an older lauger, take back what it can't know: that there is no match
 /// for IOCs that this one finds in more ways.

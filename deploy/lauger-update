@@ -13,6 +13,7 @@ import argparse
 import fcntl
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -48,6 +49,10 @@ NEW_TOKEN = (
     "https://github.com/settings/personal-access-tokens/new"
     "?name=lauger-updates&contents=read&expires_in=366&target_name={owner}"
 )
+
+
+# What can go wrong with a request. A reply that is cut off or makes no sense is not an OSError.
+NO_ANSWER = (OSError, http.client.HTTPException)
 
 
 class Problem(Exception):
@@ -125,7 +130,7 @@ def newest(state):
         if error.code == 401:
             raise Problem("GitHub no longer accepts the token: make a new one, and run sudo lauger-update token") from None
         raise Problem(f"GitHub answered with an error ({error.code})") from None
-    except OSError as error:
+    except NO_ANSWER as error:
         raise Problem(f"could not reach GitHub: {error}") from None
     name = release["tag_name"]
     asset = next((asset for asset in release["assets"] if asset["name"] == "lauger"), None)
@@ -153,7 +158,7 @@ def download(name, asset):
             with ask_github(path, TOKEN.read_text().strip(), "application/octet-stream") as reply:
                 with open(draft, "wb") as file:
                     shutil.copyfileobj(reply, file)
-        except OSError as error:
+        except NO_ANSWER as error:
             raise Problem(f"could not download {name}: {error}") from None
         if digest(draft) != asset["digest"]:
             draft.unlink()
@@ -195,10 +200,10 @@ def counters():
     try:
         text = local("http://127.0.0.1:9100/metrics")
         local("http://127.0.0.1:9100/ready")
-    except (OSError, ValueError):
+        lines = (line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
+        return {name: float(value) for name, value in lines}
+    except (*NO_ANSWER, ValueError):
         return None
-    lines = (line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
-    return {name: float(value) for name, value in lines}
 
 
 def page_answers():
@@ -206,7 +211,7 @@ def page_answers():
         local("http://127.0.0.1:8080/health")
     except urllib.error.HTTPError as error:
         return error.code < 500  # it only takes requests for its public name
-    except (OSError, ValueError):
+    except (*NO_ANSWER, ValueError):
         return False
     return True
 
@@ -444,7 +449,7 @@ def allowed(path, token):
             return reply.status, reply.read()
     except urllib.error.HTTPError as error:
         return error.code, b""
-    except OSError as error:
+    except NO_ANSWER as error:
         raise Problem(f"could not reach GitHub: {error}") from None
 
 

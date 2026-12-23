@@ -26,7 +26,7 @@
 
 use crate::api::owner_name;
 use crate::expiry::Runs;
-use crate::ioc::Kind;
+use crate::ioc::{KINDS, Kind};
 use crate::journal::{Journal, Scope, iso};
 use crate::plan::{Plan, Row};
 use crate::search::original_name;
@@ -45,7 +45,8 @@ use std::time::Duration;
 /// this one doesn't. Results from before are then not used again. Also add to
 /// `missed_by`, and a step to `store::STEPS` with `history::read_again`.
 /// 2: finds domains that are logged with a dot at the end
-pub const SEARCHES_LIKE: u32 = 2;
+/// 3: notices ignored values in indices with more than 1,000 fields that have them
+pub const SEARCHES_LIKE: u32 = 3;
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The state of an index, from what Elasticsearch knows without reading events
@@ -130,7 +131,8 @@ impl Mark {
 /// Kinds of IOC that this lauger would find more of than one from before. `like` is the
 /// `SEARCHES_LIKE` of that one. So "no match" from back then can't be trusted.
 pub fn missed_by(like: u32) -> &'static [Kind] {
-    if like < 2 { &[Kind::Domain, Kind::Subdomains] } else { &[] }
+    // 2 only added to domains, but 3 is about values that can be any kind
+    if like < 3 { &KINDS } else { &[] }
 }
 
 /// Something short that is only the same for the same value

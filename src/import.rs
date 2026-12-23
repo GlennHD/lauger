@@ -8,6 +8,7 @@
 //! and [STIX 2.1](https://docs.oasis-open.org/cti/stix/v2.1/os/stix-v2.1-os.html).
 
 use crate::ioc::{self, Kind, Row};
+use crate::names::is_unfit;
 use crate::time::Time;
 use anyhow::{Context, Result, bail, ensure};
 use axum::extract::DefaultBodyLimit;
@@ -114,10 +115,7 @@ pub fn read(text: &str, columns: Option<&[Use]>, now: Time) -> Result<Import> {
 /// File contents shown to people must stay on one line, and must not be able to
 /// move the cursor of a terminal or reorder the text around them.
 fn clean(text: &str, max: usize) -> String {
-    let odd = |c: char| {
-        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    };
-    let text: String = text.chars().map(|c| if odd(c) { ' ' } else { c }).collect();
+    let text: String = text.chars().map(|c| if is_unfit(c) { ' ' } else { c }).collect();
     match text.trim().char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text.trim()[..end]),
         None => text.trim().to_string(),

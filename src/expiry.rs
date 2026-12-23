@@ -24,6 +24,7 @@ use crate::audit::{Action, Outcome, Who};
 use crate::auth::{Analyst, Caller};
 use crate::history::Sources;
 use crate::journal::{Scope, iso, millis};
+use crate::names::is_unfit;
 use crate::reuse::is_event;
 use crate::time::Time;
 use crate::{metrics, store};
@@ -743,7 +744,7 @@ impl Keep {
             return Err(bad("choose a date in the next 12 months. You can do this again later"));
         }
         let reason = self.reason.trim();
-        if reason.is_empty() || reason.chars().count() > MAX_REASON || reason.chars().any(char::is_control) {
+        if reason.is_empty() || reason.chars().count() > MAX_REASON || reason.chars().any(is_unfit) {
             return Err(bad(format!("give a reason of up to {MAX_REASON} characters, on one line")));
         }
         Ok(Some((until, reason.into())))

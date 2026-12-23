@@ -28,11 +28,16 @@ pub fn router(server: Arc<Server>) -> Router {
     Router::new().route("/api/searches/{id}/name", post(change)).with_state(server)
 }
 
+/// Can't be shown, or can change the order of the text around it, so that it says something else
+pub fn is_unfit(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// The name as it is saved, or None if there is nothing in it.
 pub fn clean(name: &str) -> Result<Option<String>> {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     ensure!(name.chars().count() <= LONGEST, "a name can have at most {LONGEST} characters");
-    ensure!(!name.contains(char::is_control), "the name has characters that can't be shown");
+    ensure!(!name.contains(is_unfit), "the name has characters that can't be shown");
     Ok(Some(name).filter(|name| !name.is_empty()))
 }
 
@@ -97,6 +102,7 @@ mod tests {
         assert_eq!(clean(" \n ").unwrap(), None);
         assert!(clean(&"é".repeat(100)).is_ok() && clean(&"é".repeat(101)).is_err());
         assert!(clean("a\u{7}b").is_err());
+        assert!(clean("\u{202e}kcatta").is_err() && clean("שלום").is_ok());
         assert_eq!(file_name(Some("Beacons: \"é\"\r\nx/../y"), "1Z"), "Beacons-x-y-1Z");
         assert_eq!(file_name(None, "1Z"), "1Z");
     }

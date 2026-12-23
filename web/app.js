@@ -1592,7 +1592,7 @@ const REASONS = {
   "not searchable": "some fields can't be searched", "not checked": "events without a time were not checked",
   excluded: "excluded by choice", "limited by a role": "a role hides some events or fields",
   unmapped: "the data has no fields for it", "no @timestamp": "a match has no @timestamp",
-  "older version": "an older lauger missed domains with a dot at the end",
+  "older version": "an older lauger missed some ways to log this",
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
@@ -1654,7 +1654,7 @@ function drawReport() {
 
   const { stopped_by, low_priority, yours, can_start } = search;
   if (report?.outdated) {
-    add(el("div", { className: "notice warn" }, el("p", {}, `An older lauger ran this search, and missed domains with a dot at the end. ${search.can_read ? "Use Search again to find them." : ""}`)));
+    add(el("div", { className: "notice warn" }, el("p", {}, `An older lauger ran this search, and missed some ways to log these IOCs. ${search.can_read ? "Use Search again to be sure." : ""}`)));
   } else if (yours && !can_start && !["complete", "planning", "waiting", "searching"].includes(state)) {
     add(el("div", { className: "notice" }, el("p", {}, "Made under your old user name. Use Search again for the rest.")));
   }

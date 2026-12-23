@@ -12,6 +12,7 @@ use crate::fields::{CLASSES, How, Lookup, Rules, fetch_each};
 use crate::ioc::{Group, Kind};
 use crate::journal::iso;
 use crate::links::Links;
+use crate::names::is_unfit;
 use crate::search::source_name;
 use crate::store::{self, Store, read_old};
 use crate::time::Time;
@@ -190,7 +191,7 @@ pub fn save(
     mut content: Content,
     editor: &Editor,
 ) -> Result<Template, Refusal> {
-    let line = |text: &str, most| text.chars().count() <= most && !text.chars().any(char::is_control);
+    let line = |text: &str, most| text.chars().count() <= most && !text.chars().any(is_unfit);
     content.name = content.name.trim().into();
     content.description = content.description.trim().into();
     if content.name.is_empty() || !line(&content.name, MAX_NAME) {

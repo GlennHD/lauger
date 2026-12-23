@@ -13,6 +13,7 @@ use crate::expiry;
 use crate::history;
 use crate::journal::iso;
 use crate::links::{self, Link};
+use crate::names::is_unfit;
 use crate::queue::{Load, Slots};
 use crate::store::Store;
 use crate::templates;
@@ -301,7 +302,7 @@ fn known_owners(server: &Server) -> Reply<BTreeSet<String>> {
 /// Text that others will see
 pub fn check_reason(text: &str) -> Reply<String> {
     let text = text.trim();
-    if text.is_empty() || text.chars().count() > MAX_REASON || text.chars().any(char::is_control) {
+    if text.is_empty() || text.chars().count() > MAX_REASON || text.chars().any(is_unfit) {
         return Err(bad(format!("give a reason of up to {MAX_REASON} characters, on one line")));
     }
     Ok(text.into())

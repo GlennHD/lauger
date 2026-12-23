@@ -102,7 +102,26 @@ fn check_unused(server: &Server, db: &Connection, id: &str) -> Reply<()> {
 mod tests {
     use super::*;
     use crate::api::tests::{Test, elastic_with_users, with_admins};
+    use crate::store::{Store, TestDir};
     use crate::time::Time;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn no_table_with_searches_is_forgotten() {
+        let dir = TestDir::new("deletion-tables");
+        let with_searches: BTreeSet<String> = Store::open(&dir.0)
+            .unwrap()
+            .read(|db| {
+                db.prepare("SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) c WHERE m.type = 'table' AND c.name = 'search'")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .unwrap();
+        // `check_unused` looks at the first, and `history` takes care of the second
+        let others = ["investigation_search", "past_ioc"];
+        let known: BTreeSet<String> = TABLES.into_iter().chain(others).map(String::from).collect();
+        assert_eq!(with_searches, known, "a new table must go into TABLES");
+    }
 
     #[tokio::test]
     async fn owners_delete_their_searches_and_nothing_of_them_stays() {

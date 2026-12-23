@@ -322,12 +322,20 @@ fn read(id: &str, path: &Path) -> Result<Past> {
 /// can't be read, nothing is claimed about it.
 pub fn save(store: &Store, id: &str, path: &Path) -> Result<()> {
     match read(id, path) {
-        Ok(past) => store.write(|db| insert(db, id, &past)),
+        Ok(past) => save_read(store, id, path, &past),
         Err(error) => {
             eprintln!("Ignoring {id}.ndjson: {error:#}");
             forget(store, &HashSet::from([id]))
         }
     }
+}
+
+fn save_read(store: &Store, id: &str, path: &Path, past: &Past) -> Result<()> {
+    store.write(|db| {
+        // Its owner can have deleted it since it was read. That takes the file away in a
+        // `write` of its own, so here it is either still there or gone for good.
+        if path.exists() { insert(db, id, past) } else { forget_in(db, &HashSet::from([id])) }
+    })
 }
 
 fn insert(db: &Transaction, id: &str, past: &Past) -> Result<()> {
@@ -773,21 +781,22 @@ impl Found {
         let reply = store.read(|db| {
             let mut all = Vec::new();
             for Earlier { wanted, lines, running } in &self.all {
+                // None if it was deleted since `find`
                 let full = |place: Place, relation| {
-                    read_line(db, place, relation)?.record(&self.sources, analyst, live, &mut shown.borrow_mut())
+                    let line = read_line(db, place, relation)?;
+                    line.map(|line| line.record(&self.sources, analyst, live, &mut shown.borrow_mut())).transpose()
                 };
                 let can_read = |line: &&Line| self.sources.can_read(analyst, &line.owner, line.sources);
+                let (same, related): (Vec<_>, Vec<_>) = lines.iter().partition(|line| line.relation == Relation::Same);
                 // Of the same IOC if there are any
                 let first = |wanted: &dyn Fn(&&Line) -> bool| {
-                    let same = lines.iter().filter(|line| line.relation == Relation::Same).find(|line| wanted(line));
-                    let line = same.or_else(|| lines.iter().find(|line| wanted(line)));
-                    line.map(|line| full(line.place, line.relation)).transpose()
+                    let mut all = same.iter().chain(&related).copied().filter(wanted);
+                    all.find_map(|line| full(line.place, line.relation).transpose()).transpose()
                 };
-                let same = lines.iter().filter(|line| line.relation == Relation::Same).count();
                 all.push(json!({
                     "ioc": wanted.ioc, "ioc_type": wanted.ioc_type,
-                    "searches": same, "related_searches": lines.len() - same,
-                    "running": running.first().map(|(place, relation)| full(*place, *relation)).transpose()?,
+                    "searches": same.len(), "related_searches": related.len(),
+                    "running": running.first().map(|(place, relation)| full(*place, *relation)).transpose()?.flatten(),
                     "latest": first(&|_| true)?,
                     "latest_match": first(&|line| line.matched && can_read(line))?,
                     "hidden_results": lines.iter().any(|line| !can_read(&line))
@@ -812,7 +821,8 @@ struct Full {
     results: Value,
 }
 
-fn read_line(db: &Connection, (created, search, value): Place, relation: Relation) -> Result<Full> {
+/// None if the search is gone
+fn read_line(db: &Connection, (created, search, value): Place, relation: Relation) -> Result<Option<Full>> {
     let parse = |row: &Row, name: &str| -> rusqlite::Result<Value> {
         let text: Option<String> = row.get(name)?;
         Ok(text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default())
@@ -825,7 +835,7 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
          FROM past_ioc p JOIN past_search s ON s.number = p.search JOIN past_value v ON v.number = p.value
          WHERE p.value = ?1 AND p.created = ?2 AND p.search = ?3",
     )?;
-    Ok(find.query_row((value, created, search), |row| {
+    let line = find.query_row((value, created, search), |row| {
         let text = |name: &str| row.get::<_, Option<String>>(name);
         let group = parse(row, "groups")?[row.get::<_, i64>("part")? as usize].take();
         let (result, coverage) = (text("result")?, text("coverage")?);
@@ -851,7 +861,8 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
                 "reasons": parse(row, "reasons")?, "left_out": parse(row, "left_out")?, "no_data_before": text("no_data_before")?
             }),
         })
-    })?)
+    });
+    Ok(line.optional()?)
 }
 
 impl Full {
@@ -913,8 +924,8 @@ pub fn page(store: &Store, wanted: &Wanted, before: Option<Before>, limit: usize
         let more = places.len() > limit;
         places.truncate(limit);
         let next = places.last().filter(|_| more).map(|((created, search, _), _)| format!("{created}.{search}"));
-        let lines =
-            places.into_iter().map(|(place, relation)| read_line(db, place, relation)).collect::<Result<Vec<_>>>()?;
+        let lines = places.into_iter().filter_map(|(place, relation)| read_line(db, place, relation).transpose());
+        let lines = lines.collect::<Result<Vec<_>>>()?;
         let unsure = lines.iter().filter(|line| analyst.needs_check(&line.owner)).filter_map(|line| line.sources);
         Ok(Page { sources: Sources::read(db, unsure)?, lines, next })
     })
@@ -1368,6 +1379,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_search_that_is_deleted_meanwhile_is_left_out() {
+        let folder = Folder::new("deleted-meanwhile");
+        let (old, new) = ("20260101T000000000Z", "20260102T000000000Z");
+        for id in [old, new] {
+            folder.write(id, &file("198.51.100.7", None, &[("logs-a", Status::Searched)], &["198.51.100.7"]));
+        }
+        folder.catch_up();
+        let (live, analyst) = (Live::default(), analyst());
+        let wanted = Wanted { ioc: "198.51.100.7".into(), ioc_type: "ip".into() };
+        let found = find(&folder.store, vec![wanted], &live, &analyst).unwrap();
+        folder.store.write(|db| forget_in(db, &HashSet::from([new]))).unwrap();
+        let (reply, _) = found.record(&folder.store, &analyst, &live).unwrap();
+        assert_eq!(
+            (&reply["iocs"][0]["latest"]["id"], &reply["iocs"][0]["latest_match"]["id"]),
+            (&json!(old), &json!(old))
+        );
+
+        // Its file was read just before it was deleted
+        let path = folder.dir.0.join(format!("{old}.ndjson"));
+        let past = read(old, &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        save_read(&folder.store, old, &path, &past).unwrap();
+        assert_eq!(folder.all("198.51.100.7", "ip"), []);
+    }
+
     #[tokio::test]
     async fn related_iocs_are_found_and_told_apart() {
         let folder = Folder::new("related");
@@ -1567,7 +1604,7 @@ mod tests {
         let group = iocs[0].group.clone();
         let index = |name: &str| json!({ "index": name, "from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z", "events": 5 });
         let lines = [
-            json!({ "type": "plan", "limited": ["a"], "indices": [index("a"), index("b")] }),
+            json!({ "type": "plan", "searches_like": SEARCHES_LIKE, "limited": ["a"], "indices": [index("a"), index("b")] }),
             json!({ "type": "index_done", "index": "a", "unmapped": [] }),
             json!({ "type": "index_done", "index": "b", "unmapped": [] }),
         ];

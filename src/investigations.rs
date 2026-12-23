@@ -16,6 +16,7 @@ use crate::expiry;
 use crate::history::{self, Live};
 use crate::ioc::{self, Kind};
 use crate::journal::iso;
+use crate::names::is_unfit;
 use crate::report;
 use crate::time::Time;
 use anyhow::Result;
@@ -107,7 +108,7 @@ pub fn router(server: Arc<Server>) -> Router {
 /// One line that others will see
 fn line(name: &str, text: &str, most: usize) -> Reply<String> {
     let text = text.trim();
-    if text.chars().count() > most || text.chars().any(char::is_control) {
+    if text.chars().count() > most || text.chars().any(is_unfit) {
         return Err(bad(format!("{name} can have up to {most} characters, on one line")));
     }
     Ok(text.into())

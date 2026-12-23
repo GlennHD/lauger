@@ -3394,18 +3394,16 @@ pub mod tests {
         let shown = test.get(&format!("searches/{old}")).await;
         assert_eq!((&shown["state"], &shown["can_start"]), (&json!("partial"), &json!(false)), "{shown}");
         let results = &shown["report"]["results"];
-        assert_eq!((&results[0]["result"], &results[0]["coverage"]), (&json!("match"), &json!("complete")));
+        let first = (&results[0]["result"], &results[0]["coverage"], &results[0]["events_minimum"]);
+        assert_eq!(first, (&json!("match"), &json!("partial"), &json!(true)));
         assert_eq!((&results[1]["result"], &results[1]["reasons"]), (&json!("partial"), &json!(["older version"])));
         for id in [old, cut] {
             let (status, reply) = test.post(&format!("searches/{id}/start"), json!({})).await;
-            assert!(status == 409 && reply["error"].as_str().unwrap().contains("dot at the end"), "{reply}");
+            assert!(status == 409 && reply["error"].as_str().unwrap().contains("missed some ways"), "{reply}");
         }
         let history = test.get("history?ioc=*.bad.example&ioc_type=domain%2Bsubdomains").await;
         let known: Vec<_> = history["searches"].as_array().unwrap().iter().map(|look| &look["result"]).collect();
         assert_eq!(known, ["partial", "partial", "no match"], "{history}");
-        // IPs are as sure as before
-        let history = test.get("history?ioc=198.51.100.1&ioc_type=ip").await;
-        assert_eq!(history["searches"][2]["coverage"], "complete", "{history}");
         // Together, only the new one counts
         for (searches, result) in [(vec![old], "partial"), (vec![old, new], "no match")] {
             let (_, made) = test.post("investigations", json!({ "title": "A", "searches": searches })).await;

@@ -53,6 +53,7 @@ const STEPS: &[(&str, Change)] = &[
     ("template versions", templates::add_versions),
     ("search names", names::make_table),
     ("history of what was left out", history::add_left_out),
+    ("many ignored fields", history::read_again),
 ];
 
 pub struct Store {
