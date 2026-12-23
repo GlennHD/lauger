@@ -1,0 +1,10 @@
+# Runs lauger-update.service as soon as an admin changes something about updates on lauger's
+# page. If this ever fails, the timer still does it within minutes. See gcp.md.
+[Unit]
+Description=Notice what lauger's admins choose about updates
+
+[Path]
+PathChanged=/var/lib/lauger/searches/updates.json
+
+[Install]
+WantedBy=paths.target

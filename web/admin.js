@@ -39,11 +39,11 @@ const askToStop = ({ id, owner }, after) =>
 
 async function openAdmin() {
   adminState = null;
-  adminParts = { load: el("div"), limits: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div"), kibana: el("div"), pictures: el("div") };
+  adminParts = { load: el("div"), limits: el("div"), updates: el("div"), updateSettings: el("div"), webhook: el("div"), expiry: el("div"), last: el("p"), names: el("div"), common: el("div"), links: el("div"), kibana: el("div"), pictures: el("div") };
   $("admin").replaceChildren(
     el("div", { className: "head" }, el("h1", {}, "Admin"),
       el("div", { className: "buttons" }, el("a", { className: "button", href: "#/admin/audit" }, icon("shield"), "Audit log"))),
-    adminParts.load, adminParts.limits, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.kibana, adminParts.names, adminParts.pictures);
+    adminParts.load, adminParts.limits, adminParts.updates, adminParts.updateSettings, adminParts.webhook, adminParts.expiry, adminParts.common, adminParts.links, adminParts.kibana, adminParts.names, adminParts.pictures);
   drawPictures(adminParts.pictures).catch(showError);
   drawExpiry(adminParts.expiry).catch(showError);
   await refreshAdmin();
@@ -51,11 +51,11 @@ async function openAdmin() {
 
 /// Keep the load up to date. The form for the limits stays as it is, so that it can be
 /// filled in.
-async function refreshAdmin() {
+async function refreshAdmin(byItself = false) {
   clearTimeout(pollTimer);
   const mine = ++visit;
   try {
-    const latest = await api("admin");
+    const latest = await api("admin", undefined, byItself ? { "X-Lauger-By-Itself": "1" } : {});
     if (mine !== visit) return;
     if (lost) { lost = false; showError(null); }
     const newLimits = adminState?.set_at !== latest.set_at;
@@ -63,12 +63,15 @@ async function refreshAdmin() {
     const oldWebhook = JSON.stringify(adminState?.webhook.set);
     const oldNames = JSON.stringify(adminState?.names);
     const oldCommon = JSON.stringify(adminState?.common_values);
+    const oldUpdates = adminState && updateChoices(adminState.updates);
     const oldLinks = JSON.stringify(adminState?.team_links);
     const oldKibana = JSON.stringify(adminState?.kibana);
     adminState = latest;
     drawLoad();
     if (first || newLimits) drawLimits();
     if (first || JSON.stringify(latest.webhook.set) !== oldWebhook) drawWebhook();
+    drawUpdates();
+    if (first || updateChoices(latest.updates) !== oldUpdates) drawUpdateSettings();
     drawLastMessage();
     if (first || JSON.stringify(latest.names) !== oldNames) drawNames();
     if (first || JSON.stringify(latest.common_values) !== oldCommon) drawCommonValues();
@@ -79,7 +82,8 @@ async function refreshAdmin() {
     lost = true;
     showError(error);
   }
-  pollTimer = setTimeout(refreshAdmin, 3000);
+  // An open page alone must not look like someone who uses lauger, or an update would wait forever
+  pollTimer = setTimeout(() => refreshAdmin(true), 3000);
 }
 
 function drawLoad() {

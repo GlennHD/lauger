@@ -24,6 +24,8 @@ const ACTIONS = {
   "change-kibana": "Changed the address of Kibana",
   "open-in-kibana": "Opened a match in Kibana",
   "change-team-links": "Changed the links in the menu",
+  "change-updates": "Changed when updates are installed",
+  "ask-for-update": "Chose to update now",
   "change-picture": "Changed a profile picture",
   "admin-stop-search": "Stopped a search as admin",
   "change-priority": "Changed a search's priority",

@@ -12,10 +12,11 @@ use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
 /// Path, type and text of each file
-const FILES: [(&str, &str, &str); 23] = [
+const FILES: [(&str, &str, &str); 25] = [
     ("/", "text/html", include_str!("../web/index.html")),
     ("/app.js", "text/javascript", include_str!("../web/app.js")),
     ("/import.js", "text/javascript", include_str!("../web/import.js")),
+    ("/about.js", "text/javascript", include_str!("../web/about.js")),
     ("/admin.js", "text/javascript", include_str!("../web/admin.js")),
     ("/audit.js", "text/javascript", include_str!("../web/audit.js")),
     ("/common-values.js", "text/javascript", include_str!("../web/common-values.js")),
@@ -33,6 +34,7 @@ const FILES: [(&str, &str, &str); 23] = [
     ("/profiles.js", "text/javascript", include_str!("../web/profiles.js")),
     ("/team-links.js", "text/javascript", include_str!("../web/team-links.js")),
     ("/templates.js", "text/javascript", include_str!("../web/templates.js")),
+    ("/updates.js", "text/javascript", include_str!("../web/updates.js")),
     ("/style.css", "text/css", include_str!("../web/style.css")),
     ("/icon.svg", "image/svg+xml", include_str!("../web/icon.svg")),
     ("/icons.svg", "image/svg+xml", include_str!("../web/icons.svg")),

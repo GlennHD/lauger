@@ -168,6 +168,8 @@ pub struct Server {
     pub min_free: u64,
     /// Messages to a channel of the team
     pub webhook: Webhook,
+    /// Where the updater says what it does, if there is one
+    pub updater: PathBuf,
     /// Told to stop, so no new work is taken
     pub stopping: AtomicBool,
 }
@@ -262,6 +264,7 @@ pub async fn serve(
         Server::open(dir, limits, confirm)?.with_admins(access.admin_queue())?.with_links(access.links())?;
     server.min_free = watching.min_free;
     server.webhook = Webhook::new(watching.webhook_sites)?;
+    crate::updates::catch_up(&server);
     let server = Arc::new(server);
     let clock = server.clone();
     tokio::spawn(async move {
@@ -413,6 +416,7 @@ impl Server {
             activity,
             min_free: 0,
             webhook: Webhook::new(Vec::new())?,
+            updater: crate::updates::STATE.into(),
             stopping: AtomicBool::new(false),
         })
     }
@@ -3811,7 +3815,7 @@ pub mod tests {
     }
 
     /// Every request the server answers, and what it writes in the audit log
-    const AUDITED: [(&str, &str); 81] = [
+    const AUDITED: [(&str, &str); 83] = [
         ("GET /api/session", ""),
         ("POST /api/sign-in", "sign-in"),
         ("POST /api/sign-out", "sign-out"),
@@ -3905,6 +3909,8 @@ pub mod tests {
         ("GET /api/team-links", ""),
         ("POST /api/admin/team-links", "change-team-links"),
         ("POST /api/admin/team-links/remove", "change-team-links"),
+        ("POST /api/admin/updates", "change-updates"),
+        ("POST /api/admin/updates/now", "ask-for-update"),
         ("POST /api/admin/searches/{id}/priority", "change-priority"),
         ("POST /api/admin/searches/{id}/stop", "admin-stop-search"),
         // Like the list of searches, and which of these someone has read or follows
@@ -4037,7 +4043,11 @@ pub mod tests {
         })
         .await;
         let elastic = Elastic { first_wait: Duration::from_secs(60), ..elastic };
-        let test = Test::with_sign_in("audit", elastic).await;
+        let updates_itself = |server: &mut Server| {
+            server.updater = server.dir().join("state.json");
+            std::fs::write(&server.updater, r#"{ "settings": {} }"#).unwrap();
+        };
+        let test = Test::with_server("audit", with_admins(elastic), updates_itself).await;
         let mut seen = 0;
         let mut called: BTreeSet<&str> = BTreeSet::from(["POST /api/sso", "GET /sso/oidc", "POST /sso/saml"]); // in the test for single sign-on
 
@@ -4163,6 +4173,8 @@ pub mod tests {
             ("POST /api/admin/common-values/remove", json!({ "value": "*.corp.example" })),
             ("POST /api/admin/team-links", json!({ "name": "Kibana", "address": "https://kibana.example.com" })),
             ("POST /api/admin/team-links/remove", json!({ "name": "Kibana" })),
+            ("POST /api/admin/updates", json!({ "automatic": false, "hours": null })),
+            ("POST /api/admin/updates/now", json!({})),
             ("POST /api/admin/people/remove-picture", json!({ "id": "native1/ann" })),
             ("POST /api/admin/searches/{id}/priority", json!({ "low": true, "reason": "large" })),
             ("POST /api/admin/searches/{id}/stop", json!({ "reason": "upgrade" })),

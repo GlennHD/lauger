@@ -19,13 +19,13 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-
 if os.environ.get("THROWAWAY") != "yes" or os.geteuid() != 0:
     sys.exit(__doc__)
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 WORK = Path("/var/lib/lauger-update")
 DATA = Path("/var/lib/lauger/searches")
+WISHES = DATA / "updates.json"
 BACKUPS = Path("/var/backups/lauger")
 PROGRAM = Path("/usr/local/bin/lauger")
 TOKEN = "github_pat_test"
@@ -127,8 +127,15 @@ def must(*command):
     assert code == 0, output
 
 
+def idle():
+    """Wait for a check that is going on, which could have read things before they changed"""
+    while run("systemctl", "show", "lauger-update.service", "-P", "ActiveState")[1].strip() == "activating":
+        time.sleep(0.1)
+
+
 def check():
     """As the timer does"""
+    idle()
     run("systemctl", "start", "lauger-update.service")
     return state()["news"]
 
@@ -157,6 +164,131 @@ def write_note(text):
     must("runuser", "-u", "lauger", "--", "/usr/bin/python3", "-c", code)
 
 
+def choose(automatic=True, hours=None, asked=None, text=None, wait=True):
+    """As lauger does for an admin, in one step"""
+    if wait:
+        idle()
+    text = text or json.dumps({"automatic": automatic, "hours": hours, "asked": asked})
+    draft = WISHES.with_name("updates.tmp")
+    must("runuser", "-u", "lauger", "--", "sh", "-c", 'printf %s "$1" > "$2" && mv "$2" "$3"', "sh", text, draft, WISHES)
+
+
+def now():
+    """A time that no earlier "Update now" had, because those of one second count as one"""
+    while (second := int(time.time())) <= (state().get("asked") or 0):
+        time.sleep(0.1)
+    return second
+
+
+def soon(name):
+    """What an admin chooses must work without waiting for the timer"""
+    for _ in range(60):
+        # The check after it can be faster than this test
+        if state().get("news") in (f"{name} is installed", f"{name} is the newest"):
+            return is_now(name)
+        time.sleep(0.5)
+    raise AssertionError(f"{name} was not installed: {state()}")
+
+
+def test_choices():
+    print("an admin turns updates off")
+    publish(9, format=2)
+    choose(automatic=False)
+    assert "build-9 waits, because automatic updates are off" == check()
+    assert state()["newest"] == "build-9" and state()["settings"]["automatic"] is False
+    assert "OFF, by an admin" in run("lauger-update", "status")[1]
+    is_now("build-8")
+
+    print("what makes no sense changes nothing")
+    good = {"automatic": True, "hours": None, "asked": None}
+    for odd in (
+        "", "null", "[]", "[" * 900, "1" * 1000, '{"automatic": true}',
+        json.dumps({**good, "automatic": 1}),
+        json.dumps({**good, "hours": {"from": 1, "to": 24}}),
+        json.dumps({**good, "hours": {"from": True, "to": 5}}),
+        json.dumps({**good, "hours": [1, 2]}),
+        json.dumps({**good, "asked": "now"}),
+        json.dumps({**good, "asked": 1e400}),
+        json.dumps({**good, "asked": 10**900}),
+        json.dumps({**good, "more": "x" * 2000}),
+    ):
+        choose(text=odd or " ")
+        assert "automatic updates are off" in check(), odd
+    # Nor does a file that only root can read, or one that never ends
+    secret = Path("/etc/lauger-update/secret.json")
+    secret.write_text(json.dumps(good))
+    secret.chmod(0o600)
+    for trap in (("ln", "-s", secret), ("ln", "-s", "/dev/zero"), ("mkfifo",)):
+        WISHES.unlink(missing_ok=True)
+        must("runuser", "-u", "lauger", "--", *trap, WISHES)
+        assert "automatic updates are off" in check(), trap
+    WISHES.unlink()
+    assert "automatic updates are off" in check(), "a file that is gone"
+    # And lauger can't choose where builds come from
+    choose(text=json.dumps({**good, "automatic": False, "repository": "evil/lauger", "api": "http://127.0.0.1:1"}))
+    assert "automatic updates are off" in check()
+    assert "evil" not in (WORK / "state.json").read_text()
+
+    print("an admin chooses to update now, although someone is searching")
+    must("systemctl", "start", "lauger-update.path")
+    busy = Path("/tmp/lauger-busy")
+    busy.write_text("1 0")
+    choose(automatic=False, asked=int(time.time()) - 2 * 60 * 60)
+    time.sleep(3)
+    assert "automatic updates are off" in check(), "it was asked too long ago"
+    choose(automatic=False, asked=now())
+    soon("build-9")
+    publish(10, format=2)
+    assert "automatic updates are off" in check(), "it counts only once"
+    busy.unlink()
+
+    print("an admin chooses the hours")
+    hour = time.gmtime().tm_hour
+    choose(hours={"from": (hour + 2) % 24, "to": (hour - 1) % 24})
+    assert "build-10 waits, because updates are only installed from" in check()
+    choose(hours={"from": (hour - 1) % 24, "to": (hour + 2) % 24})
+    soon("build-10")
+
+    print("a pause on the server is stronger, and so is a build that failed")
+    must("lauger-update", "pause")
+    publish(11, format=2, works=False)
+    choose(asked=now())
+    assert check() == "build-11 waits, because updates are paused on the server"
+    assert "They are on" in run("lauger-update", "resume")[1]
+    assert "build-10 is back" in check()
+    choose(asked=now())
+    assert "stays until there is a build after build-11" in check()
+    is_now("build-10")
+
+    print("lauger changes its file all the time, and updates go on")
+    for n in range(40):
+        choose(automatic=n % 2 == 0, wait=False)
+    choose()
+    publish(12, format=2)
+    choose(asked=now())
+    soon("build-12")
+
+
+def test_setup():
+    print("the setup keeps options that were added by hand")
+    setup = (DEPLOY / "gcp-setup.sh").read_text()
+    function = re.search(r"(?ms)^added_options\(\) \{.*?^\}$", setup)[0]
+    written = re.search(r"(?ms)^cat > \"\$service\" << END$.*?^END$", setup)[0]
+    service = Path("/tmp/tailscale.conf")
+    service.unlink(missing_ok=True)
+    again = f'{function}\nset -eu\nservice={service} name=lauger.example.ts.net\nadded=$(added_options "$service")\n{written}'
+    must("bash", "-c", again)
+    fresh = service.read_text()
+    assert "--monitor 127.0.0.1:9100\n" in fresh, fresh
+    must("bash", "-c", again)
+    assert service.read_text() == fresh
+    service.write_text(fresh.replace("--sign-in", "--sign-in --admin-role superuser").replace("--dir", '--webhook-site "https://a b" --dir'))
+    for _ in range(2):
+        must("bash", "-c", again)
+        kept = fresh.replace(":9100\n", ':9100 --admin-role superuser --webhook-site "https://a b"\n')
+        assert service.read_text() == kept, service.read_text()
+
+
 def set_up():
     run("useradd", "--system", "--no-create-home", "lauger")
     BACKUPS.mkdir(parents=True, exist_ok=True)
@@ -171,7 +303,7 @@ def set_up():
         assert count == 1, name
     Path("/usr/local/bin/lauger-update").write_text(updater)
     os.chmod("/usr/local/bin/lauger-update", 0o755)
-    for file in ("lauger.service", "lauger-update.service"):
+    for file in ("lauger.service", "lauger-update.service", "lauger-update.path"):
         shutil.copy(DEPLOY / file, "/etc/systemd/system")
     Path("/etc/lauger").mkdir(exist_ok=True)
     Path("/etc/lauger/env").write_text("")
@@ -290,7 +422,9 @@ ThreadingHTTPServer.allow_reuse_address = True
 threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9999), GitHub).serve_forever, daemon=True).start()
 set_up()
 try:
+    test_setup()
     test()
+    test_choices()
 except BaseException:
     print(run("journalctl", "-u", "lauger", "-u", "lauger-update", "-n", "60", "--no-pager")[1])
     raise
