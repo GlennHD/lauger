@@ -1,13 +1,13 @@
 # Test coverage: 93.9%
 
-`cargo test` and the browser test run 13,837 of 14,733 lines of Rust. Tests themselves are not counted.
+`cargo test` and the browser test run 13,878 of 14,772 lines of Rust. Tests themselves are not counted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trend-dark.svg">
   <img src="trend-light.svg" alt="Coverage over time" width="760">
 </picture>
 
-Measured for `b0ce737`. GitHub Actions writes this branch after each change to the code in main.
+Measured for `22c20a5`. GitHub Actions writes this branch after each change to the code in main.
 
 | File | Covered | Lines |
 |---|---|---|
@@ -24,26 +24,26 @@ Measured for `b0ce737`. GitHub Actions writes this branch after each change to t
 | `src/reuse.rs` | 92.4% | 231 of 250 |
 | `src/request.rs` | 92.4% | 73 of 79 |
 | `src/restart.rs` | 92.9% | 92 of 99 |
-| `src/monitor.rs` | 92.9% | 145 of 156 |
+| `src/monitor.rs` | 93.7% | 163 of 174 |
 | `src/unseen.rs` | 94.0% | 109 of 116 |
 | `src/auth.rs` | 94.3% | 726 of 770 |
 | `src/backup.rs` | 94.8% | 164 of 173 |
-| `src/audit.rs` | 95.0% | 230 of 242 |
+| `src/audit.rs` | 95.1% | 231 of 243 |
 | `src/webhook.rs` | 95.8% | 138 of 144 |
 | `src/expiry.rs` | 96.5% | 497 of 515 |
-| `src/api.rs` | 96.5% | 1,425 of 1,476 |
-| `src/people.rs` | 96.8% | 182 of 188 |
+| `src/api.rs` | 96.7% | 1,427 of 1,476 |
+| `src/people.rs` | 96.8% | 183 of 189 |
 | `src/investigations.rs` | 97.0% | 714 of 736 |
 | `src/common_values.rs` | 97.1% | 101 of 104 |
 | `src/remote.rs` | 97.2% | 139 of 143 |
 | `src/store.rs` | 97.2% | 210 of 216 |
-| `src/notify.rs` | 97.7% | 167 of 171 |
+| `src/notify.rs` | 97.7% | 168 of 172 |
 | `src/reminders.rs` | 97.7% | 84 of 86 |
 | `src/history.rs` | 97.8% | 837 of 856 |
 | `src/ioc.rs` | 97.9% | 328 of 335 |
 | `src/templates.rs` | 98.4% | 540 of 549 |
 | `src/updates.rs` | 98.4% | 121 of 123 |
-| `src/admin.rs` | 98.7% | 294 of 298 |
+| `src/admin.rs` | 98.7% | 298 of 302 |
 | `src/queue.rs` | 98.7% | 149 of 151 |
 | `src/profiles.rs` | 98.7% | 234 of 237 |
 | `src/combined.rs` | 98.8% | 425 of 430 |
@@ -55,6 +55,7 @@ Measured for `b0ce737`. GitHub Actions writes this branch after each change to t
 | `src/keys.rs` | 100.0% | 29 of 29 |
 | `src/kibana.rs` | 100.0% | 83 of 83 |
 | `src/links.rs` | 100.0% | 64 of 64 |
+| `src/message.rs` | 100.0% | 14 of 14 |
 | `src/names.rs` | 100.0% | 52 of 52 |
 | `src/page.rs` | 100.0% | 30 of 30 |
 | `src/preferences.rs` | 100.0% | 52 of 52 |
