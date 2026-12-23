@@ -38,7 +38,7 @@ Paste IOCs on the home page, or select **Searches**, **New search**.
 
 1. **Give it a name,** if you like. Otherwise it is "Untitled", and you can rename it later.
 2. **Paste IOCs into the table,** one per line or as columns from a spreadsheet: IPs, IP
-   ranges, domains, MD5, SHA-1 and SHA-256. `bad[.]example` works too. lauger fills
+   ranges, domains, MD5, SHA-1, SHA-256, email addresses and file names. `bad[.]example` works too. lauger fills
    in the type and how it is matched, and you can change both.
 3. **Choose the time range.**
 4. **Choose the data.** Tick [templates](#templates) for each type in your list, such as Firewall for IPs and
@@ -63,10 +63,12 @@ Good to know:
 - **Import file** takes MISP exports (JSON or CSV), STIX 2 bundles and CSV files, up to 10 MB and 10,000
   IOCs. Revoked, expired and similar IOCs are listed but not selected, and so are
   URLs, because only their host can be searched. What can't be searched is listed with the reason.
+- **A file name** goes without its folder. If it has a space, or ends like a website, such as `invoice.zip`, choose **file
+  name** as its type. The domain of an email address isn't searched too, so add it as an IOC if you want it.
 - **More options** has the filters, the fields and the raw message text. If something is set there, it says so when closed.
 - **Filters,** such as `host.name is web-1`, search only some of the events.
 - **Fields** shows where lauger looks. It reads this from your data: every field of type `ip`, and common
-  names for domains and hashes. Add your own names or patterns, such as `*_ip`. `host.ip`, `observer.ip`
+  names for the other types. Add your own names or patterns, such as `*_ip`. `host.ip`, `observer.ip`
   and `threat.*` are left out unless you add them, because they don't show what happened.
 - **Also search raw message text** is very heavy. Use it only for a few IOCs and a short range.
 
@@ -85,7 +87,7 @@ the same in templates and on the command line. What is different:
 ### Templates
 
 A template says where to look for one type of IOC in one kind of log, such as IPs in firewall logs: which data, and
-which of its fields. It is for IPs, domains or hashes, because few logs have all three. A hash is then never
+which of its fields. It is for one type, because few logs have all of them. A hash is then never
 partial because of logs without hashes. Everyone can use every template. Only whoever made it and admins can change it, but you can duplicate it.
 
 <picture>
@@ -170,6 +172,8 @@ same name, and a role that now shows other events, but exactly as many. If that 
   goes unnoticed: an API key with roles of its own, whose owner has a role that hides fields.
 - **Other fields.** lauger suggests fields that may hold IOCs, but it can't recognize every name. If only some indices
   lack a field for a type of IOC, it names them and still says "no match".
+- **Email addresses in fields that hold more,** such as `Ann <ann@bad.example>`, and **file names in fields that hold
+  the whole path,** such as `process.executable`. Only fields for the name alone are searched, such as `file.name`.
 - **IPs in text fields that hold more than the address,** such as `198.51.100.7:443`, and IPv4 addresses written as `::ffff:198.51.100.7` there. An IPv6 range is only found in fields of type `ip`.
 - **Values that Elasticsearch did not index,** because they don't fit the field or are too long. lauger notices
   most of these and says partial. It can miss rare ones in fields that are not mapped, and values that are too long

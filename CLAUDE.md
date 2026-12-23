@@ -76,6 +76,9 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   list. Build queries from the types an index has: `regexp` on an `ip` field, for
   example, is an error. An IOC that no field can match needs no clause, because an
   empty query matches every event.
+- Email addresses and file names (`Kind::Email`, `Kind::Filename`) can hold characters that mean something in a
+  pattern, so put them through `ioc::escape`. Only fields for the name alone are searched, not paths. The page
+  shows the two types only once they are asked for (`typesInUse`), because most searches have none.
 - An event can hold values that no search finds (`src/unseen.rs`). Elasticsearch lists
   values it ignored in `_ignored`, and `dynamic: false` or `enabled: false` leaves out
   whole fields. Field lookups say which indices to check, so the others cost nothing.

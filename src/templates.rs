@@ -160,8 +160,9 @@ pub fn split(db: &Transaction, _: &Path) -> Result<()> {
     )?;
     let now = Time::now().millis();
     for Template { id, version, content, owner, .. } in list(db)? {
-        for class in CLASSES {
-            let (id, version) = if class == CLASSES[0] {
+        // The types there were then
+        for class in [Class::Ip, Class::Domain, Class::Hash] {
+            let (id, version) = if class == Class::Ip {
                 db.execute("UPDATE template SET version = ?2 WHERE id = ?1", (id, version + 1))?;
                 (id, version + 1)
             } else {
@@ -571,7 +572,8 @@ fn usage(db: &Connection, analyst: &Analyst) -> rusqlite::Result<HashMap<i64, Us
 
 // What a template covers
 
-const CHECKED: [Kind; 5] = [Kind::Ip, Kind::Subdomains, Kind::Md5, Kind::Sha1, Kind::Sha256];
+const CHECKED: [Kind; 7] =
+    [Kind::Ip, Kind::Subdomains, Kind::Md5, Kind::Sha1, Kind::Sha256, Kind::Email, Kind::Filename];
 
 /// What the indices of one data stream, or one standalone index, offer for a type of IOC
 #[derive(Default)]
@@ -943,7 +945,13 @@ mod tests {
         assert_eq!(chosen("", &[Class::Hash]).unwrap(), ("edr".into(), targets(&[(Class::Hash, "edr")])));
         assert!(chosen("", &[Class::Domain]).unwrap_err().to_string().contains("for domains"));
         // Data chosen by itself is for every type
-        let all = targets(&[(Class::Ip, "fw,edr,x"), (Class::Domain, "x"), (Class::Hash, "edr,x")]);
+        let all = targets(&[
+            (Class::Ip, "fw,edr,x"),
+            (Class::Domain, "x"),
+            (Class::Hash, "edr,x"),
+            (Class::Email, "x"),
+            (Class::Filename, "x"),
+        ]);
         assert_eq!(chosen("x", &CLASSES).unwrap(), ("fw,edr,x".into(), all));
         assert_eq!(chosen("x", &[Class::Domain]).unwrap(), ("x".into(), BTreeMap::new()));
         // Two that leave out the same data go together

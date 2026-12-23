@@ -17,6 +17,8 @@ pub enum Kind {
     Md5,
     Sha1,
     Sha256,
+    Email,
+    Filename,
 }
 
 /// How some of the IOCs are searched for. Coverage is tracked for each group.
@@ -88,8 +90,17 @@ const WITH_REGISTERED: &[&str] = &[
     "related.hosts",
 ];
 
-pub const KINDS: [Kind; 7] =
-    [Kind::Ip, Kind::Cidr, Kind::Domain, Kind::Subdomains, Kind::Md5, Kind::Sha1, Kind::Sha256];
+pub const KINDS: [Kind; 9] = [
+    Kind::Ip,
+    Kind::Cidr,
+    Kind::Domain,
+    Kind::Subdomains,
+    Kind::Md5,
+    Kind::Sha1,
+    Kind::Sha256,
+    Kind::Email,
+    Kind::Filename,
+];
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -101,6 +112,8 @@ impl Kind {
             Kind::Md5 => "md5",
             Kind::Sha1 => "sha1",
             Kind::Sha256 => "sha256",
+            Kind::Email => "email",
+            Kind::Filename => "filename",
         }
     }
 
@@ -116,6 +129,8 @@ impl Kind {
             Kind::Md5 => "MD5",
             Kind::Sha1 => "SHA-1",
             Kind::Sha256 => "SHA-256",
+            Kind::Email => "email address",
+            Kind::Filename => "file name",
         }
     }
 
@@ -175,6 +190,31 @@ impl Kind {
                 "email.attachments.file.hash.sha256",
                 "related.hash",
             ],
+            Kind::Email => &[
+                "email.from.address",
+                "email.sender.address",
+                "email.reply_to.address",
+                "email.to.address",
+                "email.cc.address",
+                "email.bcc.address",
+                "user.email",
+                "source.user.email",
+                "destination.user.email",
+                "client.user.email",
+                "server.user.email",
+            ],
+            // Only names. Fields with the whole path can't match one
+            Kind::Filename => &[
+                "file.name",
+                "process.name",
+                "process.parent.name",
+                "dll.name",
+                "email.attachments.file.name",
+                "file.pe.original_file_name",
+                "process.pe.original_file_name",
+                "process.parent.pe.original_file_name",
+                "dll.pe.original_file_name",
+            ],
         }
     }
 
@@ -186,7 +226,15 @@ impl Kind {
             Kind::Md5 => 32,
             Kind::Sha1 => 40,
             Kind::Sha256 => 64,
+            Kind::Email => 64 + 1 + 253,
+            Kind::Filename => MAX_FILENAME as u64,
         }
+    }
+
+    /// Is it something that notes about another IOC often have? Then it isn't taken for an
+    /// IOC of its own there.
+    pub fn is_often_said(self) -> bool {
+        matches!(self, Kind::Email | Kind::Filename)
     }
 
     /// Free text is split into words, so only whole values can be found in it.
@@ -194,6 +242,9 @@ impl Kind {
         !matches!(self, Kind::Cidr | Kind::Subdomains)
     }
 }
+
+/// Elasticsearch refuses patterns over 1,000 characters, and in `any_case` each letter takes four
+const MAX_FILENAME: usize = 240;
 
 /// One row of an IOC list. Only the IOC is needed; the rest is worked out.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -254,8 +305,9 @@ fn check_row(row: &Row) -> Result<Ioc> {
     {
         // Text after an IOC is a comment, but it must not hide another IOC
         let words = rest.split(|c: char| c.is_whitespace() || ",;".contains(c));
-        if let Some(other) = words.map(|word| word.trim_matches(['(', ')', '"', '\''])).find(|word| parse(word).is_ok())
-        {
+        // Who sent it, or the name of its file, is what comments often say
+        let hides = |word: &&str| parse(word).is_ok_and(|(kind, _)| !kind.is_often_said() || found.0.is_often_said());
+        if let Some(other) = words.map(|word| word.trim_matches(['(', ')', '"', '\''])).find(hides) {
             bail!("{other:?} is also an IOC. Put it on a row of its own, or move it to the comment");
         }
         let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "#-–—:|".contains(c));
@@ -339,6 +391,9 @@ const FILE_ENDINGS: &[&str] = &[
 /// Reports often write IOCs as 203[.]0[.]113[.]7 so they can't be clicked
 pub fn refang(text: &str) -> String {
     let mut value = text.to_lowercase();
+    for at in ["[@]", "(@)", "[at]", "(at)"] {
+        value = value.replace(at, "@");
+    }
     for dot in ["[.]", "(.)", "[dot]", "(dot)"] {
         value = value.replace(dot, ".");
     }
@@ -363,7 +418,7 @@ fn parse(text: &str) -> Result<(Kind, String)> {
             32 => Kind::Md5,
             40 => Kind::Sha1,
             64 => Kind::Sha256,
-            _ => bail!("{text:?} is not an IP, domain, MD5, SHA-1 or SHA-256"),
+            _ => bail!("{text:?} is not an MD5, SHA-1 or SHA-256"),
         };
         return Ok((kind, value));
     }
@@ -371,14 +426,42 @@ fn parse(text: &str) -> Result<(Kind, String)> {
         return Ok((Kind::Subdomains, value));
     }
     if is_domain(&value) {
-        let ending = value.rsplit('.').next().unwrap_or_default();
-        ensure!(
-            !FILE_ENDINGS.contains(&ending),
-            "{text:?} looks like a file name, which can't be searched. If it is a domain, set its type to Domain"
-        );
+        if has_file_ending(&value) {
+            return Ok((Kind::Filename, filename(text)?));
+        }
         return Ok((Kind::Subdomains, format!("*.{value}")));
     }
-    bail!("{text:?} is not an IP, IP range, domain, MD5, SHA-1 or SHA-256")
+    if is_email(&value) {
+        return Ok((Kind::Email, value));
+    }
+    // Spaces are fine in a file name, but this can be a sentence that ends with one
+    if has_file_ending(&value) && !value.contains(['/', '@']) {
+        ensure!(
+            !value.contains(char::is_whitespace),
+            "{text:?} has spaces. If it is a file name, set its type to that"
+        );
+        return Ok((Kind::Filename, filename(text)?));
+    }
+    bail!("{text:?} is not an IP, IP range, domain, MD5, SHA-1, SHA-256, email address or file name")
+}
+
+fn has_file_ending(text: &str) -> bool {
+    text.rsplit_once('.').is_some_and(|(name, ending)| !name.is_empty() && FILE_ENDINGS.contains(&ending))
+}
+
+/// A file name as it was written, because Elasticsearch only ignores the case of A to Z
+fn filename(text: &str) -> Result<String> {
+    let name = text.replace("[.]", ".").replace("(.)", ".").trim().to_ascii_lowercase();
+    ensure!(!name.contains(['/', '\\']), "use only the name of the file, without its folder");
+    ensure!(!name.contains(char::is_control), "{text:?} is not a file name");
+    ensure!(!name.is_empty() && name.chars().count() <= MAX_FILENAME, "a file name has 1 to {MAX_FILENAME} characters");
+    Ok(name)
+}
+
+fn is_email(text: &str) -> bool {
+    let fits = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~.-".contains(c);
+    text.split_once('@')
+        .is_some_and(|(name, domain)| (1..=64).contains(&name.len()) && name.chars().all(fits) && is_domain(domain))
 }
 
 /// The host in a URL, if it is one
@@ -403,6 +486,9 @@ fn parse_as(text: &str, kind: Kind) -> Result<(Kind, String)> {
             (Kind::Subdomains, None) => (kind, format!("*.{value}")),
             (_, None) => (kind, value),
         });
+    }
+    if kind == Kind::Filename {
+        return Ok((kind, filename(text)?));
     }
     // A range is an IP too
     let fits = |found: Kind| found == kind || (kind, found) == (Kind::Ip, Kind::Cidr);
@@ -476,13 +562,17 @@ impl Ioc {
         }
     }
 
-    /// The ways this IOC can be written as text. Only an IPv6 address has more than
-    /// one: 2001:db8::1, 2001:db8:0:0:0:0:0:1 and 2001:0db8:0000:0000:0000:0000:0000:0001.
+    /// The ways this IOC can be written as text. An IPv6 address has more than one:
+    /// 2001:db8::1, 2001:db8:0:0:0:0:0:1 and 2001:0db8:0000:0000:0000:0000:0000:0001.
+    /// So has a file name with letters such as É, whose case Elasticsearch doesn't ignore.
     fn spellings(&self) -> BTreeSet<String> {
         let mut all = BTreeSet::from([self.value.clone()]);
         if let Ok(ip) = self.value.parse::<Ipv6Addr>() {
             let parts = |write: fn(&u16) -> String| ip.segments().iter().map(write).collect::<Vec<_>>().join(":");
             all.extend([parts(|part| format!("{part:x}")), parts(|part| format!("{part:04x}"))]);
+        }
+        if self.group.kind == Kind::Filename && !self.value.is_ascii() {
+            all.extend([self.value.to_lowercase(), self.value.to_uppercase()]);
         }
         all
     }
@@ -499,11 +589,22 @@ fn any_case(value: &str) -> String {
     value
         .chars()
         .map(|c| match c {
-            '.' => "\\.".into(),
             c if c.is_ascii_alphabetic() => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
-            c => c.to_string(),
+            c => escape(c.encode_utf8(&mut [0; 4])),
         })
         .collect()
+}
+
+/// A pattern that matches only this text
+pub fn escape(value: &str) -> String {
+    let mut pattern = String::new();
+    for c in value.chars() {
+        if ".?+*|{}[]()\"\\#@&<>~^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
 }
 
 /// Matches the IPv4 addresses in a range that are stored as text. An IPv6 address
@@ -580,14 +681,47 @@ mod tests {
         assert_eq!(types("*.bad.example, Domain"), [(Kind::Subdomains, "*.bad.example".into())]);
         assert_eq!(types("203.0.113.7,ip"), [(Kind::Ip, "203.0.113.7".into())]);
         assert_eq!(types("203.0.113.0/24,ip"), [(Kind::Cidr, "203.0.113.0/24".into())]);
-        for bad in ["203.0.113.7,md5", "203.0.113.7,domain", "bad.example,ip", "bad.example,filename", ",ip"] {
+        for bad in
+            ["203.0.113.7,md5", "203.0.113.7,domain", "bad.example,ip", "bad.example,email", "a/b.exe,filename", ",ip"]
+        {
             assert!(parse_list(bad).is_err(), "{bad} should be rejected");
         }
     }
 
     #[test]
-    fn file_names_and_urls_are_explained() {
-        assert!(error("Invoice.EXE").contains("file name"));
+    fn email_addresses_and_file_names() {
+        assert_eq!(parse("Ann.Lee+x[@]Bad[.]Example").unwrap(), (Kind::Email, "ann.lee+x@bad.example".into()));
+        assert_eq!(parse("Invoice.EXE").unwrap(), (Kind::Filename, "invoice.exe".into()));
+        assert_eq!(parse("rechnung_März-2026.pdf").unwrap().0, Kind::Filename);
+        // The ending can be a top-level domain too, so the type decides
+        assert_eq!(one("setup.zip").group.kind, Kind::Subdomains);
+        assert_eq!(one("Setup.zip,filename").value, "setup.zip");
+        assert_eq!(one("My Invoice (1),filename").value, "my invoice (1)");
+        assert!(error("seen in evil.exe").contains("has spaces"));
+        assert!(error("C:\\Temp\\evil.exe").contains("without its folder"));
+        assert!(error("ann@bad").contains("is not an IP"));
+
+        // Notes about an IOC may name them, but one after another is hidden
+        assert_eq!(
+            one("203.0.113.7 sent by ann@corp.example as evil.exe").comment,
+            "sent by ann@corp.example as evil.exe"
+        );
+        for hidden in ["evil.exe and worse.exe", "ann@bad.example bob@bad.example", "evil.exe 203.0.113.7"] {
+            assert!(parse_list(hidden).unwrap_err().root_cause().to_string().contains("is also an IOC"), "{hidden}");
+        }
+
+        let field = |how| [Field { name: "file.name".into(), how, nested: None }];
+        // Elasticsearch ignores the case of A to Z only, and never on runtime fields
+        let query = one("März.pdf,filename").query(&field(How::Keyword)).unwrap().to_string();
+        for spelling in ["märz.pdf", "MÄRZ.PDF"] {
+            assert!(query.contains(spelling), "{query}");
+        }
+        let query = one("a+b (1).exe,filename").query(&field(How::Runtime)).unwrap().to_string();
+        assert!(query.contains(r"[aA]\\+[bB] \\(1\\)\\.[eE][xX][eE]"), "{query}");
+    }
+
+    #[test]
+    fn urls_are_explained() {
         for (url, host) in [
             ("hxxps://bad[.]example:8443/a.php", "*.bad.example"),
             ("http://user@203.0.113.7/x", "203.0.113.7"),

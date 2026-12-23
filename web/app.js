@@ -425,7 +425,7 @@ let checkNumber = 0;
 
 let targetsLoaded = false;
 /// How many IOCs of each type are in the table
-let askedFor = { ip: 0, domain: 0, hash: 0 };
+let askedFor = {};
 const listsAny = () => Object.values(askedFor).some(Boolean);
 /// What there is to search, and the templates
 async function loadData() {
@@ -568,13 +568,14 @@ function addTyped() {
 
 const TYPES = {
   ip: "IP", cidr: "IP range", domain: "Domain", "domain+exact": "Domain (exact)", "domain+subdomains": "Domain + subdomains",
-  md5: "MD5", sha1: "SHA-1", sha256: "SHA-256",
+  md5: "MD5", sha1: "SHA-1", sha256: "SHA-256", email: "Email", filename: "File name",
 };
-const TYPE_CHOICES = ["ip", "domain", "md5", "sha1", "sha256"];
+const TYPE_CHOICES = ["ip", "domain", "md5", "sha1", "sha256", "email", "filename"];
 // Other names for the types in people's spreadsheets, without spaces and dashes
 const TYPE_WORDS = {
   ip: "ip", ipv4: "ip", ipv6: "ip", ipaddress: "ip", ipaddr: "ip", cidr: "cidr", iprange: "cidr", subnet: "cidr",
   domain: "domain", domainname: "domain", hostname: "domain", fqdn: "domain", md5: "md5", sha1: "sha1", sha256: "sha256",
+  email: "email", emailaddress: "email", emailsrc: "email", emaildst: "email", sender: "email", filename: "filename", file: "filename",
 };
 const COMMENT_WORDS = ["comment", "comments", "note", "notes", "description", "context"];
 const plain = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -756,7 +757,10 @@ async function readPasted(cells) {
   const body = heading ? 1 : 0;
   const filled = columns.map((column) => column.slice(body).filter(Boolean).length);
   const all = columns.map((_, i) => i);
-  const used = all.length === 1 ? all : all.filter((i) => known[i].size && known[i].size * 2 >= filled[i]);
+  // Next to other IOCs, a column of email addresses or file names says more about those
+  const about = checks.map(({ lines }) => lines.filter(({ ioc_type }) => ["email", "filename"].includes(ioc_type)).length * 2 > lines.length);
+  const fit = all.length === 1 ? all : all.filter((i) => known[i].size && known[i].size * 2 >= filled[i]);
+  const used = fit.some((i) => !about[i]) ? fit.filter((i) => !about[i]) : fit;
   if (!used.length) return null;
   const others = all.filter((i) => !used.includes(i) && filled[i]);
   const types = used.length === 1
@@ -856,14 +860,16 @@ $("clear-iocs").addEventListener("click", () => {
 
 // ---- Fields ----
 
-const CLASSES = { ip: "IPs", domain: "Domains", hash: "Hashes" };
+const CLASSES = { ip: "IPs", domain: "Domains", hash: "Hashes", email: "Email addresses", filename: "File names" };
+/// Those to show in a form or a list. Few look for the last two, so only once someone does.
+const typesInUse = () => Object.keys(CLASSES).filter((name) => !["email", "filename"].includes(name) || askedFor[name] || templates.some(({ type }) => type === name));
 /// The same in a sentence, as the server says it
-const CLASS_NAMES = { ip: "IPs", domain: "domains", hash: "hashes" };
-const CLASS_ICONS = { ip: "network", domain: "globe", hash: "hash" };
+const CLASS_NAMES = { ip: "IPs", domain: "domains", hash: "hashes", email: "email addresses", filename: "file names" };
+const CLASS_ICONS = { ip: "network", domain: "globe", hash: "hash", email: "mail", filename: "file" };
 /// A type of IOC with its own colour and sign, which are the same everywhere
 const typeBadge = (name, text = CLASSES[name]) => el("span", { className: `ioc-type ${name}` }, icon(CLASS_ICONS[name]), text);
-const classOf = (type) => (["ip", "cidr"].includes(type) ? "ip" : type.startsWith("domain") ? "domain" : "hash");
-const noRules = () => ({ ip: { add: [], leave_out: [] }, domain: { add: [], leave_out: [] }, hash: { add: [], leave_out: [] } });
+const classOf = (type) => (["ip", "cidr"].includes(type) ? "ip" : type.startsWith("domain") ? "domain" : ["email", "filename"].includes(type) ? type : "hash");
+const noRules = () => Object.fromEntries(Object.keys(CLASSES).map((name) => [name, { add: [], leave_out: [] }]));
 
 /// What this analyst says about the fields of each class, besides the templates and
 /// what lauger finds by itself. Names, and patterns such as *_ip.
@@ -927,7 +933,8 @@ function rulesText(rules) {
 
 /// The fields in the search form, and what else is set there, because that can be closed
 function drawFields(problem) {
-  const lines = Object.entries(CLASSES).map(([name, title]) => {
+  const lines = typesInUse().map((name) => {
+    const title = CLASSES[name];
     const found = known.used[name] ?? [];
     const names = found.slice(0, 4).map(({ field }) => field).join(", ");
     return el("p", { data: { tip: found.length > 4 ? found.map(({ field }) => field).join("\n") : "" } }, el("span", { className: "key" }, title), " ",
@@ -957,7 +964,7 @@ function openRules() {
     editor.update(names.join(","), draft);
     if (names.length) api("fields", dataOf({ names, by, fields: draft })).then((reply) => { Object.assign(about, reply); listFields(reply.fields); editor.draw(); }).catch(() => {});
   };
-  const editor = coverageView({ about: () => about, changed: () => { clearTimeout(timer); timer = setTimeout(look, 500); } }, () => ({ types: Object.keys(CLASSES), by }));
+  const editor = coverageView({ about: () => about, changed: () => { clearTimeout(timer); timer = setTimeout(look, 500); } }, () => ({ types: typesInUse(), by }));
   const done = el("button", { type: "button", className: "primary" }, icon("check"), "Use these fields");
   const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
   done.addEventListener("click", async () => {
@@ -1747,7 +1754,7 @@ function foundIn(row, report) {
     !row.automatic_fields && el("span", { className: "why" }, `${report.fields ? fieldsText(row) : `Looked in ${plural(row.fields.length, "field")}`}`),
     without > 0 && el("span", { className: "why" }, `${count(without)} of ${plural(total, "index has", "indices have")} no ${CLASS_WORDS[classOf(row.ioc_type)]} fields`));
 }
-const CLASS_WORDS = { ip: "IP", domain: "domain", hash: "hash" };
+const CLASS_WORDS = { ip: "IP", domain: "domain", hash: "hash", email: "email address", filename: "file name" };
 
 function results(report) {
   // Searches from before these existed don't have them

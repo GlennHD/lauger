@@ -1,5 +1,5 @@
-// Search templates: which data a kind of log is in, and which of its fields hold IPs, domains
-// or hashes. Each is for one of these types, because few logs have all of them.
+// Search templates: which data a kind of log is in, and which of its fields hold one
+// type of IOC. Each is for one type, because few logs have all of them.
 // Here are the choice of them in a new search, their list, the page of each one with what
 // it covers, and the editor, which is the same table. Uses the helpers in app.js, once both have loaded.
 "use strict";
@@ -177,9 +177,9 @@ function drawTemplateChoices() {
       !all.length && el("button", { type: "button", className: "quiet", ariaLabel: `New template for ${CLASS_NAMES[type]}`, onclick: () => newTemplate({ type }) }, icon("bookmark-plus"), "New template"),
       missing && el("p", { className: "not-searched" }, icon("circle-alert"), `Not searched. ${all.length ? "Tick a template to search" : "There is no data for"} ${CLASS_NAMES[type]}.`));
   };
-  $("template-choices").replaceChildren(...(templates.length ? [el("div", { className: "by-type" }, Object.entries(CLASSES).map(column))]
+  $("template-choices").replaceChildren(...(templates.length ? [el("div", { className: "by-type" }, typesInUse().map((name) => column([name, CLASSES[name]])))]
     : targetsLoaded ? [el("div", { className: "notice" },
-      el("p", {}, "No templates yet. Each one is for IPs, domains or hashes in one kind of log, such as IPs in firewall logs."),
+      el("p", {}, "No templates yet. Each one is for one type of IOC in one kind of log, such as IPs in firewall logs."),
       el("p", { className: "buttons" }, el("button", { type: "button", onclick: () => { location.hash = "#/templates"; } }, icon("bookmark-plus"), "Make templates")))] : []));
   if (focused) $("template-choices").querySelector(`[data-template="${focused}"]`)?.focus();
 }
@@ -374,7 +374,7 @@ function coverageView(edit = null, shape = () => ({ types: Object.keys(CLASSES) 
       const rule = rules[name];
       const undo = (list, field, tip) => edit && iconButton("x", tip, change(() => without(list, field)), { label: `${tip}: ${field}` });
       const input = edit && (inputs[name] ??= el("input", {
-        type: "text", placeholder: `Add, such as *_${{ ip: "ip", domain: "domain", hash: "sha256" }[name]}`, ariaLabel: `Add fields for ${title}`,
+        type: "text", placeholder: `Add, such as *_${{ ip: "ip", domain: "domain", hash: "sha256", email: "email", filename: "file_name" }[name]}`, ariaLabel: `Add fields for ${title}`,
         autocomplete: "off", spellcheck: false, data: { tip: "A field or a pattern. With a minus it is left out, such as -nat.*" },
         onkeydown: (event) => { if (event.key === "Enter") { event.preventDefault(); if (event.target.value.trim()) change(() => add(name))(); } },
       }));
@@ -490,6 +490,9 @@ const KINDS = [
   ["Cloud", "cloud", "Activity in cloud accounts", ["aws", "cloudtrail", "azure", "gcp", "guardduty", "kubernetes", "k8s"]],
 ];
 
+/// Many logs have a field for these that is almost always empty
+const ALSO_FOR = { email: ["Email"], filename: ["Email", "Endpoint", "Windows"] };
+
 /// "logs-panw.panos-emea" becomes "logs-panw.panos-*", which also finds what is added later.
 const widened = (name) => name.replace(/^((?:logs|metrics|traces|synthetics)-[^-*]+)-[^-*]+$/, "$1-*");
 
@@ -513,12 +516,12 @@ function suggestionCard({ name, icon: sign, description, names }, done) {
   const types = el("p", { className: "found-types", ariaLive: "polite" }, el("span", { className: "sub" }, "Looking at its fields."));
   const make = el("button", { type: "button", disabled: true }, icon("bookmark-plus"), "Make templates");
   const show = ({ sources }) => {
-    const parts = Object.keys(CLASSES).map((type) => {
+    const parts = Object.keys(CLASSES).filter((type) => ALSO_FOR[type]?.includes(name) ?? true).map((type) => {
       // Data without any field for this type would only be in the way
       const theirs = sources.filter((source) => hasFields(source, type));
       return { type, target: names.filter((one) => theirs.some(({ found_by }) => found_by.includes(one))).join(",") };
     }).filter((part) => part.target);
-    types.replaceChildren(...(parts.length ? parts.map(({ type }) => typeBadge(type)) : [el("span", { className: "sub" }, "No fields for IPs, domains or hashes were found.")]));
+    types.replaceChildren(...(parts.length ? parts.map(({ type }) => typeBadge(type)) : [el("span", { className: "sub" }, "No fields for any type of IOC were found.")]));
     make.lastChild.textContent = parts.length === 1 ? "Make 1 template" : `Make ${parts.length} templates`;
     make.ariaLabel = `${make.lastChild.textContent} for ${name}`;
     make.hidden = !parts.length;
@@ -624,7 +627,7 @@ async function openTemplates() {
       list.set({ type });
       kinds.querySelector(`[data-type="${type}"]`).focus();
     } }, type && icon(CLASS_ICONS[type]), label, el("span", { className: "hint" }, count(n)));
-    kinds.replaceChildren(pick("", "All", templates.length), ...Object.entries(CLASSES).map(([type, title]) => pick(type, title, templates.filter((one) => one.type === type).length)));
+    kinds.replaceChildren(pick("", "All", templates.length), ...typesInUse().map((type) => pick(type, CLASSES[type], templates.filter((one) => one.type === type).length)));
     list.draw(templatesIn(view));
   };
   const list = smartTable({
@@ -728,7 +731,7 @@ async function showTemplate(id) {
   view.update(one.target, one.fields);
 }
 
-const TYPE_HINTS = { ip: "Addresses and ranges", domain: "With or without subdomains", hash: "MD5, SHA-1 and SHA-256" };
+const TYPE_HINTS = { ip: "Addresses and ranges", domain: "With or without subdomains", hash: "MD5, SHA-1 and SHA-256", email: "Senders, recipients and accounts", filename: "Names without their folder" };
 
 /// Make a template, or change the one with this id.
 async function editTemplate(id) {

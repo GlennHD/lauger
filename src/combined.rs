@@ -667,7 +667,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
         rows.push(row);
     }
 
-    let left_out = [Class::Ip, Class::Domain, Class::Hash].into_iter().flat_map(left_out).map(String::from).collect();
+    let left_out = CLASSES.into_iter().flat_map(left_out).map(String::from).collect();
     // Before this, at least one of the searches found no data at all
     let no_data_before = counted().filter_map(|evidence| evidence.no_data_before.clone()).max();
     let shown = inputs.iter().zip(&readable).filter(|(_, evidence)| evidence.is_some_and(Evidence::has_results));

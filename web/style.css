@@ -20,6 +20,8 @@
   --ip: light-dark(#2b5fb3, #8db4f5);
   --domain: light-dark(#7a3fa8, #c9a0ee);
   --hash: light-dark(#a8336f, #f09ac0);
+  --email: light-dark(#8a5300, #f0b35c);
+  --filename: light-dark(#3d6b22, #a5d088);
   --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 * { box-sizing: border-box; }
@@ -554,7 +556,7 @@ summary .strong { font-weight: 600; }
 .past a { text-decoration: underline; }
 
 /* A type of IOC looks the same everywhere: on a template, in the form and on a search */
-.ip { --type: var(--ip); } .domain { --type: var(--domain); } .hash { --type: var(--hash); }
+.ip { --type: var(--ip); } .domain { --type: var(--domain); } .hash { --type: var(--hash); } .email { --type: var(--email); } .filename { --type: var(--filename); }
 .ioc-type { display: inline-flex; align-items: center; gap: 5px; padding: 1px 9px 1px 7px; border: 1px solid color-mix(in srgb, var(--type) 40%, transparent); border-radius: 99px; background: color-mix(in srgb, var(--type) 10%, transparent); color: var(--type); font-size: 13px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
 .ioc-type .icon { width: 13px; height: 13px; color: inherit; margin: 0; }
 .title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
@@ -562,7 +564,7 @@ summary .strong { font-weight: 600; }
 main > .title { margin-bottom: 20px; }
 main > .title h1 { margin: 0; }
 
-.by-type { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
+.by-type { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; align-items: start; }
 .for-type { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-top: 3px solid var(--type); border-radius: 8px; background: color-mix(in srgb, var(--type) 3%, var(--bg)); }
 .for-type > * { min-width: 0; margin: 0; }
 .for-type > button { justify-self: start; }

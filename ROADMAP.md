@@ -49,8 +49,7 @@ saved searches (13 GB) on 4 processor cores, which the simulated cluster shared:
 - **Expiry of matches and counts.** Only saved events expire now. A setting could remove
   what matched too, if a rule asks for it. What was searched must stay, and the page must say
   that results were removed, never "no match".
-- **More IOC types:** URLs, email addresses, file names. Wait for searching each index
-  by its own fields, which it now does.
+- **URLs as IOCs.** Now only the host in one is searched for.
 - **IPv4 addresses as `::ffff:198.51.100.7`** in text fields. The guide for analysts lists these as
   not found.
 - **Shared IOC lists** with versions, so that a search says which one it used.

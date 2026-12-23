@@ -85,7 +85,7 @@
 <main id="home" hidden>
   <form id="look-up" class="look-up">
     <h1><label for="look-up-iocs">Look up IOCs</label></h1>
-    <textarea id="look-up-iocs" rows="3" placeholder="Paste IPs, ranges, domains or hashes" autocomplete="off" spellcheck="false"></textarea>
+    <textarea id="look-up-iocs" rows="3" placeholder="Paste IPs, domains, hashes, email addresses or file names" autocomplete="off" spellcheck="false"></textarea>
     <div class="buttons"><button id="look-up-search" class="primary"><svg class="icon" aria-hidden="true"><use href="/icons.svg#search"/></svg> <span>New search</span></button>
       <p id="look-up-count" class="sub" role="status"></p></div>
     <ul id="look-up-past" class="rows" hidden></ul>
@@ -119,7 +119,7 @@
         </table>
       </div>
       <p id="past-summary" class="hint" aria-live="polite" hidden></p>
-      <p id="pasted" class="hint" aria-live="polite">Paste IPs, ranges, domains or hashes, or drop a CSV, MISP or STIX file.</p>
+      <p id="pasted" class="hint" aria-live="polite">Paste IPs, domains, hashes, email addresses or file names, or drop a CSV, MISP or STIX file.</p>
     </section>
     <section class="field wide range">
       <label for="range" class="strong">Time range</label>
@@ -158,7 +158,7 @@
       <summary>More options<span id="options-set" class="strong"></span></summary>
       <div class="two">
         <section class="field">
-          <div class="label"><span class="strong">Fields</span><button id="change-fields" type="button" class="icon-only" aria-label="Change which fields hold IPs, domains and hashes" data-tip="Change which fields hold IPs, domains and hashes"><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button></div>
+          <div class="label"><span class="strong">Fields</span><button id="change-fields" type="button" class="icon-only" aria-label="Change which fields hold each type of IOC" data-tip="Change which fields hold IPs, domains and hashes"><svg class="icon" aria-hidden="true"><use href="/icons.svg#pencil"/></svg></button></div>
           <div id="fields" class="found"></div>
         </section>
         <div>

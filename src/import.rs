@@ -315,6 +315,8 @@ impl Import {
             "md5" => Some("md5"),
             "sha1" => Some("sha1"),
             "sha256" => Some("sha256"),
+            "email" | "email-src" | "email-dst" | "email-reply-to" => Some("email"),
+            "filename" | "email-attachment" => Some("filename"),
             "url" | "uri" => Some(""),
             _ => None,
         };
@@ -371,10 +373,11 @@ impl Import {
             match kind.as_str() {
                 "indicator" => self.indicator(&at, object, context, now),
                 // Observables say that something was seen, not that it is bad
-                "ipv4-addr" | "ipv6-addr" | "domain-name" | "url" => {
+                "ipv4-addr" | "ipv6-addr" | "domain-name" | "url" | "email-addr" => {
                     context.marks.push("an observable, not an indicator".into());
                     let lauger_kind = match kind.as_str() {
                         "domain-name" => "domain",
+                        "email-addr" => "email",
                         "url" => "",
                         _ => "ip",
                     };
@@ -629,8 +632,12 @@ fn flag(value: &Value) -> Option<bool> {
 }
 
 fn is_ioc(cell: &str) -> bool {
+    kind_of(cell).is_some()
+}
+
+fn kind_of(cell: &str) -> Option<Kind> {
     let row = Row { ioc: cell.to_string(), ..Row::default() };
-    ioc::check(std::slice::from_ref(&row)).iter().all(|checked| checked.ioc.is_ok())
+    ioc::check(std::slice::from_ref(&row)).pop()?.ioc.ok().map(|ioc| ioc.group.kind)
 }
 
 fn plain(text: &str) -> String {
@@ -645,6 +652,8 @@ fn type_named(word: &str) -> Option<&'static str> {
         "md5" => "md5",
         "sha1" => "sha1",
         "sha256" => "sha256",
+        "email" | "emailaddress" | "emailsrc" | "emaildst" | "sender" => "email",
+        "filename" | "file" => "filename",
         "domainexact" => "domain+exact",
         "domainsubdomains" => "domain+subdomains",
         "url" | "uri" => "",
@@ -656,19 +665,26 @@ fn type_named(word: &str) -> Option<&'static str> {
 /// if the file has none.
 fn guess(headings: &[String], cells: impl Fn(usize) -> Vec<String>) -> Vec<Use> {
     let width = headings.len();
+    // Next to other IOCs, a column of email addresses or file names says more about those
+    let mut about = vec![false; width];
     let mut used: Vec<Use> = (0..width)
         .map(|i| {
             let cells = cells(i);
-            let iocs = cells.iter().filter(|cell| is_ioc(cell)).count();
+            let kinds: Vec<Kind> = cells.iter().filter_map(|cell| kind_of(cell)).collect();
+            let iocs = kinds.len();
             // A heading can say so, however many of the values are mistyped
             let named =
                 ["ioc", "iocs", "indicator", "indicators", "value", "observable"].contains(&headings[i].as_str());
+            about[i] = !named && kinds.iter().filter(|kind| kind.is_often_said()).count() * 2 > iocs;
             if named || (iocs > 0 && iocs * 2 >= cells.len()) { Use::Ioc } else { Use::Comment }
         })
         .collect();
     // A list with one column is a list of IOCs, mistakes and all
     if width == 1 {
         return vec![Use::Ioc];
+    }
+    if (0..width).any(|i| used[i] == Use::Ioc && !about[i]) {
+        (0..width).filter(|i| about[*i]).for_each(|i| used[i] = Use::Comment);
     }
     let types = (0..width).find(|&i| {
         let cells = cells(i);
@@ -926,6 +942,11 @@ fn path_kind(path: &str) -> Option<&'static str> {
             Some("ip")
         }
         "domain-name:value" => Some("domain"),
+        "email-addr:value"
+        | "email-message:from_ref.value"
+        | "email-message:sender_ref.value"
+        | "email-message:to_refs[*].value" => Some("email"),
+        "file:name" => Some("filename"),
         "url:value" => Some(""),
         _ => hash_kind(path.strip_prefix("file:hashes.")?),
     }

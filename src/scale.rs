@@ -120,6 +120,11 @@ impl Case {
 
     fn check(&self, world: &World, report: &Value, all: &[Index]) {
         let (start, end) = (self.scope.start.millis(), self.scope.end.millis());
+        // An index that ILM renamed while lauger listed them is searched for every type
+        let only = search::read_results(&self.path).unwrap().1.only;
+        let has = |class, index: &Index| {
+            in_scope(&self.scope, class, index) || only.get(&index.original).is_some_and(|only| only.contains(&class))
+        };
         for class in CLASSES {
             let (iocs, results): (Vec<Ioc>, Vec<Value>) = (self.scope.iocs.iter().cloned())
                 .zip(report["results"].as_array().unwrap().iter().cloned())
@@ -131,7 +136,7 @@ impl Case {
                 assert!(results.iter().all(honest), "something is claimed about {class:?}");
                 continue;
             }
-            let all: Vec<Index> = all.iter().filter(|index| in_scope(&self.scope, class, index)).cloned().collect();
+            let all: Vec<Index> = all.iter().filter(|index| has(class, index)).cloned().collect();
             let wrong = world.false_claims(&json!({ "results": results }), &all, &iocs, start, end);
             assert!(wrong.is_empty(), "{} false claims, such as {}", wrong.len(), wrong[0]);
         }
@@ -487,6 +492,16 @@ async fn chaos(seed: u64) {
                 index.hits.push(Hit { time, ioc, shard: random.below(index.shards), field });
             }
         }
+        for (field, ioc) in [("email.from.address", "bad{}@corp.example"), ("file.name", "bad{}.exe")] {
+            if random.below(3) == 0 {
+                index.fields.push(field);
+                if random.below(4) == 0 {
+                    let time = index.first + random.below(DAY as usize) as i64;
+                    let ioc = ioc.replace("{}", &random.below(4).to_string());
+                    index.hits.push(Hit { time, ioc, shard: random.below(index.shards), field: None });
+                }
+            }
+        }
         if random.below(5) == 0 {
             index.fields.push("custom.ip");
             if random.below(3) == 0 {
@@ -520,6 +535,8 @@ async fn chaos(seed: u64) {
     let world = World { indices, moves, busy_every: 5 + random.below(20), ..Default::default() };
     let (sim, elastic) = sim::start(world).await;
     let mut iocs = hundred();
+    let others: Vec<String> = (0..4).map(|n| format!("bad{n}@corp.example\nbad{n}.exe")).collect();
+    iocs = ioc::merge(iocs.into_iter().chain(ioc::parse_list(&others.join("\n")).unwrap()));
     for ioc in iocs.iter_mut().filter(|ioc| ioc.value.starts_with("198.51.100.3")) {
         ioc.group.fields = vec!["custom.ip".into()];
     }

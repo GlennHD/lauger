@@ -83,9 +83,11 @@ pub enum Class {
     Ip,
     Domain,
     Hash,
+    Email,
+    Filename,
 }
 
-pub const CLASSES: [Class; 3] = [Class::Ip, Class::Domain, Class::Hash];
+pub const CLASSES: [Class; 5] = [Class::Ip, Class::Domain, Class::Hash, Class::Email, Class::Filename];
 
 impl Class {
     pub fn of(kind: Kind) -> Self {
@@ -93,6 +95,8 @@ impl Class {
             Kind::Ip | Kind::Cidr => Class::Ip,
             Kind::Domain | Kind::Subdomains => Class::Domain,
             Kind::Md5 | Kind::Sha1 | Kind::Sha256 => Class::Hash,
+            Kind::Email => Class::Email,
+            Kind::Filename => Class::Filename,
         }
     }
 
@@ -101,6 +105,8 @@ impl Class {
             Class::Ip => "ip",
             Class::Domain => "domain",
             Class::Hash => "hash",
+            Class::Email => "email",
+            Class::Filename => "filename",
         }
     }
 
@@ -113,6 +119,8 @@ impl Class {
             Class::Ip => "IPs",
             Class::Domain => "domains",
             Class::Hash => "hashes",
+            Class::Email => "email addresses",
+            Class::Filename => "file names",
         }
     }
 
@@ -122,6 +130,8 @@ impl Class {
             Class::Ip => &[Kind::Ip],
             Class::Domain => &[Kind::Subdomains],
             Class::Hash => &[Kind::Md5, Kind::Sha1, Kind::Sha256],
+            Class::Email => &[Kind::Email],
+            Class::Filename => &[Kind::Filename],
         }
     }
 
@@ -189,6 +199,26 @@ impl Class {
                 "*fileHash",
                 "*FileHash",
             ],
+            // Not those that often hold a name too, such as "Ann <ann@corp.example>"
+            Class::Email => &[
+                "email_address",
+                "*.email_address",
+                "*_email",
+                "*_email_address",
+                "*EmailAddress",
+                "*SenderAddress",
+                "*RecipientAddress",
+                "*SenderFromAddress",
+                "*SenderMailFromAddress",
+                "sender_address",
+                "*.sender_address",
+                "recipient_address",
+                "*.recipient_address",
+                "*mailfrom",
+                "*rcptto",
+            ],
+            // Not those that often hold a path, such as TargetFilename and ProcessName
+            Class::Filename => &["filename", "*.filename", "*file_name", "*fileName", "*FileName"],
         }
     }
 
@@ -218,6 +248,8 @@ pub struct Rules {
     pub ip: Rule,
     pub domain: Rule,
     pub hash: Rule,
+    pub email: Rule,
+    pub filename: Rule,
 }
 
 impl Rules {
@@ -226,6 +258,8 @@ impl Rules {
             Class::Ip => &self.ip,
             Class::Domain => &self.domain,
             Class::Hash => &self.hash,
+            Class::Email => &self.email,
+            Class::Filename => &self.filename,
         }
     }
 
@@ -234,6 +268,8 @@ impl Rules {
             Class::Ip => &mut self.ip,
             Class::Domain => &mut self.domain,
             Class::Hash => &mut self.hash,
+            Class::Email => &mut self.email,
+            Class::Filename => &mut self.filename,
         }
     }
 
@@ -1070,6 +1106,14 @@ fn hint(class: Class, name: &str) -> bool {
                 || (last == "name" && has(&["host", "dns", "domain"]))
         }
         Class::Hash => ["hash", "md5", "sha1", "sha256", "checksum", "digest"].contains(&last),
+        Class::Email => {
+            ["email", "mail", "sender", "recipient", "recipients", "mailfrom", "rcptto"].contains(&last)
+                || (last == "address"
+                    && has(&["email", "mail", "from", "to", "cc", "bcc", "sender", "reply", "recipient"]))
+        }
+        Class::Filename => {
+            ["filename", "image", "executable"].contains(&last) || (last == "name" && has(&["file", "process", "dll"]))
+        }
     }
 }
 

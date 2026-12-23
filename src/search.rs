@@ -2168,7 +2168,6 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
     let mut patterns: BTreeMap<Shape, Vec<String>> = BTreeMap::new();
     for clause in batch.iter().filter_map(|(_, query)| query["bool"]["should"].as_array()).flatten() {
         let (path, inner) = unwrap_nested(clause);
-        // The values only hold letters, digits, "-", "_", ":" and dots
         if let Some((field, pattern, any_case)) = regexp(clause) {
             let (start, pattern) = pattern.strip_prefix(BELOW).map_or(("", pattern), |rest| (BELOW, rest));
             let (end, pattern) = pattern.strip_suffix(DOT).map_or(("", pattern), |rest| (DOT, rest));
@@ -2176,9 +2175,7 @@ fn any_of(batch: &[(usize, Value)]) -> Value {
         } else if let Some((field, term)) = inner["term"].as_object().and_then(|term| term.iter().next()) {
             match (term.as_str(), term["value"].as_str()) {
                 (Some(value), _) => drop(exact.entry((path, field)).or_default().insert(value)),
-                (_, Some(value)) => {
-                    patterns.entry((path, field, "", "", true)).or_default().push(value.replace('.', "\\."))
-                }
+                (_, Some(value)) => patterns.entry((path, field, "", "", true)).or_default().push(ioc::escape(value)),
                 _ => any.push(clause.clone()),
             }
         } else {

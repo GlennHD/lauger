@@ -105,17 +105,11 @@ pub struct CommonValue {
 #[derive(Debug, PartialEq)]
 enum Meaning {
     /// The first and last address. IPv4 and IPv6 are never compared.
-    Addresses {
-        v6: bool,
-        first: u128,
-        last: u128,
-    },
+    Addresses { v6: bool, first: u128, last: u128 },
     /// "corp.example" is that name, and "*.corp.example" every name below it too
-    Domain {
-        name: String,
-        below: bool,
-    },
-    Hash(String),
+    Domain { name: String, below: bool },
+    /// A hash, an email address or a file name
+    Exactly(Kind, String),
 }
 
 fn addresses(text: &str) -> Option<Meaning> {
@@ -137,7 +131,10 @@ impl Meaning {
         let row = Row { ioc: text.into(), ..Row::default() };
         let ioc = ioc::check(&[row]).pop().map_or_else(|| anyhow::bail!("there is no value"), |row| row.ioc)?;
         // Otherwise a URL or a text after the value would be left out without a word
-        anyhow::ensure!(ioc.comment.is_empty(), "{text:?} is not only an IP, IP range, domain or hash");
+        anyhow::ensure!(
+            ioc.comment.is_empty(),
+            "{text:?} is not only an IP, IP range, domain, hash, email address or file name"
+        );
         Ok(match ioc.group.kind {
             Kind::Domain | Kind::Subdomains => {
                 let name = ioc.value.trim_start_matches("*.").to_string();
@@ -148,7 +145,7 @@ impl Meaning {
                 Some(meaning) => (ioc.value, meaning),
                 None => anyhow::bail!("{text:?} is not a valid IP range"),
             },
-            _ => (ioc.value.clone(), Meaning::Hash(ioc.value)),
+            kind => (ioc.value.clone(), Meaning::Exactly(kind, ioc.value)),
         })
     }
 
@@ -169,7 +166,7 @@ impl Meaning {
                     || (*below && is_below(wanted, name))
                     || (ioc.group.kind == Kind::Subdomains && is_below(name, wanted))
             }
-            (Meaning::Hash(hash), Kind::Md5 | Kind::Sha1 | Kind::Sha256) => *hash == ioc.value,
+            (Meaning::Exactly(kind, value), wanted) => *kind == wanted && *value == ioc.value,
             _ => false,
         }
     }
