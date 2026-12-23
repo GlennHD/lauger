@@ -276,6 +276,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - The metrics by person (`src/people.rs`, `web/people.js`) read the audit log when someone asks, and keep nothing
   on disk. Only the last time someone was active also comes from `src/profiles.rs`. Only admins see everyone until one opens it to all. Never add anything that tells what a search found.
   A new audit action needs a decision in `part_of`.
+- `src/import/report.rs` finds IOCs in ordinary text. It selects only what is clearly meant as one, and says why it doubts the others.
 - `src/import.rs` reads CSV, MISP and STIX files. Everything that could be an IOC ends
   up in its list or in its problems. Files are untrusted: nothing they point to is fetched.
 - Raw message text is only searched with `--search-message`, because it is heavy.

@@ -231,3 +231,72 @@ fn bad_files_are_refused() {
     let many: String = (0..=MAX_ENTRIES).map(|n| format!("10.0.{}.{}\n", n / 256, n % 256)).collect();
     assert!(read(&many, None, now()).is_err());
 }
+
+#[test]
+fn iocs_are_found_in_the_text_of_a_report() {
+    let text = "The actor sent mail from billing@bad[.]example with invoice.docm attached.\n\
+        It calls hxxps://cdn.bad[.]example/a.php?x=1, and later 203.0.113[.]7:8443.\n\
+        See https://vendor.example/blog, or write to press@vendor.example. We tested it on version 4.8.15.16\n\
+        and from 192.168.4.5, i.e. in a lab. It drops C:\\Users\\Public\\Update.EXE.\n\
+        MD5:0123456789abcdef0123456789abcdef\n\
+        SHA-256 = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.\n\
+        0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n\
+        Block *.evil[.]test (seen in cdn.bad[.]example) and 2001:db8::7 too.";
+    let found = read_report(text).unwrap();
+    assert_eq!(
+        iocs(&found),
+        [
+            "billing@bad.example email",
+            "- invoice.docm filename",
+            "*.cdn.bad.example domain+subdomains",
+            "203.0.113.7 ip",
+            "- *.vendor.example domain+subdomains",
+            "- press@vendor.example email",
+            "- 4.8.15.16 ip",
+            "- 192.168.4.5 ip",
+            "- update.exe filename",
+            "0123456789abcdef0123456789abcdef md5",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef sha256",
+            "*.evil.test domain+subdomains",
+            "2001:db8::7 ip",
+        ]
+    );
+    let marks: Vec<&str> = found.iocs.iter().map(|found| found.mark.as_str()).filter(|mark| !mark.is_empty()).collect();
+    assert_eq!(marks[0], "can be a harmless file");
+    assert!(marks[1].starts_with("not defanged, unlike others"), "{marks:?}");
+    assert_eq!(marks[3..5], ["can be the number of a version", "a private address"]);
+    // Why it is there, still defanged
+    assert_eq!(found.iocs[2].comment, "Block *.evil[.]test (seen in cdn.bad[.]example) and 2001:db8::7 too.");
+    let url = read_report("hxxps://cdn.bad[.]example/a.php").unwrap();
+    assert_eq!((&*url.iocs[0].comment, url.iocs[0].selected), ("hxxps://cdn.bad[.]example/a.php", false));
+    // The part of a hash is not left out without a word
+    assert_eq!((found.problems.len(), found.problems[0].at.as_str()), (1, "line 7"));
+}
+
+#[test]
+fn text_that_defangs_nothing_is_read_with_more_trust() {
+    let text =
+        "Seen: bad.example.com and www.bad.xyz. Then the end.The next step runs setup.py in node.js, e.g. foo.barbaz";
+    let found = read_report(text).unwrap();
+    assert_eq!(
+        iocs(&found),
+        [
+            "*.bad.example.com domain+subdomains",
+            "*.www.bad.xyz domain+subdomains",
+            "- *.end.the domain+subdomains",
+            "- *.setup.py domain+subdomains",
+            "- node.js filename",
+            "- *.foo.barbaz domain+subdomains",
+        ]
+    );
+    assert!(read_report("Nothing to see here, i.e. no IOCs. Version 2.0 is out").is_err());
+}
+
+#[test]
+fn a_long_line_is_read_quickly() {
+    let text = "a=".repeat(200_000) + &"see 203.0.113.7 or é*.x[.]yy=:/ ".repeat(50_000);
+    let found = read_report(&text).unwrap();
+    assert_eq!(found.iocs[0].ioc, "203.0.113.7");
+    let comment = &found.iocs[0].comment;
+    assert!(comment.chars().count() < 200 && comment.ends_with('…'), "{comment}");
+}
