@@ -66,6 +66,8 @@ Good to know:
   search for it like any other.
 - **Lists** has IOCs that the team saved. Add one to the table, or save the table as a list. Only its owner and admins can
   replace or delete a list.
+- **From text** finds the IOCs in a report, an email or a web page that you paste. Links that aren't defanged, private addresses,
+  file names and similar are listed but not selected, because they are often harmless. Look through the list before you add it.
 - **Import file** takes MISP exports (JSON or CSV), STIX 2 bundles and CSV files, up to 10 MB and 10,000
   IOCs. Revoked, expired and similar IOCs are listed but not selected, and so are
   URLs, because only their host can be searched. What can't be searched is listed with the reason.
@@ -275,6 +277,7 @@ lauger search "logs-*" --iocs iocs.txt --last 180d
 lauger search --resume lauger-search-....ndjson       # only what is missing
 lauger search --again lauger-search-....ndjson        # up to now, only what is new
 lauger import report.json --out iocs.txt              # from MISP, STIX or CSV
+lauger import report.txt --report --out iocs.txt      # from the text of a report
 ```
 
 - **Data:** data streams, indices and patterns, separated by commas. Put patterns in quotes.

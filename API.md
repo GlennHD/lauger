@@ -623,6 +623,10 @@ The reply:
 only be searched if the analyst asks. `columns` is empty except for plain CSV.
 Everything in the file that could be an IOC is in `iocs` or in `problems`.
 
+With `"report": true`, `text` is ordinary text such as a threat report, and `format` in the reply is `text`. Each IOC is listed once,
+with the text around it as its comment. Whatever may not be meant as an IOC isn't `selected`, such as links that aren't
+defanged, private addresses and file names.
+
 ## Very common values
 
 Some values are in nearly every log, such as `8.8.8.8` or a private address. If an IOC

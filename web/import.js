@@ -1,4 +1,4 @@
-// Import IOCs from a CSV, MISP or STIX file. The server reads the file, so that
+// Import IOCs from a CSV, MISP or STIX file, or from the text of a report. The server reads the file, so that
 // the page and the command line agree. Uses the helpers in app.js.
 "use strict";
 
@@ -18,6 +18,31 @@ async function importFile(file, columns) {
   const reply = await api("import", { text, columns });
   if (number === importing && !$("new").hidden) showImport(file, reply);
 }
+
+/// Paste the text of a report, and lauger picks out what could be an IOC
+function askForText() {
+  showError(null);
+  const input = el("textarea", { id: "report-text", rows: 12, required: true, spellcheck: false, placeholder: "Paste the text of a report, an email or a web page" });
+  const problem = el("p", { className: "r-bad", role: "alert", hidden: true });
+  const button = el("button", { className: "primary" }, icon("file-search"), "Find IOCs");
+  openDialog("IOCs from text", el("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    problem.hidden = true;
+    const number = ++importing;
+    try {
+      const reply = await api("import", { text: input.value, report: true });
+      if (number === importing) showImport({ name: "the text" }, reply);
+    } catch (error) {
+      problem.textContent = `${upper(error.message)}.`;
+      problem.hidden = false;
+      button.disabled = false;
+    }
+  } }, el("label", { className: "unseen", htmlFor: input.id }, "Text"), input, problem, el("p", { className: "buttons" }, button)));
+  $("dialog").classList.add("wide");
+  input.focus();
+}
+$("read-report").addEventListener("click", askForText);
 
 /// What was understood and what was not, before anything goes into the table
 function showImport(file, { format, iocs, problems, notes, columns }) {
@@ -48,8 +73,8 @@ function showImport(file, { format, iocs, problems, notes, columns }) {
     importFile(file, choices.map((choice) => choice.value)).catch((error) => { $("dialog").close(); showError(error); })));
 
   const text = (value, className = "text") => el("td", { className }, value);
-  openDialog(`Import ${file.name}`, ...[
-    el("p", { role: "status" }, `Read as ${format}: ${plural(iocs.length, "IOC")}`,
+  openDialog(format === "text" ? "IOCs from text" : `Import ${file.name}`, ...[
+    el("p", { role: "status" }, `${format === "text" ? "Found" : `Read as ${format}:`} ${plural(iocs.length, "IOC")}`,
       off ? `, ${count(off)} of them not selected` : "",
       problems.length ? `. ${plural(problems.length, "entry", "entries")} could not be imported.` : "."),
     ...notes.map((note) => el("p", { className: "sub" }, note)),
@@ -82,7 +107,7 @@ function addImported(name, chosen, found, problems) {
   rows.at(-1).scrollIntoView({ block: "nearest" });
   $("pasted").textContent = [
     `Added ${plural(rows.length, "row")} from ${name}.`,
-    found > rows.length && `${plural(found - rows.length, "IOC")} in the file ${found - rows.length === 1 ? "was" : "were"} left unselected.`,
+    found > rows.length && `${plural(found - rows.length, "IOC")} ${found - rows.length === 1 ? "was" : "were"} left unselected.`,
     problems && `${plural(problems, "entry", "entries")} could not be imported.`,
   ].filter(Boolean).join(" ");
 }

@@ -1,4 +1,4 @@
-//! Reading IOCs from files: CSV, MISP (JSON and CSV) and STIX 2.
+//! Reading IOCs from files: CSV, MISP (JSON and CSV) and STIX 2. For ordinary text see import/report.rs.
 //!
 //! Everything in a file that could be an IOC ends up in `iocs` or in `problems`,
 //! so nothing is left out without saying so. The files are untrusted: their size
@@ -80,6 +80,14 @@ pub struct Import {
     pub notes: Vec<String>,
     /// Only for CSV files where the analyst can choose what each column is
     pub columns: Vec<Column>,
+}
+
+/// Find the IOCs in ordinary text.
+pub fn read_report(text: &str) -> Result<Import> {
+    ensure!(text.len() <= MAX_BYTES, "the text is larger than {} MB", MAX_BYTES / 1024 / 1024);
+    let mut import = Import::default();
+    import.report(text)?;
+    Ok(import)
 }
 
 /// Work out what kind of file this is, and read it. `columns` says what each
@@ -975,6 +983,9 @@ pub struct Args {
     /// ioc,type,comment,ignore
     #[arg(long, value_name = "USES", value_delimiter = ',', value_parser = parse_use)]
     columns: Option<Vec<Use>>,
+    /// The file is ordinary text, such as a threat report: find the IOCs in it
+    #[arg(long, conflicts_with = "columns")]
+    report: bool,
 }
 
 fn parse_use(text: &str) -> Result<Use, String> {
@@ -988,7 +999,10 @@ pub fn run(args: &Args) -> Result<()> {
         .with_context(|| format!("could not read {}", args.file.display()))?;
     ensure!(bytes.len() <= MAX_BYTES, "the file is larger than {} MB", MAX_BYTES / 1024 / 1024);
     let Ok(text) = String::from_utf8(bytes) else { bail!("the file is not UTF-8 text") };
-    let import = read(&text, args.columns.as_deref(), Time::now())?;
+    let import = match args.report {
+        true => read_report(&text)?,
+        false => read(&text, args.columns.as_deref(), Time::now())?,
+    };
     eprint!("{}", import.summary());
     match &args.out {
         Some(path) => {
@@ -1019,6 +1033,9 @@ struct Upload {
     text: String,
     #[serde(default)]
     columns: Option<Vec<Use>>,
+    /// It is ordinary text
+    #[serde(default)]
+    report: bool,
 }
 
 async fn import_file(body: Result<Json<Upload>, JsonRejection>) -> Response {
@@ -1028,7 +1045,10 @@ async fn import_file(body: Result<Json<Upload>, JsonRejection>) -> Response {
         Err(error) => return bad(error.body_text()),
     };
     // Reading a large file takes a while, so other requests must not wait for it
-    let task = tokio::task::spawn_blocking(move || read(&upload.text, upload.columns.as_deref(), Time::now()));
+    let task = tokio::task::spawn_blocking(move || match upload.report {
+        true => read_report(&upload.text),
+        false => read(&upload.text, upload.columns.as_deref(), Time::now()),
+    });
     match task.await {
         Ok(Ok(import)) => Json(import).into_response(),
         Ok(Err(error)) => bad(format!("{error:#}")),
@@ -1036,5 +1056,6 @@ async fn import_file(body: Result<Json<Upload>, JsonRejection>) -> Response {
     }
 }
 
+mod report;
 #[cfg(test)]
 mod tests;

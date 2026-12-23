@@ -80,6 +80,21 @@ async function firstVisit(page) {
   check((await page.getByLabel("Look up IOCs").inputValue()) === "", "the IOCs are still on the home page");
   await page.goto(`${site}/#/new`);
   await page.getByRole("button", { name: "Clear the table" }).click();
+
+  // IOCs from the text of a report, without its harmless links
+  await page.getByRole("button", { name: "From text" }).click();
+  await page.getByLabel("Text", { exact: true }).fill("Nothing here.");
+  await page.getByRole("button", { name: "Find IOCs" }).click();
+  await page.getByText("No IOCs were found in this text.").waitFor();
+  await page.getByLabel("Text", { exact: true }).fill("Beacons go to c2.bad[.]example, see https://vendor.example/blog");
+  await accessible(page, "text of a report");
+  await page.getByRole("button", { name: "Find IOCs" }).click();
+  await page.getByText("Found 2 IOCs, 1 of them not selected.").waitFor();
+  await accessible(page, "IOCs from text");
+  await page.getByRole("button", { name: "Add 1 IOC to the table" }).click();
+  await page.getByText("Added 1 row from the text. 1 IOC was left unselected.").waitFor();
+  check((await page.evaluate(() => iocRecords()[0].comment)).includes("c2.bad[.]example"), "the text around an IOC is not its comment");
+  await page.getByRole("button", { name: "Clear the table" }).click();
 }
 
 /// With searches, it shows how they ended, and what is known about an IOC.
