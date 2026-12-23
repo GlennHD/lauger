@@ -13,7 +13,7 @@ const updateChoices = (updates) => JSON.stringify([updates.automatic, updates.ho
 
 /// What the updater says of itself, and what an admin should know about it
 function updateNotes({ updater, automatic }) {
-  const guide = (text) => el("a", { href: GUIDE, target: "_blank", rel: "noopener noreferrer" }, text);
+  const guide = (text) => el("a", { className: "in-text", href: GUIDE, target: "_blank", rel: "noopener noreferrer" }, text);
   if (!updater) return [el("p", { className: "sub" }, "This server doesn't update itself. ", guide("How to set that up"))];
   const { checked, paused, too_old: tooOld, asked } = updater;
   const news = updater.news?.replace(/\bbuild-(\d+)/g, "build $1");
