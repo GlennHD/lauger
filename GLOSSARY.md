@@ -103,6 +103,7 @@ out without searching, which is not a gap.
 |---|---|
 | covered * | In the time range of an index that was searched completely. Elasticsearch can rule out much of it without reading it. |
 | queries avoided * | The fewest extra queries it would take to cover the same time by hand, without repeating one that was too large for lauger. |
+| active * | Did something that the audit log has, such as signing in, searching or opening results. Days are in UTC. |
 | time saved * | An estimate: queries avoided × the minutes that one query by hand takes, which the team can set. |
 
 ## Data tiers

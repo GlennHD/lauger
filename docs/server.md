@@ -211,6 +211,9 @@ Admins see no more results than before. On the **Admin** page, in the menu at th
 - **Link an old user name to a new one,** so that old searches and templates are theirs again. Make sure that both
   are the same person. This gives nobody access to results.
 - **Send messages to a channel.** See [below](#messages-to-a-channel).
+- **See the metrics by person,** on **Metrics**, **People**: when each was active, on how many days they used what, and
+  how much they searched. It never says what they found. Admins can let everyone see it there. These are numbers about named
+  colleagues, so tell the team, and check whether local rules allow them. That someone looked is in the audit log.
 - **Read the audit log:** who signed in, searched, opened or exported what. [AUDIT.md](../AUDIT.md) says what is in it
   and how to send it to another system.
 

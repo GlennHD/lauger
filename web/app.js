@@ -1942,7 +1942,7 @@ function route() {
   } else if (page === "template") {
     openTemplate().catch(showError);
   } else if (page === "metrics") {
-    drawMetrics().catch(showError);
+    (addressParts()[2] === "people" && user ? drawPeople : drawMetrics)().catch(showError);
   } else if (page === "admin") {
     (location.hash.startsWith("#/admin/audit") ? drawAudit : openAdmin)().catch(showError);
   } else if (page === "search") {
