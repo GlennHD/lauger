@@ -164,6 +164,13 @@ def choose(automatic=True, hours=None, asked=None, text=None):
     must("runuser", "-u", "lauger", "--", "sh", "-c", 'printf %s "$1" > "$2" && mv "$2" "$3"', "sh", text, draft, WISHES)
 
 
+def now():
+    """A time that no earlier "Update now" had, because those of one second count as one"""
+    while (second := int(time.time())) <= (state().get("asked") or 0):
+        time.sleep(0.1)
+    return second
+
+
 def soon(name):
     """What an admin chooses must work without waiting for the timer"""
     for _ in range(60):
@@ -219,8 +226,7 @@ def test_choices():
     choose(automatic=False, asked=int(time.time()) - 2 * 60 * 60)
     time.sleep(3)
     assert "automatic updates are off" in check(), "it was asked too long ago"
-    asked = int(time.time())
-    choose(automatic=False, asked=asked)
+    choose(automatic=False, asked=now())
     soon("build-9")
     publish(10, format=2)
     assert "automatic updates are off" in check(), "it counts only once"
@@ -236,11 +242,11 @@ def test_choices():
     print("a pause on the server is stronger, and so is a build that failed")
     must("lauger-update", "pause")
     publish(11, format=2, works=False)
-    choose(asked=asked + 1)
+    choose(asked=now())
     assert check() == "build-11 waits, because updates are paused on the server"
     assert "They are on" in run("lauger-update", "resume")[1]
     assert "build-10 is back" in check()
-    choose(asked=int(time.time()))
+    choose(asked=now())
     assert "stays until there is a build after build-11" in check()
     is_now("build-10")
 
@@ -249,7 +255,7 @@ def test_choices():
         choose(automatic=n % 2 == 0)
     choose()
     publish(12, format=2)
-    choose(asked=int(time.time()))
+    choose(asked=now())
     soon("build-12")
 
 
