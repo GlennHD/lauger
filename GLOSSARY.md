@@ -11,7 +11,7 @@ lauger uses Elastic's words where they exist. Terms marked * are lauger's own.
 | partial | No events have matched so far, but not everything in scope was searched. |
 
 A match stays a match when coverage is partial. Its event count is then a
-minimum, shown with a plus sign, such as `4+`.
+minimum, which `lauger search` shows with a plus sign, such as `4+`, and the page on hover.
 
 ## Coverage
 
@@ -27,9 +27,10 @@ minimum, shown with a plus sign, such as `4+`.
   <img src="docs/images/gaps-light.svg" alt="A slice that times out is cut in half and searched. One that keeps failing is a gap, so an IOC that was not found is partial, not no match" width="640">
 </picture>
 
-If all that is missing is a tier that the analyst left out by choice, the page names it instead of
-saying partial: "no match, frozen not searched" for an IOC, and "complete, without frozen" for the
-search. The API still says `partial`, with the tiers in `left_out`.
+If all that is missing is a tier that the analyst left out by choice, the page doesn't say partial, but
+"no match" for an IOC and "completed" for the search. Next to that is always a square for each tier,
+filled if it was searched. If no data was chosen for a type of IOC, it says so too, such as "completed, hashes not
+searched". The API still says `partial`, with what is missing in `left_out`.
 
 ## Who searches
 

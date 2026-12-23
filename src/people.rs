@@ -72,6 +72,7 @@ fn part_of(action: &str) -> Option<&'static str> {
         | "change-common-values"
         | "change-team-links"
         | "change-updates"
+        | "check-for-updates"
         | "ask-for-update"
         | "change-expiry"
         | "link-user-name"

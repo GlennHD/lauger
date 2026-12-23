@@ -64,22 +64,24 @@ async function readOpenSearch() {
   await markRead(unread().filter((one) => one.search.id === search.id && (one.kind === "match" || one.kind === search.state)));
 }
 
-/// What happened, in a few words. Partial must never sound as if everything was searched.
-function newsText({ kind, search }) {
-  const { matches, message, stopped_by, left_out } = search;
-  const some = matches > 0 && `${plural(matches, "IOC")} matched`;
-  const hidden = matches === null && !search.can_read && "results hidden";
-  switch (kind) {
-    case "match": return `${some} so far`;
-    case "complete": return upper(hidden ? `complete, ${hidden}` : some || "no match");
-    case "partial": return left_out ? `${upper(hidden || some || "no match")}, ${without(left_out)} not searched` : `Partial, ${hidden || (some ? `${some} so far` : "no match so far")}`;
-    case "failed": return `Failed${message ? `: ${plainError(message)[0]}` : ""}`;
-    case "ready": return message ? plainError(message)[0] : "Needs a choice";
-    case "stopped": return stopped_by ? `Stopped by ${stopped_by.by}` : "Stopped";
-    default: return kind;
-  }
+/// What a search found, or why it could not go on. `stateMark` and `tierMarks` next to it say
+/// how much was searched, and "so far" that there can be more in that.
+function foundText(search) {
+  const { state, matches, message, stopped_by, can_read } = search;
+  const done = stateText(search) === "completed";
+  if (["failed", "ready"].includes(state) && message) return plainError(message)[0];
+  if (state === "stopped" && stopped_by) return `By ${stopped_by.by}`;
+  if (matches > 0) return `${plural(matches, "IOC")} matched${done ? "" : " so far"}`;
+  if (matches === null && !can_read && (done || state === "partial")) return "Results hidden";
+  return done ? "No match" : state === "partial" ? "No match so far" : "";
 }
-const newsColor = ({ kind, search }) => kind === "failed" ? "r-bad" : search.matches > 0 ? "r-match" : kind === "partial" && !search.left_out ? "r-partial" : "";
+/// All of it in words, for screen readers
+function newsText({ kind, search }) {
+  if (kind === "match") return `${plural(search.matches, "IOC")} matched so far`;
+  const then = { ...search, state: kind };
+  return [upper(stateText(then)) + typesLeftOut(then), foundText(then), search.left_out && `searched ${listed(searchedTiers(search))}`].filter(Boolean).join(", ");
+}
+const foundColor = ({ state, matches }) => (state === "failed" ? "r-bad" : matches > 0 ? "r-match" : "");
 
 /// "5 min ago", because news is recent. Hover shows the time.
 function ago(time) {
@@ -90,12 +92,14 @@ function ago(time) {
 function drawNews() {
   drawCount();
   const items = news.map((one) => {
-    const { read, search, time } = one;
+    const { kind, read, search, time } = one;
+    const then = { ...search, state: kind }; // it can have gone on since
     return el("li", { className: read ? "" : "new" },
       el("p", { className: "news-head" },
         el("a", { href: `#/search/${search.id}`, className: search.name ? "" : "untitled", onclick: () => $("news").hidePopover() }, searchName(search)),
         el("span", { className: "hint", data: { tip: `${utc(time)} UTC` } }, ago(time))),
-      el("p", { className: newsColor(one) }, newsText(one)),
+      el("p", { className: "how" }, ...(kind === "match" ? [el("span", { className: "r-match" }, `${plural(search.matches, "IOC")} matched so far`)]
+        : [stateMark(then), search.tiers?.length > 0 && tierMarks(then), el("span", { className: foundColor(then) }, foundText(then) || (kind === "ready" ? "Needs a choice" : ""))])),
       el("p", { className: "hint" }, joined([person(search.owner), searchHint(search) || plural(search.ioc_count, "IOC")])));
   });
   $("news").replaceChildren(el("h2", {}, "Notifications"), items.length ? el("ul", {}, items) : el("p", { className: "sub" }, "Nothing yet."));
@@ -148,11 +152,7 @@ const TITLES = {
 
 /// The state of the open search comes first, because a tab shows only a few letters.
 function searchTitle(one) {
-  const { state, report } = one;
-  const { done, total } = report?.progress ?? {};
-  // Rounded down, so that it never says 100% while something is left
-  const share = state === "searching" && total > 0 ? ` ${Math.min(99, Math.floor((done / total) * 100))}%` : "";
-  return `${lost ? "Not connected" : upper(stateText(one)) + share}: ${searchLabel(one)}`;
+  return `${lost ? "Not connected" : stateMark({ ...one, progress: one.report?.progress }).textContent}: ${searchLabel(one)}`;
 }
 
 function drawTitle() {

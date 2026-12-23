@@ -129,15 +129,29 @@ fn table(out: &mut String, headings: &[&str], rows: impl Iterator<Item = Vec<Str
     out.push_str("</tbody></table>");
 }
 
+/// Whether nothing matched, and only tiers are missing that were left out by choice
+fn is_by_choice(row: &Value) -> bool {
+    row["result"] == "partial" && row["left_out"].is_array()
+}
+
 /// The first thing to read: how far "no match" can be trusted
 fn verdict(report: &Value) -> String {
     let [matches, none, until, partial, hidden] =
         ["matches", "no_matches", "no_matches_until", "partial", "hidden_searches"].map(|name| number(&report[name]));
+    let by_choice = list(&report["results"]).filter(|row| is_by_choice(row)).count() as u64;
+    let partial = partial.saturating_sub(by_choice);
     let until = if until > 0 { format!(" {until} had no match until a certain time,") } else { String::new() };
     let mut out = format!(
         "<p><strong>{} matched, {none} had no match,{until} and {partial} can't be ruled out.</strong></p>",
         count(matches, "IOC", "IOCs")
     );
+    if by_choice > 0 {
+        let _ = write!(
+            out,
+            "<p>{} no match in the tiers that were searched. The other tiers were left out by choice, and could have one.</p>",
+            count(by_choice, "more IOC had", "more IOCs had")
+        );
+    }
     let complete = report["coverage"] == "complete";
     out.push_str(if complete {
         "<p>Coverage is complete: all the data below was searched for every IOC.</p>"
@@ -225,12 +239,12 @@ fn results(out: &mut String, report: &Value) {
             );
         }
     }
-    if number(&report["partial"]) > 0 {
+    if of("partial").any(|row| !is_by_choice(row)) {
         out.push_str("<h2>Partial: can't be ruled out</h2>");
         table(
             out,
             &["IOC", "Type", "Comment", "Indices searched", "Why"],
-            of("partial").map(|row| {
+            of("partial").filter(|row| !is_by_choice(row)).map(|row| {
                 vec![
                     ioc(row),
                     ioc_type(&row["ioc_type"]).into(),
@@ -256,6 +270,24 @@ fn results(out: &mut String, report: &Value) {
                     text(&row["comment"]),
                     time(&row["until"]),
                     esc(&reasons(row)),
+                ]
+            }),
+        );
+    }
+    if of("partial").any(is_by_choice) {
+        out.push_str("<h2>No match in the tiers that were searched</h2>");
+        table(
+            out,
+            &["IOC", "Type", "Comment", "Indices searched", "Tiers searched", "Left out by choice"],
+            of("partial").filter(|row| is_by_choice(row)).map(|row| {
+                let tiers = |name: &str| list(&row[name]).map(text).collect::<Vec<_>>().join(", ");
+                vec![
+                    ioc(row),
+                    ioc_type(&row["ioc_type"]).into(),
+                    text(&row["comment"]),
+                    searched(row),
+                    tiers("tiers"),
+                    tiers("left_out"),
                 ]
             }),
         );
@@ -516,5 +548,20 @@ mod tests {
         assert!(html.contains("1 had no match until a certain time, and 0 can't be ruled out"), "{html}");
         assert!(html.contains("<td>2026-07-01 10:00</td><td>some times were not searched for it</td>"), "{html}");
         assert!(!html.contains("<h2>No match</h2>") && !html.contains("<h2>Partial"));
+    }
+
+    #[test]
+    fn a_tier_that_was_left_out_is_named() {
+        let row = json!({
+            "ioc": "198.51.100.7", "ioc_type": "ip", "comment": "", "result": "partial", "coverage": "partial",
+            "tiers": ["hot", "warm"], "left_out": ["frozen"], "reasons": ["excluded"], "events": 0
+        });
+        let report = json!({
+            "coverage": "partial", "matches": 0, "no_matches": 0, "no_matches_until": 0, "partial": 1, "results": [row]
+        });
+        let html = html(&json!({}), &report);
+        assert!(html.contains("0 had no match, and 0 can't be ruled out"), "{html}");
+        assert!(html.contains("1 more IOC had no match in the tiers that were searched"), "{html}");
+        assert!(html.contains("<td>hot, warm</td><td>frozen</td>") && !html.contains("<h2>Partial"), "{html}");
     }
 }

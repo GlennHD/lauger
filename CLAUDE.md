@@ -106,7 +106,8 @@ Each target holds 36,000 test events, in 26 and 180 indices.
 - Searches can have a name (`src/names.rs`), which is only for people: it is in the database, not in the results file,
   and nothing may depend on it. `searchName` and `searchHint` in `web/app.js` say what to show without one.
 - `search::mark_left_out` tells tiers that were left out by choice (`left_out`) from everything else that is
-  missing. The page then says "no match, frozen not searched", but never a plain "no match". `partial` in the API stays.
+  missing. The page then says "completed" and "no match" (`stateText`, `resultText`), and must always show `tierMarks`
+  next to that. Anything else that is missing is "partial". `partial` in the API stays.
 - Text on the page is short: one idea per line, no sentence that repeats what is shown. `plainError` in
   `web/app.js` puts Elasticsearch's errors in plain words and keeps the original one click away.
 - The menu at the top right has the links that admins set (`src/team_links.rs`, `web/team-links.js`). Everyone can
@@ -159,6 +160,7 @@ Each target holds 36,000 test events, in 26 and 180 indices.
   itself (`deploy/lauger-update`, `deploy/gcp.md`). So whatever reaches main reaches people. The updater needs
   `--version`, `backup`, `/ready` and these counters: `build_info`, `active_searches` and `unused_seconds`. It
   never updates itself or `lauger.service`, so a build must work with the old ones, also with no `settings` in its state. `tests/updates/test.py` tries it.
+- **Check for updates** only changes `look` in `updates.json`: the updater checks when that file changes, and ignores what it doesn't know.
 - Admins choose when updates happen (`src/updates.rs`, `web/updates.js`), never what is installed. lauger writes
   `updates.json`, and the updater, which is root, trusts nothing in it (`read_wishes`). Never let lauger or the page reach
   `/etc/lauger-update` or the token. `gcp-setup.sh` keeps options that were added to the service by hand.

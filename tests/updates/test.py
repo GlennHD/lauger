@@ -229,8 +229,20 @@ def test_choices():
     assert "automatic updates are off" in check()
     assert "evil" not in (WORK / "state.json").read_text()
 
-    print("an admin chooses to update now, although someone is searching")
+    print("an admin checks for updates, which installs nothing")
     must("systemctl", "start", "lauger-update.path")
+    idle()
+    before = state()["checked"]
+    choose(text=json.dumps({**good, "automatic": False, "look": int(time.time())}))
+    for _ in range(60):
+        if state()["checked"] > before:
+            break
+        time.sleep(0.5)
+    idle()
+    assert state()["checked"] > before and state()["newest"] == "build-9", state()
+    is_now("build-8")
+
+    print("an admin chooses to update now, although someone is searching")
     busy = Path("/tmp/lauger-busy")
     busy.write_text("1 0")
     choose(automatic=False, asked=int(time.time()) - 2 * 60 * 60)

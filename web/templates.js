@@ -165,7 +165,7 @@ function drawTemplateChoices() {
     const all = templates.filter((one) => one.type === type);
     const fitting = all.filter((one) => fitsTemplate(one, text) || used.has(one.id)).sort(byUse);
     const shown = text || allTemplates.has(type) ? fitting : fitting.filter((one, i) => i < FEW_TEMPLATES || used.has(one.id));
-    const n = listed[type];
+    const n = askedFor[type];
     const missing = n > 0 && notChosen(type);
     const unused = listsAny() && !n;
     const more = fitting.length - shown.length;
@@ -187,7 +187,7 @@ function drawTemplateChoices() {
 /// What to know about the templates in the form
 function templateNotes() {
   // The others are not used for this list
-  const parts = usedTemplates().filter(({ type }) => !listsAny() || listed[type]);
+  const parts = usedTemplates().filter(({ type }) => !listsAny() || askedFor[type]);
   const notes = [];
   if (changedSince) {
     const button = el("button", { type: "button", className: "link", onclick: () => act(button, () => useTemplatesNow(changedSince)) }, "Use the current version");
@@ -216,7 +216,7 @@ function saveAsTemplate() {
   const { fields, by } = wholeChoice();
   const types = Object.keys(CLASSES).filter((name) => by[name].length);
   const bare = types.filter((name) => !usedTemplates().some(({ type }) => type === name));
-  const type = [...bare, ...types].find((name) => listed[name]) ?? bare[0] ?? types[0];
+  const type = [...bare, ...types].find((name) => askedFor[name]) ?? bare[0] ?? types[0];
   const parts = Object.fromEntries(types.map((name) => [name, { target: by[name].join(","), fields: { ...noRules(), [name]: fields[name] } }]));
   newTemplate({ type, ...parts[type], parts });
 }
@@ -226,7 +226,7 @@ function useInstead({ id, type }) {
   usedTemplates().filter((one) => one.type === type).forEach((one) => used.delete(one.id));
   used.add(id);
   rules[type] = noRules()[type];
-  const others = Object.keys(CLASSES).filter((name) => listed[name] && !usedTemplates().some((one) => one.type === name));
+  const others = Object.keys(CLASSES).filter((name) => askedFor[name] && !usedTemplates().some((one) => one.type === name));
   if (!others.length) picked.clear(); // it is still needed for these
   changedSince = null;
   chosenFor = true;
@@ -739,7 +739,7 @@ async function editTemplate(id) {
   const [old] = await Promise.all([id && api(`templates/${id}`), targetsLoaded || loadData()]);
   if (mine !== visit) return;
   if (old && !old.can_change) return location.replace(`#/template/${id}`);
-  const start = { name: "", type: Object.keys(CLASSES).find((name) => listed[name]) ?? "ip", description: "", target: "", fields: noRules(), ...old, ...draft };
+  const start = { name: "", type: Object.keys(CLASSES).find((name) => askedFor[name]) ?? "ip", description: "", target: "", fields: noRules(), ...old, ...draft };
   let { type } = start;
   let version = old?.version;
   const fields = structuredClone(start.fields);

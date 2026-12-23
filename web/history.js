@@ -79,9 +79,12 @@ function pastLimits(look) {
 
 function pastResult(look) {
   if (!look.can_read) return ["", "results hidden"];
-  if (look.result === "match") return ["r-match", `match, ${count(look.events)}${look.events_minimum ? "+" : ""} ${look.events === 1 && !look.events_minimum ? "event" : "events"}`];
+  if (look.result === "match") return ["r-match", `match, ${plural(look.events, "event")}`];
   return look.result === "no match" || look.left_out ? ["r-none", resultText(look)] : ["r-partial", resultText(look)];
 }
+
+/// The tiers in which a search looked for the IOC
+const pastTiers = ({ tiers, left_out, search_left_out }) => ({ tiers, left_out: left_out ?? search_left_out });
 
 const daysOf = ({ from, to }) => Math.max(1, Math.floor((Date.parse(to) - Date.parse(from)) / 86_400_000));
 
@@ -96,7 +99,7 @@ function pastNote({ ioc, ioc_type, searches, related_searches, running, latest, 
       look.filters.length && "only filtered events", !look.automatic_fields && "only chosen fields",
     ].filter(Boolean);
     return el("span", { data: { tip: [targetName(look.target), `${day(look.from)} to ${day(look.to)}`, ...pastLimits(look)].join("\n") } },
-      el("strong", { className }, upper(result)), ": ", analystOf(look), look.created && ` on ${day(look.created)}`, `, ${[plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
+      el("strong", { className }, upper(result)), " ", look.tiers.length > 0 && tierMarks(pastTiers(look)), " ", analystOf(look), look.created && ` on ${day(look.created)}`, `, ${[plural(daysOf(look), "day"), pastIndices(look), ...limits].join(", ")}. `);
   };
   return [
     running && el("span", {}, analystOf(running), " is searching for this now. "),
@@ -130,7 +133,7 @@ async function drawHistory() {
     const noted = searches.some((look) => look.comment);
     const limited = searches.some((look) => pastLimits(look).length);
     list.replaceChildren(table(
-      ["Made (UTC)", ...(shared ? ["Analyst"] : []), "Search", "Range (UTC)", "Result", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
+      ["Made (UTC)", ...(shared ? ["Analyst"] : []), "Search", "Range (UTC)", "Result", "Tiers", num("Indices searched", "th"), ...(limited ? ["Limits"] : []), ...(noted ? ["Comment"] : []), "State"],
       searches.map((look) => historyRow(look, shared, noted, limited))));
     more.hidden = !next;
   };
@@ -154,7 +157,7 @@ async function drawHistory() {
 function historyRow(look, shared, noted, limited) {
   const running = ["planning", "waiting", "searching"].includes(look.state);
   const [className, result] = look.searched ? pastResult(look) : ["r-none", running ? "" : "nothing searched"];
-  const why = look.can_read && look.searched && !(look.left_out && look.result === "partial") ? whyIncomplete(look) : "";
+  const why = look.can_read && look.searched ? whyIncomplete(look) : "";
   const { indices } = look;
   return [
     time(look.created),
@@ -162,9 +165,10 @@ function historyRow(look, shared, noted, limited) {
     searchCell({ ...look, first_ioc: null }),
     el("td", { className: "time" }, `${day(look.from)} to ${day(look.to)}`),
     el("td", { className }, result, why && el("span", { className: "why" }, upper(why))),
+    el("td", {}, tierMarks(pastTiers(look))),
     num(!look.searched && !indices ? "" : indices ? `${count(indices.searched)} of ${count(indices.total)}` : "not known"),
     ...(limited ? [el("td", { className: "past-limits" }, pastLimits(look).map((limit) => el("span", {}, limit)))] : []),
     ...(noted ? [el("td", { className: "comment" }, look.comment)] : []),
-    el("td", { className: look.state === "failed" ? "r-bad" : "" }, look.state),
+    el("td", {}, stateMark({ state: look.state, left_out: look.search_left_out })),
   ];
 }

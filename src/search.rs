@@ -753,6 +753,30 @@ pub fn mark_left_out(report: &mut Value) {
     }
 }
 
+/// The tiers that a search looked at, from its report, fastest first. Of a tier that was left
+/// out by choice, earlier runs may have searched a part, and that must not look like all of it.
+pub fn tiers_searched(report: &Value) -> Vec<String> {
+    let with = |fields: &[&str]| -> Vec<&str> {
+        let tiers = report["tiers"].as_array().into_iter().flatten();
+        let any = |tier: &&Value| fields.iter().any(|field| tier[*field].as_u64().unwrap_or(0) > 0);
+        tiers.filter(any).filter_map(|tier| tier["tier"].as_str()).collect()
+    };
+    let searched: BTreeSet<&str> = with(&["searched", "partial"]).iter().flat_map(|tier| tier.split('+')).collect();
+    let left_out: Vec<&str> = with(&["excluded"]).into_iter().map(coldest).collect();
+    in_order(searched.into_iter().filter(|tier| !left_out.contains(tier)).map(String::from).collect())
+}
+
+/// Of several tiers, such as "cold+frozen", the one that decides whether it is left out
+pub fn coldest(tier: &str) -> &str {
+    tier.rsplit('+').next().unwrap_or(tier)
+}
+
+pub fn in_order(mut tiers: Vec<String>) -> Vec<String> {
+    let known = ["hot", "warm", "cold", "frozen"];
+    tiers.sort_by_key(|tier| known.iter().position(|name| name == tier).unwrap_or(known.len()));
+    tiers
+}
+
 fn journal_sources(journal: &Journal) -> BTreeSet<String> {
     // Events are saved before the record that says their index was searched. If lauger
     // was cut off in between, only the plan says where they came from.

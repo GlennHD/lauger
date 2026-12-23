@@ -19,7 +19,7 @@ use crate::history::{self, Looked, Status};
 use crate::ioc::{Group, Kind};
 use crate::journal::{Scope, iso};
 use crate::metrics;
-use crate::search::{NOT_CHOSEN, source_name};
+use crate::search::{self, NOT_CHOSEN, source_name};
 use crate::time::Time;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -51,6 +51,8 @@ pub struct Evidence {
     results: Vec<Value>,
     groups: Vec<Group>,
     indices: Option<BTreeMap<String, Looked>>,
+    /// The tiers it looked at
+    tiers: Vec<String>,
     no_data_before: Option<String>,
     /// Saved events that have expired, and when
     removed: (u64, Option<String>),
@@ -72,6 +74,7 @@ impl Evidence {
             state,
             created: metrics::created(id).map(Time::millis),
             data: Data::of(&report),
+            tiers: search::tiers_searched(&report),
             results,
             groups,
             indices,
@@ -264,6 +267,10 @@ pub struct Row {
     pub ioc: String,
     pub result: &'static str,
     pub complete: bool,
+    /// Tiers that analysts left out by choice, if nothing else is missing
+    pub left_out: BTreeSet<String>,
+    /// The tiers that were searched for it, without those
+    tiers: BTreeSet<String>,
     /// Without a match: everything before this was searched
     pub until: Option<i64>,
     pub events: u64,
@@ -537,6 +544,8 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
             ioc: value.into(),
             result: "partial",
             complete: false,
+            left_out: BTreeSet::new(),
+            tiers: BTreeSet::new(),
             until: None,
             events: 0,
             events_minimum: false,
@@ -551,6 +560,7 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
         };
         let mut matched = 0;
         let mut own_reasons = BTreeSet::new();
+        let mut only_by_choice = true; // what each search missed
         for &(n, i) in &places {
             let comment = &ioc((n, i)).comment;
             if !comment.is_empty() && !row.comments.contains(comment) {
@@ -573,7 +583,12 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
                 row.matched_fields
                     .extend(result["matched_fields"].as_object().into_iter().flat_map(|all| all.keys().cloned()));
             }
-            if evidence.indices.is_some() {
+            // A search without data for this type of IOC says nothing about the tiers
+            if evidence.indices.is_some() && result["reasons"] != json!([NOT_CHOSEN]) {
+                let left_out = result["left_out"].as_array();
+                only_by_choice &= result["coverage"] == "complete" || left_out.is_some();
+                row.left_out.extend(left_out.into_iter().flatten().filter_map(Value::as_str).map(String::from));
+                row.tiers.extend(evidence.tiers.iter().cloned());
                 let group = &ioc((n, i)).group;
                 let narrower = if !evidence.scope.filters.iter().all(|filter| filters.contains(filter)) {
                     Some("filters")
@@ -626,6 +641,14 @@ pub fn combine(inputs: &[Input], analyst: &Analyst) -> Combined {
             reasons.insert(why.into());
         }
         row.complete = reasons.is_empty();
+        // Another search may have covered some of a tier, but nobody knows whether all of it
+        for tier in &row.left_out {
+            row.tiers.remove(search::coldest(tier));
+        }
+        let by_choice = |reason: &String| ["excluded", "not searched"].contains(&reason.as_str());
+        if row.complete || !only_by_choice || outcome.searched == 0 || !reasons.iter().all(by_choice) {
+            row.left_out.clear();
+        }
         let only_newer_is_missing = matched == 0
             && inputs.iter().all(|input| input.part == Part::Counted)
             && !own_reasons.contains("no @timestamp");
@@ -700,6 +723,8 @@ impl Combined {
             "ioc": row.ioc, "ioc_type": row.kind.name(), "comment": row.comments.join("; "),
             "result": row.result, "until": row.until.map(|until| iso(until - 1)),
             "coverage": if row.complete { "complete" } else { "partial" }, "reasons": row.reasons,
+            "left_out": Some(&row.left_out).filter(|tiers| !tiers.is_empty()),
+            "tiers": search::in_order(row.tiers.iter().cloned().collect()),
             "events": row.events, "events_minimum": row.events_minimum,
             "first_match": row.first_match, "last_match": row.last_match, "matched_fields": row.matched_fields,
             "fields": row.fields, "automatic_fields": row.fields.len() == 1 && row.fields.contains(AUTOMATIC),
@@ -758,7 +783,7 @@ mod tests {
             let (coverage, reasons) = if complete { ("complete", Value::Null) } else { ("partial", json!(["excluded"])) };
             json!({
                 "ioc": ioc.value, "result": result, "coverage": coverage, "reasons": reasons, "events": u64::from(found) * 4,
-                "first_match": found.then_some("1970-01-05"), "last_match": found.then_some("1970-01-06")
+                "left_out": (!complete).then_some(["frozen"]), "first_match": found.then_some("1970-01-05"), "last_match": found.then_some("1970-01-06")
             })
         });
         let indices = indices.iter().map(|(name, (from, to), status)| {
@@ -780,6 +805,7 @@ mod tests {
             data: Data { names: BTreeSet::from(["logs".into()]), ..Data::default() },
             results: results.collect(),
             indices: Some(indices.collect()),
+            tiers: vec!["hot".into(), "warm".into()],
             groups,
             no_data_before: None,
             removed: (0, None),
@@ -829,6 +855,33 @@ mod tests {
         let missed = || search(A, (0, 10), &[("web", (1, 9), Searched), ("dns", (1, 9), Missed)], ALL);
         assert_eq!(say(vec![missed()], A), partial(&["excluded", "not searched"]));
         assert_eq!(say(vec![missed(), dns(A)], A), NOTHING);
+    }
+
+    #[tokio::test]
+    async fn a_choice_is_told_apart_from_other_gaps() {
+        let said = |searches| {
+            let record = together(searches).record()["results"][0].clone();
+            (record["result"].clone(), record["left_out"].clone(), record["tiers"].clone())
+        };
+        let missed = || search(A, (0, 10), &[("web", (1, 9), Searched), ("old", (1, 9), Missed)], ALL);
+        let (partial, frozen, both) = (json!("partial"), json!(["frozen"]), json!(["hot", "warm"]));
+        assert_eq!(said(vec![missed()]), (partial.clone(), frozen.clone(), both.clone()));
+        let other = |iocs, name| search(iocs, (0, 10), &[(name, (1, 9), Searched)], ALL);
+        // Covered by another search
+        assert_eq!(said(vec![missed(), other(A, "old")]).1, Value::Null);
+        // One that saw some of the frozen data, but not this
+        let mut some = other(A, "dns");
+        some.tiers.push("frozen".into());
+        assert_eq!(said(vec![missed(), some]), (partial, frozen, both));
+        // Anything else that is missing
+        assert_eq!(said(vec![missed(), other(B, "dns")]).1, Value::Null);
+        let mut failed = missed();
+        failed.results[0]["left_out"] = Value::Null;
+        assert_eq!(said(vec![failed]).1, Value::Null);
+        assert_eq!(said(vec![search(A, (0, 10), &[("old", (1, 9), Missed)], ALL)]).1, Value::Null);
+        // The same for a match
+        let found = search(A, (0, 10), &[("web", (1, 9), Searched), ("old", (1, 9), Missed)], &[A]);
+        assert_eq!(said(vec![found]), (json!("match"), json!(["frozen"]), json!(["hot", "warm"])));
     }
 
     #[tokio::test]

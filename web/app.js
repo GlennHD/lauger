@@ -148,16 +148,52 @@ function searchHint({ name, first_ioc, ioc_count = 1 }) {
 /// The same as one text
 const searchLabel = (one) => [searchName(one), searchHint(one)].filter(Boolean).join(", ");
 
-/// How a search ended. What the analyst left out by choice, which is tiers and types of IOC, is no fault.
-const without = (names) => new Intl.ListFormat("en").format(names);
-const stateText = ({ state, left_out }) => (state === "partial" && left_out ? `complete, without ${without(left_out)}` : state);
-const stateClass = ({ state, left_out }) => ({ failed: "r-bad", partial: left_out ? "" : "r-partial" }[state] ?? "");
-/// What the server calls "partial" for one IOC, in words
-function resultText({ result, reasons, left_out }) {
-  if (result !== "partial") return result;
-  if (reasons?.join() === "not chosen") return "not searched";
-  return left_out ? `no match, ${without(left_out)} not searched` : "partial";
+const listed = (names) => new Intl.ListFormat("en").format(names);
+
+/// How a search ended, in one word. What the analyst left out by choice is no fault, so then
+/// it is completed too. Always show `tierMarks` and `typesLeftOut` with it, or that would hide what was left out.
+const stateText = ({ state, left_out }) => (state === "complete" || (state === "partial" && left_out) ? "completed" : state);
+const stateClass = (one) => ({ failed: "r-bad", partial: "r-partial" }[stateText(one)] ?? "");
+/// The same for one IOC, which also needs `tierMarks` if it has `left_out`
+const resultText = ({ result, reasons, left_out }) => (result !== "partial" ? result : reasons?.join() === "not chosen" ? "not searched" : left_out ? "no match" : result);
+/// Types of IOC that no data was chosen for, as text to put after how a search ended
+const typesLeftOut = ({ left_out }) => {
+  const types = (left_out ?? []).filter((name) => Object.values(CLASS_NAMES).includes(name));
+  return types.length ? `, ${listed(types)} not searched` : "";
+};
+
+const STATE_ICONS = { planning: "search", searching: "search", waiting: "pause", ready: "play", stopped: "square", partial: "circle-alert", failed: "x", completed: "circle-check" };
+
+/// The state of a search as a symbol and a word, and `more` text after it
+function stateMark(one, more = "") {
+  const { state, progress } = one;
+  // Rounded down, so that it never says 100% while something is left
+  const share = state === "searching" && progress?.total > 0 ? ` ${Math.min(99, Math.floor((progress.done / progress.total) * 100))}%` : "";
+  const text = stateText(one);
+  return el("span", { className: `state ${text} ${stateClass(one)}` }, STATE_ICONS[text] && icon(STATE_ICONS[text]), `${upper(text)}${share}`, el("span", {}, typesLeftOut(one), more));
 }
+
+/// The tiers in which data was searched. Some of a tier that was left out may have been
+/// searched before that, which must not look like all of it.
+function searchedTiers({ tiers, left_out }) {
+  const out = (left_out ?? []).map((tier) => tier.split("+").at(-1));
+  return TIERS.filter((tier) => tiers?.includes(tier) && !out.includes(tier));
+}
+
+/// A square for each tier, filled if data in it was searched
+function tierMarks(one) {
+  const tiers = searchedTiers(one);
+  const text = [tiers.length ? `Searched: ${tiers.join(", ")}` : one.left_out ? "No tier was searched in full" : "Nothing searched yet",
+    one.left_out && `Left out by choice: ${listed(one.left_out)}`].filter(Boolean).join("\n");
+  return el("span", { className: "tier-marks", role: "img", ariaLabel: text, data: { tip: text } },
+    TIERS.map((tier) => el("i", { className: `${tier}${tiers.includes(tier) ? "" : " out"}` })));
+}
+
+/// The same from the report of a search
+const tiersOf = (report) => (report?.tiers ?? []).filter(({ searched, partial }) => searched + partial > 0).flatMap(({ tier }) => tier.split("+"));
+
+/// A number of events. Often there can be more, which is said on hover.
+const eventCount = ({ events, events_minimum }) => (events_minimum ? el("span", { data: { tip: "At least this many" } }, count(events)) : count(events));
 
 /// A search in a table: its name with a link, and below it what tells it apart
 function searchCell(one) {
@@ -303,8 +339,8 @@ function showUser({ user: name, id, admin: isAdmin, version }) {
   running = version;
   $("admin-link").hidden = !admin;
   // Without sign-in, the menu only has links
-  $("user-name").replaceChildren(person(name, id));
-  $("user-name").hidden = $("sign-out").hidden = $("change-picture").hidden = !name;
+  $("user-name").replaceChildren(person(name, id), el("span", { className: "hint" }, "Profile"), icon("chevron-right"));
+  $("user-name").hidden = $("sign-out").hidden = !name;
   $("user-button").dataset.tip = name ?? "Menu";
   $("user-button").replaceChildren(name ? face(name, id) : icon("circle-user-round"));
   $("user-button").ariaLabel = name ? `Menu of ${name}` : "Menu";
@@ -380,8 +416,8 @@ let checkNumber = 0;
 
 let targetsLoaded = false;
 /// How many IOCs of each type are in the table
-let listed = { ip: 0, domain: 0, hash: 0 };
-const listsAny = () => Object.values(listed).some(Boolean);
+let askedFor = { ip: 0, domain: 0, hash: 0 };
+const listsAny = () => Object.values(askedFor).some(Boolean);
 /// What there is to search, and the templates
 async function loadData() {
   const found = await api("targets");
@@ -478,7 +514,7 @@ function drawRaw() {
   const rows = shown.map(({ name, note }) => {
     const by = !picked.has(name) && pattern(name);
     const from = by ? [] : [...inTemplates].filter(([data]) => wildcard(data).test(name)).flatMap(([, all]) => all.map(([, one]) => one));
-    const hint = by ? `in ${by}` : from.length ? `for ${without(typesOf(from))}: ${unique(from.map((one) => one.name)).join(", ")}` : note;
+    const hint = by ? `in ${by}` : from.length ? `for ${listed(typesOf(from))}: ${unique(from.map((one) => one.name)).join(", ")}` : note;
     return el("label", {},
       el("input", { type: "checkbox", checked: picked.has(name) || Boolean(by), disabled: Boolean(by), onchange: toggle(name) }),
       el("span", {}, name), hint && el("span", { className: "hint" }, hint));
@@ -588,9 +624,9 @@ async function checkIocs() {
   // Blank rows are sent too, so that line numbers are row numbers
   const reply = await api("iocs", { iocs: records.map((row) => (isBlank(row) ? { ioc: "" } : row)) });
   if (number !== checkNumber) return null;
-  const before = JSON.stringify(listed);
-  listed = Object.fromEntries(Object.keys(CLASSES).map((name) => [name, reply.iocs.filter(({ ioc_type }) => classOf(ioc_type) === name).length]));
-  if (JSON.stringify(listed) !== before && formLoaded) drawTargets();
+  const before = JSON.stringify(askedFor);
+  askedFor = Object.fromEntries(Object.keys(CLASSES).map((name) => [name, reply.iocs.filter(({ ioc_type }) => classOf(ioc_type) === name).length]));
+  if (JSON.stringify(askedFor) !== before && formLoaded) drawTargets();
   const found = new Map(reply.lines.map((line) => [line.line, line]));
   const reasons = new Map(reply.rejected.map((line) => [line.line, line.reason]));
   const first = new Map(); // IOC -> the row it is first on
@@ -887,7 +923,7 @@ function drawFields(problem) {
     const names = found.slice(0, 4).map(({ field }) => field).join(", ");
     return el("p", { data: { tip: found.length > 4 ? found.map(({ field }) => field).join("\n") : "" } }, el("span", { className: "key" }, title), " ",
       found.length ? el("span", { className: "mono" }, names, found.length > 4 && ` and ${found.length - 4} more`)
-        : notChosen(name) ? el("span", { className: listed[name] ? "r-partial" : "hint" }, "no data chosen")
+        : notChosen(name) ? el("span", { className: askedFor[name] ? "r-partial" : "hint" }, "no data chosen")
         : el("span", { className: "r-partial" }, "no fields for these in the chosen data"));
   });
   const own = rulesText(rules);
@@ -1244,7 +1280,7 @@ function drawHead() {
         el("p", { className: "sub mono", data: { tip: search.target.replaceAll(",", "\n") } }, targetName(search.target)),
         el("p", { className: "sub" },
           `${plural(search.ioc_count, "IOC")}, ${utc(search.from).slice(0, 16)} to ${utc(search.to).slice(0, 16)} UTC`, ...(search.owner ? [", by ", person(search.owner)] : []), ". ",
-          el("strong", { className: stateClass(search) }, upper(stateText(search)))),
+          el("strong", {}, stateMark(search)), " ", search.report?.tiers?.length > 0 && tierMarks({ tiers: tiersOf(search.report), left_out: search.report.left_out })),
         hereToo()),
       el("div", { className: "buttons" },
         ACTIVE.includes(search.state) && (search.yours !== false ? stop
@@ -1443,7 +1479,7 @@ function startPanel(run) {
     picture.replaceChildren(core(plan.tiers, ({ tier, bytes }) =>
       [["todo", bytes - leftOn(tier).bytes], [isOut(tier) ? "out" : "", leftOn(tier).bytes]].filter(([, share]) => share || !bytes)));
     warning.textContent = excludedNow.length
-      ? `Leaves out ${without(excludedNow.map(({ tier }) => tier))} (${sum(excludedNow)}).`
+      ? `Leaves out ${listed(excludedNow.map(({ tier }) => tier))} (${sum(excludedNow)}).`
       : state !== "ready" || !plan.earlier?.indices ? ""
       : left.total.indices ? "Only data that is new or has changed."
       : "Nothing new to search. Start it to get the results up to now.";
@@ -1452,7 +1488,7 @@ function startPanel(run) {
     for (const [row, input] of boxes) input.checked = !isOut(row);
     // Without one of the excluded tiers, there would be nothing to do
     const idle = onlyExcluded && ![...excluded].some((tier) => choices[tier]);
-    if (idle) warning.textContent = `Tick ${without([...excluded])} to search it too.`;
+    if (idle) warning.textContent = `Tick ${listed([...excluded])} to search it too.`;
     start.disabled = plan.total.indices === 0 || excludedNow.length === plan.tiers.length || idle;
   };
   // One for each row of tiers. A row can be two of them, such as cold+frozen.
@@ -1534,15 +1570,15 @@ const REASONS = {
 };
 const WENT_WRONG = ["timed out", "failed", "not searchable", "not checked"];
 
-/// Why there may be more for an IOC, or "" if everything was searched
+/// Why there may be more for an IOC, or "" if there is no more to say than its tiers do
 const whyIncomplete = ({ reasons, left_out }) =>
-  (left_out ? `${without(left_out)} not searched` : (reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; "));
+  (left_out ? "" : (reasons ?? []).map((reason) => REASONS[reason] ?? reason).join("; "));
 
 function resultCell(row) {
   const { result, reasons, left_out } = row;
   // Still running, so this is no cause for concern yet
   if (search.state === "searching" && result === "partial") return el("td", { className: "r-wait" }, resultText(row));
-  if (result === "partial" && left_out) return el("td", { className: "r-none" }, resultText(row));
+  if (left_out) return el("td", { className: result === "match" ? "r-match" : "r-none" }, resultText(row), " ", tierMarks({ tiers: tiersOf(search.report), left_out }));
   // Searches from before reasons were saved don't have them
   const wrong = reasons ? reasons.some((reason) => WENT_WRONG.includes(reason)) : search.state === "failed";
   const kind = { match: "r-match", "no match": "r-none" }[result] ?? (wrong ? "r-bad" : "r-partial");
@@ -1609,7 +1645,7 @@ function drawReport() {
   }
   add(...expiryNotices(search));
   if (search.not_chosen?.length) {
-    const names = without(search.not_chosen.map((name) => CLASS_NAMES[name]));
+    const names = listed(search.not_chosen.map((name) => CLASS_NAMES[name]));
     add(el("div", { className: "notice warn not-chosen" }, el("p", {}, search.not_chosen.map((name) => typeBadge(name)), el("strong", {}, state === "ready" ? "Will not be searched." : "Not searched."),
       ` No data was chosen for ${names}: ${count(search.iocs.filter(({ ioc_type }) => search.not_chosen.includes(classOf(ioc_type))).length)} of ${plural(search.ioc_count, "IOC")}.`)));
   }
@@ -1651,13 +1687,13 @@ function drawReport() {
   if (focus) [...parts.report.querySelectorAll("button")].find((b) => b.dataset.ioc === focus)?.focus();
 }
 
-const ORDER = { match: 0, partial: 1, "no match until": 2, "no match": 3 };
+const ORDER = { match: 0, partial: 1, "not searched": 2, "no match until": 3, "no match": 4 };
 const view = { sort: "result", down: false, result: null };
 const find = el("input", { type: "search", placeholder: "Find in results", ariaLabel: "Find in results" });
 find.addEventListener("input", () => drawReport());
 
 const COLUMNS = [
-  ["result", "Result", (row) => ORDER[row.result] - (row.new_events > 0 ? 0.5 : 0)],
+  ["result", "Result", (row) => ORDER[resultText(row)] - (row.new_events > 0 ? 0.5 : 0)],
   ["ioc", "IOC", (row) => bare(row.ioc)],
   ["type", "Type", (row) => TYPES[row.ioc_type]],
   ["fields", "Found in", (row) => Object.keys(row.matched_fields).join(", ")],
@@ -1683,7 +1719,7 @@ function results(report) {
   // Searches from before these existed don't have them
   const all = report.results.map((row) => ({ comment: "", fields: [], automatic_fields: true, matched_fields: {}, indices_without_fields: 0, ...row }));
   // By what is shown, because the server says "partial" for several of these
-  const texts = unique([...all].sort((a, b) => ORDER[a.result] - ORDER[b.result]).map(resultText));
+  const texts = unique([...all].sort((a, b) => ORDER[resultText(a)] - ORDER[resultText(b)]).map(resultText));
   const tally = texts.map((name) => [name, all.filter((row) => resultText(row) === name).length]);
   if (!tally.some(([name]) => name === view.result)) view.result = null;
   const text = find.value.trim().toLowerCase();
@@ -1713,7 +1749,7 @@ function results(report) {
     type: TYPES[row.ioc_type],
     fields: foundIn(row, report),
     comment: el("td", { className: "comment" }, row.comment),
-    events: num([row.events ? count(row.events) + (row.events_minimum ? "+" : "") : "",
+    events: num([row.events ? eventCount(row) : "",
       row.new_events > 0 && el("span", { className: "why new" }, `${count(row.new_events)} new`),
       row.events_removed > 0 && el("span", { className: "why" }, `${count(row.events_removed)} expired`)]),
     first: minute(row.first_match),
@@ -1736,7 +1772,7 @@ function results(report) {
 }
 
 function coverage(report) {
-  const out = [el("h2", {}, `Coverage: ${stateText({ state: report.coverage, left_out: report.left_out })}`)];
+  const out = [el("h2", {}, `Coverage: ${report.left_out ? (listed(searchedTiers({ ...report, tiers: tiersOf(report) })) || "partial") + typesLeftOut(report) : report.coverage}`)];
   if (report.problem && !report.left_out && search.state !== "searching") out.push(el("p", {}, `${upper(report.problem)}.`));
   if (report.tiers.length) {
     const bytes = Object.fromEntries((search.plan?.tiers ?? []).map((t) => [t.tier, t.bytes]));
@@ -2036,7 +2072,7 @@ $("sign-in-form").addEventListener("submit", (event) => {
   act($("sign-in-button"), signIn);
 });
 $("sign-in-form").addEventListener("change", drawWay);
-$("change-picture").addEventListener("click", changePicture);
+$("user-name").addEventListener("click", openProfile);
 $("sign-out").addEventListener("click", () => act($("sign-out"), signOut));
 drawRange();
 drawTargets();

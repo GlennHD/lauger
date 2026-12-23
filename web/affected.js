@@ -85,7 +85,7 @@ const defanged = ({ ioc, ioc_type }) => (/^(ip|cidr|domain)/.test(ioc_type) ? ba
 function summaryText() {
   const { report } = search;
   const lines = [
-    `${searchName(search)}: ${upper(stateText(search))}`,
+    `${searchName(search)}: ${stateMark(search).textContent}`,
     `${location.origin}/#/search/${search.id}`,
     "",
     `Data: ${targetName(search.target)}`,
@@ -93,7 +93,9 @@ function summaryText() {
     ...(search.filters.length ? [`Filters: ${search.filters.map(filterText).join("; ")}`] : []),
     ...(report.problem ? [`Not complete: ${report.problem}`] : []),
   ];
-  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[a.result] - ORDER[b.result]), resultText);
+  const groups = Map.groupBy([...report.results].sort((a, b) => ORDER[resultText(a)] - ORDER[resultText(b)]),
+    // Text has no squares for the tiers, so it has to say which were left out
+    (row) => resultText(row) + (row.result !== "match" && row.left_out ? `, ${listed(row.left_out)} not searched` : ""));
   for (const [result, rows] of groups) {
     lines.push("", `${upper(result)} (${count(rows.length)})`);
     for (const row of rows.slice(0, 50)) {
@@ -102,7 +104,7 @@ function summaryText() {
       lines.push(`- ${[
         `${defanged(row)}${row.comment ? ` (${row.comment})` : ""}`,
         row.result === "match" && `${count(row.events)}${row.events_minimum ? "+" : ""} ${row.events === 1 && !row.events_minimum ? "event" : "events"}`,
-        times, !row.left_out && why && (row.result === "match" ? `there may be more: ${why}` : why),
+        times, row.result === "match" && row.left_out && `there may be more: ${listed(row.left_out)} not searched`, why && (row.result === "match" ? `there may be more: ${why}` : why),
       ].filter(Boolean).join(", ")}`);
     }
     if (rows.length > 50) lines.push(`- and ${count(rows.length - 50)} more`);
