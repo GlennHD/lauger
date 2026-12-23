@@ -45,10 +45,8 @@ STEADY = 30  # and then it must keep running for this long
 MOST_RESTARTS = 3
 KEEP_DAYS = 30
 SPARE = 2 << 30  # bytes that stay free on the disk
-NEW_TOKEN = (
-    "https://github.com/settings/personal-access-tokens/new"
-    "?name=lauger-updates&contents=read&expires_in=366&target_name={owner}"
-)
+# Without any repository or permission, it can still read public ones
+NEW_TOKEN = "https://github.com/settings/personal-access-tokens/new?name=lauger-updates&expires_in=366"
 
 
 # What can go wrong with a request. A reply that is cut off or makes no sense is not an OSError.
@@ -428,9 +426,8 @@ def back(state):
 
 
 def read_token():
-    owner = repository().split("/")[0]
     print("Paste the GitHub token for updates. It does not appear while you paste. Press Enter to stop.")
-    print(f"To make one: {NEW_TOKEN.format(owner=owner)}")
+    print(f"To make one: {NEW_TOKEN}")
     token = getpass.getpass("Token: ").strip()
     if not token:
         raise Problem("no token was entered, so there are no automatic updates")
