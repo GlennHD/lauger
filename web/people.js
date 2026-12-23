@@ -12,7 +12,7 @@ const daysOfUse = (one, part) => one.used[part] ?? 0;
 /// `from` is the first day that counts, for the link to their searches
 const peopleColumns = (from) => [
   { name: "name", label: "Name", sort: "up", key: ({ name }) => name ?? "", filters: [textFilter("name", "Name")], cell: ({ name, id }) => el("td", { data: { tip: id } }, person(name, id)) },
-  { name: "last", label: "Last active (UTC)", sort: "down", key: ({ last_active: last }) => last ?? "", cell: ({ last_active: last }) => minute(last) },
+  { name: "last", label: "Last active (UTC)", sort: "down", key: ({ last_active: last }) => last ?? "", cell: ({ last_active: last, around }) => (around ? el("td", { data: { tip: utc(last) } }, "Around now") : minute(last)) },
   { name: "days", label: "Active days", num: true, sort: "down", key: ({ active_days: days }) => days, cell: ({ active_days: days }) => count(days) },
   { name: "uses", label: "Used for, in days", filters: [choiceFilter("uses", "Used for", PEOPLE_USES)], cell: usesCell },
   { name: "searches", label: "Searches", num: true, sort: "down", key: ({ searches }) => searches, cell: ({ id, searches }) => (searches
@@ -53,6 +53,7 @@ async function drawPeople() {
       list.node),
     el("details", { className: "counting" }, el("summary", {}, "How this is counted"), el("ul", {}, [
       since && `Activity comes from the audit log, which starts on ${since}. Days are in UTC.`,
+      "When someone was last active also counts what is not in that log, such as reading a list. So it can be later than their last active day.",
       "A day counts once for each use, however often. Opening a list of searches or a page of metrics is not written down.",
       "A results page that stays open counts until its sign-in ends.",
       "Searches, IOCs and events count as for the team: only saved searches that have covered something. Deleted ones are gone from here.",
