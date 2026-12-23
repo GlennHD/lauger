@@ -54,7 +54,7 @@ never deletes it.
 | `open-results` | Someone opened a search with results that they may see |
 | `open-history` | Someone was shown what a search found for an IOC, while entering it or on its page |
 | `open-events` | Someone looked at saved events, at the chart of them, or at the computers and users in them. The page of a search with matches shows those by itself |
-| `open-in-kibana` | Someone asked for a link that opens a match in Kibana. What they do there is only in the logs of Kibana and Elasticsearch |
+| `open-in-kibana` | Someone asked for a link that opens a match in Kibana, or what a computer, user or address did around one. What they do there is only in the logs of Kibana and Elasticsearch |
 | `export-events` | Someone downloaded events as CSV |
 | `export-file` | Someone downloaded the results file |
 | `create-template`, `change-template`, `delete-template` | A template was made, changed or deleted |

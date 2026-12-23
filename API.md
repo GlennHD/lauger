@@ -1106,6 +1106,10 @@ The whole search as one Elasticsearch request, to check it or run it in Kibana:
 this IOC in Kibana's Discover. Needs access to the results. It is 404 without a match, or if no admin
 has set where Kibana is: then `kibana` in the search is false. Not part of `/api/v1/`.
 
+`GET /api/searches/{id}/kibana/around?field=host.name&value=pc-017&time=2026-07-01T10:00:00Z` replies the same with a link to
+all events of a computer, user or address from an hour before that time to an hour after, in all data of the search and
+without its filters. `field` is one that `affected` replies with.
+
 ## GET /api/searches/{id}/file
 
 The whole results file (NDJSON), which `lauger search --resume` also accepts.
@@ -1152,6 +1156,12 @@ see.
 
 `version` is the one you started from. If someone was faster, the reply is 409 with
 `current`, and nothing is saved. Send yours again with the version in there to replace it.
+
+### GET /api/investigations/{id}/related
+
+Up to 5 other investigations that searched for the same IOCs, those with the most first:
+`{"related": [{"id": 4, "title": "Beacons", "status": "open", "updated": "...", "shared": 7, "iocs": [...]}]}`. `iocs` has up to 3
+of the `shared` ones. Very common values are left out, and only the first 1,000 IOCs are compared. It doesn't say whether anything matched.
 
 ### GET /api/investigations/{id}/report
 

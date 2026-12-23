@@ -52,7 +52,8 @@ function affectedPart(open = null) {
         el("td", { data: { tip: row.iocs.length > 3 ? row.iocs.slice(0, 40).join("\n") : "" } }, el("span", { className: "mono" }, row.iocs.slice(0, 3).map(bare).join(", ")),
           row.iocs.length > 3 && ` and ${count(row.iocs.length - 3)} more`),
         num(count(row.events)), minute(row.first), minute(row.last),
-        ...(open ? [el("td", { className: "tools" }, iconButton("list", "Show its events", () => open(row), { label: `Show events of ${row.name}` }))] : []),
+        ...(open ? [el("td", { className: "tools" }, iconButton("list", "Show its events", () => open(row), { label: `Show events of ${row.name}` }),
+          search.kibana && row.first && aroundButton(row.field, row.name, row.first, "its first match"))] : []),
       ])),
       fits.length > FEW_AFFECTED && el("p", {}, el("button", { type: "button", className: "more", onclick: () => { all = !all; draw(); } }, all ? "Show fewer" : `Show all ${count(fits.length)}`)),
     ].filter(Boolean)));

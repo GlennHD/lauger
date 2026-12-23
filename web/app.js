@@ -1916,6 +1916,7 @@ function openEvents(row, filters = []) {
     const when = Number.isNaN(Date.parse(stamp)) ? stamp ?? "" : clock(stamp);
     const summary = SUMMARY.filter((path) => found.has(path)).flatMap((path) =>
       [el("span", { className: "key" }, path), ` ${found.get(path).join(", ")}  `]);
+    const host = ["host.name", "host.hostname"].filter((field) => found.has(field)).map((field) => [field, found.get(field)[0]])[0];
     const open = iconButton("chevron-right", "Event details", null, { className: "icon-only open", ariaExpanded: "false" });
     const line = el("tr", {}, el("td", {}, open), el("td", { className: "time" }, when), !row && mono(bare(ioc)),
       columns.length ? columns.map((field) => mono((found.get(field) ?? []).join(", "))) : el("td", { className: "mono" }, summary.length ? summary : JSON.stringify(event).slice(0, 200)));
@@ -1923,7 +1924,7 @@ function openEvents(row, filters = []) {
       const shown = open.ariaExpanded === "true";
       open.ariaExpanded = String(!shown);
       if (shown) line.nextElementSibling.remove();
-      else line.after(el("tr", { className: "detail" }, el("td", { colSpan: line.cells.length }, el("p", { className: "sub" }, `Index ${index}`), details(event))));
+      else line.after(el("tr", { className: "detail" }, el("td", { colSpan: line.cells.length }, el("p", { className: "sub" }, `Index ${index} `, search.kibana && host && !Number.isNaN(Date.parse(stamp)) && aroundButton(host[0], host[1], new Date(stamp).toISOString(), "this event")), details(event))));
     });
     return line;
   };

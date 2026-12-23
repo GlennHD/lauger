@@ -5,10 +5,12 @@
 //! put together with a query or an address as text. Unlike an address of Discover, such a link
 //! can also name the data itself, so no data view has to exist in that space.
 
+use crate::affected;
 use crate::api::{Reply, Server, bad, broken, failure};
 use crate::audit::Action;
 use crate::auth::Caller;
 use crate::fields::Class;
+use crate::filter::{Filter, Operator};
 use crate::ioc::Ioc;
 use crate::journal::{Scope, iso};
 use crate::preferences;
@@ -31,6 +33,8 @@ const SETTING: &str = "kibana";
 const MAX_LINK: usize = 7_500;
 /// Shown before the first match and after the last one, so that a single event is not at the edge
 const AROUND_MS: i64 = 60_000;
+/// What a computer did before and after a match says how it began and what came next
+const AROUND_COMPUTER_MS: i64 = 60 * 60_000;
 
 /// Where Kibana is, with its space, such as `https://kibana.example.com/s/soc`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,9 +98,21 @@ fn link(kibana: &str, id: &str, scope: &Scope, survey: &Value, ioc: &Ioc, first:
     let data = format!("lauger-{id}");
     let mut filters = vec![pill(&data, format!("IOC: {}", ioc.value), query)];
     filters.extend(scope.filters.iter().map(|filter| pill(&data, filter.to_string(), filter.query())));
+    discover(kibana, &data, target, first.plus(-AROUND_MS), last.plus(AROUND_MS), filters)
+}
+
+/// A link to everything of one computer, user or address around a time, in all data of a search.
+/// Its filters are left out, because this is about what else happened.
+fn around(kibana: &str, id: &str, target: &str, who: &Filter, time: Time) -> Result<String> {
+    let data = format!("lauger-{id}");
+    let filters = vec![pill(&data, who.to_string(), who.query())];
+    discover(kibana, &data, target, time.plus(-AROUND_COMPUTER_MS), time.plus(AROUND_COMPUTER_MS), filters)
+}
+
+fn discover(kibana: &str, data: &str, target: &str, from: Time, to: Time, filters: Vec<Value>) -> Result<String> {
     let params = json!({
         "dataViewSpec": { "id": data, "title": target, "timeFieldName": "@timestamp" },
-        "timeRange": { "from": first.plus(-AROUND_MS).iso(), "to": last.plus(AROUND_MS).iso(), "mode": "absolute" },
+        "timeRange": { "from": from.iso(), "to": to.iso(), "mode": "absolute" },
         "filters": filters, "query": { "language": "kuery", "query": "" }
     });
     let mut url = Url::parse(&format!("{kibana}/app/r"))?;
@@ -107,7 +123,7 @@ fn link(kibana: &str, id: &str, scope: &Scope, survey: &Value, ioc: &Ioc, first:
         .append_pair("lz", &lz_str::compress_to_base64(params.to_string().as_str()));
     ensure!(
         url.as_str().len() <= MAX_LINK,
-        "this IOC was searched in too many fields for a link. Use the Elasticsearch query under More instead"
+        "there are too many fields or indices for a link. Use the Elasticsearch query under More instead"
     );
     Ok(url.into())
 }
@@ -115,7 +131,50 @@ fn link(kibana: &str, id: &str, scope: &Scope, survey: &Value, ioc: &Ioc, first:
 // Request handlers
 
 pub fn router(server: Arc<Server>) -> Router {
-    Router::new().route("/api/searches/{id}/kibana", get(open)).with_state(server)
+    Router::new()
+        .route("/api/searches/{id}/kibana", get(open))
+        .route("/api/searches/{id}/kibana/around", get(open_around))
+        .with_state(server)
+}
+
+/// Where Kibana is, in the space of this analyst
+fn address_for(server: &Server, caller: &Caller) -> Reply<String> {
+    let Some(Setting { address, .. }) = setting(server)? else {
+        return Err(failure(StatusCode::NOT_FOUND, "no admin has set the address of Kibana"));
+    };
+    let space = preferences::of(server, caller).map_err(broken)?.kibana_space;
+    Ok(in_space(&address, space.as_deref()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Around {
+    field: String,
+    value: String,
+    time: String,
+}
+
+/// The names come from saved events, so this is only for who can read the results.
+async fn open_around(
+    Shared(server): Shared<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    wanted: Result<Query<Around>, QueryRejection>,
+) -> Reply<Json<Value>> {
+    let Query(Around { field, value, time }) = wanted?;
+    if !affected::is_name(&field) {
+        return Err(bad("this is not a field for a computer, user or address"));
+    }
+    let time = Time::parse(&time).map_err(|_| bad("this is not a time"))?;
+    server.check_access(&id, &caller, Action::OpenInKibana).await?;
+    let address = address_for(&server, &caller)?;
+    let target = {
+        let mut searches = server.searches();
+        server.find(&mut searches, &id)?.scope.target.clone()
+    };
+    let who = Filter { field, operator: Operator::Is, values: vec![value] };
+    let link = around(&address, &id, &target, &who, time).map_err(bad)?;
+    Ok(Json(json!({ "address": link })))
 }
 
 #[derive(Deserialize)]
@@ -134,10 +193,7 @@ async fn open(
 ) -> Reply<Json<Value>> {
     let Query(Wanted { ioc, ioc_type }) = wanted?;
     server.check_access(&id, &caller, Action::OpenInKibana).await?;
-    let Some(Setting { address, .. }) = setting(&server)? else {
-        return Err(failure(StatusCode::NOT_FOUND, "no admin has set the address of Kibana"));
-    };
-    let address = in_space(&address, preferences::of(&server, &caller).map_err(broken)?.kibana_space.as_deref());
+    let address = address_for(&server, &caller)?;
     let mut searches = server.searches();
     let entry = server.find(&mut searches, &id)?;
     let Some((ioc, first, last)) = entry.match_of(&ioc, &ioc_type) else {
@@ -170,7 +226,6 @@ pub async fn change(
 mod tests {
     use super::*;
     use crate::fields::Rules;
-    use crate::filter::{Filter, Operator};
     use crate::ioc::parse_list;
 
     fn scope(iocs: &str, filters: Vec<Filter>) -> Scope {
@@ -226,6 +281,20 @@ mod tests {
         assert!(filters[0]["query"]["bool"]["should"][0]["regexp"]["dns.question.name"].is_object());
         let asked = &filters[1]["query"]["bool"]["should"][0]["match_phrase"]["host.name"];
         assert_eq!((filters.len(), asked), (2, &json!(nasty)));
+    }
+
+    #[test]
+    fn a_computer_opens_with_an_hour_before_and_after() {
+        let who = Filter { field: "host.name".into(), operator: Operator::Is, values: vec!["pc-1".into()] };
+        let link = around("https://kibana.example", "1", "logs-*", &who, Time::from_millis(7_200_000).unwrap());
+        let params = read(&link.unwrap());
+        let range = &params["timeRange"];
+        assert_eq!(
+            (&range["from"], &range["to"]),
+            (&json!("1970-01-01T01:00:00+00:00"), &json!("1970-01-01T03:00:00+00:00"))
+        );
+        assert_eq!(params["filters"][0]["meta"]["alias"], "host.name is pc-1");
+        assert_eq!(params["dataViewSpec"]["title"], "logs-*");
     }
 
     #[test]
