@@ -13,7 +13,7 @@ use crate::api::{self, State};
 use crate::auth::{Analyst, Data};
 use crate::columns::{self, Columns, Conditions, PageEnd, Seen};
 use crate::expiry::{self, Run};
-use crate::fields::Class;
+use crate::fields::{Class, Rules};
 use crate::ioc::{Group, Ioc, Kind, refang};
 use crate::journal::{OnlyFor, Scope, iso, note_like, only_for};
 use crate::links::Links;
@@ -868,7 +868,7 @@ fn read_line(db: &Connection, (created, search, value): Place, relation: Relatio
                 "ioc": text("ioc")?, "ioc_type": text("kind")?, "relation": relation.name(), "comment": text("comment")?.unwrap_or_default(),
                 "name": text("name")?, "first_ioc": text("first_ioc")?,
                 "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
-                "filters": parse(row, "filters")?, "fields": parse(row, "fields")?,
+                "filters": parse(row, "filters")?, "fields": all_types(row)?,
                 "ioc_fields": group["fields"], "automatic_fields": group["automatic_fields"],
                 "search_message": row.get::<_, bool>("search_message")?,
                 "searched": row.get::<_, bool>("looked")?, "indices": group["indices"], "coverage": text("whole_coverage")?,
@@ -1005,6 +1005,13 @@ impl Brief {
 fn tiers_of(work: &Value) -> BTreeSet<String> {
     let sums = ["tiers", "reused"].iter().filter_map(|part| work[part].as_array()).flatten();
     sums.filter_map(|sum| sum["tier"].as_str()).flat_map(|tier| tier.split('+').map(String::from)).collect()
+}
+
+/// What a search said about fields, for every type of IOC. What was indexed before a type
+/// existed says nothing about it, and the page needs all of them.
+fn all_types(row: &Row) -> rusqlite::Result<Value> {
+    let rules: Rules = serde_json::from_str(&row.get::<_, String>("fields")?).unwrap_or_default();
+    Ok(json!(rules))
 }
 
 fn json_in(text: Option<String>) -> Value {
@@ -1202,7 +1209,7 @@ impl Listed {
             "name": text("name")?, "first_ioc": text("first_ioc")?, "left_out": json_in(text("left_out")?),
             "tiers": tiers_of(&parse("work")?), "target": text("target")?, "from": iso(row.get("start")?), "to": iso(row.get("end")?),
             "search_message": row.get::<_, bool>("search_message")?,
-            "filters": parse("filters")?, "fields": parse("fields")?,
+            "filters": parse("filters")?, "fields": all_types(row)?,
             "ioc_count": row.get::<_, i64>("ioc_count")?, "matches": row.get::<_, Option<i64>>("matches")?
         });
         Ok(Self { id: row.get("id")?, owner, sources: row.get("sources")?, record })
@@ -1452,6 +1459,23 @@ pub mod tests {
                     None => return all,
                 }
             }
+        }
+    }
+
+    #[test]
+    fn what_was_indexed_before_a_type_existed_lists_fields_for_every_type() {
+        let folder = Folder::new("fields-of-every-type");
+        let text = file("198.51.100.7", None, &[("logs-a", Status::Searched)], &[]);
+        folder.write("20260101T000000000Z", &text);
+        folder.catch_up();
+        // As it was written before there were email addresses and file names
+        let old = r#"{"ip":{"add":["client"],"leave_out":[]},"domain":{"add":[],"leave_out":[]}}"#;
+        folder.store.write(|db| db.execute("UPDATE past_search SET fields = ?1", [old])).unwrap();
+        let listing = Listing { limit: 1, ..Default::default() };
+        let listed = list(&folder.store, &listing, &Live::new(), &analyst()).unwrap().lines.remove(0).record;
+        for fields in [&listed["fields"], &folder.ask("198.51.100.7", "ip")["latest"]["fields"]] {
+            assert_eq!(fields["ip"], json!({ "add": ["client"], "leave_out": [] }));
+            assert_eq!(fields["filename"], json!({ "add": [], "leave_out": [] }));
         }
     }
 
